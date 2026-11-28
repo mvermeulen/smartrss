@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1d` at `5ffe936` (base `main` = `5de122b`); 74 files, +12,975 / −433. Committed branch diff (no process deviation).
 - **Specs checked:** [`1d` design](../design/1d-llm-adapter-and-enrichment.md) (Approved 2026-11-28), [`1d` design review](2026-11-28-1d-design-review.md), `data-model.md`, `architecture.md`, ADR 0001/0003/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-28, pass 3) — awaiting verification`
+- **Status:** `Verified (2026-11-28)` — project owner marked the `1d` implementation **`Implementation Approved`** on 2026-11-28
 
 ## Review outcome
 
@@ -388,3 +388,42 @@ Follow-up `H-01-F2` from verification pass 2 has been resolved on branch `milest
   - **Backend tests:** `263 passed, 1 deselected` (`live_llm`), **92.69%** total coverage; all 24 critical modules `>= 90%` (`adapter.py` 93.37%, `prompts.py` 94.78%, `llm_slot.py` 94.05%, `enrich_item.py` 93.31%, `poll_feed.py` 92.14%, `locks.py` 100.00%).
   - **Client-runner:** `32 passed`, **94.87%** coverage (`>= 90%`).
   - **Frontend:** `eslint`, `prettier`, `tsc --noEmit`, `67 passed`; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
+
+## Verification pass 3 (2026-11-28)
+
+Verified at `8efe2aa` by Claude Code (Opus 5.5).
+
+**`make check`** (exit 0):
+- **Backend:** 263 passed, 1 deselected; total coverage 92.67%; all 24 critical modules ≥ 90% (`adapter.py` 93.37%, `llm_slot.py` 93.51%).
+- **Client-runner:** 32 passed, 94.87% coverage.
+- **Frontend:** 67 passed; all gates pass.
+- The test count matches the resolution's.
+
+**Revert-the-fix checks** (each file restored and confirmed with `git diff --quiet`):
+
+| Path | Mutation | Cited test with fix reverted | Restored |
+| :--- | :--- | :--- | :--- |
+| `H-01-F2` single-model policy (b) | `len(names) == 1` branch disabled | `test_h01_f2_llamacpp_…` **FAILED**; `test_1d_t05_recorded_…` **FAILED** | ✅ |
+| `H-01-F2` CLI | `model=effective_model` dropped in `cli.py` | `test_h01_f2_cli_…` **FAILED** | ✅ |
+| `H-01-F2` worker startup | `model=effective_model` dropped in `runner.py` | `test_h01_f2_cli_…` **FAILED** | ✅ |
+
+**Original reproduction re-run:** a real `LLMAdapter` (`LLM_RUNTIME=llamacpp`, default `LLM_CHAT_MODEL`) against the recorded `mev_ryzen495` fixtures now returns `status="ok"` (was `model_missing`), with the `-a` warning. Multi-model `/v1/models` still returns `model_missing` for an unmatched name, which is correct because a router-mode server selects the model by name.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `H-01-F2` (Minor) | ✅ resolved | Policy (b) plus the `-a <LLM_CHAT_MODEL>` guidance are documented in design §4.1/§4.3, `.env.example` and `README.md`. The CLI `llm health` and the worker's `llm_startup_health` probe use the effective model through `load_effective_model()`, with a best-effort fallback to `LLM_CHAT_MODEL` before migration. All three paths are revert-proven. |
+
+**Repo drift checks:**
+- There is exactly one `docs/README.md` row for this review.
+- `AGENTS.md`, `docs/README.md`, `docs/design/README.md` and the design header agree ("Implemented — In Implementation Review").
+- `CRITICAL_MODULES` still lists all 7 `1d` modules from design §10.1.
+- The working tree had no untracked or stray files.
+
+**Final status:**
+- Every finding (`H-01`–`H-08`) and follow-up (`H-01-F1`, `H-01-F2`, `H-02-F1`, `H-04-F1`) is resolved.
+- Accepted residual risk R-1 is unchanged. It is further mitigated by the `H-02-F1` warning and the `-c <LLM_NUM_CTX> -np 1 -a <LLM_CHAT_MODEL>` guidance.
+- Status → **Verified**. The `1d` implementation is ready for the owner's approval decision.
+
+## Owner decision (2026-11-28)
+
+The project owner marked the `1d` implementation **`Implementation Approved`** on 2026-11-28. Residual risk R-1 is accepted. The `1d-T16` benchmarks recorded on the Ryzen AI Max+ PRO 495 remain provisional until they are re-run on the 395 deployment target (`mev_ryzen395` llama.cpp branch).

@@ -1,6 +1,6 @@
 # Component Design 1d: Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling
 
-> **Status:** **Implemented — In Implementation Review** *(Design Approved 2026-11-28 by project owner; design review [`W-01`–`W-20`](../reviews/2026-11-28-1d-design-review.md) and follow-ups `W-01-F1`, `W-01-F2`, `W-02-F1`, `W-07-F1` Verified 2026-11-28; owner decisions `Q-1`–`Q-7` recorded in §11)*
+> **Status:** **Implementation Approved** *(2026-11-28, by project owner; implementation review [`H-01`–`H-08`](../reviews/2026-11-28-1d-implementation-review.md) Verified 2026-11-28; Design Approved 2026-11-28 by project owner; design review [`W-01`–`W-20`](../reviews/2026-11-28-1d-design-review.md) and follow-ups `W-01-F1`, `W-01-F2`, `W-02-F1`, `W-07-F1` Verified 2026-11-28; owner decisions `Q-1`–`Q-7` recorded in §11)*
 > **Milestone:** `1d` — Local LLM Adapter, Enrichment & Prompt Config ([Requirements §6](../requirements.md#6-milestones--phasing))
 > **Requirements Covered:** `FR-FEED-05`, `FR-FEED-06`, `FR-LLM-01`, `FR-LLM-02`, `FR-LLM-04`, `FR-LLM-05`, `FR-STATE-04`, `FR-SYNC-01`, `FR-SYNC-03`, `FR-UI-01`, `FR-UI-02`, `NFR-SEC-03`, `NFR-SEC-04`, `NFR-SYNC-02`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)
