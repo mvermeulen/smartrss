@@ -225,6 +225,7 @@ export interface LLMHealthResponse {
   breaker_open?: boolean;
   checked_at: string;
   error?: string | null;
+  warnings?: string[];
 }
 
 export interface LLMUnloadResponse {

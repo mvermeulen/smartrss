@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1d` at `5ffe936` (base `main` = `5de122b`); 74 files, +12,975 / −433. Committed branch diff (no process deviation).
 - **Specs checked:** [`1d` design](../design/1d-llm-adapter-and-enrichment.md) (Approved 2026-11-28), [`1d` design review](2026-11-28-1d-design-review.md), `data-model.md`, `architecture.md`, ADR 0001/0003/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-28) — awaiting verification`
+- **Status:** `Addressed (2026-11-28, pass 2) — awaiting verification`
 
 ## Review outcome
 
@@ -182,3 +182,130 @@ All 8 findings (`H-01` Major, `H-02`–`H-04` Minors, `H-05`–`H-08` Nits) have
   - **Client-runner:** `32 passed`, **94.87%** coverage (`>= 90%`).
   - **Frontend:** `eslint`, `prettier`, `tsc --noEmit`, `67 passed`; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
 - **Live LLM smoke (`1d-T16`):** `pytest -m live_llm -s tests/live/test_1d_live_llm.py` — `1 passed` (provisional on Ryzen AI Max+ PRO 495).
+
+## Verification pass (2026-11-28)
+
+Verified at `0946533` by Claude Code (Opus 5.5), in a fresh session.
+
+**`make check`** (exit 0, run on its own; an earlier run was invalidated by a concurrent reviewer test sharing the test DB):
+- **Backend:** 259 passed, 1 deselected (`live_llm`); total coverage 92.67%; all 24 critical modules ≥ 90% (`llm_slot.py` 94.01%, `adapter.py` 94.13%, `prompts.py` 94.59%, `enrich_item.py` 93.31%, `poll_feed.py` 92.14%, `locks.py` 100%).
+- **Client-runner:** 32 passed, 94.87% coverage.
+- **Frontend:** 67 passed; all gates pass.
+- These match the resolution's recorded numbers.
+
+**Revert-the-fix checks** (one path at a time; each file restored from a copy and confirmed with `git diff --quiet`):
+
+| Finding / path | Mutation | Cited test with fix reverted | Restored |
+| :--- | :--- | :--- | :--- |
+| `H-01` half-open | `enter_half_open()` replaced by `record_success()` + `clear_worker_llm_outage()` | `test_h01` **FAILED** | ✅ |
+| `H-01` override probe | `extra_models=active_overrides` dropped | `test_h01` **FAILED** | ✅ |
+| `H-02` user cap | 300-token check disabled | `test_h02` **FAILED** | ✅ |
+| `H-02` system + suffix | cap computed on template only | `test_h02` **FAILED** | ✅ |
+| `H-02` Class 1 | `PromptConfigOverflowError` re-raised untranslated | `test_h02` **FAILED** | ✅ |
+| `H-03` | `tldr`/`takeaways`/`tags` dropped from `SearchVectorInput` | `test_h03` **FAILED** | ✅ |
+| `H-05` | `session.rollback()` before the probe removed | `test_h05` **FAILED** | ✅ |
+| `H-07` profile | `advisory_xact_lock` removed in `interest_profile.py` | `test_h07` **FAILED** | ✅ |
+| `H-07` prompts | `advisory_xact_lock` removed in `PUT /prompts/{name}` | `test_h07` **FAILED** | ✅ |
+
+**Original reproduction re-run:** the reviewer's daemon-loop test (same `400` for every item, healthy probe, zero backoff) now dead-letters **1 of 10** items (was 10/10). That is the design's allowed maximum.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `H-01` (Major) | ⚠️ partially resolved | The core bug is fixed: the half-open trial keeps escalation state, and the repro now dead-letters 1/10. Both paths are revert-proven. However, the new override probe introduces follow-up `H-01-F1`. |
+| `H-02` (Minor) | ✅ resolved | Write-time caps on `enrichment_user` (300 tokens) and `enrichment_system` + suffix (1200) return `422`; fixed-section overflow → `LLMConfigOverflowError` (Class 1, 0 dead-letters). All 3 paths are revert-proven. |
+| `H-03` (Minor) | ✅ resolved | The poll update path batch-loads the current enrichment and tags; revert-proven. |
+| `H-04` (Minor) | ⚠️ partially resolved (follow-up `H-04-F1`) | Real Ollama 0.40.18 fixtures recorded and loaded by `1d-T05`. `1d-T16` prints the host CPU/GPU and runs a parse-retry probe; its provisional 495 results are in design §11 and `README.md`. llama.cpp fixtures are upstream-shaped, not recorded; the owner's real build is available, so they are to be re-recorded (`H-04-F1`). |
+| `H-05` (Nit) | ✅ resolved | DTO fields are materialized and the transaction rolled back before the probe; revert-proven via `pg_stat_activity`. |
+| `H-06` (Nit) | ✅ resolved | Design §6.2 now documents the direct `poll_feed` → `enrich_item` enqueue. |
+| `H-07` (Nit) | ✅ resolved | Advisory transaction locks on both PUTs and on reset-default; both paths revert-proven. |
+| `H-08` (Nit) | ✅ resolved | `test_h08` covers run-once cancellation release and daemon transient-error survival; `llm_slot.py` is at 94.01%. |
+
+**Docs:** status headers agree, there is one `docs/README.md` row, new checklist rows `C11` and `L7` were added, and the design §4.3 / §5.3 / §6.2 / §11 deviations are written back. The working tree is clean (no stray files).
+
+### Follow-ups
+
+#### H-01-F1 (Minor) — The health probe requires `LLM_CHAT_MODEL` even when an override is the effective model, so the breaker can stay open forever
+- **Location:**
+  - `llm/adapter.py` `_probe_health_uncached`: `required_models = [model_name, *extra_models]`.
+  - `worker/llm_slot.py` `run_llm_daemon_loop`: passes every active override.
+- **Problem:** enrichment uses only the *effective* model (`system.model_override or user.model_override or LLM_CHAT_MODEL`, §6.4 step 3), but the probe now requires `LLM_CHAT_MODEL` **and** every active override to be installed.
+- **Failure scenario:**
+  1. The operator never pulls the default `qwen3.5:35b-a3b-q8_0-ctx256k` and sets a `model_override` instead, say `gemma4:26b`. Enrichment works normally, because a closed breaker doesn't probe.
+  2. After the first transient outage (Ollama restart), every probe returns `model_missing`.
+  3. The breaker never reaches half-open, and enrichment stops permanently with no dead-letters and no clear cause.
+
+  The same thing happens when the user prompt carries a stale override that the system override shadows.
+- **Reproduced:** with a real `LLMAdapter` and a stubbed `/api/tags` listing only `gemma4:26b`, `check_llm_health(force=True, extra_models=["gemma4:26b"])` returned `status="model_missing"`, error "`Model 'qwen3.5:35b-a3b-q8_0-ctx256k' not found`".
+- **Note:** this follows the original `H-01` fix text ("check `LLM_CHAT_MODEL` and any active `model_override`"), which was imprecise. The intent was the effective model.
+- **Fix:** add a shared `resolve_effective_model(sys_prompt, usr_prompt, cfg)` helper, used by both `run_enrich_item` and the probe call sites (daemon and `/system/health`). Probe only that model, through `check_llm_health(..., models=[effective])` or the equivalent. Make the same change for llama.cpp.
+- **Regression test:** with the default model absent and the override present, a breaker opened by an outage returns to half-open on the next probe, and the queued job enriches. Prove it fails with the current `required_models` list.
+
+#### H-04-F1 (Minor, owner decision 2026-11-28) — Record the llama.cpp fixtures from the owner's real llama-server build
+- **Problem:** the five `backend/tests/fixtures/llm/llamacpp_*.json` files were written from upstream `tools/server` source because `llama-server` was assumed missing. The owner keeps a build at `/home/mev/source/llama.cpp`, with per-platform branches `mev_ryzen350`/`370`/`390`/`395`/`495` and `mev_radeon6900`. The current checkout is `mev_ryzen495`, with binaries in `build-rocm/bin/llama-server` and `build-vulkan/bin/llama-server`. That branch reports the **per-slot** context (`slot_n_ctx`) in `/props` `default_generation_settings.n_ctx` and in `/v1/models` `meta.n_ctx`.
+- **Fix:**
+  - **Record against the real server:** start `build-rocm/bin/llama-server` with the same weights as the default Ollama model (`qwen3.5:35b-a3b-q8_0`). The owner's Modelfile `/home/mev/source/2604/modelfiles/qwen3.5-35b-a3b-q8_0-ctx256k.Modelfile` builds on that tag, and its GGUF is the Ollama blob `/models/ollama/blobs/sha256-3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46` (36.9 GB). The other 0.9 GB blob is presumably the vision projector, which enrichment doesn't need. Use an explicit `-c` (≥ 8192) and `-np 1`.
+  - **Capture:** record `GET /health`, `/v1/models` and `/props`, and a first and a repeat `POST /v1/chat/completions`, so the repeat response carries `timings.cache_n > 0`.
+  - **Replace and fix up:** replace the five hand-written files with these recordings, and adjust `1d-T05` or the adapter wherever the real shapes differ, for example `timings`/`usage` keys, the `/props` layout, and the `/v1/models` `id` versus the GGUF path.
+  - **Document the recording:** in `backend/tests/fixtures/llm/README.md`, record the branch, commit, backend (ROCm or Vulkan) and the `llama-server` command line.
+  - **Development vs. deployment branch (owner note, 2026-11-28):** the fixtures are recorded on the development host's `mev_ryzen495` branch, but the Ryzen AI Max+ 395 deployment target runs the `mev_ryzen395` branch. The owner keeps these branches generally consistent, so the fixture shapes are expected to match. When `1d-T16` is re-run on the 395 target (design §11 test-hardware note), also re-run `1d-T05` against that server's real responses and note any shape difference in the fixtures README.
+  - **Benchmark both runtimes:** run `1d-T16` once against llama-server too (`LLM_RUNTIME=llamacpp`) and record the provisional 495 result next to the Ollama one in design §11.
+
+#### H-02-F1 (Nit) — Warn when the server's per-slot context is below `LLM_NUM_CTX`
+- **Problem:** on llama.cpp, SmartRSS uses `min(LLM_NUM_CTX, server per-slot n_ctx)` without saying so. A server whose per-slot context shrinks (see R-1) only shows up as slow, stalled enrichment.
+- **Fix:** have `check_llm_health` / `smartrss llm health` (and the System Health UI) report a warning when `server_n_ctx < LLM_NUM_CTX`. Show it as a warning, not as `status != "ok"`, so the breaker isn't affected. Add a unit test against the `/props` fixture.
+
+### Residual risks (accepted by owner 2026-11-28)
+- **R-1 (`H-02`): a small per-slot llama.cpp context makes per-feed overflow act as a slot-wide stall.** Effectively moot for the planned deployments (long contexts; the default Ollama model's Modelfile sets `num_ctx 262144`).
+  - **Why the default is safe:** SmartRSS sizes every request to `LLM_NUM_CTX` (default 8192, sent to Ollama as `options.num_ctx`), not to the model's full context. At 8192 or more, the capped fixed prompt sections (≈ 3,600 tokens max) can never overflow, and raising `LLM_NUM_CTX` only adds headroom.
+  - **When it can happen:** only on llama.cpp, whose context is fixed at server start (read from `/props`), and only if the **per-slot** context is below about 5k. In the `mev_ryzen495` build that happens in two ways:
+    - an explicit small context split across slots, such as `-c 8192 -np 4` without a unified KV cache, which gives 2048 per slot. The default `-np auto` means 4 slots sharing one KV cache, so each slot can use the full context.
+    - `--fit` (on by default) shrinking an unset context to fit memory, down to its 4096 floor (`fit_params_min_ctx`). This is plausible on smaller deployment platforms.
+  - **Effect:** items from feeds with long `curation_instructions` raise `config_overflow`. They never dead-letter, but each retry pauses the LLM slot for one breaker backoff.
+  - **Deployment guidance (to add to `README.md` with `H-02-F1`):** start `llama-server` with an explicit `-c` of at least `LLM_NUM_CTX` and `-np 1`; SmartRSS enrichment is concurrency-1, so extra slots only waste KV memory. `H-02-F1` makes a violation visible.
+
+---
+
+## Follow-up Resolutions — Pass 2 (2026-11-28)
+
+All three follow-ups (`H-01-F1`, `H-04-F1`, `H-02-F1`) from the verification pass have been resolved on branch `milestone/1d` with revert-proven tests, real `llama-server` recordings & benchmark, doc sync, and a clean `make check` run.
+
+- **`H-01-F1` (Minor) — Resolved (Shared `resolve_effective_model` & effective-model-only probing):**
+  - **Code:**
+    - `backend/src/smartrss/llm/prompts.py:23-42`: added shared `resolve_effective_model(sys_prompt, usr_prompt, cfg)` helper (`enrichment_system.model_override → enrichment_user.model_override → cfg.llm_chat_model`), used by `backend/src/smartrss/worker/stages/enrich_item.py:290` and `backend/src/smartrss/worker/llm_slot.py:174-197` (`load_effective_model`).
+    - `backend/src/smartrss/llm/adapter.py:203-206,579-786`: changed `check_llm_health(force=..., model=...)` and `_probe_health_uncached(model=...)` to probe **only** the resolved effective model (and report it as `model_name`, keying the 1-entry cache by effective model) for both Ollama and llama.cpp (matching `/v1/models` `id` and `aliases`).
+    - `backend/src/smartrss/worker/llm_slot.py:557-558` and `backend/src/smartrss/api/routes/system.py:67,77`: call `load_effective_model` and pass `model=effective_model` to `check_llm_health`.
+    - Also fixed `backend/tests/conftest.py:120` to reset `prompt_configs.model_override = NULL` between integration tests.
+  - **Docs:** updated `docs/design/1d-llm-adapter-and-enrichment.md` §4.3.
+  - **Regression tests:**
+    - `backend/tests/integration/test_1d_review_regressions.py::test_h01_f1_effective_override_model_recovers_breaker_when_default_absent` (real `LLMAdapter` on Ollama with default `LLM_CHAT_MODEL` absent, `enrichment_system.model_override="gemma4:26b"` present, and a stale shadowed `enrichment_user.model_override`: open breaker recovers to half-open, enriches the queued job using `gemma4:26b`, and `GET /api/v1/system/health` reports `status="ok"` with `model_name="gemma4:26b"`).
+    - `backend/tests/boundary/test_1d_llm_adapter.py::test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures` (real `LLMAdapter` on llama.cpp with absent default `LLM_CHAT_MODEL` and `model=recorded_lc_model` returns `status="ok"`).
+  - **Revert proofs (each runtime reverted independently in `adapter.py`):**
+    - Requiring `{self._settings.llm_chat_model, model_name}` on Ollama: `test_h01_f1` FAILED (`AssertionError: assert [] == ['gemma4:26b']`).
+    - Requiring `{self._settings.llm_chat_model, model_name}` on llama.cpp: `test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures` FAILED (`AssertionError: assert 'model_missing' == 'ok'`).
+  - **Coverage:** all fixed lines in `prompts.py` (94.78%), `llm_slot.py` (94.05%), `enrich_item.py` (93.31%), `adapter.py` (93.32%), and `system.py` (95%) are covered.
+
+- **`H-04-F1` (Minor, owner decision 2026-11-28) — Resolved (Real `mev_ryzen495` ROCm `llama-server` fixtures + `1d-T16` benchmark):**
+  - **Recordings:** started `/home/mev/source/llama.cpp/build-rocm/bin/llama-server` (`mev_ryzen495` @ `0efa4e5fd`, ROCm) with GGUF `/models/ollama/blobs/sha256-3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46` (`-c 8192 -np 1 -ngl 99`), captured verbatim JSON responses into all 5 `backend/tests/fixtures/llm/llamacpp_*.json` files (`llamacpp_health.json`, `llamacpp_models.json` with GGUF `id` / `aliases` / `meta.n_ctx=8192`, `llamacpp_props.json` with `default_generation_settings.n_ctx=8192`, `llamacpp_chat_cold.json` with `cache_n=0, prompt_n=664, prompt_ms=735.143`, `llamacpp_chat_warm.json` with `cache_n=660, prompt_n=4, prompt_ms=49.848, usage.prompt_tokens=664`), and stopped the temporary server cleanly.
+  - **Adapter & test alignment:** updated `adapter.py:710-752` to match `/v1/models` `id` and `aliases` and fall back to `meta.n_ctx` if `/props` fails; updated `backend/tests/boundary/test_1d_llm_adapter.py::test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures` to assert against the real recorded payloads.
+  - **Live `1d-T16` benchmark on `llama-server` (`LLM_RUNTIME=llamacpp`):**
+    - Host: `AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S` / `AMD/ATI Strix Halo [Radeon Graphics / 8050S / 8060S]` (provisional on 495).
+    - Results: `10/10` valid JSON, `parse_retries=0`, `think_param_supported=True`, `avg_wall_ms=5175`, `p50_wall_ms=5330`, `avg_prompt_ms=500`, `avg_gen_ms=4654`, `avg_tokens_per_sec=49.2`, `kv_cache_probe: cold=281 (299ms), warm=4 (52ms)`, `parse_retry_probe: prompt_tokens=320, gen_ms=5269, valid=True`, projected 200 items/day = **`17.2 min/day`** warm (vs. `< 85.0 min/day` budget).
+  - **Docs:** updated `backend/tests/fixtures/llm/README.md` (branch, commit, backend, CLI), `docs/design/1d-llm-adapter-and-enrichment.md` §11, and `README.md`.
+
+- **`H-02-F1` (Nit) — Resolved (Warn when `server_n_ctx < LLM_NUM_CTX` without affecting `status="ok"`):**
+  - **Code:**
+    - `backend/src/smartrss/llm/adapter.py:148,753-786`: added `warnings: list[str]` to `LLMHealthStatus`; emits an actionable warning recommending `-c <LLM_NUM_CTX> -np 1` whenever `server_n_ctx < LLM_NUM_CTX` while keeping `status="ok"` (circuit breaker unaffected).
+    - `backend/src/smartrss/api/schemas.py:257`, `backend/src/smartrss/api/routes/system.py:99`, `backend/src/smartrss/cli.py:851,864-867`: surfaced `warnings` in `GET /api/v1/system/health` and `smartrss llm health` (both `--json` and human-readable `WARNING:` lines, exit code `0`).
+    - `frontend/src/types/api.ts:228`, `frontend/src/api/normalize.ts:386`, `frontend/src/components/health/SystemHealthView.tsx:237-246`: typed, normalized, and rendered `llm.warnings` as an amber callout (`data-testid="llm-health-warnings"`) inside the Local LLM Runtime card.
+  - **Docs:** added `-c <LLM_NUM_CTX> -np 1` deployment guidance to `README.md` and `docs/design/1d-llm-adapter-and-enrichment.md` §4.3.
+  - **Regression tests:** `backend/tests/boundary/test_1d_llm_adapter.py::test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures`, `backend/tests/integration/test_1d_review_regressions.py::test_h02_f1_small_server_n_ctx_warns_in_api_and_cli_while_status_ok`, and `frontend/src/test/unit/enrichment_1d.test.ts` (`normalizeSystemHealth` warnings test).
+  - **Revert proof:** disabling the `server_n_ctx < self._settings.llm_num_ctx` warning check in `adapter.py` caused `test_h02_f1` to FAIL (`assert 0 == 1` on `len(llm_data["warnings"])`).
+  - **Coverage:** all fixed lines in `adapter.py`, `system.py`, `cli.py`, and `normalize.ts` are covered.
+
+### Verification (`make check` after pass-2 follow-ups)
+- **`make check`** (exit `0`):
+  - **Backend lint & typecheck:** `ruff check`, `ruff format --check` (111 files), `mypy src` (66 files) — all passed.
+  - **Backend tests:** `261 passed, 1 deselected` (`live_llm`), **92.67%** total coverage; all 24 critical modules `>= 90%` (`llm_slot.py` 94.05%, `adapter.py` 93.32%, `prompts.py` 94.78%, `schema.py` 99.48%, `scheduling.py` 94.00%, `enrich_item.py` 93.31%, `poll_feed.py` 92.14%, `locks.py` 100.00%).
+  - **Client-runner:** `32 passed`, **94.87%** coverage (`>= 90%`).
+  - **Frontend:** `eslint`, `prettier`, `tsc --noEmit`, `67 passed`; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
+- **Live LLM smoke (`1d-T16`, llama.cpp):** `LLM_RUNTIME=llamacpp ... pytest -m live_llm -s tests/live/test_1d_live_llm.py` — `1 passed` (provisional on Ryzen AI Max+ PRO 495).

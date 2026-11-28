@@ -1,32 +1,36 @@
 {
-  "id": "chatcmpl-llamacpp-cold-001",
-  "object": "chat.completion",
-  "created": 1764300001,
-  "model": "qwen3.5:35b-a3b-q8_0-ctx256k",
   "choices": [
     {
-      "index": 0,
       "finish_reason": "stop",
+      "index": 0,
       "message": {
         "role": "assistant",
-        "content": "{\"tldr\": \"PostgreSQL 17 introduces TidStore, a radix tree replacing the fixed dead-tuple array in VACUUM.\", \"takeaways\": [\"TidStore cuts VACUUM memory overhead by up to 20x.\", \"Removes the legacy 1 GB maintenance_work_mem limit for dead tuple tracking.\"], \"tags\": [\"postgresql\", \"vacuum\", \"databases\"], \"depth_type\": \"deep-dive\", \"relevance_tier\": 5, \"relevance_rationale\": \"Direct hit on PostgreSQL internals and storage engine improvements.\"}"
+        "content": "{\n  \"tldr\": \"PostgreSQL 17 introduces a TidStore backed by a radix tree for vacuum dead-tuple tracking, effectively removing the 1GB maintenance_work_mem limit and significantly reducing memory fragmentation on large write-heavy tables.\",\n  \"takeaways\": [\n    \"PostgreSQL 17 implements a new TidStore mechanism using a radix tree for vacuum operations.\",\n    \"The 1GB maintenance_work_mem limit for vacuum dead-tuple tracking is removed.\",\n    \"Memory fragmentation is significantly reduced on large write-heavy tables.\",\n    \"Vacuum performance improvements target high-volume write workloads.\"\n  ],\n  \"tags\": [\n    \"postgresql\",\n    \"database\",\n    \"memory-management\",\n    \"vacuum\",\n    \"radix-tree\",\n    \"performance\"\n  ],\n  \"depth_type\": \"release-notes\",\n  \"relevance_tier\": 5,\n  \"relevance_rationale\": \"This is a landmark technical update to PostgreSQL, a high-priority topic, introducing a significant architectural change that removes a major memory constraint.\"\n}"
       }
     }
   ],
+  "created": 1795904988,
+  "model": "/models/ollama/blobs/sha256-3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46",
+  "system_fingerprint": "b12764-949f62f56",
+  "object": "chat.completion",
   "usage": {
-    "prompt_tokens": 740,
-    "completion_tokens": 118,
-    "total_tokens": 858
+    "completion_tokens": 233,
+    "prompt_tokens": 664,
+    "total_tokens": 897,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
   },
+  "id": "chatcmpl-VjwaanBhCPfY8y1Cdvqk1WEbiIcwythf",
   "timings": {
     "cache_n": 0,
-    "prompt_n": 740,
-    "prompt_ms": 920.5,
-    "prompt_per_token_ms": 1.24,
-    "prompt_per_second": 803.9,
-    "predicted_n": 118,
-    "predicted_ms": 2480.0,
-    "predicted_per_token_ms": 21.02,
-    "predicted_per_second": 47.58
+    "prompt_n": 664,
+    "prompt_ms": 735.143,
+    "prompt_per_token_ms": 1.1071430722891566,
+    "prompt_per_second": 903.225630931669,
+    "predicted_n": 233,
+    "predicted_ms": 4832.89,
+    "predicted_per_token_ms": 20.831422413793106,
+    "predicted_per_second": 48.00440316249697
   }
 }

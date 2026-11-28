@@ -254,6 +254,7 @@ class LLMHealthResponse(BaseModel):
     breaker_open: bool = False
     checked_at: datetime
     error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class LLMUnloadResponse(BaseModel):

@@ -42,6 +42,7 @@ from smartrss.llm.adapter import (
     LLMUnavailableError,
     LLMUnconfiguredError,
 )
+from smartrss.llm.prompts import resolve_effective_model
 from smartrss.llm.scheduling import EnrichmentGateDecision, evaluate_enrichment_gate
 from smartrss.worker.stages.enrich_item import (
     EnrichContextMetadata,
@@ -170,22 +171,30 @@ async def clear_worker_llm_outage(
         await session.commit()
 
 
-async def load_active_model_overrides(session: AsyncSession) -> list[str]:
-    """Return distinct non-empty model_override values on active enrichment prompts (H-01)."""
+async def load_effective_model(
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> str:
+    """Load active prompts and resolve the single effective enrichment model (H-01-F1)."""
+    cfg = settings or get_settings()
     rows = (
         (
             await session.execute(
-                sa.select(PromptConfig.model_override).where(
+                sa.select(PromptConfig).where(
                     PromptConfig.is_active.is_(True),
                     PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
-                    PromptConfig.model_override.is_not(None),
                 )
             )
         )
         .scalars()
         .all()
     )
-    return sorted({r.strip() for r in rows if r and r.strip()})
+    by_name = {row.name: row for row in rows}
+    return resolve_effective_model(
+        by_name.get("enrichment_system"),
+        by_name.get("enrichment_user"),
+        cfg,
+    )
 
 
 async def check_prompts_seeded(session: AsyncSession) -> bool:
@@ -545,10 +554,8 @@ async def run_llm_daemon_loop(
                         await asyncio.wait_for(stop.wait(), timeout=wait_s)
                     continue
                 async with session_factory() as session:
-                    active_overrides = await load_active_model_overrides(session)
-                health = await llm_adapter.check_llm_health(
-                    force=True, extra_models=active_overrides
-                )
+                    effective_model = await load_effective_model(session, cfg)
+                health = await llm_adapter.check_llm_health(force=True, model=effective_model)
                 if health.status == "ok":
                     # H-01: Half-open trial — keep escalation state & outage timestamp until a
                     # real enrichment succeeds so a chat-only 400/500 never cycles or dead-letters.

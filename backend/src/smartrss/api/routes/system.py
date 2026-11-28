@@ -25,7 +25,7 @@ from smartrss.jobs.queue import (
     retry_dead_letter_job,
 )
 from smartrss.llm.adapter import LLMAdapter
-from smartrss.worker.llm_slot import load_active_model_overrides
+from smartrss.worker.llm_slot import load_effective_model
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
@@ -64,7 +64,7 @@ async def system_health(
         .scalars()
         .all()
     )
-    active_overrides = await load_active_model_overrides(session)
+    effective_model = await load_effective_model(session, getattr(llm_adapter, "settings", None))
 
     # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM probe (H-05, C6)
     instance_epoch = sync_state.instance_epoch
@@ -74,7 +74,7 @@ async def system_health(
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
     await session.rollback()
 
-    llm_probe = await llm_adapter.check_llm_health(force=False, extra_models=active_overrides)
+    llm_probe = await llm_adapter.check_llm_health(force=False, model=effective_model)
     breaker_open = unavailable_since is not None
     combined_error = llm_probe.error or worker_err
 
@@ -96,6 +96,7 @@ async def system_health(
             breaker_open=breaker_open,
             checked_at=llm_probe.checked_at,
             error=combined_error,
+            warnings=llm_probe.warnings,
         ),
     )
 

@@ -34,7 +34,11 @@ from smartrss.jobs.queue import (
     release_job_without_attempt,
 )
 from smartrss.llm.adapter import LLMAdapter, LLMCallMetrics, LLMConfigOverflowError
-from smartrss.llm.prompts import PromptConfigOverflowError, build_enrichment_prompt
+from smartrss.llm.prompts import (
+    PromptConfigOverflowError,
+    build_enrichment_prompt,
+    resolve_effective_model,
+)
 from smartrss.llm.schema import NormalizedTag
 from smartrss.search.fts import rebuild_item_search_vector
 
@@ -283,11 +287,7 @@ async def run_enrich_item(
         )
     except PromptConfigOverflowError as exc:
         raise LLMConfigOverflowError(str(exc)) from exc
-    effective_model = (
-        (sys_prompt.model_override or "").strip()
-        or (usr_prompt.model_override or "").strip()
-        or cfg.llm_chat_model
-    )
+    effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
     ctx_meta = EnrichContextMetadata(
         model_name=effective_model,
         prompt_config_id=sys_prompt.id,

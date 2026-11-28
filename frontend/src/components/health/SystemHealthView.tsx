@@ -234,6 +234,16 @@ export function SystemHealthView({
                     LLM unreachable since {new Date(health.llm.unavailable_since).toLocaleString()}
                   </div>
                 )}
+                {health.llm.warnings && health.llm.warnings.length > 0 && (
+                  <div
+                    data-testid="llm-health-warnings"
+                    className="mt-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                  >
+                    {health.llm.warnings.map((w, idx) => (
+                      <div key={idx}>{w}</div>
+                    ))}
+                  </div>
+                )}
                 {health.llm.error && (
                   <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
                     {health.llm.error}

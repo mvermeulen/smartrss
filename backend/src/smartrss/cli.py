@@ -848,6 +848,7 @@ def llm_health_cmd(
             "server_n_ctx": st.server_n_ctx,
             "checked_at": st.checked_at.isoformat(),
             "error": st.error,
+            "warnings": st.warnings,
         }
 
     payload = asyncio.run(_run())
@@ -860,6 +861,10 @@ def llm_health_cmd(
             + (f" server_n_ctx={payload['server_n_ctx']}" if payload["server_n_ctx"] else "")
             + (f" error={payload['error']}" if payload["error"] else "")
         )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for warn in warnings:
+                typer.echo(f"WARNING: {warn}")
     if payload["status"] != "ok":
         raise typer.Exit(code=1)
 

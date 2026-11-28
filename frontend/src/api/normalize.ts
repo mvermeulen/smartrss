@@ -383,6 +383,7 @@ export function normalizeSystemHealth(dto: SystemHealthResponse): SystemHealthRe
           ...dto.llm,
           checked_at: toCanonicalIso(dto.llm.checked_at),
           unavailable_since: toCanonicalIsoOrNull(dto.llm.unavailable_since),
+          warnings: dto.llm.warnings ?? [],
         }
       : undefined,
   };

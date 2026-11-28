@@ -117,7 +117,7 @@ async def _clean_db_for_integration(
             )
             await conn.execute(
                 sa.text(
-                    "UPDATE prompt_configs SET is_active = TRUE "
+                    "UPDATE prompt_configs SET is_active = TRUE, model_override = NULL "
                     "WHERE origin = 'default' AND default_revision = '1d-v1'"
                 )
             )

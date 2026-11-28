@@ -94,7 +94,7 @@ async def test_h01_daemon_config_400_half_open_does_not_dead_letter_backlog(
 
     class _Config400HealthyTagsAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, extra_models: Any = ()
+            self, *, force: bool = False, model: str | None = None
         ) -> LLMHealthStatus:
             nonlocal probes
             probes += 1
@@ -190,19 +190,18 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
         )
         await s.commit()
 
-    seen_extra_models: list[tuple[str, ...]] = []
+    seen_probed_models: list[str | None] = []
 
     class _OverrideCheckingAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, extra_models: Any = ()
+            self, *, force: bool = False, model: str | None = None
         ) -> LLMHealthStatus:
-            extras = tuple(extra_models)
-            seen_extra_models.append(extras)
-            if "missing-override:7b" in extras:
+            seen_probed_models.append(model)
+            if model == "missing-override:7b":
                 return LLMHealthStatus(
                     configured=True,
                     runtime="ollama",
-                    model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                    model_name="missing-override:7b",
                     status="model_missing",
                     available_models_count=1,
                     checked_at=datetime.now(UTC),
@@ -228,15 +227,15 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
         )
     )
     for _ in range(150):
-        if len(seen_extra_models) >= 3:
+        if len(seen_probed_models) >= 3:
             break
         await asyncio.sleep(0.02)
     stop_ov.set()
     await asyncio.wait_for(t_ov, timeout=5.0)
 
-    # Probe saw the active override and prevented any further chat churn!
-    assert len(seen_extra_models) >= 3
-    assert all("missing-override:7b" in ex for ex in seen_extra_models)
+    # Probe saw the effective override and prevented any further chat churn!
+    assert len(seen_probed_models) >= 3
+    assert all(m == "missing-override:7b" for m in seen_probed_models)
     assert len(adapter_ov.calls) == 1
     assert breaker_ov.consecutive_failures >= 3
 
@@ -255,7 +254,7 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
 
     class _Chat500ThenOkAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, extra_models: Any = ()
+            self, *, force: bool = False, model: str | None = None
         ) -> LLMHealthStatus:
             async with session_factory() as chk:
                 cfg = await chk.get(AppSettings, 1)
@@ -478,7 +477,7 @@ async def test_h05_system_health_closes_db_tx_before_llm_probe(
 
     class _TxCheckingAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, extra_models: Any = ()
+            self, *, force: bool = False, model: str | None = None
         ) -> LLMHealthStatus:
             async with session_factory() as check_s:
                 cnt = (
@@ -689,3 +688,238 @@ async def test_h08_run_once_llm_slot_cancel_and_daemon_transient_error(
 
     assert gate_calls >= 2
     assert len(ok_adapter.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# H-01-F1: Effective-model-only probing when default LLM_CHAT_MODEL is absent
+# ---------------------------------------------------------------------------
+
+
+async def test_h01_f1_effective_override_model_recovers_breaker_when_default_absent(
+    api_env: dict[str, Any],
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-01-F1: With default LLM_CHAT_MODEL absent and override present (even with a stale
+    shadowed user override), an open breaker probes only the effective model, enters half-open,
+    and enriches the queued job; /api/v1/system/health reports status='ok' with the effective model.
+    """
+    import json
+
+    from smartrss.llm.adapter import LLMAdapter
+
+    monkeypatch.setattr(llm_slot_mod, "BREAKER_BACKOFF_SECONDS", (0, 0, 0, 0, 0, 0))
+
+    feed_id = uuid.uuid4()
+    item = make_test_item(
+        feed_id, guid="h01-f1", url="https://h01f1.example.com/1", title="Override Only"
+    )
+    async with session_factory() as s:
+        s.add(Feed(id=feed_id, feed_url="https://h01f1.example.com/rss", title="H01F1"))
+        await s.flush()
+        s.add(item)
+        await s.flush()
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item.id}",
+            item_id=item.id,
+            feed_id=feed_id,
+        )
+        # System override is the effective model; user override is stale & shadowed;
+        # default LLM_CHAT_MODEL is NOT installed on Ollama!
+        await s.execute(
+            sa.update(PromptConfig)
+            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
+            .values(model_override="gemma4:26b")
+        )
+        await s.execute(
+            sa.update(PromptConfig)
+            .where(PromptConfig.name == "enrichment_user", PromptConfig.is_active.is_(True))
+            .values(model_override="stale-shadowed:1b")
+        )
+        await sync_log.record(
+            s, [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item.id, "upsert")]
+        )
+        await s.commit()
+
+    valid_json = json.dumps(
+        {
+            "tldr": "Override model succeeded.",
+            "takeaways": ["Effective model only.", "Default model absent."],
+            "tags": ["llm"],
+            "depth_type": "news-brief",
+            "relevance_tier": 4,
+            "relevance_rationale": "Matches override.",
+        }
+    )
+    chat_models_used: list[str] = []
+
+    def _ollama_override_only(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "gemma4:26b"}]})
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content.decode("utf-8"))
+            chat_models_used.append(str(body.get("model", "")))
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "message": {"role": "assistant", "content": valid_json},
+                    "done": True,
+                    "prompt_eval_count": 300,
+                    "eval_count": 60,
+                    "prompt_eval_duration": 100_000_000,
+                    "eval_duration": 500_000_000,
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+    )
+    real_adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_ollama_override_only))
+    try:
+        # Simulate breaker already opened by an earlier Ollama restart
+        breaker = LLMCircuitBreaker()
+        breaker.record_outage(reason="llm_unavailable", error="Ollama restarted", now_mono=0.0)
+        breaker.next_probe_mono = 0.0
+
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            run_llm_daemon_loop(
+                db_engine,
+                session_factory,
+                real_adapter,
+                worker_id="daemon:h01f1:0",
+                stop=stop,
+                settings=cfg,
+                breaker=breaker,
+                idle_poll_seconds=0.01,
+            )
+        )
+        for _ in range(150):
+            if chat_models_used and not breaker.is_open and not breaker.half_open:
+                break
+            await asyncio.sleep(0.02)
+        stop.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+        assert chat_models_used == ["gemma4:26b"]
+        assert breaker.is_open is False
+        assert breaker.half_open is False
+
+        async with session_factory() as s:
+            enr = (
+                await s.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == item.id, ItemEnrichment.is_current.is_(True)
+                    )
+                )
+            ).scalar_one_or_none()
+            assert enr is not None
+            assert enr.status == "completed"
+            assert enr.model_name == "gemma4:26b"
+
+        # /api/v1/system/health also probes the single effective model and reports ok!
+        api_env["app"].state.llm_adapter = real_adapter
+        r = await api_env["client"].get("/api/v1/system/health")
+        assert r.status_code == 200
+        body = r.json()["llm"]
+        assert body["status"] == "ok"
+        assert body["model_name"] == "gemma4:26b"
+    finally:
+        await real_adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# H-02-F1: Server per-slot n_ctx < LLM_NUM_CTX warns in API & CLI without failing status
+# ---------------------------------------------------------------------------
+
+
+def _load_llm_fixture_json(filename: str) -> dict[str, Any]:
+    import json
+    from pathlib import Path
+
+    fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures" / "llm"
+    data: dict[str, Any] = json.loads((fixtures_dir / filename).read_text(encoding="utf-8"))
+    return data
+
+
+async def test_h02_f1_small_server_n_ctx_warns_in_api_and_cli_while_status_ok(
+    api_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-02-F1: When llama.cpp server_n_ctx < LLM_NUM_CTX, API & CLI surface a warning while
+    keeping status='ok' (breaker unaffected, CLI exits 0).
+    """
+    import json
+
+    from typer.testing import CliRunner
+
+    from smartrss.cli import app as cli_app
+    from smartrss.config import get_settings
+    from smartrss.llm.adapter import LLMAdapter
+
+    lc_health = _load_llm_fixture_json("llamacpp_health.json")
+    lc_models = _load_llm_fixture_json("llamacpp_models.json")
+    lc_props = _load_llm_fixture_json("llamacpp_props.json")
+    recorded_id = lc_models["data"][0]["id"]
+
+    def _lc_small_ctx(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json=lc_health)
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json=lc_models)
+        if req.url.path == "/props":
+            return httpx.Response(200, json=lc_props)
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="llamacpp",
+        LLM_BASE_URL="http://127.0.0.1:8081",
+        LLM_CHAT_MODEL=recorded_id,
+        LLM_NUM_CTX=16384,
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_lc_small_ctx))
+    try:
+        api_env["app"].state.llm_adapter = adapter
+        r = await api_env["client"].get("/api/v1/system/health")
+        assert r.status_code == 200
+        llm_data = r.json()["llm"]
+        assert llm_data["status"] == "ok"
+        assert llm_data["server_n_ctx"] == 8192
+        assert len(llm_data["warnings"]) == 1
+        assert "8192" in llm_data["warnings"][0]
+        assert "16384" in llm_data["warnings"][0]
+    finally:
+        await adapter.aclose()
+
+    # Also verify CLI `smartrss llm health` exits 0 and surfaces warnings in JSON and text modes
+    monkeypatch.setenv("LLM_RUNTIME", "llamacpp")
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:8081")
+    monkeypatch.setenv("LLM_CHAT_MODEL", recorded_id)
+    monkeypatch.setenv("LLM_NUM_CTX", "16384")
+    get_settings.cache_clear()
+
+    real_init = LLMAdapter.__init__
+
+    def _patched_init(self: LLMAdapter, settings: Settings, *, transport: Any = None) -> None:
+        real_init(self, settings, transport=httpx.MockTransport(_lc_small_ctx))
+
+    monkeypatch.setattr(LLMAdapter, "__init__", _patched_init)
+    runner = CliRunner()
+    res_json = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    parsed = json.loads(res_json.output)
+    assert parsed["status"] == "ok"
+    assert len(parsed["warnings"]) == 1
+    assert "8192" in parsed["warnings"][0]
+
+    res_txt = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health"])
+    assert res_txt.exit_code == 0, res_txt.output
+    assert "WARNING:" in res_txt.output and "8192" in res_txt.output
+    get_settings.cache_clear()

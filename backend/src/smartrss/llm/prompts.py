@@ -11,12 +11,34 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smartrss.config import Settings
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.jobs.locks import LOCK_PROMPT_SEED
+
+
+class _HasModelOverride(Protocol):
+    model_override: str | None
+
+
+def resolve_effective_model(
+    sys_prompt: _HasModelOverride | None,
+    usr_prompt: _HasModelOverride | None,
+    cfg: Settings,
+) -> str:
+    """Resolve the single effective enrichment model (§6.4 step 3, H-01-F1).
+
+    Precedence: active enrichment_system.model_override -> active enrichment_user.model_override
+    -> cfg.llm_chat_model.
+    """
+    sys_ov = (sys_prompt.model_override or "").strip() if sys_prompt is not None else ""
+    usr_ov = (usr_prompt.model_override or "").strip() if usr_prompt is not None else ""
+    return sys_ov or usr_ov or cfg.llm_chat_model
+
 
 DEFAULT_SYSTEM_REVISION = "1d-v1"
 DEFAULT_USER_REVISION = "1d-v1"

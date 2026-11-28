@@ -145,11 +145,15 @@ describe("1d-T14 normalizers, token estimator & failed-enrichment localSearch", 
         unavailable_since: "2026-11-28T11:00:00+02:00",
         breaker_open: true,
         error: "Connection refused",
+        warnings: ["Server per-slot context (8192) is smaller than LLM_NUM_CTX (16384)."],
       },
     });
     expect(health.llm?.status).toBe("unreachable");
     expect(health.llm?.breaker_open).toBe(true);
     expect(health.llm?.unavailable_since).toBe("2026-11-28T09:00:00.000Z");
+    expect(health.llm?.warnings).toEqual([
+      "Server per-slot context (8192) is smaller than LLM_NUM_CTX (16384).",
+    ]);
 
     const metrics = normalizeSystemMetrics({
       window: "24h",

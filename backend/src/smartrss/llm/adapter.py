@@ -145,6 +145,7 @@ class LLMHealthStatus:
     unavailable_since: datetime | None = None
     breaker_open: bool = False
     error: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +179,7 @@ class LLMAdapter:
         self._supports_think_param = settings.llm_disable_thinking
         self._server_n_ctx: int | None = None
         self._health_lock = asyncio.Lock()
-        self._cached_health: tuple[float, tuple[str, ...], LLMHealthStatus] | None = None
+        self._cached_health: tuple[float, str, LLMHealthStatus] | None = None
 
         headers: dict[str, str] = {"Accept": "application/json"}
         if settings.llm_api_key:
@@ -198,6 +199,10 @@ class LLMAdapter:
         if transport is not None:
             client_kwargs["transport"] = transport
         self._client = httpx.AsyncClient(**client_kwargs)
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings
 
     @property
     def configured(self) -> bool:
@@ -571,24 +576,14 @@ class LLMAdapter:
         self,
         *,
         force: bool = False,
-        extra_models: Sequence[str] = (),
+        model: str | None = None,
     ) -> LLMHealthStatus:
-        """Non-blocking, TTL-cached health and model-availability probe (§4.3, W-07, W-18, H-01)."""
-        extra_tuple = tuple(
-            sorted(
-                {
-                    m.strip()
-                    for m in extra_models
-                    if isinstance(m, str)
-                    and m.strip()
-                    and m.strip() != self._settings.llm_chat_model
-                }
-            )
-        )
+        """Non-blocking, TTL-cached health probe for the effective model (§4.3, H-01-F1)."""
+        effective_model = (model or "").strip() or self._settings.llm_chat_model
         now_mono = time.monotonic()
         if not force and self._cached_health is not None:
-            cached_at, cached_extra, cached_status = self._cached_health
-            if cached_extra == extra_tuple and (now_mono - cached_at) < float(
+            cached_at, cached_model, cached_status = self._cached_health
+            if cached_model == effective_model and (now_mono - cached_at) < float(
                 self._settings.llm_health_cache_seconds
             ):
                 return cached_status
@@ -596,23 +591,23 @@ class LLMAdapter:
         async with self._health_lock:
             now_mono = time.monotonic()
             if not force and self._cached_health is not None:
-                cached_at, cached_extra, cached_status = self._cached_health
-                if cached_extra == extra_tuple and (now_mono - cached_at) < float(
+                cached_at, cached_model, cached_status = self._cached_health
+                if cached_model == effective_model and (now_mono - cached_at) < float(
                     self._settings.llm_health_cache_seconds
                 ):
                     return cached_status
 
-            status_obj = await self._probe_health_uncached(extra_models=extra_tuple)
-            self._cached_health = (time.monotonic(), extra_tuple, status_obj)
+            status_obj = await self._probe_health_uncached(model=effective_model)
+            self._cached_health = (time.monotonic(), effective_model, status_obj)
             return status_obj
 
     async def _probe_health_uncached(
         self,
         *,
-        extra_models: tuple[str, ...] = (),
+        model: str | None = None,
     ) -> LLMHealthStatus:
         checked_at = datetime.now(UTC)
-        model_name = self._settings.llm_chat_model
+        model_name = (model or "").strip() or self._settings.llm_chat_model
         if not self._settings.llm_base_url:
             return LLMHealthStatus(
                 configured=False,
@@ -661,13 +656,7 @@ class LLMAdapter:
                     if isinstance(m, dict) and str(m.get("name", "")).strip()
                 ]
                 norm_available = {normalize_ollama_model_tag(n) for n in names}
-                required_models = [model_name, *extra_models]
-                missing_models = [
-                    m
-                    for m in required_models
-                    if normalize_ollama_model_tag(m) not in norm_available
-                ]
-                if not missing_models:
+                if normalize_ollama_model_tag(model_name) in norm_available:
                     return LLMHealthStatus(
                         configured=True,
                         runtime=self._profile.name,
@@ -677,7 +666,6 @@ class LLMAdapter:
                         available_models=names,
                         checked_at=checked_at,
                     )
-                missing_joined = ", ".join(f"'{m}'" for m in missing_models)
                 return LLMHealthStatus(
                     configured=True,
                     runtime=self._profile.name,
@@ -686,10 +674,10 @@ class LLMAdapter:
                     available_models_count=len(names),
                     available_models=names,
                     checked_at=checked_at,
-                    error=f"Model {missing_joined} not found in Ollama /api/tags",
+                    error=f"Model '{model_name}' not found in Ollama /api/tags",
                 )
 
-            # llama.cpp probe: /health + /v1/models + best-effort /props (W-07)
+            # llama.cpp probe: /health + /v1/models + best-effort /props (W-07, H-01-F1, H-02-F1)
             h_code, _ = await self._request_json(
                 "GET",
                 self._profile.health_path,
@@ -713,15 +701,30 @@ class LLMAdapter:
                 timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
             )
             names = []
+            match_names: set[str] = set()
+            meta_n_ctx: int | None = None
             if m_code == 200:
                 m_data = json.loads(m_body.decode("utf-8", errors="replace"))
                 entries = m_data.get("data") if isinstance(m_data, dict) else []
                 if isinstance(entries, list):
-                    names = [
-                        str(e.get("id", "")).strip()
-                        for e in entries
-                        if isinstance(e, dict) and str(e.get("id", "")).strip()
-                    ]
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        entry_id = str(entry.get("id", "")).strip()
+                        if entry_id:
+                            names.append(entry_id)
+                            match_names.add(entry_id)
+                        aliases = entry.get("aliases")
+                        if isinstance(aliases, list):
+                            for alias in aliases:
+                                alias_s = str(alias).strip()
+                                if alias_s:
+                                    match_names.add(alias_s)
+                        meta = entry.get("meta")
+                        if meta_n_ctx is None and isinstance(meta, dict):
+                            raw_meta_ctx = meta.get("n_ctx")
+                            if isinstance(raw_meta_ctx, int) and raw_meta_ctx > 0:
+                                meta_n_ctx = raw_meta_ctx
 
             server_n_ctx: int | None = None
             if self._profile.props_path:
@@ -739,14 +742,24 @@ class LLMAdapter:
                                 raw_ctx = gen_settings.get("n_ctx")
                                 if isinstance(raw_ctx, int) and raw_ctx > 0:
                                     server_n_ctx = raw_ctx
-                                    self._server_n_ctx = raw_ctx
                 except Exception as exc:
                     logger.debug("llama.cpp /props probe failed: %s", exc)
 
-            required_lc = [model_name, *extra_models]
-            missing_lc = [m for m in required_lc if m not in names] if names else []
-            if missing_lc:
-                missing_joined = ", ".join(f"'{m}'" for m in missing_lc)
+            if server_n_ctx is None and meta_n_ctx is not None:
+                server_n_ctx = meta_n_ctx
+            if server_n_ctx is not None:
+                self._server_n_ctx = server_n_ctx
+
+            warnings: list[str] = []
+            if server_n_ctx is not None and server_n_ctx < self._settings.llm_num_ctx:
+                warnings.append(
+                    f"Server per-slot context ({server_n_ctx}) is smaller than LLM_NUM_CTX "
+                    f"({self._settings.llm_num_ctx}); effective context is clamped to "
+                    f"{server_n_ctx}. Start llama-server with -c {self._settings.llm_num_ctx} "
+                    "-np 1."
+                )
+
+            if match_names and model_name not in match_names:
                 return LLMHealthStatus(
                     configured=True,
                     runtime=self._profile.name,
@@ -756,7 +769,8 @@ class LLMAdapter:
                     available_models=names,
                     server_n_ctx=server_n_ctx,
                     checked_at=checked_at,
-                    error=f"Model {missing_joined} not listed in llama.cpp /v1/models",
+                    error=f"Model '{model_name}' not listed in llama.cpp /v1/models",
+                    warnings=warnings,
                 )
 
             return LLMHealthStatus(
@@ -768,6 +782,7 @@ class LLMAdapter:
                 available_models=names,
                 server_n_ctx=server_n_ctx,
                 checked_at=checked_at,
+                warnings=warnings,
             )
         except Exception as exc:
             return LLMHealthStatus(

@@ -138,9 +138,10 @@ async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
     try:
         h = await ol_adapter.check_llm_health(force=True)
         assert h.status == "ok" and h.available_models_count >= 1
-        # Extra model override missing -> status="model_missing" (H-01)
-        h_miss = await ol_adapter.check_llm_health(force=True, extra_models=["nonexistent:7b"])
+        # Effective model override missing -> status="model_missing" (H-01, H-01-F1)
+        h_miss = await ol_adapter.check_llm_health(force=True, model="nonexistent:7b")
         assert h_miss.status == "model_missing" and "nonexistent:7b" in (h_miss.error or "")
+        assert h_miss.model_name == "nonexistent:7b"
 
         p = _sample_prompt()
         r_cold = await ol_adapter.enrich(
@@ -165,6 +166,7 @@ async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
     lc_props = _load_fixture("llamacpp_props.json")
     lc_cold = _load_fixture("llamacpp_chat_cold.json")
     lc_warm = _load_fixture("llamacpp_chat_warm.json")
+    recorded_lc_model = lc_models["data"][0]["id"]
     lc_calls = 0
 
     def lc_handler(req: httpx.Request) -> httpx.Response:
@@ -180,29 +182,39 @@ async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
             return httpx.Response(200, json=lc_cold if lc_calls == 1 else lc_warm)
         return httpx.Response(404)
 
+    # Deliberately set LLM_CHAT_MODEL to an absent default and LLM_NUM_CTX > recorded n_ctx (8192)
+    # to cover H-01-F1 (override succeeds even when default absent) & H-02-F1 (context warning).
     settings_lc = Settings(
         LLM_RUNTIME="llamacpp",
         LLM_BASE_URL="http://127.0.0.1:8081",
-        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+        LLM_CHAT_MODEL="absent-default-model",
         LLM_NUM_CTX=16384,
     )
     lc_adapter = LLMAdapter(settings_lc, transport=httpx.MockTransport(lc_handler))
     try:
-        h_lc = await lc_adapter.check_llm_health(force=True)
+        h_lc = await lc_adapter.check_llm_health(force=True, model=recorded_lc_model)
         assert h_lc.status == "ok"
-        assert lc_adapter.effective_num_ctx == 4096  # clamped from recorded /props
-        # H-01: changing extra_models bypasses stale cache entry and flags missing llama.cpp model
-        h_lc_miss = await lc_adapter.check_llm_health(
-            force=False, extra_models=["missing-lc-override:7b"]
-        )
+        assert h_lc.model_name == recorded_lc_model
+        assert h_lc.server_n_ctx == 8192
+        assert lc_adapter.effective_num_ctx == 8192  # clamped from recorded /props
+        # H-02-F1: server_n_ctx (8192) < LLM_NUM_CTX (16384) emits warning while keeping status=ok
+        assert len(h_lc.warnings) == 1
+        assert "8192" in h_lc.warnings[0] and "16384" in h_lc.warnings[0]
+        assert "-c 16384 -np 1" in h_lc.warnings[0]
+
+        # H-01-F1: changing effective model bypasses stale cache entry and flags missing model
+        h_lc_miss = await lc_adapter.check_llm_health(force=False, model="missing-lc-override:7b")
         assert h_lc_miss.status == "model_missing"
         assert "missing-lc-override:7b" in (h_lc_miss.error or "")
+
         p = _sample_prompt()
-        rc = await lc_adapter.enrich(p.messages)
-        rw = await lc_adapter.enrich(p.messages)
-        assert rc.metrics.prompt_tokens == 740
-        assert rw.metrics.prompt_tokens == 60  # evaluated prompt_n, excluding cache_n=680
-        assert rc.output.relevance_tier == 5
+        rc = await lc_adapter.enrich(p.messages, model=recorded_lc_model)
+        rw = await lc_adapter.enrich(p.messages, model=recorded_lc_model)
+        assert rc.metrics.prompt_tokens == lc_cold["timings"]["prompt_n"]
+        assert rw.metrics.prompt_tokens == lc_warm["timings"]["prompt_n"]
+        assert lc_warm["timings"]["cache_n"] > 0
+        assert (rw.metrics.prompt_eval_ms or 0) < (rc.metrics.prompt_eval_ms or 0)
+        assert rc.output.tldr and rw.output.tldr
     finally:
         await lc_adapter.aclose()
 
