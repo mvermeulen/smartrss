@@ -21,13 +21,23 @@ from smartrss.db.models import (
     Category,
     Device,
     Feed,
+    InterestProfile,
     Item,
+    ItemEnrichment,
+    ItemTag,
     Job,
     PipelineRun,
     StageMetric,
     SyncMutation,
+    Tag,
 )
-from smartrss.db.sync_log import SyncEvent, bypass_sync_guard, sync_log
+from smartrss.db.sync_log import (
+    INTEREST_PROFILE_ENTITY_ID,
+    SyncEvent,
+    bypass_sync_guard,
+    execute_synced,
+    sync_log,
+)
 from smartrss.search.fts import reindex_all_items
 from smartrss.security.auth import create_pairing_code
 
@@ -58,9 +68,25 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
             async with engine.begin() as conn:
                 await conn.execute(
                     sa.text(
-                        "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, items, "
-                        "feeds, categories, sync_changes, pairing_codes, devices "
-                        "RESTART IDENTITY CASCADE"
+                        "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
+                        "item_enrichments, item_tags, tags, items, feeds, categories, "
+                        "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
+                    )
+                )
+                await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
+                await conn.execute(
+                    sa.text("UPDATE interest_profiles SET is_active = TRUE WHERE version = 1")
+                )
+                await conn.execute(
+                    sa.text(
+                        "DELETE FROM prompt_configs WHERE NOT ("
+                        "origin = 'default' AND default_revision = '1d-v1')"
+                    )
+                )
+                await conn.execute(
+                    sa.text(
+                        "UPDATE prompt_configs SET is_active = TRUE "
+                        "WHERE origin = 'default' AND default_revision = '1d-v1'"
                     )
                 )
                 await conn.execute(
@@ -73,6 +99,12 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                     sa.text(
                         "UPDATE app_settings SET default_expiration_days = 30, backfill_cap = 10, "
                         "default_poll_interval_minutes = 60, last_retention_cleanup_at = NULL, "
+                        "llm_paused = FALSE, llm_quiet_hours_enabled = FALSE, "
+                        "llm_quiet_hours_start = 9, llm_quiet_hours_end = 17, "
+                        "enrichment_schedule_mode = 'continuous', "
+                        "enrichment_cron_expression = '0 */2 * * *', "
+                        "enrichment_window_minutes = 60, enrichment_timezone = 'UTC', "
+                        "llm_unavailable_since = NULL, llm_last_error = NULL, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -247,6 +279,72 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
 
             session.add_all(items_to_add)
             await session.flush()
+
+            if getattr(args, "enriched_fixtures", False) and len(items_to_add) >= 2:
+                tag_pg = Tag(slug="postgresql", display_name="PostgreSQL")
+                tag_sys = Tag(slug="systems", display_name="Systems")
+                session.add_all([tag_pg, tag_sys])
+                await session.flush()
+
+                session.add(
+                    ItemEnrichment(
+                        item_id=items_to_add[0].id,
+                        model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                        status="completed",
+                        tldr="Deep dive into PostgreSQL MVCC visibility maps and vacuum.",
+                        takeaways=[
+                            "Visibility maps enable index-only scans.",
+                            "VACUUM freezes old transaction IDs to prevent wraparound.",
+                        ],
+                        depth_type="deep-dive",
+                        relevance_tier=5,
+                        relevance_rationale="Directly aligned with database systems priorities.",
+                        is_current=True,
+                    )
+                )
+                session.add_all(
+                    [
+                        ItemTag(item_id=items_to_add[0].id, tag_id=tag_pg.id),
+                        ItemTag(item_id=items_to_add[0].id, tag_id=tag_sys.id),
+                    ]
+                )
+                session.add(
+                    ItemEnrichment(
+                        item_id=items_to_add[1].id,
+                        model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                        status="failed",
+                        error_message="EnrichmentParseError: invalid JSON after 2 retries",
+                        is_current=True,
+                    )
+                )
+                await session.flush()
+
+                # Also seed worker-owned outage + LLM metrics for System Health UI verification
+                await execute_synced(
+                    session,
+                    sa.text(
+                        "UPDATE app_settings SET llm_unavailable_since = now() - interval '10 minutes', "
+                        "llm_last_error = 'Connection refused (test outage)' WHERE id = 1"
+                    ),
+                    lambda _r: [],
+                )
+                session.add(
+                    StageMetric(
+                        job_type="enrich_item",
+                        feed_id=feed_alpha.id,
+                        item_id=items_to_add[0].id,
+                        model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                        status="ok",
+                        queue_wait_ms=120,
+                        duration_ms=5400,
+                        llm_prompt_ms=510,
+                        llm_gen_ms=4800,
+                        prompt_tokens=740,
+                        completion_tokens=230,
+                        readiness_lag_ms=6200,
+                        created_at=now - timedelta(minutes=5),
+                    )
+                )
 
             for item in items_to_add:
                 events.append(SyncEvent("item", item.id, "upsert"))
@@ -466,6 +564,35 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
         await engine.dispose()
 
 
+async def cmd_bump_interest_profile(args: argparse.Namespace) -> dict[str, Any]:
+    engine = build_engine(get_db_url(), strict_sync_guard=True)
+    factory = build_sessionmaker(engine, strict_sync_guard=True)
+    try:
+        async with factory() as session:
+            active = (
+                await session.execute(
+                    sa.select(InterestProfile).where(InterestProfile.is_active.is_(True))
+                )
+            ).scalar_one()
+            active.is_active = False
+            await session.flush()
+            new_row = InterestProfile(
+                id=uuid.uuid4(),
+                version=active.version + 1,
+                profile_markdown=args.markdown,
+                is_active=True,
+            )
+            session.add(new_row)
+            await session.flush()
+            await sync_log.record(
+                session, [SyncEvent("interest_profile", INTEREST_PROFILE_ENTITY_ID, "upsert")]
+            )
+            await session.commit()
+            return {"version": new_row.version}
+    finally:
+        await engine.dispose()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E backend helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -475,6 +602,7 @@ def main() -> int:
     p_seed.add_argument("--hostile", action="store_true")
     p_seed.add_argument("--health-fixtures", action="store_true")
     p_seed.add_argument("--include-expired", action="store_true")
+    p_seed.add_argument("--enriched-fixtures", action="store_true")
 
     p_pair = sub.add_parser("pair-code")
     p_pair.add_argument("--name", default="Second Device")
@@ -487,6 +615,9 @@ def main() -> int:
     p_bump.add_argument("feed_id")
     p_bump.add_argument("--instructions", required=True)
 
+    p_bump_ip = sub.add_parser("bump-interest-profile")
+    p_bump_ip.add_argument("--markdown", required=True)
+
     sub.add_parser("query-state")
 
     args = parser.parse_args()
@@ -495,6 +626,7 @@ def main() -> int:
         "pair-code": cmd_pair_code,
         "delete-category": cmd_delete_category,
         "bump-feed-version": cmd_bump_feed_version,
+        "bump-interest-profile": cmd_bump_interest_profile,
         "query-state": cmd_query_state,
     }
     res = asyncio.run(handlers[args.cmd](args))

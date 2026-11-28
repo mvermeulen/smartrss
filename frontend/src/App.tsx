@@ -41,6 +41,7 @@ import type {
   FeedMutableField,
   SyncAppSettingsDTO,
   SyncFeedDTO,
+  SyncInterestProfileDTO,
   SyncPushItemSnapshot,
 } from "./types/sync";
 import type { AppView, ReaderScope, SortDir, SortKey, ThemeMode, UiPrefs } from "./types/ui";
@@ -61,6 +62,26 @@ export function App() {
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [tierFilter, setTierFilter] = useState<number | null>(null);
   const [depthFilter, setDepthFilter] = useState<string | null>(null);
+  const [tagFilter, setTagFilter] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem("smartrss_tag_filter") || null;
+    } catch {
+      return null;
+    }
+  });
+
+  const handleTagFilterChange = useCallback((nextTag: string | null) => {
+    setTagFilter(nextTag);
+    try {
+      if (nextTag) {
+        window.localStorage.setItem("smartrss_tag_filter", nextTag);
+      } else {
+        window.localStorage.removeItem("smartrss_tag_filter");
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [localSearchForced, setLocalSearchForced] = useState(false);
@@ -84,12 +105,15 @@ export function App() {
   const authRow = useLiveQuery(() => db.client_meta.get("auth"), [db]);
   const syncRow = useLiveQuery(() => db.client_meta.get("sync"), [db]);
   const settingsRow = useLiveQuery(() => db.client_meta.get("app_settings"), [db]);
+  const interestProfileRow = useLiveQuery(() => db.client_meta.get("interest_profile"), [db]);
   const uiPrefsRow = useLiveQuery(() => db.client_meta.get("ui_prefs"), [db]);
 
   const authMeta = (authRow?.value as AuthMeta | null | undefined) ?? null;
   const syncMeta: SyncCursorMeta =
     (syncRow?.value as SyncCursorMeta | undefined) ?? DEFAULT_SYNC_META;
   const appSettings = (settingsRow?.value as SyncAppSettingsDTO | null | undefined) ?? null;
+  const interestProfile =
+    (interestProfileRow?.value as SyncInterestProfileDTO | null | undefined) ?? null;
   const uiPrefs: UiPrefs = {
     ...DEFAULT_UI_PREFS,
     ...((uiPrefsRow?.value as Partial<UiPrefs> | undefined) ?? {}),
@@ -238,7 +262,7 @@ export function App() {
     let all = 0;
     let enriched = false;
     for (const item of items) {
-      if (item.enrichment) enriched = true;
+      if (item.enrichment?.status === "completed") enriched = true;
       if (item.is_starred) starred += 1;
       const isUnsub = unsubscribedFeedIds.has(item.feed_id);
       if (!isUnsub) {
@@ -279,6 +303,9 @@ export function App() {
         feed_id: scope.kind === "feed" ? scope.feedId : null,
         category_id: scope.kind === "category" ? scope.categoryId : null,
         feedCategoryMap,
+        tag: tagFilter,
+        depth: depthFilter,
+        min_tier: tierFilter,
         sort: isSearchActive ? "relevance" : "newest",
         limit: 100,
       });
@@ -295,12 +322,15 @@ export function App() {
       );
     }
   }, [
+    depthFilter,
     feedCategoryMap,
     isExpiredArchiveView,
     isSearchActive,
     items,
     scope,
     searchQuery,
+    tagFilter,
+    tierFilter,
     useLocalSearch,
   ]);
 
@@ -325,6 +355,9 @@ export function App() {
           state: isExpiredArchiveView ? "expired" : null,
           feed_id: scope.kind === "feed" ? scope.feedId : null,
           category_id: scope.kind === "category" ? scope.categoryId : null,
+          tag: tagFilter,
+          depth: depthFilter,
+          min_tier: tierFilter,
           sort: isSearchActive ? "relevance" : "newest",
           limit: 50,
         })
@@ -353,7 +386,17 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [apiClient, isExpiredArchiveView, isSearchActive, scope, searchQuery, useLocalSearch]);
+  }, [
+    apiClient,
+    depthFilter,
+    isExpiredArchiveView,
+    isSearchActive,
+    scope,
+    searchQuery,
+    tagFilter,
+    tierFilter,
+    useLocalSearch,
+  ]);
 
   // Build sorted, filtered item list entries
   const listEntries: DisplayListEntry[] = useMemo(() => {
@@ -394,10 +437,20 @@ export function App() {
         if (item.feed_id !== scope.feedId) return false;
       }
 
-      if (tierFilter !== null && (item.enrichment?.relevance_tier ?? 0) < tierFilter) {
+      const isCompletedEnrichment = item.enrichment?.status === "completed";
+      if (
+        tierFilter !== null &&
+        (isCompletedEnrichment ? (item.enrichment?.relevance_tier ?? 0) : 0) < tierFilter
+      ) {
         return false;
       }
-      if (depthFilter && item.enrichment?.depth_type !== depthFilter) {
+      if (depthFilter && (!isCompletedEnrichment || item.enrichment?.depth_type !== depthFilter)) {
+        return false;
+      }
+      if (
+        tagFilter &&
+        !(item.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase())
+      ) {
         return false;
       }
       return true;
@@ -406,8 +459,8 @@ export function App() {
     const dirMult = sortDir === "desc" ? -1 : 1;
     filtered.sort((a, b) => {
       if (sortKey === "relevance") {
-        const ta = a.enrichment?.relevance_tier ?? -1;
-        const tb = b.enrichment?.relevance_tier ?? -1;
+        const ta = a.enrichment?.status === "completed" ? (a.enrichment.relevance_tier ?? -1) : -1;
+        const tb = b.enrichment?.status === "completed" ? (b.enrichment.relevance_tier ?? -1) : -1;
         if (ta !== tb) return (ta - tb) * dirMult;
         if (a.effective_date !== b.effective_date) {
           return a.effective_date < b.effective_date ? 1 : -1;
@@ -421,8 +474,10 @@ export function App() {
         const fb = (feedsById.get(b.feed_id)?.title ?? "").toLowerCase();
         if (fa !== fb) return fa.localeCompare(fb) * dirMult;
       } else if (sortKey === "depth") {
-        const da = a.enrichment?.depth_type ?? "zzz";
-        const dbStr = b.enrichment?.depth_type ?? "zzz";
+        const da =
+          a.enrichment?.status === "completed" ? (a.enrichment.depth_type ?? "zzz") : "zzz";
+        const dbStr =
+          b.enrichment?.status === "completed" ? (b.enrichment.depth_type ?? "zzz") : "zzz";
         if (da !== dbStr) return da.localeCompare(dbStr) * dirMult;
       }
       return b.id.localeCompare(a.id);
@@ -446,6 +501,7 @@ export function App() {
     scope,
     sortDir,
     sortKey,
+    tagFilter,
     tierFilter,
     unsubscribedFeedIds,
   ]);
@@ -745,6 +801,8 @@ export function App() {
             onTierFilterChange={setTierFilter}
             depthFilter={depthFilter}
             onDepthFilterChange={setDepthFilter}
+            tagFilter={tagFilter}
+            onTagFilterChange={handleTagFilterChange}
             hasEnrichedItems={hasEnrichedItems}
           />
 
@@ -763,6 +821,7 @@ export function App() {
               }
             }}
             onMutateFeedField={(f, field, val) => void mutateFeedField(f, field, val)}
+            onSelectTag={handleTagFilterChange}
           />
         </div>
       )}
@@ -799,6 +858,7 @@ export function App() {
           apiClient={apiClient}
           authMeta={authMeta}
           appSettings={appSettings}
+          interestProfile={interestProfile}
           outboxRows={outboxRows}
           failedRows={failedRows}
           onSyncNow={() => void engineRef.current?.triggerSync()}

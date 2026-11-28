@@ -335,6 +335,9 @@ async def test_advisory_locks_pool_safety(
                 return _Res()
             raise self._exc
 
+        async def commit(self) -> None:
+            return None
+
         async def invalidate(self) -> None:
             nonlocal invalidated
             invalidated = True

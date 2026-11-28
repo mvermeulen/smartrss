@@ -1,18 +1,18 @@
-"""PostgreSQL full-text archive search, search_vector maintenance, and reindex (§8)."""
+"""PostgreSQL full-text archive search, search_vector maintenance, and reindex (§8, 1d §7.2)."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from smartrss.db.models import Feed, Item
+from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, Tag
 from smartrss.db.sync_log import execute_synced
 from smartrss.domain.fts_text import (
     MAX_FTS_BODY_CHARS,
@@ -23,6 +23,7 @@ from smartrss.domain.fts_text import (
     validate_fts_language,
 )
 from smartrss.domain.sync_merge import derive_lead_excerpt
+from smartrss.llm.schema import sanitize_error_summary
 
 SEARCH_VECTOR_BATCH_SIZE = 500
 
@@ -33,18 +34,21 @@ class NegationOnlySearchQueryError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SearchVectorInput:
-    """Fields required to rebuild items.search_vector for one item."""
+    """Fields required to rebuild items.search_vector for one item (incl. 1d enrichment)."""
 
     item_id: uuid.UUID
     title: str
     author: str | None
     raw_summary: str | None
     extracted_text: str | None
+    tldr: str | None = None
+    takeaways: Sequence[str] = ()
+    tags: Sequence[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class SearchResultRow:
-    """Single full-text search hit with slim item fields, rank, and structured snippets."""
+    """Single full-text search hit with slim item fields, enrichment, tags, rank, and snippets."""
 
     id: uuid.UUID
     feed_id: uuid.UUID
@@ -68,6 +72,8 @@ class SearchResultRow:
     updated_at: datetime
     rank: float | None
     snippet: list[list[SnippetFragment]]
+    enrichment: dict[str, Any] | None = None
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +93,8 @@ _UPDATE_SEARCH_VECTOR_SQL = sa.text(
     UPDATE items
     SET search_vector =
         setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:title, '')), 'A') ||
-        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:author, '')), 'B') ||
-        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:summary_plain, '')), 'C') ||
+        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:weight_b, '')), 'B') ||
+        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:weight_c, '')), 'C') ||
         setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:body_slice, '')), 'D')
     WHERE id = :item_id
     """
@@ -96,12 +102,17 @@ _UPDATE_SEARCH_VECTOR_SQL = sa.text(
 
 
 def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, Any]:
+    weight_b_parts = [
+        p for p in (entry.author or "", " ".join(entry.tags), entry.tldr or "") if p.strip()
+    ]
+    summary_plain = strip_html_to_plain_text(entry.raw_summary)
+    weight_c_parts = [p for p in (" ".join(entry.takeaways), summary_plain) if p.strip()]
     return {
         "fts_cfg": fts_cfg,
         "item_id": entry.item_id,
         "title": entry.title or "",
-        "author": entry.author or "",
-        "summary_plain": strip_html_to_plain_text(entry.raw_summary),
+        "weight_b": " ".join(weight_b_parts),
+        "weight_c": " ".join(weight_c_parts),
         "body_slice": (entry.extracted_text or "")[:MAX_FTS_BODY_CHARS],
     }
 
@@ -153,6 +164,9 @@ async def rebuild_item_search_vector(
     author: str | None,
     raw_summary: str | None,
     extracted_text: str | None,
+    tldr: str | None = None,
+    takeaways: Sequence[str] = (),
+    tags: Sequence[str] = (),
     fts_language: str = "english",
 ) -> None:
     """Rebuild items.search_vector for a single item without emitting a sync_changes event."""
@@ -163,6 +177,9 @@ async def rebuild_item_search_vector(
         author=author,
         raw_summary=raw_summary,
         extracted_text=extracted_text,
+        tldr=tldr,
+        takeaways=tuple(takeaways),
+        tags=tuple(tags),
     )
     params = await asyncio.to_thread(_build_vector_params, entry, fts_cfg)
     await execute_synced(session, _UPDATE_SEARCH_VECTOR_SQL.bindparams(**params), lambda _res: [])
@@ -188,13 +205,65 @@ async def rebuild_items_search_vectors_batch(
         )
 
 
+async def _load_batch_enrichment_and_tags(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+) -> tuple[dict[uuid.UUID, dict[str, Any]], dict[uuid.UUID, list[str]]]:
+    """Batch-load current ItemEnrichment dicts and sorted tag slugs for a chunk of item IDs."""
+    if not item_ids:
+        return {}, {}
+
+    enr_rows = (
+        (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == sa.any_(sa.cast(list(item_ids), sa.ARRAY(sa.UUID()))),
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    enr_map: dict[uuid.UUID, dict[str, Any]] = {}
+    for enr in enr_rows:
+        enr_map[enr.item_id] = {
+            "status": enr.status,
+            "tldr": enr.tldr,
+            "takeaways": list(enr.takeaways or []),
+            "depth_type": enr.depth_type,
+            "relevance_tier": enr.relevance_tier,
+            "relevance_rationale": enr.relevance_rationale,
+            "research_context": enr.research_context,
+            "model_name": enr.model_name,
+            "error_summary": (
+                sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
+            ),
+            "created_at": enr.created_at,
+        }
+
+    tag_rows = (
+        await session.execute(
+            sa.select(ItemTag.item_id, Tag.slug)
+            .join(Tag, Tag.id == ItemTag.tag_id)
+            .where(ItemTag.item_id == sa.any_(sa.cast(list(item_ids), sa.ARRAY(sa.UUID()))))
+            .order_by(Tag.slug.asc())
+        )
+    ).all()
+    tags_map: dict[uuid.UUID, list[str]] = {}
+    for iid, slug in tag_rows:
+        tags_map.setdefault(iid, []).append(slug)
+
+    return enr_map, tags_map
+
+
 async def reindex_all_items(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     fts_language: str = "english",
     batch_size: int = SEARCH_VECTOR_BATCH_SIZE,
 ) -> int:
-    """Rebuild items.search_vector across the full archive in committed 500-row batches."""
+    """Rebuild items.search_vector across the full archive (with enriched fields) in batches."""
     fts_cfg = validate_fts_language(fts_language)
     total_reindexed = 0
     last_id: uuid.UUID | None = None
@@ -219,16 +288,25 @@ async def reindex_all_items(
             if not rows:
                 break
 
-            entries = [
-                SearchVectorInput(
-                    item_id=r.id,
-                    title=r.title,
-                    author=r.author,
-                    raw_summary=r.raw_summary,
-                    extracted_text=r.body_slice,
+            batch_ids = [r.id for r in rows]
+            enr_map, tags_map = await _load_batch_enrichment_and_tags(session, batch_ids)
+
+            entries = []
+            for r in rows:
+                enr = enr_map.get(r.id)
+                is_ok = enr is not None and enr.get("status") == "completed"
+                entries.append(
+                    SearchVectorInput(
+                        item_id=r.id,
+                        title=r.title,
+                        author=r.author,
+                        raw_summary=r.raw_summary,
+                        extracted_text=r.body_slice,
+                        tldr=enr["tldr"] if is_ok and enr is not None else None,
+                        takeaways=enr["takeaways"] if is_ok and enr is not None else (),
+                        tags=tags_map.get(r.id, ()),
+                    )
                 )
-                for r in rows
-            ]
             await rebuild_items_search_vectors_batch(session, entries, fts_language=fts_cfg)
             await session.commit()
 
@@ -246,6 +324,9 @@ async def search_items(
     category_id: uuid.UUID | None = None,
     state: Literal["unread", "read", "expired"] | None = None,
     is_starred: bool | None = None,
+    tag: str | None = None,
+    depth: str | None = None,
+    min_tier: int | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     sort: Literal["relevance", "newest"] = "relevance",
@@ -253,7 +334,7 @@ async def search_items(
     offset: int = 0,
     fts_language: str = "english",
 ) -> SearchPageResult:
-    """Execute full-archive PostgreSQL FTS with weighted ranking and XSS-safe snippets (§8.2)."""
+    """Execute full-archive PostgreSQL FTS with enrichment/tag filters and XSS-safe snippets."""
     fts_cfg = validate_fts_language(fts_language)
     cleaned_q = q.strip() if q is not None and q.strip() else None
     effective_sort: Literal["relevance", "newest"] = "newest" if cleaned_q is None else sort
@@ -295,6 +376,30 @@ async def search_items(
         conditions.append(Item.state == state)
     if is_starred is not None:
         conditions.append(Item.is_starred.is_(is_starred))
+    if tag is not None and tag.strip():
+        tag_slug = tag.strip().lower()
+        conditions.append(
+            sa.exists(
+                sa.select(sa.literal(1))
+                .select_from(ItemTag)
+                .join(Tag, Tag.id == ItemTag.tag_id)
+                .where(ItemTag.item_id == Item.id, Tag.slug == tag_slug)
+            )
+        )
+    if depth is not None or min_tier is not None:
+        enr_conds: list[Any] = [
+            ItemEnrichment.item_id == Item.id,
+            ItemEnrichment.is_current.is_(True),
+            ItemEnrichment.status == "completed",
+        ]
+        if depth is not None:
+            enr_conds.append(ItemEnrichment.depth_type == depth)
+        if min_tier is not None:
+            enr_conds.append(ItemEnrichment.relevance_tier >= min_tier)
+        conditions.append(
+            sa.exists(sa.select(sa.literal(1)).select_from(ItemEnrichment).where(*enr_conds))
+        )
+
     effective_date_col = sa.func.coalesce(Item.published_at, Item.fetched_at)
     if date_from is not None:
         conditions.append(effective_date_col >= date_from)
@@ -370,6 +475,7 @@ async def search_items(
         page_stmt = page_stmt.order_by(effective_date_col.desc(), Item.id.desc())
 
     page_rows = (await session.execute(page_stmt.limit(limit).offset(offset), query_params)).all()
+    enr_map, tags_map = await _load_batch_enrichment_and_tags(session, [r.id for r in page_rows])
 
     batched_headline_sql = sa.text(
         """
@@ -437,6 +543,8 @@ async def search_items(
                 updated_at=row.updated_at,
                 rank=float(row.rank) if row.rank is not None else None,
                 snippet=snippet,
+                enrichment=enr_map.get(row.id),
+                tags=tags_map.get(row.id, []),
             )
         )
 

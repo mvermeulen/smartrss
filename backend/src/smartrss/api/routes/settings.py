@@ -1,19 +1,38 @@
-"""Online settings endpoints: GET /api/v1/settings and PATCH /api/v1/settings (§7)."""
+"""Online settings endpoints: GET / PATCH /api/v1/settings (1b + 1d §7.3, Q-7)."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.api.deps import get_current_device, get_db_session
-from smartrss.api.schemas import AppSettingsResponse, AppSettingsUpdateRequest
-from smartrss.db.models import AppSettings, Device
+from smartrss.api.deps import get_current_device, get_db_session, get_llm_adapter
+from smartrss.api.schemas import (
+    AppSettingsResponse,
+    AppSettingsUpdateRequest,
+    LLMUnloadResponse,
+)
+from smartrss.db.models import AppSettings, Device, PromptConfig
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
+from smartrss.llm.adapter import LLMAdapter
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
+
+_PATCHABLE_FIELDS: tuple[str, ...] = (
+    "default_expiration_days",
+    "backfill_cap",
+    "default_poll_interval_minutes",
+    "llm_paused",
+    "llm_quiet_hours_enabled",
+    "llm_quiet_hours_start",
+    "llm_quiet_hours_end",
+    "enrichment_schedule_mode",
+    "enrichment_cron_expression",
+    "enrichment_window_minutes",
+    "enrichment_timezone",
+)
 
 
 @router.get("", response_model=AppSettingsResponse)
@@ -33,8 +52,10 @@ async def get_app_settings(
 @router.patch("", response_model=AppSettingsResponse)
 async def update_app_settings(
     body: AppSettingsUpdateRequest,
+    request: Request,
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
+    llm_adapter: LLMAdapter = Depends(get_llm_adapter),
 ) -> AppSettingsResponse:
     row = (
         await session.execute(sa.select(AppSettings).where(AppSettings.id == 1).with_for_update())
@@ -45,17 +66,33 @@ async def update_app_settings(
             detail="app_settings singleton row is missing",
         )
 
+    was_paused = row.llm_paused
     changed = False
-    for field_name in (
-        "default_expiration_days",
-        "backfill_cap",
-        "default_poll_interval_minutes",
-    ):
+    for field_name in _PATCHABLE_FIELDS:
         if field_name in body.model_fields_set:
             new_val = getattr(body, field_name)
             if new_val is not None and getattr(row, field_name) != new_val:
                 setattr(row, field_name, new_val)
                 changed = True
+
+    paused_now = (not was_paused) and row.llm_paused
+    models_to_unload: list[str | None] = []
+    if paused_now:
+        cfg = request.app.state.settings
+        models_to_unload.append(cfg.llm_chat_model)
+        prompt_overrides = (
+            (
+                await session.execute(
+                    sa.select(PromptConfig.model_override).where(
+                        PromptConfig.is_active.is_(True),
+                        PromptConfig.model_override.is_not(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        models_to_unload.extend(prompt_overrides)
 
     if changed:
         db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
@@ -66,4 +103,22 @@ async def update_app_settings(
         )
         await session.commit()
 
-    return AppSettingsResponse.model_validate(row)
+    resp = AppSettingsResponse.model_validate(row)
+
+    # Q-7, C6: Post-commit best-effort Ollama keep_alive=0 unload outside the request tx
+    if paused_now:
+        try:
+            unload_res = await llm_adapter.unload_models(models_to_unload)
+            resp.llm_unload = LLMUnloadResponse(
+                attempted=unload_res.attempted,
+                unloaded_models=unload_res.unloaded_models,
+                errors=unload_res.errors,
+            )
+        except Exception as exc:
+            resp.llm_unload = LLMUnloadResponse(
+                attempted=True,
+                unloaded_models=[],
+                errors={"*": f"{type(exc).__name__}: {exc}"},
+            )
+
+    return resp

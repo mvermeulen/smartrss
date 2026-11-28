@@ -1,4 +1,4 @@
-"""FastAPI application factory, lifespan, and security middleware wiring (§6.1)."""
+"""FastAPI application factory, lifespan, and security middleware wiring (§6.1, 1d W-06)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from smartrss.api.routes import (
     categories,
     feeds,
     health,
+    interest_profile,
     items,
+    prompts,
     search,
     sync,
     system,
@@ -23,6 +25,7 @@ from smartrss.api.routes import (
 from smartrss.api.routes import settings as settings_routes
 from smartrss.config import Settings, get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
+from smartrss.llm.adapter import LLMAdapter
 from smartrss.logging import configure_logging
 from smartrss.security.auth import GlobalSlidingWindowRateLimiter
 from smartrss.security.middleware import (
@@ -40,8 +43,14 @@ def create_app(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     ssrf_policy: SSRFPolicy | None = None,
     pair_rate_limiter: GlobalSlidingWindowRateLimiter | None = None,
+    llm_adapter: LLMAdapter | None = None,
 ) -> FastAPI:
-    """Build and configure the SmartRSS FastAPI application."""
+    """Build and configure the SmartRSS FastAPI application.
+
+    Note (W-06): API lifespan intentionally performs NO DB prompt seeding so
+    `scripts/setup-server.sh` can start `api` against a pre-migration schema before
+    running `smartrss db migrate`.
+    """
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
 
@@ -54,12 +63,16 @@ def create_app(
         app_engine,
         strict_sync_guard=cfg.synclog_strict_guard,
     )
+    owns_adapter = llm_adapter is None
+    app_llm_adapter = llm_adapter or LLMAdapter(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            if owns_adapter:
+                await app.state.llm_adapter.aclose()
             if owns_engine:
                 await app.state.engine.dispose()
 
@@ -74,6 +87,7 @@ def create_app(
     app.state.session_factory = app_session_factory
     app.state.ssrf_policy = ssrf_policy or SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
     app.state.pair_rate_limiter = pair_rate_limiter or GlobalSlidingWindowRateLimiter()
+    app.state.llm_adapter = app_llm_adapter
 
     # Middleware registration (LAST added runs FIRST on incoming requests):
     # Execution order: HostAllowList -> CORS -> NoStoreResponseHeader -> JsonMutationGuard -> Router
@@ -94,6 +108,8 @@ def create_app(
     app.include_router(feeds.router)
     app.include_router(items.router)
     app.include_router(settings_routes.router)
+    app.include_router(interest_profile.router)
+    app.include_router(prompts.router)
     app.include_router(sync.router)
     app.include_router(search.router)
     app.include_router(system.router)

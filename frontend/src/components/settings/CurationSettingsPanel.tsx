@@ -1,0 +1,751 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
+import { DEFAULT_APP_SETTINGS, estimateTokens } from "../../api/normalize";
+import type {
+  InterestProfileResponse,
+  PromptConfigResponse,
+  PromptVersionResponse,
+} from "../../types/api";
+import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../../types/sync";
+
+const INTEREST_PROFILE_BUDGET = 800;
+const SYSTEM_PROMPT_HARD_CAP = 1200;
+
+export function CurationSettingsPanel({
+  isOnline,
+  apiClient,
+  appSettings,
+  cachedInterestProfile,
+  onSettingsUpdated,
+}: {
+  isOnline: boolean;
+  apiClient: SmartRSSApiClient | null;
+  appSettings: SyncAppSettingsDTO | null;
+  cachedInterestProfile: SyncInterestProfileDTO | null;
+  onSettingsUpdated: () => Promise<void>;
+}) {
+  // LLM scheduling & pause controls
+  const [llmPaused, setLlmPaused] = useState(
+    appSettings?.llm_paused ?? DEFAULT_APP_SETTINGS.llm_paused,
+  );
+  const [quietEnabled, setQuietEnabled] = useState(
+    appSettings?.llm_quiet_hours_enabled ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_enabled,
+  );
+  const [quietStart, setQuietStart] = useState(
+    appSettings?.llm_quiet_hours_start ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_start,
+  );
+  const [quietEnd, setQuietEnd] = useState(
+    appSettings?.llm_quiet_hours_end ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_end,
+  );
+  const [scheduleMode, setScheduleMode] = useState<"continuous" | "cron_window">(
+    appSettings?.enrichment_schedule_mode ?? DEFAULT_APP_SETTINGS.enrichment_schedule_mode,
+  );
+  const [cronExpr, setCronExpr] = useState(
+    appSettings?.enrichment_cron_expression ?? DEFAULT_APP_SETTINGS.enrichment_cron_expression,
+  );
+  const [windowMins, setWindowMins] = useState(
+    appSettings?.enrichment_window_minutes ?? DEFAULT_APP_SETTINGS.enrichment_window_minutes,
+  );
+  const [timezone, setTimezone] = useState(
+    appSettings?.enrichment_timezone ?? DEFAULT_APP_SETTINGS.enrichment_timezone,
+  );
+  const [llmSchedMsg, setLlmSchedMsg] = useState<string | null>(null);
+
+  // Interest profile state
+  const [profile, setProfile] = useState<InterestProfileResponse | null>(null);
+  const [profileDraft, setProfileDraft] = useState(cachedInterestProfile?.profile_markdown ?? "");
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileConflict, setProfileConflict] = useState<{
+    serverVersion: number;
+    serverMarkdown: string;
+    draftMarkdown: string;
+  } | null>(null);
+
+  // Prompt templates state
+  const [prompts, setPrompts] = useState<PromptConfigResponse[]>([]);
+  const [activePromptName, setActivePromptName] = useState<"enrichment_system" | "enrichment_user">(
+    "enrichment_system",
+  );
+  const [promptDraft, setPromptDraft] = useState("");
+  const [promptModelOverride, setPromptModelOverride] = useState("");
+  const [promptNotes, setPromptNotes] = useState("");
+  const [promptVersions, setPromptVersions] = useState<PromptVersionResponse[]>([]);
+  const [promptMsg, setPromptMsg] = useState<string | null>(null);
+  const [promptWarnings, setPromptWarnings] = useState<string[]>([]);
+  const [showDefaultDiff, setShowDefaultDiff] = useState(false);
+  const [promptConflict, setPromptConflict] = useState<{
+    serverVersion: number;
+    serverText: string;
+    draftText: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (appSettings) {
+      setLlmPaused(appSettings.llm_paused ?? DEFAULT_APP_SETTINGS.llm_paused);
+      setQuietEnabled(
+        appSettings.llm_quiet_hours_enabled ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_enabled,
+      );
+      setQuietStart(
+        appSettings.llm_quiet_hours_start ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_start,
+      );
+      setQuietEnd(appSettings.llm_quiet_hours_end ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_end);
+      setScheduleMode(
+        appSettings.enrichment_schedule_mode ?? DEFAULT_APP_SETTINGS.enrichment_schedule_mode,
+      );
+      setCronExpr(
+        appSettings.enrichment_cron_expression ?? DEFAULT_APP_SETTINGS.enrichment_cron_expression,
+      );
+      setWindowMins(
+        appSettings.enrichment_window_minutes ?? DEFAULT_APP_SETTINGS.enrichment_window_minutes,
+      );
+      setTimezone(appSettings.enrichment_timezone ?? DEFAULT_APP_SETTINGS.enrichment_timezone);
+    }
+  }, [appSettings]);
+
+  useEffect(() => {
+    if (!profile && cachedInterestProfile) {
+      setProfileDraft(cachedInterestProfile.profile_markdown);
+    }
+  }, [cachedInterestProfile, profile]);
+
+  const loadOnlineCurationData = useCallback(async () => {
+    if (!apiClient || !isOnline) return;
+    try {
+      const [prof, promptList] = await Promise.all([
+        apiClient.getInterestProfile(),
+        apiClient.listPrompts(),
+      ]);
+      setProfile(prof);
+      setProfileDraft(prof.profile_markdown);
+      setPrompts(promptList);
+      const selected = promptList.find((p) => p.name === activePromptName) ?? promptList[0] ?? null;
+      if (selected) {
+        setPromptDraft(selected.template_text);
+        setPromptModelOverride(selected.model_override ?? "");
+        setPromptNotes(selected.notes);
+      }
+    } catch (err) {
+      setProfileMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, [activePromptName, apiClient, isOnline]);
+
+  useEffect(() => {
+    void loadOnlineCurationData();
+  }, [loadOnlineCurationData]);
+
+  useEffect(() => {
+    const selected = prompts.find((p) => p.name === activePromptName);
+    if (selected) {
+      setPromptDraft(selected.template_text);
+      setPromptModelOverride(selected.model_override ?? "");
+      setPromptNotes(selected.notes);
+      setPromptConflict(null);
+      setShowDefaultDiff(false);
+    }
+    if (apiClient && isOnline) {
+      void apiClient
+        .listPromptVersions(activePromptName)
+        .then(setPromptVersions)
+        .catch(() => setPromptVersions([]));
+    }
+  }, [activePromptName, apiClient, isOnline, prompts]);
+
+  const handleSaveLlmSchedule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiClient || !isOnline) return;
+    setLlmSchedMsg(null);
+    try {
+      const res = await apiClient.updateSettings({
+        llm_paused: llmPaused,
+        llm_quiet_hours_enabled: quietEnabled,
+        llm_quiet_hours_start: quietStart,
+        llm_quiet_hours_end: quietEnd,
+        enrichment_schedule_mode: scheduleMode,
+        enrichment_cron_expression: cronExpr.trim(),
+        enrichment_window_minutes: windowMins,
+        enrichment_timezone: timezone.trim(),
+      });
+      if (res.llm_unload?.attempted) {
+        const unloadedCount = res.llm_unload.unloaded_models.length;
+        const errCount = Object.keys(res.llm_unload.errors).length;
+        setLlmSchedMsg(
+          errCount > 0
+            ? `LLM settings saved (unloaded ${unloadedCount} model(s), ${errCount} unload warning(s)).`
+            : `LLM settings saved (unloaded ${unloadedCount} model(s) from Ollama VRAM).`,
+        );
+      } else {
+        setLlmSchedMsg("LLM scheduling settings saved.");
+      }
+      await onSettingsUpdated();
+    } catch (err) {
+      setLlmSchedMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const submitInterestProfile = async (expectedVersion: number, markdown: string) => {
+    if (!apiClient || !isOnline) return;
+    setProfileMsg(null);
+    try {
+      const updated = await apiClient.updateInterestProfile({
+        expected_version: expectedVersion,
+        profile_markdown: markdown,
+      });
+      setProfile(updated);
+      setProfileDraft(updated.profile_markdown);
+      setProfileConflict(null);
+      setProfileMsg(`Saved Interest Profile v${updated.version}.`);
+      await onSettingsUpdated();
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        const latest = await apiClient.getInterestProfile();
+        setProfileConflict({
+          serverVersion: latest.version,
+          serverMarkdown: latest.profile_markdown,
+          draftMarkdown: markdown,
+        });
+      } else {
+        setProfileMsg(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const activePrompt = prompts.find((p) => p.name === activePromptName) ?? null;
+
+  const submitPromptUpdate = async (expectedVersion: number, templateText: string) => {
+    if (!apiClient || !isOnline || !activePrompt) return;
+    setPromptMsg(null);
+    setPromptWarnings([]);
+    try {
+      const updated = await apiClient.updatePrompt(activePrompt.name, {
+        expected_version: expectedVersion,
+        template_text: templateText,
+        model_override: promptModelOverride.trim() || null,
+        notes: promptNotes,
+      });
+      setPrompts((prev) => prev.map((p) => (p.name === updated.name ? updated : p)));
+      setPromptConflict(null);
+      setPromptWarnings(updated.warnings ?? []);
+      setPromptMsg(`Saved ${updated.name} v${updated.version}.`);
+      setPromptVersions(await apiClient.listPromptVersions(updated.name));
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        const freshList = await apiClient.listPrompts();
+        const latest = freshList.find((p) => p.name === activePrompt.name);
+        if (latest) {
+          setPromptConflict({
+            serverVersion: latest.version,
+            serverText: latest.template_text,
+            draftText: templateText,
+          });
+        }
+      } else {
+        setPromptMsg(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const handleResetPromptDefault = async () => {
+    if (!apiClient || !isOnline || !activePrompt) return;
+    setPromptMsg(null);
+    try {
+      const reset = await apiClient.resetPromptDefault(activePrompt.name);
+      setPrompts((prev) => prev.map((p) => (p.name === reset.name ? reset : p)));
+      setPromptDraft(reset.template_text);
+      setPromptModelOverride(reset.model_override ?? "");
+      setPromptNotes(reset.notes);
+      setPromptConflict(null);
+      setShowDefaultDiff(false);
+      setPromptMsg(`Reset ${reset.name} to default v${reset.version}.`);
+    } catch (err) {
+      setPromptMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const profileTokens = estimateTokens(profileDraft);
+  const promptTokens = estimateTokens(promptDraft);
+  const currentProfileVersion = profile?.version ?? cachedInterestProfile?.version ?? 1;
+
+  return (
+    <div className="space-y-6">
+      {/* LLM Scheduling & Pause Controls */}
+      <form
+        data-testid="llm-scheduling-form"
+        onSubmit={handleSaveLlmSchedule}
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">LLM Enrichment Scheduling &amp; Pause</h2>
+            <p className="text-[11px] text-slate-500">
+              Pausing stops enrichment immediately and sends an Ollama VRAM unload request. Quiet
+              hours and built-in cron windows apply in daemon mode only.
+            </p>
+          </div>
+          {!isOnline && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Read-only while detached
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="llm-paused-checkbox"
+              disabled={!isOnline}
+              checked={llmPaused}
+              onChange={(e) => setLlmPaused(e.target.checked)}
+            />
+            Pause LLM Enrichment (frees Ollama VRAM)
+          </label>
+
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="llm-quiet-hours-checkbox"
+              disabled={!isOnline}
+              checked={quietEnabled}
+              onChange={(e) => setQuietEnabled(e.target.checked)}
+            />
+            Quiet Hours (Daemon mode only)
+          </label>
+
+          <div className="flex gap-2">
+            <div className="flex-1">
+              <label className="block font-medium">Quiet Start Hour (0–23)</label>
+              <input
+                type="number"
+                min={0}
+                max={23}
+                disabled={!isOnline || !quietEnabled}
+                value={quietStart}
+                onChange={(e) => setQuietStart(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <div className="flex-1">
+              <label className="block font-medium">Quiet End Hour (0–23)</label>
+              <input
+                type="number"
+                min={0}
+                max={23}
+                disabled={!isOnline || !quietEnabled}
+                value={quietEnd}
+                onChange={(e) => setQuietEnd(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-medium">Timezone (IANA)</label>
+            <input
+              type="text"
+              data-testid="llm-timezone-input"
+              disabled={!isOnline}
+              value={timezone}
+              onChange={(e) => setTimezone(e.target.value)}
+              placeholder="UTC or America/Denver"
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Schedule Mode (Daemon mode only)</label>
+            <select
+              data-testid="llm-schedule-mode-select"
+              disabled={!isOnline}
+              value={scheduleMode}
+              onChange={(e) => setScheduleMode(e.target.value as "continuous" | "cron_window")}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="continuous">Continuous</option>
+              <option value="cron_window">Cron Window</option>
+            </select>
+          </div>
+
+          {scheduleMode === "cron_window" && (
+            <div className="flex gap-2">
+              <div className="flex-1">
+                <label className="block font-medium">Cron Expression (5-field)</label>
+                <input
+                  type="text"
+                  data-testid="llm-cron-expr-input"
+                  disabled={!isOnline}
+                  value={cronExpr}
+                  onChange={(e) => setCronExpr(e.target.value)}
+                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div className="w-28">
+                <label className="block font-medium">Window (min)</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={1440}
+                  disabled={!isOnline}
+                  value={windowMins}
+                  onChange={(e) => setWindowMins(Number(e.target.value))}
+                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            data-testid="save-llm-schedule-btn"
+            disabled={!isOnline}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save LLM Scheduling
+          </button>
+          {llmSchedMsg && (
+            <span
+              role="status"
+              data-testid="llm-schedule-status"
+              className="text-emerald-700 dark:text-emerald-400"
+            >
+              {llmSchedMsg}
+            </span>
+          )}
+        </div>
+      </form>
+
+      {/* Global Interest Profile Editor */}
+      <div
+        data-testid="interest-profile-section"
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">
+              Global Interest Profile (v{currentProfileVersion})
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Baseline curation priorities across all feeds. Online-only editing; cached locally for
+              detached viewing.
+            </p>
+          </div>
+          <span
+            data-testid="interest-profile-token-count"
+            className={`font-mono text-[11px] ${
+              profileTokens > INTEREST_PROFILE_BUDGET
+                ? "font-semibold text-amber-700 dark:text-amber-400"
+                : "text-slate-500"
+            }`}
+          >
+            ~{profileTokens} / {INTEREST_PROFILE_BUDGET} tokens
+          </span>
+        </div>
+
+        <textarea
+          data-testid="interest-profile-textarea"
+          rows={7}
+          disabled={!isOnline}
+          value={profileDraft}
+          onChange={(e) => setProfileDraft(e.target.value)}
+          className="mt-2 w-full rounded border border-slate-300 bg-white p-2 font-mono text-xs disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950"
+        />
+
+        {profileTokens > INTEREST_PROFILE_BUDGET && (
+          <p
+            data-testid="interest-profile-budget-warning"
+            className="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
+          >
+            Exceeds {INTEREST_PROFILE_BUDGET}-token budget: only the first ~
+            {INTEREST_PROFILE_BUDGET} tokens are sent to the LLM.
+          </p>
+        )}
+
+        {profileConflict && (
+          <div
+            data-testid="interest-profile-conflict"
+            className="mt-2 rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/50"
+          >
+            <p className="font-semibold text-amber-900 dark:text-amber-200">
+              Version Conflict (HTTP 409): server is now at v{profileConflict.serverVersion}
+            </p>
+            <div className="mt-2 grid gap-2 md:grid-cols-2">
+              <pre className="whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
+                {profileConflict.serverMarkdown}
+              </pre>
+              <pre className="whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
+                {profileConflict.draftMarkdown}
+              </pre>
+            </div>
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                data-testid="profile-conflict-overwrite-btn"
+                onClick={() =>
+                  void submitInterestProfile(
+                    profileConflict.serverVersion,
+                    profileConflict.draftMarkdown,
+                  )
+                }
+                className="rounded bg-amber-700 px-2.5 py-1 font-medium text-white"
+              >
+                Overwrite with mine
+              </button>
+              <button
+                type="button"
+                data-testid="profile-conflict-reload-btn"
+                onClick={() => {
+                  setProfile((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          version: profileConflict.serverVersion,
+                          profile_markdown: profileConflict.serverMarkdown,
+                        }
+                      : null,
+                  );
+                  setProfileDraft(profileConflict.serverMarkdown);
+                  setProfileConflict(null);
+                }}
+                className="rounded border border-amber-400 px-2.5 py-1 font-medium"
+              >
+                Reload server version
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            data-testid="save-interest-profile-btn"
+            disabled={!isOnline}
+            onClick={() => void submitInterestProfile(currentProfileVersion, profileDraft)}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save Interest Profile
+          </button>
+          {profileMsg && (
+            <span data-testid="interest-profile-status" className="text-sky-700 dark:text-sky-300">
+              {profileMsg}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Prompt Templates Editor (Online-Only) */}
+      <div
+        data-testid="prompt-templates-section"
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Prompt Templates (Online-Only)</h2>
+            <p className="text-[11px] text-slate-500">
+              Code-enforced XML fences and safety framing are always applied automatically.
+            </p>
+          </div>
+          <div className="flex gap-1">
+            {(["enrichment_system", "enrichment_user"] as const).map((name) => (
+              <button
+                key={name}
+                type="button"
+                data-testid={`prompt-tab-${name}`}
+                onClick={() => setActivePromptName(name)}
+                className={`rounded px-2.5 py-1 font-medium ${
+                  activePromptName === name
+                    ? "bg-sky-600 text-white"
+                    : "border border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                }`}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {!isOnline ? (
+          <p className="mt-3 text-slate-500">
+            Connect to home LAN to view or edit prompt templates.
+          </p>
+        ) : activePrompt ? (
+          <div className="mt-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-mono font-semibold">
+                  v{activePrompt.version} ({activePrompt.origin})
+                </span>
+                {promptVersions.length > 0 && (
+                  <select
+                    aria-label="Inspect prompt version history"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const ver = promptVersions.find((v) => String(v.version) === e.target.value);
+                      if (ver) {
+                        setPromptDraft(ver.template_text);
+                        setPromptModelOverride(ver.model_override ?? "");
+                        setPromptNotes(ver.notes);
+                      }
+                    }}
+                    className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="">Load version into editor…</option>
+                    {promptVersions.map((v) => (
+                      <option key={v.id} value={String(v.version)}>
+                        v{v.version} ({v.origin}
+                        {v.is_active ? ", active" : ""})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <span
+                data-testid="prompt-token-count"
+                className={`font-mono text-[11px] ${
+                  activePrompt.name === "enrichment_system" && promptTokens > SYSTEM_PROMPT_HARD_CAP
+                    ? "font-semibold text-rose-600 dark:text-rose-400"
+                    : "text-slate-500"
+                }`}
+              >
+                ~{promptTokens} / {activePrompt.budget_tokens} tokens
+                {activePrompt.name === "enrichment_system" ? " (hard cap)" : ""}
+              </span>
+            </div>
+
+            {activePrompt.has_newer_default && (
+              <div
+                data-testid="prompt-newer-default-banner"
+                className="rounded-md border border-sky-200 bg-sky-50 p-2.5 text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    A newer default template (v{activePrompt.latest_default_version}) is available.
+                    Your custom edits were preserved.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowDefaultDiff((v) => !v)}
+                    className="rounded border border-sky-400 px-2 py-0.5 font-medium"
+                  >
+                    {showDefaultDiff ? "Hide updated default" : "View updated default"}
+                  </button>
+                </div>
+                {showDefaultDiff && activePrompt.latest_default_template_text && (
+                  <pre className="mt-2 whitespace-pre-wrap rounded bg-white p-2 font-mono text-[11px] text-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                    {activePrompt.latest_default_template_text}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            <textarea
+              data-testid="prompt-template-textarea"
+              rows={8}
+              value={promptDraft}
+              onChange={(e) => setPromptDraft(e.target.value)}
+              className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div>
+                <label className="block font-medium">Optional Model Override</label>
+                <input
+                  type="text"
+                  data-testid="prompt-model-override-input"
+                  value={promptModelOverride}
+                  onChange={(e) => setPromptModelOverride(e.target.value)}
+                  placeholder="Leave blank to use LLM_CHAT_MODEL"
+                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block font-medium">Notes</label>
+                <input
+                  type="text"
+                  value={promptNotes}
+                  onChange={(e) => setPromptNotes(e.target.value)}
+                  placeholder="Optional change description"
+                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            </div>
+
+            {promptWarnings.length > 0 && (
+              <div
+                data-testid="prompt-warnings"
+                className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+              >
+                {promptWarnings.map((w, i) => (
+                  <p key={i}>{w}</p>
+                ))}
+              </div>
+            )}
+
+            {promptConflict && (
+              <div
+                data-testid="prompt-conflict-dialog"
+                className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/50"
+              >
+                <p className="font-semibold text-amber-900 dark:text-amber-200">
+                  Prompt Version Conflict (HTTP 409): server is at v{promptConflict.serverVersion}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    data-testid="prompt-conflict-overwrite-btn"
+                    onClick={() =>
+                      void submitPromptUpdate(
+                        promptConflict.serverVersion,
+                        promptConflict.draftText,
+                      )
+                    }
+                    className="rounded bg-amber-700 px-2.5 py-1 font-medium text-white"
+                  >
+                    Overwrite with mine
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPromptDraft(promptConflict.serverText);
+                      setPromptConflict(null);
+                      void loadOnlineCurationData();
+                    }}
+                    className="rounded border border-amber-400 px-2.5 py-1 font-medium"
+                  >
+                    Reload server version
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="save-prompt-btn"
+                onClick={() => void submitPromptUpdate(activePrompt.version, promptDraft)}
+                className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700"
+              >
+                Save Prompt
+              </button>
+              <button
+                type="button"
+                data-testid="reset-prompt-default-btn"
+                onClick={() => void handleResetPromptDefault()}
+                className="rounded border border-slate-300 px-3 py-1.5 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                Reset to Default
+              </button>
+              {promptMsg && (
+                <span data-testid="prompt-status" className="text-sky-700 dark:text-sky-300">
+                  {promptMsg}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <p className="mt-2 text-slate-500">Loading prompts…</p>
+        )}
+      </div>
+    </div>
+  );
+}

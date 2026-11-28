@@ -57,6 +57,7 @@ export interface ItemEnrichmentDTO {
   relevance_rationale: string | null;
   research_context: string | null;
   model_name?: string | null;
+  error_summary?: string | null;
   created_at?: string | null;
 }
 
@@ -122,6 +123,14 @@ export interface SyncAppSettingsDTO {
   default_expiration_days: number;
   backfill_cap: number;
   default_poll_interval_minutes: number;
+  llm_paused?: boolean;
+  llm_quiet_hours_enabled?: boolean;
+  llm_quiet_hours_start?: number;
+  llm_quiet_hours_end?: number;
+  enrichment_schedule_mode?: "continuous" | "cron_window";
+  enrichment_cron_expression?: string;
+  enrichment_window_minutes?: number;
+  enrichment_timezone?: string;
   updated_at: string;
 }
 

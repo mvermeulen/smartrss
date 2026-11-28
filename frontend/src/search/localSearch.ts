@@ -36,6 +36,9 @@ export interface LocalSearchFilters {
   feedCategoryMap?: Map<string, string | null>;
   state?: "unread" | "read" | "expired" | null;
   is_starred?: boolean | null;
+  tag?: string | null;
+  depth?: string | null;
+  min_tier?: number | null;
   date_from?: string | null;
   date_to?: string | null;
   sort?: "relevance" | "newest";
@@ -44,13 +47,14 @@ export interface LocalSearchFilters {
 }
 
 function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
+  const isCompleted = item.enrichment?.status === "completed";
   return {
     id: item.id,
     title: item.title,
     tags_text: (item.tags ?? []).join(" "),
-    tldr: item.enrichment?.tldr ?? "",
+    tldr: isCompleted ? (item.enrichment?.tldr ?? "") : "",
     author: item.author ?? "",
-    takeaways_text: (item.enrichment?.takeaways ?? []).join(" "),
+    takeaways_text: isCompleted ? (item.enrichment?.takeaways ?? []).join(" ") : "",
     lead_excerpt: item.lead_excerpt ?? "",
   };
 }
@@ -170,6 +174,24 @@ function itemMatchesFacets(item: LocalItemRecord, filters: LocalSearchFilters): 
   }
   if (filters.is_starred !== undefined && filters.is_starred !== null) {
     if (item.is_starred !== filters.is_starred) {
+      return false;
+    }
+  }
+  if (filters.tag && filters.tag.trim()) {
+    const wanted = filters.tag.trim().toLowerCase();
+    if (!(item.tags ?? []).some((t) => t.toLowerCase() === wanted)) {
+      return false;
+    }
+  }
+  const hasValidEnrichment = item.enrichment?.status === "completed";
+  if (filters.depth && filters.depth.trim()) {
+    if (!hasValidEnrichment || item.enrichment?.depth_type !== filters.depth) {
+      return false;
+    }
+  }
+  if (filters.min_tier !== undefined && filters.min_tier !== null) {
+    const tier = hasValidEnrichment ? (item.enrichment?.relevance_tier ?? 0) : 0;
+    if (tier < filters.min_tier) {
       return false;
     }
   }

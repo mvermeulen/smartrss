@@ -54,8 +54,32 @@ class SyncFeedDTO(BaseModel):
     updated_at: datetime
 
 
+class ItemEnrichmentDTO(BaseModel):
+    """Current enrichment projection embedded on SyncItemDTO / SearchItemDTO (1d §7.1, W-15)."""
+
+    status: str
+    tldr: str | None = None
+    takeaways: list[str] = Field(default_factory=list)
+    depth_type: str | None = None
+    relevance_tier: int | None = None
+    relevance_rationale: str | None = None
+    research_context: str | None = None
+    model_name: str | None = None
+    error_summary: str | None = None
+    created_at: datetime
+
+
+class SyncInterestProfileDTO(BaseModel):
+    """Active global Interest Profile synced to clients for detached read-only viewing."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    version: int
+    profile_markdown: str
+
+
 class SyncItemDTO(BaseModel):
-    """Metadata-only forward-compatible item aggregate (1b-D02, 1b-D06)."""
+    """Metadata-only forward-compatible item aggregate (1b-D02, 1b-D06, 1d §7.1)."""
 
     id: uuid.UUID
     feed_id: uuid.UUID
@@ -79,7 +103,7 @@ class SyncItemDTO(BaseModel):
     read_state_updated_at: datetime
     starred_updated_at: datetime
     ingest_sync_seq: int
-    enrichment: Any | None = None
+    enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
     research_sources: list[Any] = Field(default_factory=list)
     user_feedback: Any | None = None
@@ -92,6 +116,14 @@ class SyncAppSettingsDTO(BaseModel):
     default_expiration_days: int
     backfill_cap: int
     default_poll_interval_minutes: int
+    llm_paused: bool = False
+    llm_quiet_hours_enabled: bool = False
+    llm_quiet_hours_start: int = 9
+    llm_quiet_hours_end: int = 17
+    enrichment_schedule_mode: str = "continuous"
+    enrichment_cron_expression: str = "0 */2 * * *"
+    enrichment_window_minutes: int = 60
+    enrichment_timezone: str = "UTC"
     updated_at: datetime
 
 
@@ -102,14 +134,16 @@ class SyncBootstrapResponse(BaseModel):
     categories: list[SyncCategoryDTO] | None
     feeds: list[SyncFeedDTO] | None
     clusters: list[Any] | None
-    interest_profile: Any | None
+    interest_profile: SyncInterestProfileDTO | None
     app_settings: SyncAppSettingsDTO | None
     items: list[SyncItemDTO]
     next_cursor: uuid.UUID | None
     has_more: bool
 
 
-SyncChangeData = SyncCategoryDTO | SyncFeedDTO | SyncItemDTO | SyncAppSettingsDTO | None
+SyncChangeData = (
+    SyncCategoryDTO | SyncFeedDTO | SyncItemDTO | SyncInterestProfileDTO | SyncAppSettingsDTO | None
+)
 
 
 class SyncPullChange(BaseModel):

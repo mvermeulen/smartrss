@@ -1,4 +1,4 @@
-"""Pipeline runs & stage_metrics recording and SQL rollup queries (§8, §10.1)."""
+"""Pipeline runs & stage_metrics recording and SQL rollup queries (§8, §10.1, 1d §7.3)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ WINDOW_INTERVALS: dict[str, timedelta] = {
     "24h": timedelta(hours=24),
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
+}
+
+WINDOW_DAYS: dict[str, float] = {
+    "24h": 1.0,
+    "7d": 7.0,
+    "30d": 30.0,
 }
 
 
@@ -44,6 +50,8 @@ class FeedCostRow:
     failed_jobs: int
     total_duration_ms: int
     avg_duration_ms: float
+    llm_duration_ms: int = 0
+    daily_gpu_seconds: float = 0.0
 
 
 async def create_pipeline_run(
@@ -74,7 +82,9 @@ async def finalize_pipeline_run(
     feeds_not_modified: int = 0,
     items_polled: int = 0,
     items_extracted: int = 0,
+    items_enriched: int = 0,
     jobs_failed: int = 0,
+    total_llm_ms: int = 0,
     notes: str | None = None,
 ) -> PipelineRun:
     """Finalize a pipeline_runs row with elapsed duration and counters."""
@@ -89,7 +99,9 @@ async def finalize_pipeline_run(
     run.feeds_not_modified = feeds_not_modified
     run.items_polled = items_polled
     run.items_extracted = items_extracted
+    run.items_enriched = items_enriched
     run.jobs_failed = jobs_failed
+    run.total_llm_ms = total_llm_ms
     run.notes = notes
     await session.flush()
     return run
@@ -100,11 +112,12 @@ async def query_metrics_summary(
     *,
     window: str = "24h",
 ) -> dict[str, Any]:
-    """Compute exact SQL p50/p95/avg/max/failure_rate per stage and per-feed cost rollup."""
+    """Compute exact SQL p50/p95/avg/max/failure_rate, readiness lag, LLM breakdown & feed cost."""
     if window not in WINDOW_INTERVALS:
         raise ValueError(f"Unsupported metrics window: {window!r}")
 
     since = datetime.now(UTC) - WINDOW_INTERVALS[window]
+    window_days = WINDOW_DAYS[window]
 
     stage_sql = sa.text(
         """
@@ -161,7 +174,9 @@ async def query_metrics_summary(
             COUNT(*)::int AS total_jobs,
             COUNT(*) FILTER (WHERE sm.status = 'failed')::int AS failed_jobs,
             COALESCE(SUM(sm.duration_ms), 0)::bigint AS total_duration_ms,
-            COALESCE(AVG(sm.duration_ms), 0)::float8 AS avg_duration_ms
+            COALESCE(AVG(sm.duration_ms), 0)::float8 AS avg_duration_ms,
+            COALESCE(SUM(sm.duration_ms) FILTER (WHERE sm.job_type = 'enrich_item'), 0)::bigint
+                AS llm_duration_ms
         FROM stage_metrics sm
         LEFT JOIN feeds f ON f.id = sm.feed_id
         WHERE sm.created_at >= :since
@@ -172,21 +187,140 @@ async def query_metrics_summary(
         """
     )
     feed_rows = (await session.execute(feed_sql, {"since": since})).mappings().all()
-    per_feed = [
-        {
-            "feed_id": str(row["feed_id"]),
-            "feed_title": row["feed_title"],
-            "total_jobs": int(row["total_jobs"]),
-            "failed_jobs": int(row["failed_jobs"]),
-            "total_duration_ms": int(row["total_duration_ms"]),
-            "avg_duration_ms": round(float(row["avg_duration_ms"]), 2),
-        }
-        for row in feed_rows
-    ]
+    per_feed = []
+    for row in feed_rows:
+        llm_ms = int(row["llm_duration_ms"])
+        per_feed.append(
+            {
+                "feed_id": str(row["feed_id"]),
+                "feed_title": row["feed_title"],
+                "total_jobs": int(row["total_jobs"]),
+                "failed_jobs": int(row["failed_jobs"]),
+                "total_duration_ms": int(row["total_duration_ms"]),
+                "avg_duration_ms": round(float(row["avg_duration_ms"]), 2),
+                "llm_duration_ms": llm_ms,
+                "daily_gpu_seconds": round((llm_ms / 1000.0) / window_days, 2),
+            }
+        )
+
+    # First-enrichment non-backfill readiness lag (W-11)
+    lag_sql = sa.text(
+        """
+        SELECT
+            COUNT(*)::int AS cnt,
+            COALESCE(AVG(readiness_lag_ms), 0)::float8 AS avg_ms,
+            COALESCE(
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY readiness_lag_ms), 0
+            )::float8 AS p50_ms,
+            COALESCE(
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY readiness_lag_ms), 0
+            )::float8 AS p95_ms,
+            COALESCE(MAX(readiness_lag_ms), 0)::bigint AS max_ms
+        FROM stage_metrics
+        WHERE created_at >= :since
+          AND job_type = 'enrich_item'
+          AND status = 'ok'
+          AND readiness_lag_ms IS NOT NULL
+        """
+    )
+    lag_row = (await session.execute(lag_sql, {"since": since})).mappings().one()
+    readiness_lag = {
+        "count": int(lag_row["cnt"]),
+        "avg_ms": round(float(lag_row["avg_ms"]), 2),
+        "p50_ms": round(float(lag_row["p50_ms"]), 2),
+        "p95_ms": round(float(lag_row["p95_ms"]), 2),
+        "max_ms": int(lag_row["max_ms"]),
+    }
+
+    # LLM throughput breakdown grouped by (model, system_prompt, user_prompt) (W-10)
+    llm_sql = sa.text(
+        """
+        SELECT
+            model_name,
+            prompt_config_id,
+            user_prompt_config_id,
+            COUNT(*)::int AS calls,
+            COUNT(*) FILTER (WHERE status = 'ok')::int AS ok_calls,
+            COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_calls,
+            COUNT(*) FILTER (WHERE prompt_truncated IS TRUE)::int AS truncated_calls,
+            COALESCE(AVG(llm_prompt_ms) FILTER (WHERE llm_prompt_ms IS NOT NULL), 0)::float8
+                AS avg_prompt_ms,
+            COALESCE(AVG(llm_gen_ms) FILTER (WHERE llm_gen_ms IS NOT NULL), 0)::float8
+                AS avg_gen_ms,
+            COALESCE(SUM(prompt_tokens), 0)::bigint AS total_prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0)::bigint AS total_completion_tokens,
+            COALESCE(
+                SUM(llm_gen_ms) FILTER (WHERE completion_tokens > 0 AND llm_gen_ms > 0), 0
+            )::bigint AS sum_gen_ms_for_tps,
+            COALESCE(
+                SUM(completion_tokens) FILTER (WHERE completion_tokens > 0 AND llm_gen_ms > 0), 0
+            )::bigint AS sum_comp_tokens_for_tps
+        FROM stage_metrics
+        WHERE created_at >= :since
+          AND job_type = 'enrich_item'
+          AND model_name IS NOT NULL
+        GROUP BY model_name, prompt_config_id, user_prompt_config_id
+        ORDER BY calls DESC, model_name ASC
+        """
+    )
+    llm_rows = (await session.execute(llm_sql, {"since": since})).mappings().all()
+
+    retry_sql = sa.text(
+        """
+        SELECT
+            model_name,
+            prompt_config_id,
+            user_prompt_config_id,
+            COUNT(*)::int AS total_enrichments,
+            COUNT(*) FILTER (WHERE parse_retries > 0)::int AS retried_enrichments
+        FROM item_enrichments
+        WHERE created_at >= :since
+          AND model_name IS NOT NULL
+        GROUP BY model_name, prompt_config_id, user_prompt_config_id
+        """
+    )
+    retry_rows = (await session.execute(retry_sql, {"since": since})).mappings().all()
+    retry_rate_map: dict[tuple[str | None, str | None, str | None], float] = {}
+    for rr in retry_rows:
+        key = (
+            rr["model_name"],
+            str(rr["prompt_config_id"]) if rr["prompt_config_id"] else None,
+            str(rr["user_prompt_config_id"]) if rr["user_prompt_config_id"] else None,
+        )
+        tot = int(rr["total_enrichments"])
+        retried = int(rr["retried_enrichments"])
+        retry_rate_map[key] = round(retried / tot, 4) if tot > 0 else 0.0
+
+    llm_breakdown = []
+    for row in llm_rows:
+        sys_id = str(row["prompt_config_id"]) if row["prompt_config_id"] else None
+        usr_id = str(row["user_prompt_config_id"]) if row["user_prompt_config_id"] else None
+        sum_gen_ms = int(row["sum_gen_ms_for_tps"])
+        sum_comp = int(row["sum_comp_tokens_for_tps"])
+        avg_tps = round(sum_comp / (sum_gen_ms / 1000.0), 2) if sum_gen_ms > 0 else None
+        llm_breakdown.append(
+            {
+                "model_name": row["model_name"],
+                "prompt_config_id": sys_id,
+                "user_prompt_config_id": usr_id,
+                "calls": int(row["calls"]),
+                "ok_calls": int(row["ok_calls"]),
+                "failed_calls": int(row["failed_calls"]),
+                "truncated_calls": int(row["truncated_calls"]),
+                "avg_prompt_ms": round(float(row["avg_prompt_ms"]), 2),
+                "avg_gen_ms": round(float(row["avg_gen_ms"]), 2),
+                "avg_tokens_per_sec": avg_tps,
+                "total_prompt_tokens": int(row["total_prompt_tokens"]),
+                "total_completion_tokens": int(row["total_completion_tokens"]),
+                "parse_retry_rate": retry_rate_map.get((row["model_name"], sys_id, usr_id), 0.0),
+            }
+        )
 
     return {
         "window": window,
         "since": since.isoformat(),
         "stages": stages,
         "per_feed": per_feed,
+        "readiness_lag": readiness_lag,
+        "llm_breakdown": llm_breakdown,
     }

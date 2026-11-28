@@ -1,8 +1,11 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
+import { estimateTokens } from "../../api/normalize";
 import type { FeedUpdateRequest, OpmlImportResponse } from "../../types/api";
 import type { SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
 import { cleanPastedFeedUrl } from "./feedUrlInput";
+
+const FEED_INSTRUCTIONS_BUDGET = 450;
 
 export function FeedManagerView({
   isOnline,
@@ -41,6 +44,7 @@ export function FeedManagerView({
   const [editFullText, setEditFullText] = useState(true);
   const [editInstructions, setEditInstructions] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
+  const [reEnrichStatus, setReEnrichStatus] = useState<string | null>(null);
   const [conflictState, setConflictState] = useState<{
     serverVersion: number;
     serverInstructions: string;
@@ -186,6 +190,19 @@ export function FeedManagerView({
       URL.revokeObjectURL(url);
     } catch (err) {
       setOpmlError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReEnrichUnread = async (feed: SyncFeedDTO) => {
+    if (!apiClient || !isOnline) return;
+    setReEnrichStatus(null);
+    try {
+      const res = await apiClient.reEnrichFeedUnread(feed.id, 50);
+      setReEnrichStatus(
+        `Queued re-enrichment for ${res.enqueued_count} unread item(s) in "${feed.title}" (${res.already_active_count} already active).`,
+      );
+    } catch (err) {
+      setReEnrichStatus(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -360,7 +377,18 @@ export function FeedManagerView({
 
         {/* Subscribed Feeds Table */}
         <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <h2 className="text-sm font-semibold">Feeds ({feeds.length})</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Feeds ({feeds.length})</h2>
+            {reEnrichStatus && (
+              <span
+                role="status"
+                data-testid="feed-re-enrich-status"
+                className="text-xs text-sky-700 dark:text-sky-300"
+              >
+                {reEnrichStatus}
+              </span>
+            )}
+          </div>
           <div className="mt-2 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
@@ -382,15 +410,31 @@ export function FeedManagerView({
                     <td className="py-2 pr-3">{feed.poll_interval_minutes}</td>
                     <td className="py-2 pr-3 font-mono">v{feed.config_version}</td>
                     <td className="py-2 text-right">
-                      <button
-                        type="button"
-                        data-testid={`edit-feed-btn-${feed.id}`}
-                        disabled={!isOnline}
-                        onClick={() => openEdit(feed)}
-                        className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-                      >
-                        Edit
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`re-enrich-feed-btn-${feed.id}`}
+                          disabled={!isOnline}
+                          title={
+                            isOnline
+                              ? "Queue backfill re-enrichment for newest unread items in this feed"
+                              : "Connect to home LAN to trigger re-enrichment"
+                          }
+                          onClick={() => void handleReEnrichUnread(feed)}
+                          className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                        >
+                          Re-enrich Unread
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`edit-feed-btn-${feed.id}`}
+                          disabled={!isOnline}
+                          onClick={() => openEdit(feed)}
+                          className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                        >
+                          Edit
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -451,9 +495,21 @@ export function FeedManagerView({
                 </label>
               </div>
               <div>
-                <label className="block font-medium">
-                  Standing Curation Instructions (v{editingFeed.config_version})
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-medium">
+                    Standing Curation Instructions (v{editingFeed.config_version})
+                  </label>
+                  <span
+                    data-testid="feed-instructions-token-count"
+                    className={`font-mono text-[11px] ${
+                      estimateTokens(editInstructions) > FEED_INSTRUCTIONS_BUDGET
+                        ? "font-semibold text-amber-700 dark:text-amber-400"
+                        : "text-slate-500"
+                    }`}
+                  >
+                    ~{estimateTokens(editInstructions)} / {FEED_INSTRUCTIONS_BUDGET} tokens
+                  </span>
+                </div>
                 <textarea
                   data-testid="curation-instructions-input"
                   rows={4}
@@ -462,6 +518,12 @@ export function FeedManagerView({
                   placeholder="e.g. Prioritize deep technical postmortems; skip weekly sponsor roundups."
                   className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
                 />
+                {estimateTokens(editInstructions) > FEED_INSTRUCTIONS_BUDGET && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                    Exceeds {FEED_INSTRUCTIONS_BUDGET}-token prompt budget: only the first ~
+                    {FEED_INSTRUCTIONS_BUDGET} tokens are sent to the LLM.
+                  </p>
+                )}
               </div>
 
               {conflictState && (

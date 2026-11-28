@@ -194,6 +194,76 @@ export function SystemHealthView({
           </div>
         </div>
 
+        {/* 1d LLM Runtime & End-to-End Readiness Lag Cards */}
+        {(health?.llm || metrics?.readiness_lag) && (
+          <div className="grid gap-3 md:grid-cols-2 text-xs">
+            {health?.llm && (
+              <div
+                data-testid="llm-health-card"
+                className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-slate-500">Local LLM Runtime</div>
+                  <span
+                    data-testid="llm-health-badge"
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                      health.llm.status === "ok"
+                        ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                        : health.llm.status === "unconfigured"
+                          ? "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : health.llm.status === "model_missing"
+                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                            : "bg-rose-100 text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                    }`}
+                  >
+                    {health.llm.status}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold">
+                  {health.llm.runtime} • {health.llm.model_name}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Models listed: {health.llm.available_models_count}
+                  {health.llm.server_n_ctx ? ` • server n_ctx: ${health.llm.server_n_ctx}` : ""}
+                </div>
+                {health.llm.unavailable_since && (
+                  <div
+                    data-testid="llm-unavailable-since"
+                    className="mt-1.5 font-medium text-rose-700 dark:text-rose-300"
+                  >
+                    LLM unreachable since {new Date(health.llm.unavailable_since).toLocaleString()}
+                  </div>
+                )}
+                {health.llm.error && (
+                  <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                    {health.llm.error}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {metrics?.readiness_lag && (
+              <div
+                data-testid="readiness-lag-card"
+                className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+              >
+                <div className="text-slate-500">
+                  End-to-End Readiness Lag (fetched → first enriched, {metrics.window})
+                </div>
+                <div className="mt-1 text-base font-bold">
+                  p50 {(metrics.readiness_lag.p50_ms / 1000).toFixed(1)}s • p95{" "}
+                  {(metrics.readiness_lag.p95_ms / 1000).toFixed(1)}s
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Count: {metrics.readiness_lag.count} • Avg:{" "}
+                  {(metrics.readiness_lag.avg_ms / 1000).toFixed(1)}s • Max:{" "}
+                  {(metrics.readiness_lag.max_ms / 1000).toFixed(1)}s
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Job Queue Matrix */}
         {health && (
           <div className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900">
@@ -313,6 +383,57 @@ export function SystemHealthView({
               </table>
             </div>
 
+            {metrics.llm_breakdown && metrics.llm_breakdown.length > 0 && (
+              <div>
+                <h3 className="mb-1.5 font-semibold">LLM Throughput Breakdown (Model / Prompts)</h3>
+                <div className="overflow-x-auto">
+                  <table data-testid="llm-breakdown-table" className="w-full text-left">
+                    <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                      <tr>
+                        <th className="py-1.5 pr-3">Model</th>
+                        <th className="py-1.5 pr-3">Sys / User Prompt</th>
+                        <th className="py-1.5 pr-3">Calls (OK/Fail)</th>
+                        <th className="py-1.5 pr-3">Truncated</th>
+                        <th className="py-1.5 pr-3">Prompt / Gen (ms)</th>
+                        <th className="py-1.5 pr-3">tok/s</th>
+                        <th className="py-1.5 pr-3">Tokens (in/out)</th>
+                        <th className="py-1.5">Parse Retry %</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {metrics.llm_breakdown.map((row, idx) => (
+                        <tr key={`${row.model_name}-${idx}`}>
+                          <td className="py-1.5 pr-3 font-mono font-medium">{row.model_name}</td>
+                          <td className="py-1.5 pr-3 font-mono text-[11px] text-slate-500">
+                            {row.prompt_config_id ? row.prompt_config_id.slice(0, 8) : "—"} /{" "}
+                            {row.user_prompt_config_id
+                              ? row.user_prompt_config_id.slice(0, 8)
+                              : "—"}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {row.calls} ({row.ok_calls}/{row.failed_calls})
+                          </td>
+                          <td className="py-1.5 pr-3">{row.truncated_calls}</td>
+                          <td className="py-1.5 pr-3">
+                            {row.avg_prompt_ms.toFixed(0)} / {row.avg_gen_ms.toFixed(0)}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {row.avg_tokens_per_sec !== null
+                              ? row.avg_tokens_per_sec.toFixed(1)
+                              : "—"}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {row.total_prompt_tokens} / {row.total_completion_tokens}
+                          </td>
+                          <td className="py-1.5">{(row.parse_retry_rate * 100).toFixed(1)}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             <div>
               <h3 className="mb-1.5 font-semibold">Per-Feed Processing Cost Rollup</h3>
               <div className="overflow-x-auto">
@@ -323,13 +444,14 @@ export function SystemHealthView({
                       <th className="py-1.5 pr-3">Jobs</th>
                       <th className="py-1.5 pr-3">Failed</th>
                       <th className="py-1.5 pr-3">Total (ms)</th>
-                      <th className="py-1.5">Avg (ms)</th>
+                      <th className="py-1.5 pr-3">Avg (ms)</th>
+                      <th className="py-1.5">GPU sec/day</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {metrics.per_feed.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-2 text-slate-500">
+                        <td colSpan={6} className="py-2 text-slate-500">
                           No per-feed metrics recorded in this window.
                         </td>
                       </tr>
@@ -340,7 +462,12 @@ export function SystemHealthView({
                           <td className="py-1.5 pr-3">{f.total_jobs}</td>
                           <td className="py-1.5 pr-3">{f.failed_jobs}</td>
                           <td className="py-1.5 pr-3">{f.total_duration_ms}</td>
-                          <td className="py-1.5">{f.avg_duration_ms.toFixed(1)}</td>
+                          <td className="py-1.5 pr-3">{f.avg_duration_ms.toFixed(1)}</td>
+                          <td className="py-1.5">
+                            {f.daily_gpu_seconds !== undefined
+                              ? f.daily_gpu_seconds.toFixed(2)
+                              : "0.00"}
+                          </td>
                         </tr>
                       ))
                     )}

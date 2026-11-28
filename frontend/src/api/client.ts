@@ -9,6 +9,7 @@
  */
 
 import type {
+  AppSettingsResponse,
   AppSettingsUpdateRequest,
   CategoryCreateRequest,
   CategoryResponse,
@@ -24,12 +25,20 @@ import type {
   FeedResponse,
   FeedUpdateRequest,
   HealthResponse,
+  InterestProfileResponse,
+  InterestProfileUpdateRequest,
   ItemResponse,
   MetricsWindow,
   OpmlImportRequest,
   OpmlImportResponse,
   PairExchangeRequest,
   PairExchangeResponse,
+  PromptConfigResponse,
+  PromptConfigUpdateRequest,
+  PromptConfigUpdateResponse,
+  PromptVersionResponse,
+  ReEnrichFeedResponse,
+  ReEnrichItemResponse,
   SearchResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
@@ -48,7 +57,11 @@ import {
   normalizeDeadLetterList,
   normalizeDeviceResponse,
   normalizeFeedResponse,
+  normalizeInterestProfile,
   normalizeItemResponse,
+  normalizePromptConfig,
+  normalizePromptConfigUpdate,
+  normalizePromptVersion,
   normalizePullResponse,
   normalizePushResponse,
   normalizeSearchResponse,
@@ -93,6 +106,9 @@ export interface SearchQueryParams {
   category_id?: string | null;
   state?: "unread" | "read" | "expired" | null;
   is_starred?: boolean | null;
+  tag?: string | null;
+  depth?: string | null;
+  min_tier?: number | null;
   date_from?: string | null;
   date_to?: string | null;
   sort?: "relevance" | "newest";
@@ -344,6 +360,11 @@ export class SmartRSSApiClient {
     if (params.is_starred !== undefined && params.is_starred !== null) {
       qs.set("is_starred", String(params.is_starred));
     }
+    if (params.tag && params.tag.trim()) qs.set("tag", params.tag.trim());
+    if (params.depth && params.depth.trim()) qs.set("depth", params.depth.trim());
+    if (params.min_tier !== undefined && params.min_tier !== null) {
+      qs.set("min_tier", String(params.min_tier));
+    }
     if (params.date_from) qs.set("date_from", params.date_from);
     if (params.date_to) qs.set("date_to", params.date_to);
     if (params.sort) qs.set("sort", params.sort);
@@ -445,9 +466,77 @@ export class SmartRSSApiClient {
     return normalizeSyncAppSettings(res);
   }
 
-  async updateSettings(body: AppSettingsUpdateRequest): Promise<SyncAppSettingsDTO> {
-    const res = await this.requestJson<SyncAppSettingsDTO>("PATCH", "/api/v1/settings", { body });
-    return normalizeSyncAppSettings(res);
+  async updateSettings(body: AppSettingsUpdateRequest): Promise<AppSettingsResponse> {
+    const res = await this.requestJson<AppSettingsResponse>("PATCH", "/api/v1/settings", { body });
+    return {
+      ...(normalizeSyncAppSettings(res) as AppSettingsResponse),
+      llm_unload: res.llm_unload ?? null,
+    };
+  }
+
+  // --- 1d LLM Re-Enrichment, Interest Profile & Prompt Configs ---
+  async reEnrichItem(itemId: string): Promise<ReEnrichItemResponse> {
+    const res = await this.requestJson<ReEnrichItemResponse>(
+      "POST",
+      `/api/v1/items/${encodeURIComponent(itemId)}/re-enrich`,
+    );
+    return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async reEnrichFeedUnread(feedId: string, limit = 50): Promise<ReEnrichFeedResponse> {
+    const res = await this.requestJson<ReEnrichFeedResponse>(
+      "POST",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/re-enrich-unread`,
+      { body: { limit } },
+    );
+    return { ...res, feed_id: res.feed_id.toLowerCase() };
+  }
+
+  async getInterestProfile(): Promise<InterestProfileResponse> {
+    const res = await this.requestJson<InterestProfileResponse>("GET", "/api/v1/interest-profile");
+    return normalizeInterestProfile(res);
+  }
+
+  async updateInterestProfile(
+    body: InterestProfileUpdateRequest,
+  ): Promise<InterestProfileResponse> {
+    const res = await this.requestJson<InterestProfileResponse>("PUT", "/api/v1/interest-profile", {
+      body,
+    });
+    return normalizeInterestProfile(res);
+  }
+
+  async listPrompts(): Promise<PromptConfigResponse[]> {
+    const rows = await this.requestJson<PromptConfigResponse[]>("GET", "/api/v1/prompts");
+    return rows.map(normalizePromptConfig);
+  }
+
+  async listPromptVersions(name: string): Promise<PromptVersionResponse[]> {
+    const rows = await this.requestJson<PromptVersionResponse[]>(
+      "GET",
+      `/api/v1/prompts/${encodeURIComponent(name)}/versions`,
+    );
+    return rows.map(normalizePromptVersion);
+  }
+
+  async updatePrompt(
+    name: string,
+    body: PromptConfigUpdateRequest,
+  ): Promise<PromptConfigUpdateResponse> {
+    const res = await this.requestJson<PromptConfigUpdateResponse>(
+      "PUT",
+      `/api/v1/prompts/${encodeURIComponent(name)}`,
+      { body },
+    );
+    return normalizePromptConfigUpdate(res);
+  }
+
+  async resetPromptDefault(name: string): Promise<PromptConfigResponse> {
+    const res = await this.requestJson<PromptConfigResponse>(
+      "POST",
+      `/api/v1/prompts/${encodeURIComponent(name)}/reset-default`,
+    );
+    return normalizePromptConfig(res);
   }
 
   // --- System Health & Metrics ---

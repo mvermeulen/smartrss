@@ -27,7 +27,11 @@ from smartrss.domain.backoff import (
 )
 from smartrss.domain.expiration import clamp_published_at
 from smartrss.domain.url_canon import canonicalize_url, compute_text_hash, derive_fallback_guid
-from smartrss.jobs.queue import enqueue_job
+from smartrss.jobs.queue import (
+    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    enqueue_job,
+    enqueue_or_mark_rerun,
+)
 from smartrss.search.fts import SearchVectorInput, rebuild_items_search_vectors_batch
 from smartrss.security.safe_http import FetchResult, SafeHttpClient, SafeHttpError
 
@@ -818,6 +822,20 @@ async def _poll_after_precheck(
                         item_id=existing_item.id,
                         run_id=run_id,
                         priority=50,
+                        payload={"is_backfill": False},
+                    )
+                elif feed_row.status == "active":
+                    await enqueue_or_mark_rerun(
+                        session,
+                        job_type="enrich_item",
+                        dedupe_key=f"item:{existing_item.id}",
+                        feed_id=feed_id,
+                        item_id=existing_item.id,
+                        run_id=run_id,
+                        priority=50,
+                        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                        payload={"is_backfill": False},
+                        bump_existing=True,
                     )
 
         # Handle new entries
@@ -908,6 +926,7 @@ async def _poll_after_precheck(
 
             items_ingested = len(inserted_ids)
 
+            is_backfill_poll = not feed_row.initial_backfill_done
             for iid in inserted_ids:
                 row_data = insert_row_by_id[iid]
                 fts_entries.append(
@@ -929,6 +948,24 @@ async def _poll_after_precheck(
                         item_id=iid,
                         run_id=run_id,
                         priority=prio,
+                        payload={"is_backfill": is_backfill_poll},
+                    )
+                elif (
+                    not feed_row.fetch_full_text
+                    and feed_row.status == "active"
+                    and row_data["state"] == "unread"
+                ):
+                    await enqueue_or_mark_rerun(
+                        session,
+                        job_type="enrich_item",
+                        dedupe_key=f"item:{iid}",
+                        feed_id=feed_id,
+                        item_id=iid,
+                        run_id=run_id,
+                        priority=90 if is_backfill_poll else 50,
+                        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                        payload={"is_backfill": is_backfill_poll},
+                        bump_existing=not is_backfill_poll,
                     )
 
         if fts_entries:

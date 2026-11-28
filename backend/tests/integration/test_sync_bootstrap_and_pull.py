@@ -167,7 +167,8 @@ async def test_1b_t03_bootstrap_pagination_working_set_and_mid_bootstrap_writes(
     assert "last_fetched_at" not in p1["feeds"][0]
     assert "last_success_at" not in p1["feeds"][0]
     assert p1["clusters"] == []
-    assert p1["interest_profile"] is None
+    assert p1["interest_profile"] is not None
+    assert p1["interest_profile"]["version"] == 1
     assert p1["app_settings"]["backfill_cap"] == 10
 
     page1_watermark = p1["watermark"]
