@@ -40,6 +40,7 @@ from smartrss.logging import configure_logging
 from smartrss.search.fts import reindex_all_items
 from smartrss.security.auth import create_pairing_code, revoke_device
 from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
+from smartrss.worker.llm_slot import load_effective_model
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.enrich_item import backfill_unenriched_items
 
@@ -837,8 +838,22 @@ def llm_health_cmd(
     cfg = get_settings()
 
     async def _run() -> dict[str, object]:
+        # H-01-F2: resolve the effective model (including active prompt model_override) best-effort
+        # so CLI matches /system/health & worker probes while still working before db migrate.
+        effective_model = cfg.llm_chat_model
+        try:
+            engine = build_engine(cfg.database_url)
+            factory = build_sessionmaker(engine)
+            try:
+                async with factory() as session:
+                    effective_model = await load_effective_model(session, cfg)
+            finally:
+                await engine.dispose()
+        except Exception:
+            effective_model = cfg.llm_chat_model
+
         async with LLMAdapter(cfg) as adapter:
-            st = await adapter.check_llm_health(force=True)
+            st = await adapter.check_llm_health(force=True, model=effective_model)
         return {
             "configured": st.configured,
             "runtime": st.runtime,

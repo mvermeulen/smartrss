@@ -760,18 +760,28 @@ class LLMAdapter:
                 )
 
             if match_names and model_name not in match_names:
-                return LLMHealthStatus(
-                    configured=True,
-                    runtime=self._profile.name,
-                    model_name=model_name,
-                    status="model_missing",
-                    available_models_count=len(names),
-                    available_models=names,
-                    server_n_ctx=server_n_ctx,
-                    checked_at=checked_at,
-                    error=f"Model '{model_name}' not listed in llama.cpp /v1/models",
-                    warnings=warnings,
-                )
+                if len(names) == 1:
+                    # H-01-F2 policy (b): single-model llama-server ignores the chat request's
+                    # model field and serves its loaded GGUF, so warn instead of wedging breaker.
+                    warnings.append(
+                        f"Model name '{model_name}' did not match llama-server's served model "
+                        f"'{names[0]}'; in single-model mode llama-server still serves it. "
+                        f"Pass -a '{model_name}' to llama-server (or set LLM_CHAT_MODEL) "
+                        "to silence this warning."
+                    )
+                else:
+                    return LLMHealthStatus(
+                        configured=True,
+                        runtime=self._profile.name,
+                        model_name=model_name,
+                        status="model_missing",
+                        available_models_count=len(names),
+                        available_models=names,
+                        server_n_ctx=server_n_ctx,
+                        checked_at=checked_at,
+                        error=f"Model '{model_name}' not listed in llama.cpp /v1/models",
+                        warnings=warnings,
+                    )
 
             return LLMHealthStatus(
                 configured=True,

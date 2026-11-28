@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1d` at `5ffe936` (base `main` = `5de122b`); 74 files, +12,975 / −433. Committed branch diff (no process deviation).
 - **Specs checked:** [`1d` design](../design/1d-llm-adapter-and-enrichment.md) (Approved 2026-11-28), [`1d` design review](2026-11-28-1d-design-review.md), `data-model.md`, `architecture.md`, ADR 0001/0003/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-28, pass 2) — awaiting verification`
+- **Status:** `Addressed (2026-11-28, pass 3) — awaiting verification`
 
 ## Review outcome
 
@@ -309,3 +309,82 @@ All three follow-ups (`H-01-F1`, `H-04-F1`, `H-02-F1`) from the verification pas
   - **Client-runner:** `32 passed`, **94.87%** coverage (`>= 90%`).
   - **Frontend:** `eslint`, `prettier`, `tsc --noEmit`, `67 passed`; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
 - **Live LLM smoke (`1d-T16`, llama.cpp):** `LLM_RUNTIME=llamacpp ... pytest -m live_llm -s tests/live/test_1d_live_llm.py` — `1 passed` (provisional on Ryzen AI Max+ PRO 495).
+
+## Verification pass 2 (2026-11-28)
+
+Verified at `b5feae1` by Claude Code (Opus 5.5).
+
+**`make check`** (exit 0):
+- **Backend:** 261 passed, 1 deselected; total coverage 92.67%; all 24 critical modules ≥ 90% (`adapter.py` 93.32%, `prompts.py` 94.78%, `llm_slot.py` 93.51%).
+- **Client-runner:** 32 passed, 94.87% coverage.
+- **Frontend:** 67 passed; all gates pass.
+- **Coverage note:** `llm_slot.py` measured 93.51% here against the recorded 94.05%. The test count matches, so this looks like timing-dependent branches in the daemon-loop tests, not a regression.
+
+**No stray process:** no `llama-server` process was left running after the recordings.
+
+**Revert-the-fix checks** (each file restored and confirmed with `git diff --quiet`):
+
+| Path | Mutation | Cited test with fix reverted | Restored |
+| :--- | :--- | :--- | :--- |
+| `H-01-F1` Ollama probe | also require `LLM_CHAT_MODEL` in `/api/tags` | `test_h01_f1` **FAILED** | ✅ |
+| `H-01-F1` llama.cpp probe | also require `LLM_CHAT_MODEL` in `/v1/models` | `test_1d_t05_recorded_…` **FAILED** | ✅ |
+| `H-01-F1` daemon wiring | `model=effective_model` dropped from the breaker probe | `test_h01_f1` **FAILED** | ✅ |
+| `H-02-F1` | `server_n_ctx < LLM_NUM_CTX` warning disabled | `test_h02_f1` **FAILED** | ✅ |
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `H-01-F1` (Minor) | ✅ resolved | A shared `resolve_effective_model()` is used by `run_enrich_item`, the daemon breaker probe and `/system/health`; the probe checks only the effective model on both runtimes. Revert-proven on all three paths. |
+| `H-04-F1` (Minor) | ✅ resolved | All five `llamacpp_*.json` fixtures were recorded verbatim from `mev_ryzen495` @ `0efa4e5fd` (`build-rocm/bin/llama-server -c 8192 -np 1 -ngl 99`, the default-model GGUF blob). The fixtures README records branch, commit, backend and command line. Fixtures contain no secrets. `1d-T16` on llama.cpp: 10/10 valid, 49.2 tok/s, 17.2 min/day for 200 items, recorded in design §11 and `README.md`. |
+| `H-02-F1` (Nit) | ✅ resolved | `LLMHealthStatus.warnings` is surfaced in `/system/health`, `smartrss llm health` and the System Health UI, while `status` stays `"ok"`; revert-proven. `-c <LLM_NUM_CTX> -np 1` guidance is added to `README.md` and design §4.3. |
+
+### Follow-ups
+
+#### H-01-F2 (Minor) — On llama.cpp the default `LLM_CHAT_MODEL` never matches `/v1/models`, so the breaker can stay open forever; the CLI probes the wrong model
+- **Found via the real fixtures:** llama-server (single-model mode, `mev_ryzen495`) lists the model in `/v1/models` by its **GGUF path** (`id`), plus any `-a/--alias` names. The recorded `aliases` list is empty. Per the server source, it does **not** reject chat requests whose `model` field doesn't match.
+- **Failure scenario:**
+  1. The operator follows the documented command line (no `-a`) with `LLM_RUNTIME=llamacpp` and leaves `LLM_CHAT_MODEL` at its default `qwen3.5:35b-a3b-q8_0-ctx256k`, or any Ollama-style name.
+  2. Enrichment works, because the server ignores the name, but System Health shows `model_missing` permanently.
+  3. After the first transient outage, every breaker probe returns `model_missing`, the breaker never reaches half-open, and enrichment stops for good. This is the same terminal state as `H-01-F1`, reached through the llama.cpp runtime.
+- **Reproduced:** a real `LLMAdapter` (`LLM_RUNTIME=llamacpp`, default `LLM_CHAT_MODEL`) served the recorded `llamacpp_health/models/props.json` fixtures. Result: `status="model_missing"`, "`Model 'qwen3.5:35b-a3b-q8_0-ctx256k' not listed in llama.cpp /v1/models`".
+- **Related nit:**
+  - `smartrss llm health` (`cli.py:841`) still calls `check_llm_health(force=True)` without the effective model. When an override is the effective model and the default isn't installed, the CLI reports `model_missing` and exits 1, while `/system/health` says `ok`.
+  - The worker's `llm_startup_health` log (`runner.py:759`) has the same issue.
+- **Fix:**
+  1. **Pick one llama.cpp policy** and document it in design §4.1/§4.3, `.env.example` and `README.md`:
+     - **(a)** require `llama-server -a <LLM_CHAT_MODEL>`, and add `-a` to the documented command line; or
+     - **(b)** in single-model mode (exactly one `/v1/models` entry), treat the served model as present when the name doesn't match, and return a `warnings` entry ("model name not matched; llama-server serves `<id>`") instead of `model_missing`.
+
+     Recommendation: **(b) plus the `-a` guidance.** The server ignores the name, so a mismatch must not wedge the breaker.
+  2. **Use the effective model everywhere:** `smartrss llm health` and the startup log should probe via `load_effective_model()`.
+- **Regression tests:**
+  - On the recorded llama.cpp fixtures with the default `LLM_CHAT_MODEL`: the probe is `ok` with a warning (or, under policy (a), the documented `-a` is asserted), and a breaker opened by an outage recovers to half-open.
+  - The CLI `llm health` with an effective override reports that override.
+
+---
+
+## Follow-up Resolution — Pass 3 (2026-11-28)
+
+Follow-up `H-01-F2` from verification pass 2 has been resolved on branch `milestone/1d` with revert-proven tests across all three fixed paths, synchronized documentation, and a clean `make check` run.
+
+- **`H-01-F2` (Minor) — Resolved (llama.cpp single-model policy (b) + `-a` guidance; effective-model probing in CLI & worker startup):**
+  - **Code:**
+    - `backend/src/smartrss/llm/adapter.py:762-787`: adopted **policy (b)** — when `runtime == "llamacpp"` and `/v1/models` returns **single-model mode** (`len(names) == 1`) with an unmatched `model_name` (such as the default `LLM_CHAT_MODEL` when `llama-server` was started without `-a`), `check_llm_health` keeps `status="ok"` (so the circuit breaker never wedges) and appends an actionable warning naming the served model and recommending `-a '<model_name>'`. In **multi-model mode** (`len(names) > 1`), an unmatched model name still returns `status="model_missing"`.
+    - `backend/src/smartrss/cli.py:43,841-857`: `smartrss llm health` resolves the effective model via `load_effective_model(session, cfg)` (best-effort DB read falling back to `cfg.llm_chat_model` so it still works pre-migration) and probes `adapter.check_llm_health(force=True, model=effective_model)`.
+    - `backend/src/smartrss/worker/runner.py:44,759-778`: `run_worker_daemon` resolves the effective model via `load_effective_model(session, cfg)` before calling `active_adapter.check_llm_health(force=True, model=effective_model)` and logs `warnings` alongside `status` in `llm_startup_health`.
+  - **Docs:** documented Policy (b) and `-a <LLM_CHAT_MODEL>` guidance in `docs/design/1d-llm-adapter-and-enrichment.md` §4.1 & §4.3, `.env.example`, and `README.md`.
+  - **Regression tests:**
+    - `backend/tests/boundary/test_1d_llm_adapter.py::test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures` (single-model mismatch → `status="ok"` with warning citing `-a` and served GGUF path; multi-model `/v1/models` → alias match succeeds and unmatched model returns `status="model_missing"`).
+    - `backend/tests/integration/test_1d_review_regressions.py::test_h01_f2_llamacpp_single_model_mismatch_warns_and_recovers_breaker` (real recorded `llamacpp_*.json` fixtures + default `LLM_CHAT_MODEL`: probe returns `ok` with warning, and a breaker opened by a transient outage recovers to half-open and enriches the queued job).
+    - `backend/tests/integration/test_1d_review_regressions.py::test_h01_f2_cli_health_and_worker_startup_probe_effective_override_model` (with `enrichment_system.model_override="gemma4:26b"` and default `LLM_CHAT_MODEL` absent from Ollama `/api/tags`, `smartrss llm health --json` exits `0` with `status="ok", model_name="gemma4:26b"` and `run_worker_daemon` probes `model="gemma4:26b"`).
+  - **Revert proofs (each path reverted independently):**
+    - Disabling single-model `len(names) == 1` branch in `adapter.py`: `test_h01_f2_llamacpp_...` FAILED (`AssertionError: assert 'model_missing' == 'ok'`).
+    - Dropping `model=effective_model` in `cli.py`: `test_h01_f2_cli_...` FAILED (`exit_code=1`, `model_name="qwen3.5:35b-a3b-q8_0-ctx256k"`, `status="model_missing"`).
+    - Dropping `model=effective_model` in `runner.py`: `test_h01_f2_cli_...` FAILED (`assert [(None, 'model_missing')] == [('gemma4:26b', 'ok')]`).
+  - **Coverage:** all fixed lines in `adapter.py` (93.37%), `cli.py`, and `runner.py` are covered in `--cov-report=term-missing`.
+
+### Verification (`make check` after pass-3 follow-up)
+- **`make check`** (exit `0`):
+  - **Backend lint & typecheck:** `ruff check`, `ruff format --check` (111 files), `mypy src` (66 files) — all passed.
+  - **Backend tests:** `263 passed, 1 deselected` (`live_llm`), **92.69%** total coverage; all 24 critical modules `>= 90%` (`adapter.py` 93.37%, `prompts.py` 94.78%, `llm_slot.py` 94.05%, `enrich_item.py` 93.31%, `poll_feed.py` 92.14%, `locks.py` 100.00%).
+  - **Client-runner:** `32 passed`, **94.87%** coverage (`>= 90%`).
+  - **Frontend:** `eslint`, `prettier`, `tsc --noEmit`, `67 passed`; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.

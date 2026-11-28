@@ -923,3 +923,204 @@ async def test_h02_f1_small_server_n_ctx_warns_in_api_and_cli_while_status_ok(
     assert res_txt.exit_code == 0, res_txt.output
     assert "WARNING:" in res_txt.output and "8192" in res_txt.output
     get_settings.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# H-01-F2: llama.cpp single-model mismatch warns + recovers breaker;
+#          CLI `smartrss llm health` and worker startup probe use effective model
+# ---------------------------------------------------------------------------
+
+
+async def test_h01_f2_llamacpp_single_model_mismatch_warns_and_recovers_breaker(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-01-F2: On recorded single-model llama.cpp fixtures with default LLM_CHAT_MODEL (no -a),
+    probe returns status='ok' with a warning, and an open breaker recovers to enrich queued work.
+    """
+    from smartrss.llm.adapter import LLMAdapter
+
+    monkeypatch.setattr(llm_slot_mod, "BREAKER_BACKOFF_SECONDS", (0, 0, 0, 0, 0, 0))
+
+    lc_health = _load_llm_fixture_json("llamacpp_health.json")
+    lc_models = _load_llm_fixture_json("llamacpp_models.json")
+    lc_props = _load_llm_fixture_json("llamacpp_props.json")
+    lc_cold = _load_llm_fixture_json("llamacpp_chat_cold.json")
+    recorded_id = lc_models["data"][0]["id"]
+
+    feed_id = uuid.uuid4()
+    item = make_test_item(
+        feed_id, guid="h01-f2-lc", url="https://h01f2.example.com/1", title="Llama Single Model"
+    )
+    async with session_factory() as s:
+        s.add(Feed(id=feed_id, feed_url="https://h01f2.example.com/rss", title="H01F2"))
+        await s.flush()
+        s.add(item)
+        await s.flush()
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item.id}",
+            item_id=item.id,
+            feed_id=feed_id,
+        )
+        await sync_log.record(
+            s, [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item.id, "upsert")]
+        )
+        await s.commit()
+
+    chat_calls = 0
+
+    def _lc_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        if req.url.path == "/health":
+            return httpx.Response(200, json=lc_health)
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json=lc_models)
+        if req.url.path == "/props":
+            return httpx.Response(200, json=lc_props)
+        if req.url.path == "/v1/chat/completions":
+            chat_calls += 1
+            return httpx.Response(200, json=lc_cold)
+        return httpx.Response(404)
+
+    # Default LLM_CHAT_MODEL does NOT match recorded GGUF path in /v1/models
+    cfg = Settings(
+        LLM_RUNTIME="llamacpp",
+        LLM_BASE_URL="http://127.0.0.1:8081",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+        LLM_NUM_CTX=8192,
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_lc_handler))
+    try:
+        health = await adapter.check_llm_health(force=True)
+        assert health.status == "ok"
+        assert health.model_name == "qwen3.5:35b-a3b-q8_0-ctx256k"
+        assert any(recorded_id in w and "-a" in w for w in health.warnings)
+
+        # Open breaker simulating a prior transient outage -> recovers cleanly to enrich!
+        breaker = LLMCircuitBreaker()
+        breaker.record_outage(reason="llm_unavailable", error="transient reset", now_mono=0.0)
+        breaker.next_probe_mono = 0.0
+
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            run_llm_daemon_loop(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="daemon:h01f2:0",
+                stop=stop,
+                settings=cfg,
+                breaker=breaker,
+                idle_poll_seconds=0.01,
+            )
+        )
+        for _ in range(150):
+            if chat_calls >= 1 and not breaker.is_open and not breaker.half_open:
+                break
+            await asyncio.sleep(0.02)
+        stop.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+        assert chat_calls == 1
+        assert breaker.is_open is False
+        async with session_factory() as s:
+            enr = (
+                await s.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == item.id, ItemEnrichment.is_current.is_(True)
+                    )
+                )
+            ).scalar_one_or_none()
+            assert enr is not None and enr.status == "completed"
+    finally:
+        await adapter.aclose()
+
+
+async def test_h01_f2_cli_health_and_worker_startup_probe_effective_override_model(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    test_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-01-F2: `smartrss llm health` and worker `llm_startup_health` both resolve and probe the
+    effective override model so they report ok when default LLM_CHAT_MODEL is absent.
+    """
+    import json
+
+    from typer.testing import CliRunner
+
+    from smartrss.cli import app as cli_app
+    from smartrss.config import get_settings
+    from smartrss.llm.adapter import LLMAdapter
+    from smartrss.worker.runner import run_worker_daemon
+
+    async with session_factory() as s:
+        await s.execute(
+            sa.update(PromptConfig)
+            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
+            .values(model_override="gemma4:26b")
+        )
+        await s.commit()
+
+    def _ollama_only_override(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "gemma4:26b"}]})
+        return httpx.Response(404)
+
+    # 1. CLI `smartrss llm health --json` probes effective override model -> exit 0, status='ok'
+    monkeypatch.setenv("DATABASE_URL", test_db_url)
+    monkeypatch.setenv("LLM_RUNTIME", "ollama")
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("LLM_CHAT_MODEL", "qwen3.5:35b-a3b-q8_0-ctx256k")
+    get_settings.cache_clear()
+
+    real_init = LLMAdapter.__init__
+
+    def _patched_init(self: LLMAdapter, settings: Settings, *, transport: Any = None) -> None:
+        real_init(self, settings, transport=httpx.MockTransport(_ollama_only_override))
+
+    monkeypatch.setattr(LLMAdapter, "__init__", _patched_init)
+    runner = CliRunner()
+    res = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["status"] == "ok"
+    assert data["model_name"] == "gemma4:26b"
+    get_settings.cache_clear()
+
+    # 2. Worker daemon startup probe (`llm_startup_health`) passes effective model to adapter
+    seen_startup_probes: list[tuple[str | None, str]] = []
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+    )
+
+    class _RecordingAdapter(LLMAdapter):
+        async def check_llm_health(
+            self, *, force: bool = False, model: str | None = None
+        ) -> LLMHealthStatus:
+            st = await super().check_llm_health(force=force, model=model)
+            seen_startup_probes.append((model, st.status))
+            return st
+
+    rec_adapter = _RecordingAdapter(cfg, transport=httpx.MockTransport(_ollama_only_override))
+    stub_http = StubSafeHttpClient(lambda u, _h: FetchResult(200, u, None, {}, b"", "text/plain"))
+    try:
+        pre_stop = asyncio.Event()
+        pre_stop.set()
+        await run_worker_daemon(
+            session_factory,
+            stub_http,
+            engine=db_engine,
+            shutdown_event=pre_stop,
+            llm_adapter=rec_adapter,
+            settings=cfg,
+        )
+    finally:
+        await rec_adapter.aclose()
+
+    assert seen_startup_probes == [("gemma4:26b", "ok")]

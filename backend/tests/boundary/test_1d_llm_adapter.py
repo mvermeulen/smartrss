@@ -202,10 +202,17 @@ async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
         assert "8192" in h_lc.warnings[0] and "16384" in h_lc.warnings[0]
         assert "-c 16384 -np 1" in h_lc.warnings[0]
 
-        # H-01-F1: changing effective model bypasses stale cache entry and flags missing model
-        h_lc_miss = await lc_adapter.check_llm_health(force=False, model="missing-lc-override:7b")
-        assert h_lc_miss.status == "model_missing"
-        assert "missing-lc-override:7b" in (h_lc_miss.error or "")
+        # H-01-F2 policy (b): in single-model mode (1 model in /v1/models), an unmatched
+        # model name (e.g. default Ollama-style LLM_CHAT_MODEL without -a) warns with status="ok"
+        # rather than returning model_missing and wedging the breaker.
+        h_lc_single_warn = await lc_adapter.check_llm_health(
+            force=False, model="qwen3.5:35b-a3b-q8_0-ctx256k"
+        )
+        assert h_lc_single_warn.status == "ok"
+        assert any(
+            "-a 'qwen3.5:35b-a3b-q8_0-ctx256k'" in w and recorded_lc_model in w
+            for w in h_lc_single_warn.warnings
+        )
 
         p = _sample_prompt()
         rc = await lc_adapter.enrich(p.messages, model=recorded_lc_model)
@@ -217,6 +224,35 @@ async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
         assert rc.output.tldr and rw.output.tldr
     finally:
         await lc_adapter.aclose()
+
+    # H-01-F1 + H-01-F2 multi-model mode: when llama.cpp proxy serves >1 models, an unmatched
+    # model still returns model_missing, while matching by effective override/alias succeeds.
+    multi_models = {
+        "object": "list",
+        "data": [
+            lc_models["data"][0],
+            {"id": "second-model:7b", "aliases": ["second-alias"], "object": "model"},
+        ],
+    }
+
+    def lc_multi_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json=lc_health)
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json=multi_models)
+        if req.url.path == "/props":
+            return httpx.Response(200, json=lc_props)
+        return httpx.Response(404)
+
+    lc_multi = LLMAdapter(settings_lc, transport=httpx.MockTransport(lc_multi_handler))
+    try:
+        h_multi_ok = await lc_multi.check_llm_health(force=True, model="second-alias")
+        assert h_multi_ok.status == "ok"
+        h_multi_miss = await lc_multi.check_llm_health(force=False, model="missing-lc-override:7b")
+        assert h_multi_miss.status == "model_missing"
+        assert "missing-lc-override:7b" in (h_multi_miss.error or "")
+    finally:
+        await lc_multi.aclose()
 
 
 @pytest.mark.asyncio

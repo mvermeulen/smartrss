@@ -132,7 +132,7 @@ LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and 
      LLM_KEEP_ALIVE=5m
      ```
    - *(If your host does not have the custom `qwen3.5:35b-a3b-q8_0-ctx256k` Modelfile tag, pull the registry default `ollama pull qwen3.5:35b-a3b` and set `LLM_CHAT_MODEL=qwen3.5:35b-a3b`, or create the custom tag with `FROM qwen3.5:35b-a3b-q8_0` + `PARAMETER num_ctx 262144`.)*
-   - For `llama.cpp` (`llama-server`), set `LLM_RUNTIME=llamacpp` and `LLM_BASE_URL=http://host.docker.internal:8081`. **Start `llama-server` with an explicit `-c` of at least `LLM_NUM_CTX` (e.g., `-c 8192`) and `-np 1`** — SmartRSS enrichment runs at concurrency `1`, so extra slots only waste KV memory or shrink per-slot context (SmartRSS probes `/health`, `/v1/models`, and `/props` and surfaces a warning in `smartrss llm health` and System Health UI whenever server per-slot `n_ctx < LLM_NUM_CTX`).
+   - For `llama.cpp` (`llama-server`), set `LLM_RUNTIME=llamacpp` and `LLM_BASE_URL=http://host.docker.internal:8081`. **Start `llama-server` with an explicit `-c` of at least `LLM_NUM_CTX` (e.g., `-c 8192`), `-np 1`, and `-a <LLM_CHAT_MODEL>`** — SmartRSS enrichment runs at concurrency `1`, so extra slots only waste KV memory or shrink per-slot context. In single-model mode, if `-a` is omitted (`llama-server` lists its GGUF path in `/v1/models`), SmartRSS still treats the server as `ok` and emits an actionable warning rather than wedging the circuit breaker (it also warns whenever server per-slot `n_ctx < LLM_NUM_CTX`).
 
 2. **Verify connectivity, run enrichment & backfill pre-upgrade unread items**:
    ```bash
