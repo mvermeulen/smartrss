@@ -11,7 +11,7 @@
   - the `1b`, `1c` and `1d` designs.
 - **Reviewer**: Claude Code (Claude Opus 5.5)
 - **Finding prefix**: `J` (`J-01`–`J-14`)
-- **Status**: `Addressed — verification found follow-ups` (2026-11-28) — verification pass: 12 resolved, 2 partial → follow-ups `J-03-F1`, `J-06-F1`; owner decisions `Q-1`–`Q-6` incorporated
+- **Status**: `Addressed` (2026-11-28) — awaiting verification pass 2 *(findings `J-01`–`J-14`, follow-ups `J-03-F1` & `J-06-F1`, and owner decisions `Q-1`–`Q-6` addressed)*
 
 ## Review outcome
 
@@ -363,4 +363,21 @@ The same applies to borderline items deferred during a chat outage (`J-04`). Thi
 
 ### Status
 
-`Addressed — verification found follow-ups` (`J-03-F1`, `J-06-F1`). Hand back to Antigravity (`address-review-findings`).
+`Addressed — awaiting verification pass 2` (2026-11-28).
+
+---
+
+## Follow-up Resolutions (2026-11-28)
+
+- **`J-03-F1`** — **Fixed.** Replaced edge-triggered 50-item breaker-transition recovery with a **steady-state chunked recovery sweep** (`enqueue_semantic_recovery_chunk`) shared by both daemon mode and cron `worker run-once` mode ([`1e-deduplication-and-clustering.md`](../design/1e-deduplication-and-clustering.md) §3.3, §5.4, §6.1, §6.2, §6.3, §7.2):
+  - Replaced boolean `semantic_cluster_pending` with server-only `items.semantic_pending_reason TEXT NULL CHECK (semantic_pending_reason IN ('embed_outage', 'chat_outage'))` (partial index `ix_items_semantic_pending ON items (fetched_at ASC, id) WHERE semantic_pending_reason IS NOT NULL`), keeping embed-outage and borderline chat-outage deferrals distinct so `'chat_outage'` items are never re-swept while `chat_breaker.is_open`.
+  - In `run_llm_daemon_loop`: whenever no higher-priority work is claimed and `eligible_reasons` is non-empty, enqueues the next chunk (`limit = 1` when `half_open` for a single trial, `limit = 50` when closed/healthy, `ORDER BY fetched_at ASC, id ASC`, priority `90`, `chain_enrich = False`), repeating until `COUNT(*) WHERE semantic_pending_reason IS NOT NULL` reaches `0`.
+  - In `run_llm_once_slot` (`WORKER_MODE=cron`): checks pending rows at start and whenever the `cluster_item` queue empties before `deadline`, probes health once before the first recovery chunk in a fresh process (opening the breaker immediately if still unhealthy), and sweeps 50-item chunks until `0` or `deadline`.
+  - `mark_cluster_item_failed` clears `semantic_pending_reason = NULL` so permanently un-embeddable poison items cannot loop forever.
+  - Updated `1e-T07`(c)/(d) to accumulate `> 50` (e.g. `65`) pending items and verify full drain to `0`, plus two consecutive `worker run-once` runs across an outage verifying cron-mode recovery.
+- **`J-06-F1`** — **Fixed.** Committed the complete 60-pair synthetic hand-written calibration corpus and verbatim local Ollama `0.40.18` results (AMD Ryzen AI Max+ PRO 495, provisional pending target 395 re-run) into the repository and linked them from §5.4 and `1e-T16`:
+  - [`backend/tests/fixtures/clustering/calibration_pairs.json`](../../backend/tests/fixtures/clustering/calibration_pairs.json) — 60 labelled pairs (`20 same_story`, `20 same_topic_diff`, `20 unrelated`), original synthetic text only.
+  - [`backend/tests/fixtures/clustering/calibration_results_ollama_495.json`](../../backend/tests/fixtures/clustering/calibration_results_ollama_495.json) — verbatim per-pair cosine similarities, quantiles, warm latencies, and calibrated confusion matrices for `nomic-embed-text:latest` (`nomic_clustering_v1` & `plain_v1`) and `qwen3-embedding:8b-q8_0` (`qwen3_story_v1` & `plain_v1`), with Ollama `0.40.18` and host provenance.
+  - [`backend/tests/fixtures/clustering/README.md`](../../backend/tests/fixtures/clustering/README.md) — fixture provenance and reproduction notes.
+- **Residual risks (`RR-J1`, `RR-J2`)**: Noted for explicit project owner acknowledgement alongside Design Approval.
+

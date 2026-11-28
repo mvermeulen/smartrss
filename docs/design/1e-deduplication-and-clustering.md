@@ -1,6 +1,6 @@
 # Component Design 1e: Deduplication, Versioned Embeddings & Story Clustering
 
-> **Status:** **In Design Review** *(Drafted 2026-11-28 on `milestone/1e`; findings [`J-01`–`J-14`](../reviews/2026-11-28-1e-design-review.md) and owner decisions `Q-1`–`Q-6` addressed 2026-11-28 — awaiting Claude Code verification pass and owner approval)*
+> **Status:** **In Design Review** *(Drafted 2026-11-28 on `milestone/1e`; findings [`J-01`–`J-14`](../reviews/2026-11-28-1e-design-review.md), follow-ups `J-03-F1` & `J-06-F1`, and owner decisions `Q-1`–`Q-6` addressed 2026-11-28 — awaiting Claude Code verification pass 2 and owner approval)*
 > **Milestone:** `1e` — Deduplication & Story Clustering ([Requirements §6](../requirements.md#6-milestones--phasing))
 > **Requirements Covered:** `FR-LLM-03`, `FR-STATE-03` (grouped clusters & 1-click "Mark cluster read"), `FR-STATE-04` (FTS & filter parity for inherited enrichments), `FR-SYNC-01`, `FR-SYNC-03` (offline `split_cluster` & `mark_cluster_read`), `FR-SYNC-04`, `FR-UI-01`, `FR-UI-02`, `NFR-SEC-03`, `NFR-SEC-04`, `NFR-SYNC-01`, `NFR-SYNC-02`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)
@@ -16,18 +16,18 @@ Milestone `1e` inserts SmartRSS's **pre-enrichment deduplication and story clust
 1. **Database Schema & Reversible Migration `0005`**:
    - Enable the PostgreSQL `vector` extension (`pgvector 0.8.7` in `pgvector/pgvector:pg16`).
    - New tables: `clusters`, `cluster_exclusions`, and model-versioned `item_embeddings` (with `CHECK (vector_dims(embedding) = dimensions)` (`J-13`) and exact, window-scoped cosine scans for all models/dimensions; HNSW deferred to Phase 3 per `Q-6`/`J-05`).
-   - Column additions: `items.cluster_id` (indexed), `items.semantic_cluster_pending` (`J-03`/`Q-2`), server-only merge provenance (`items.cluster_match_reason`, `items.cluster_match_similarity`, `items.cluster_matched_at`, `J-14`), `item_enrichments.inherited_from_item_id`, and 5 synced + 2 worker-owned operational columns on `app_settings` (with `0005` `sync_changes` upsert for upgraded clients).
+   - Column additions: `items.cluster_id` (indexed), `items.semantic_pending_reason` (`'embed_outage' | 'chat_outage'`, `J-03`/`J-03-F1`/`Q-2`), server-only merge provenance (`items.cluster_match_reason`, `items.cluster_match_similarity`, `items.cluster_matched_at`, `J-14`), `item_enrichments.inherited_from_item_id`, and 5 synced + 2 worker-owned operational columns on `app_settings` (with `0005` `sync_changes` upsert for upgraded clients).
    - Strict `SyncLogWriter` guard updates (`clusters` multi-item transition guard per `Q-5`, `cluster_id` in `ITEM_SYNCED_COLUMNS`, 5 synced `app_settings` columns) and unified 7-level global lock hierarchy (`categories → feeds → items → clusters → jobs → app_settings → sync_state`).
 2. **Dual-Runtime Embedding & Borderline Confirmation in `LLMAdapter`**:
    - `LLMAdapter.embed()` supporting both **Ollama (`POST /api/embed`)** and **`llama.cpp` (`POST /v1/embeddings`)**, with optional `LLM_EMBED_BASE_URL` / `LLM_EMBED_RUNTIME` / `LLM_EMBED_API_KEY` overrides so single-model `llama-server` deployments can point embeddings at a dedicated lightweight `--embedding` server while Ollama users need zero extra URL config.
    - Batch-scaled streaming response cap (`1 MiB..16 MiB` with automatic batch halving on overflow in `re-embed`, `J-12`), `1..4096` dimension cap, finite-float and non-zero L2 norm validation, explicit unit-length L2 normalization, cached non-blocking `check_embed_health()`, and Ollama pause-time `keep_alive: 0` unloading of `LLM_EMBED_MODEL` alongside chat models.
    - `LLMAdapter.confirm_same_story()` for borderline-similarity verification (enabled by default per `Q-3`) using code-enforced randomized XML nonce fences, structured JSON `{"same_story": bool, "reason": str}`, `max_tokens = 128`, and conservative `False` fallback on item-level parse/length error or chat outage (`J-04`).
 3. **Pre-Enrichment `cluster_item` Stage, Lazy Inheritance & Graceful Degradation**:
-   - Fixed per-model input template contract (`input_kind` + task prefix baked into `input_hash`, `J-06`/`Q-1`) with empirically calibrated thresholds from a 60-pair local Ollama run (§5.4).
+   - Fixed per-model input template contract (`input_kind` + task prefix baked into `input_hash`, `J-06`/`Q-1`) with empirically calibrated thresholds backed by committed 60-pair fixtures (`backend/tests/fixtures/clustering/calibration_pairs.json` & `calibration_results_ollama_495.json`, `J-06-F1`, §5.4).
    - **All** ingestion paths (`extract_content` AND both `poll_feed` `fetch_full_text = false` paths, `J-02`) route through `cluster_item` → `enrich_item` (including `muted` feeds for dedup without auto-enriching them).
    - Cross-feed exact `canonical_url` deduplication (excluding bare root `/` URLs without query and same-feed shared-link feeds), pure `has_distinct_commentary()` linkblog preservation, and **lazy pre-LLM inheritance inside `enrich_item(B)`** (zero `status = 'pending'` rows, preserving the `1d` invariant and preventing stranded items on primary split/skip/failure or backfill overwrite, `J-01`/`J-07`).
-   - **Degrade-and-keep-enriching on embedding outage / `404 model_missing` (`J-03`/`Q-2`)**: `cluster_item` still runs exact-URL dedup, sets `items.semantic_cluster_pending = TRUE`, chains `enrich_item` immediately, and automatically re-clusters pending items when `embed_breaker` recovers.
-   - **Zero-spin borderline handling on chat outage (`J-04`)**: embeddings persist immediately after `embed()` succeeds before any borderline LLM call; if chat is unavailable, `cluster_item` conservatively declines the merge, sets `items.semantic_cluster_pending = TRUE`, chains `enrich_item`, and exits without spinning.
+   - **Degrade-and-keep-enriching on embedding outage / `404 model_missing` (`J-03`/`J-03-F1`/`Q-2`)**: `cluster_item` still runs exact-URL dedup, sets `items.semantic_pending_reason = 'embed_outage'`, chains `enrich_item` immediately, and a **steady-state chunked recovery sweep** (in both daemon cycles and `worker run-once` cron runs) drains all pending items to `0` once embeddings recover.
+   - **Zero-spin borderline handling on chat outage (`J-04`/`J-03-F1`)**: embeddings persist immediately after `embed()` succeeds before any borderline LLM call; if chat is unavailable, `cluster_item` conservatively declines the merge, sets `items.semantic_pending_reason = 'chat_outage'`, chains `enrich_item`, and exits without spinning (recovered via the same steady-state sweep once both embed and chat are healthy).
    - Anti-snowball representative verification (`effective_sim = min(sim_best, sim_rep)`), `MAX_AUTO_CLUSTER_SIZE = 50`, single-item moves (no multi-member snowball merges, `J-11`), bi-directional `cluster_exclusions`, and full `ENRICHED_STATUSES = ("completed", "inherited")` parity across every backend & frontend reader with a static guard test (`J-08`).
 4. **Sync Protocol, REST API & Operational CLI / Skill**:
    - **Multi-item-only cluster sync (`Q-5`/`J-09`)**: only clusters with `item_count >= 2` (and `deleted_at IS NULL`) are synced via `bootstrap` and `sync_changes`; growing `1 → 2` emits `cluster` `upsert`, dropping `2 → 1` or deleting emits `cluster` `delete`. Clients treat absent clusters as standalone items.
@@ -156,8 +156,8 @@ CREATE INDEX ix_item_embeddings_model_created
      - Partial index: `ix_items_cluster_id ON items (cluster_id) WHERE cluster_id IS NOT NULL`
      - Partial index for window-scoped clustering scans: `ix_items_fetched_at_clustered ON items (fetched_at DESC, id) WHERE cluster_id IS NOT NULL`
    - **Server-only internal columns** *(omitted from `ITEM_SYNCED_COLUMNS` and `SyncItemDTO` — writing them never emits a redundant `item` sync change unless a synced column also changed)*:
-     - `semantic_cluster_pending BOOLEAN NOT NULL DEFAULT FALSE` (`J-03`/`Q-2`, `J-04`)
-     - Partial index: `ix_items_semantic_pending ON items (fetched_at DESC, id) WHERE semantic_cluster_pending = TRUE`
+     - `semantic_pending_reason TEXT NULL CHECK (semantic_pending_reason IS NULL OR semantic_pending_reason IN ('embed_outage', 'chat_outage'))` (`J-03`/`J-03-F1`/`Q-2`, `J-04`) — distinguishes embedding-outage deferrals from borderline chat-outage deferrals so steady-state recovery never re-sweeps `'chat_outage'` items while chat is still down
+     - Partial index: `ix_items_semantic_pending ON items (fetched_at ASC, id) WHERE semantic_pending_reason IS NOT NULL`
      - `cluster_match_reason TEXT NULL CHECK (cluster_match_reason IS NULL OR cluster_match_reason IN ('singleton', 'exact_url', 'embedding_auto', 'embedding_llm_confirmed', 'user_split'))` (`J-14`)
      - `cluster_match_similarity REAL NULL CHECK (cluster_match_similarity IS NULL OR (cluster_match_similarity >= -1.0 AND cluster_match_similarity <= 1.0))` (`J-14`)
      - `cluster_matched_at TIMESTAMPTZ NULL` (`J-14`)
@@ -177,11 +177,11 @@ CREATE INDEX ix_item_embeddings_model_created
      - `embed_unavailable_since TIMESTAMPTZ NULL`
      - `embed_last_error TEXT NULL`
    - **Upgraded client sync delivery (`W-13`)**: At the end of `0005.upgrade()`, allocate `sync_state.current_seq + 1` and insert `('app_settings', '00000000-0000-0000-0000-000000000001', 'upsert')` into `sync_changes` so already-bootstrapped `1d` clients receive the 5 new synced clustering settings on their next `sync/pull`.
-   - **`downgrade()` hygiene (circular FK order)**: Drop `item_embeddings`, drop `cluster_exclusions`, drop `item_enrichments.inherited_from_item_id` (and index), drop `items` added indexes (`ix_items_cluster_id`, `ix_items_fetched_at_clustered`, `ix_items_semantic_pending`) and columns (`cluster_id` + its FK, `semantic_cluster_pending`, `cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at`) **BEFORE** `DROP TABLE clusters` (breaking the circular FK between `items.cluster_id` and `clusters.representative_item_id` cleanly), and drop the 7 added `app_settings` columns. *(Leaves `CREATE EXTENSION vector` installed on downgrade to avoid breaking unrelated DB objects.)*
+   - **`downgrade()` hygiene (circular FK order)**: Drop `item_embeddings`, drop `cluster_exclusions`, drop `item_enrichments.inherited_from_item_id` (and index), drop `items` added indexes (`ix_items_cluster_id`, `ix_items_fetched_at_clustered`, `ix_items_semantic_pending`) and columns (`cluster_id` + its FK, `semantic_pending_reason`, `cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at`) **BEFORE** `DROP TABLE clusters` (breaking the circular FK between `items.cluster_id` and `clusters.representative_item_id` cleanly), and drop the 7 added `app_settings` columns. *(Leaves `CREATE EXTENSION vector` installed on downgrade to avoid breaking unrelated DB objects.)*
 
 ### 3.4 Strict `SyncLogWriter` Guard Updates (`D2`, `Q-5`, `db/sync_log.py`)
 - Add `"clusters"` to `SYNCED_TABLES`.
-- Add `"cluster_id"` to `ITEM_SYNCED_COLUMNS` *(leaving internal `semantic_cluster_pending`, `cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at` excluded)*.
+- Add `"cluster_id"` to `ITEM_SYNCED_COLUMNS` *(leaving internal `semantic_pending_reason`, `cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at` excluded)*.
 - Add the 5 synced clustering columns to `APP_SETTINGS_SYNCED_COLUMNS` *(leaving `embed_unavailable_since`, `embed_last_error` excluded)*.
 - In `_entity_requires_sync` for `isinstance(obj, Cluster)` (`Q-5`):
   - **New cluster**: require `("cluster", obj.id)` **iff** `obj.item_count >= 2 and obj.deleted_at is None` (singleton creation requires zero `cluster` sync events).
@@ -258,7 +258,7 @@ class EmbeddingCallResult:
     - `reason: str` (1..240 chars, single-line normalized, logged in worker structured logs for auditability, `J-14`)
   - Request parameters: `max_tokens = 128`, `temperature = 0.0`, `LLM_DISABLE_THINKING` honored, `<think>` stripped, `MAX_LLM_RESPONSE_BYTES = 1 MiB`, `<= 1` parse retry.
 - **Failure policy (`J-04`)**:
-  - **Chat outage / Class 1 error** (`LLMUnavailableError`, `LLMAuthError`, `LLMModelNotFoundError`, `LLMConfigOverflowError`, or 2nd distinct-item identical `LLMClientError`): record the outage on `chat_breaker` + `app_settings.llm_unavailable_since`/`llm_last_error` (never touching `embed_breaker`), conservatively treat the pair as `"no match"`, set `items.semantic_cluster_pending = TRUE` so it is re-evaluated after `chat_breaker` recovers, chain `enrich_item` normally, and complete `cluster_item` (`outcome = "borderline_deferred"`). Zero spin, zero re-embedding!
+  - **Chat outage / Class 1 error** (`LLMUnavailableError`, `LLMAuthError`, `LLMModelNotFoundError`, `LLMConfigOverflowError`, or 2nd distinct-item identical `LLMClientError`): record the outage on `chat_breaker` + `app_settings.llm_unavailable_since`/`llm_last_error` (never touching `embed_breaker`), conservatively treat the pair as `"no match"`, set `items.semantic_pending_reason = 'chat_outage'` so it is re-evaluated via the steady-state recovery sweep once chat recovers (`J-03-F1`), chain `enrich_item` normally, and complete `cluster_item` (`outcome = "borderline_deferred"`). Zero spin, zero re-embedding!
   - **Item-level errors** (`EnrichmentParseError`, `LLMContextLengthError`, `LLMResponseTooLargeError`): log a warning and conservatively return **`same_story = False`** (do not merge; do not block the item).
 
 ### 4.4 Embedding Health Probe & Pause Unload (`Q-7`, `H-05`)
@@ -372,13 +372,13 @@ To eliminate stranded `pending` rows completely and keep `1d`'s invariant (*"awa
 
 ### 5.4 Semantic Cosine Clustering, Empirical Calibration & Anti-Snowball Guard (`J-06`, `Q-1`, `Q-6`)
 
-#### Empirical Calibration on Local Ollama `0.40.18` (2026-11-28, 60 Curated RSS Pairs)
-Measured on AMD Ryzen AI Max+ PRO 495 (provisional pending re-run on target Ryzen AI Max+ 395, `development-process.md` §2.1) across 20 `same_story`, 20 `same_topic_diff`, and 20 `unrelated` news/tech/paper pairs:
+#### Empirical Calibration on Local Ollama `0.40.18` (2026-11-28, Committed 60-Pair Corpus, `J-06`, `J-06-F1`)
+Measured on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S (provisional pending re-run on target Ryzen AI Max+ 395, `development-process.md` §2.1) against the committed synthetic corpus [`backend/tests/fixtures/clustering/calibration_pairs.json`](../../backend/tests/fixtures/clustering/calibration_pairs.json) (20 `same_story`, 20 `same_topic_diff`, 20 `unrelated` hand-written pairs) with verbatim per-pair similarities recorded in [`backend/tests/fixtures/clustering/calibration_results_ollama_495.json`](../../backend/tests/fixtures/clustering/calibration_results_ollama_495.json) (provenance in [`backend/tests/fixtures/clustering/README.md`](../../backend/tests/fixtures/clustering/README.md)):
 
-| Model & Template (`input_kind`) | Warm Latency (1 item) | `same_story` (min / p50 / max) | `same_topic_diff` (min / p50 / max) | `unrelated` (min / p50 / max) | Calibrated `(borderline, auto_merge)` | Observed Performance on 60 Pairs |
+| Model & Template (`input_kind`) | Warm Latency (1 item, n=10) | `same_story` (min / p50 / max) | `same_topic_diff` (min / p50 / max) | `unrelated` (min / p50 / max) | Calibrated `(borderline, auto_merge)` | Observed Performance on 60 Pairs |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`nomic-embed-text:latest`** (`nomic_clustering_v1`, `"clustering: "`) *(Default, `Q-1`)* | **8.6 ms** avg (`8.6 ms` p50) | `0.890 / 0.940 / 0.964` | `0.652 / 0.754 / 0.824` | `0.496 / 0.556 / 0.610` | **`(0.81, 0.88)`** | Same: `20/20` auto, `0` missed; Neg: `0/40` auto-FP, `3/40` borderline LLM |
-| **`qwen3-embedding:8b-q8_0`** (`qwen3_story_v1`, `"Instruct: ...\nQuery: "`) | `98.2 ms` avg (`96.6 ms` p50) | `0.758 / 0.874 / 0.933` | `0.233 / 0.420 / 0.541` | `0.108 / 0.168 / 0.275` | **`(0.65, 0.78)`** | Same: `19/20` auto, `1/20` borderline, `0` missed; Neg: `0/40` auto-FP, `0/40` borderline |
+| **`nomic-embed-text:latest`** (`nomic_clustering_v1`, `"clustering: "`) *(Default, `Q-1`)* | **10.8 ms** avg (`9.2 ms` p50) | `0.890 / 0.940 / 0.964` | `0.652 / 0.754 / 0.824` | `0.496 / 0.556 / 0.610` | **`(0.81, 0.88)`** | Same: `20/20` auto, `0` missed; Neg: `0/40` auto-FP, `3/40` borderline LLM |
+| **`qwen3-embedding:8b-q8_0`** (`qwen3_story_v1`, `"Instruct: ...\nQuery: "`) | `90.9 ms` avg (`93.2 ms` p50) | `0.758 / 0.874 / 0.933` | `0.233 / 0.420 / 0.541` | `0.108 / 0.168 / 0.275` | **`(0.65, 0.78)`** | Same: `19/20` auto, `1/20` borderline, `0` missed; Neg: `0/40` auto-FP, `0/40` borderline |
 | Generic fallback (`plain_v1`, no prefix) | — | — | — | — | **`(0.76, 0.86)`** | Conservative fallback for user-supplied models |
 
 1. **Per-model threshold resolution** (`resolve_model_thresholds(model_name, app_settings_thresholds)`):
@@ -391,7 +391,7 @@ Measured on AMD Ryzen AI Max+ PRO 495 (provisional pending re-run on target Ryze
    - Drive off `items o` (`ix_items_fetched_at_clustered`) joined with `item_embeddings ie` (`ie.item_id = o.id AND ie.model_name = :model_name AND ie.dimensions = :dimensions`) and `clusters c ON c.id = o.cluster_id`:
      - `o.id != :item_id`
      - `o.cluster_id IS NOT NULL` AND `c.deleted_at IS NULL`
-     - `o.fetched_at >= :item_fetched_at - make_interval(hours => :window_hours)` *(default `72h`)*
+     - `o.fetched_at BETWEEN :item_fetched_at - make_interval(hours => :window_hours) AND :item_fetched_at + make_interval(hours => :window_hours)` *(symmetric `±72h` window default so outage-recovered items re-clustered chronologically or in any order match peer articles within the window without stretching across weeks)*
      - `c.first_seen_at >= :item_fetched_at - make_interval(hours => :max_span_hours)` *(default `168h`)*
      - `c.item_count < 50` (`MAX_AUTO_CLUSTER_SIZE`)
      - Same **bi-directional `cluster_exclusions` predicate** as §5.2
@@ -402,7 +402,7 @@ Measured on AMD Ryzen AI Max+ PRO 495 (provisional pending re-run on target Ryze
    - Decision:
      - `effective_sim >= auto_merge_threshold` → **join `C`** (`cluster_match_reason = "embedding_auto"`, `cluster_match_similarity = effective_sim`).
      - `borderline_threshold <= effective_sim < auto_merge_threshold` AND `app_settings.cluster_borderline_llm_enabled` AND `llm_adapter.configured`:
-       - If `chat_breaker.is_open` → conservatively decline merge, set `semantic_cluster_pending = TRUE` (`J-04`).
+       - If `chat_breaker.is_open` → conservatively decline merge, set `semantic_pending_reason = 'chat_outage'` (`J-04`).
        - Else call `llm_adapter.confirm_same_story(item, rep)`: join `C` iff `same_story == True` (`cluster_match_reason = "embedding_llm_confirmed"`, `cluster_match_similarity = effective_sim`).
      - Otherwise → **no match** (create/keep singleton cluster with `cluster_match_reason = "singleton"`, `cluster_match_similarity = None`).
 
@@ -424,7 +424,7 @@ Measured on AMD Ryzen AI Max+ PRO 495 (provisional pending re-run on target Ryze
      - Re-check under the `old_cluster` `FOR UPDATE` lock whether `COUNT(*) FROM items WHERE cluster_id = :old_id AND id != :item_id` is `0`.
      - If `0` (`old_cluster` was a singleton): propagate any third-party `cluster_exclusions(other_item, old_cluster_id)` to `(other_item, target_cluster_id)` (`ON CONFLICT DO NOTHING`), move `item.cluster_id = target_cluster_id`, soft-delete `old_cluster` (no `cluster` delete needed since `old_cluster` was a singleton!).
      - If `> 0`: move ONLY `item` into `target_cluster` and recompute both `old_cluster` (emitting `cluster` `delete` if it drops `2 → 1`) and `target_cluster`.
-   - When items formed separate singletons during an embedding outage (`semantic_cluster_pending = TRUE`), the recovery pass (`§6.2` / `smartrss cluster backfill --semantic-pending`) re-clusters each pending singleton individually into the earliest matching cluster, consolidating outage-fragmented stories cleanly without multi-member snowball risk.
+   - When items formed separate singletons during an outage (`semantic_pending_reason IS NOT NULL`), the steady-state recovery sweep (`§6.2` / `smartrss cluster backfill --semantic-pending`) re-clusters each pending singleton individually in chronological order (`fetched_at ASC`) into the earliest matching cluster, consolidating outage-fragmented stories cleanly without multi-member snowball risk (`J-03-F1`).
 3. **Splitting an Item (`split_cluster`, `data-model.md` §4.8 & §5.2, `Q-5`)**:
    - Preconditions checked under `items (id ASC) → clusters (id ASC)` locks:
      - `item` missing → `rejected` (`entity_not_found`).
@@ -432,7 +432,7 @@ Measured on AMD Ryzen AI Max+ PRO 495 (provisional pending re-run on target Ryze
      - `source_cluster` deleted or `item_count <= 1` → `superseded` (`already_singleton`, returning `SyncPushItemSnapshot`).
    - Action when valid:
      - Insert new single-item `Cluster(id=uuid4(), representative_item_id=item.id, title=item.title, max_relevance_tier=<item's completed/inherited tier>, first_seen_at=item.fetched_at, last_seen_at=item.fetched_at, item_count=1)` *(singleton → zero `cluster` sync event, `Q-5`!)*.
-     - Set `item.cluster_id = new_cluster.id`, `item.cluster_match_reason = "user_split"`, `item.cluster_match_similarity = None`, `item.cluster_matched_at = server_now`, `item.semantic_cluster_pending = FALSE`, `item.updated_at = server_now`.
+     - Set `item.cluster_id = new_cluster.id`, `item.cluster_match_reason = "user_split"`, `item.cluster_match_similarity = None`, `item.cluster_matched_at = server_now`, `item.semantic_pending_reason = NULL`, `item.updated_at = server_now`.
      - Insert `cluster_exclusions(item_id=item.id, excluded_cluster_id=source_cluster_id)` (`ON CONFLICT DO NOTHING`).
      - Recompute `source_cluster` (emitting `cluster` `upsert` if remaining `item_count >= 2`, or `cluster` `delete` if it dropped `2 → 1`!).
      - Emit `SyncEvent("item", item.id, "upsert")` plus `source_cluster`'s transition event.
@@ -455,9 +455,9 @@ poll_feed ──► [extract_content if fetch_full_text] ──► cluster_item 
   2. `POST /api/v1/feeds/{id}/re-enrich-unread` (`api/routes/feeds.py:362`, manual feed re-enrich)
   3. `smartrss llm backfill` (`worker/stages/enrich_item.py:629`, LLM enrichment backfill)
   4. `_maybe_requeue_rerun_after_dead_letter` (`worker/llm_slot.py:279`, dead-letter rerun of an already-clustered item)
-- **Dead-letter hook `mark_cluster_item_failed`**: Extended `ReapResult.dead_lettered_cluster_items` + Class-2/Class-3 dead-letter hook logs failure and still chains `enrich_item` for `active` feed `unread` items so a clustering dead-letter never strands an item unenriched.
+- **Dead-letter hook `mark_cluster_item_failed`**: Extended `ReapResult.dead_lettered_cluster_items` + Class-2/Class-3 dead-letter hook logs failure, clears `items.semantic_pending_reason = NULL` (so a permanently un-embeddable poison item never re-enters the steady-state recovery sweep, `J-03-F1`), and still chains `enrich_item` for `active` feed `unread` items so a clustering dead-letter never strands an item unenriched.
 
-### 6.2 Dual-Breaker, Per-Stage-Gate LLM Slot Loop (`worker/llm_slot.py`, `J-03`, `J-04`, `Q-2`, `Q-3`)
+### 6.2 Dual-Breaker, Per-Stage-Gate LLM Slot Loop & Steady-State Recovery Sweep (`worker/llm_slot.py`, `J-03`, `J-03-F1`, `J-04`, `Q-2`, `Q-3`)
 Both `cluster_item` and `enrich_item` execute sequentially under the cross-process `LOCK_LLM_SLOT` (`NFR-LLM-01`: strict global GPU concurrency = `1`), with `claim_next_job` ordering:
 ```sql
 ORDER BY priority ASC,
@@ -466,12 +466,34 @@ ORDER BY priority ASC,
          id ASC
 ```
 
-#### Explicit Per-Cycle Daemon Loop Algorithm (`J-04`)
+#### Steady-State Semantic Recovery Helper (`enqueue_semantic_recovery_chunk`, `J-03-F1`)
+Instead of relying on an edge-triggered breaker transition capped at 50 items, semantic recovery is a **steady-state chunked sweep** shared by both daemon mode and cron `run-once` mode:
+- **Eligible pending reasons**:
+  - `'embed_outage'` is eligible iff `settings.embed_configured` AND `not embed_breaker.is_open` AND `cluster_gate.allow_any` AND `(cluster_gate.max_priority is None or cluster_gate.max_priority >= 90)`.
+  - `'chat_outage'` is eligible iff `'embed_outage'` is eligible AND `llm_adapter.configured` AND `not chat_breaker.is_open` AND `enrich_gate.allow_any` AND `(enrich_gate.max_priority is None or enrich_gate.max_priority >= 90)`.
+  - *(Keeping `'embed_outage'` and `'chat_outage'` distinct guarantees that while `chat_breaker.is_open` and `embed_breaker` is healthy, `'embed_outage'` items recover cleanly while `'chat_outage'` borderline items are never re-swept in a loop.)*
+- **Chunk query & idempotent enqueue**:
+  - When `eligible_reasons` is non-empty and there are zero currently active (`queued`/`running`) `cluster_item` jobs at priority `<= 90`, query up to `limit` items (`limit = 1` when either required breaker is `half_open` to run a single trial before fanning out; `limit = 50` when closed/healthy):
+    ```sql
+    SELECT id, feed_id FROM items
+    WHERE semantic_pending_reason = ANY(CAST(:reasons AS text[]))
+      AND NOT EXISTS (
+          SELECT 1 FROM jobs j
+          WHERE j.job_type = 'cluster_item'
+            AND j.dedupe_key = 'item:' || items.id::text
+            AND j.status IN ('queued', 'running')
+      )
+    ORDER BY fetched_at ASC, id ASC
+    LIMIT :limit
+    ```
+  - Enqueue each returned item as `cluster_item` (`priority = 90`, `payload = {"is_backfill": True, "chain_enrich": False, "source": "semantic_recovery"}`, `ON CONFLICT DO NOTHING`). As each chunk of 50 finishes, the next cycle automatically enqueues the next chunk of 50 until `COUNT(*) WHERE semantic_pending_reason IS NOT NULL` reaches **`0`** — even after multi-day outages with hundreds of items!
+
+#### Explicit Per-Cycle Daemon Loop Algorithm (`J-04`, `J-03-F1`)
 On each iteration of `run_llm_daemon_loop`:
 1. **Independent breaker probes**:
    - If `embed_breaker.is_open` and `now_mono >= embed_breaker.next_probe_mono`:
      - Run `check_embed_health(force=True)`.
-     - If `status == "ok"`: call `embed_breaker.enter_half_open()` and invoke `_enqueue_semantic_recovery_batch(session_factory, limit=50)` (enqueuing recent `semantic_cluster_pending = TRUE` items within `cluster_window_hours` at priority `90`, `chain_enrich=False, source="semantic_recovery"`).
+     - If `status == "ok"`: call `embed_breaker.enter_half_open()`.
      - Else: `embed_breaker.record_outage(...)` + `record_worker_embed_outage(...)`.
    - If `chat_breaker.is_open` and `now_mono >= chat_breaker.next_probe_mono`:
      - Run `check_llm_health(force=True, model=effective_chat_model)`.
@@ -483,18 +505,23 @@ On each iteration of `run_llm_daemon_loop`:
    - **`enrich_item`**:
      - Allowed when `enrich_gate.allow_any and not chat_breaker.is_open` (`max_priority = enrich_gate.max_priority`).
    - If neither type is allowed, sleep up to `min(idle_poll_seconds, next_probe_remaining)` and continue.
-3. **Claim under `LOCK_LLM_SLOT`**:
+3. **Steady-state recovery sweep & claim under `LOCK_LLM_SLOT`**:
    - Pass `job_type_max_priorities` to `claim_next_job`, which builds explicit per-type SQL predicates:
      ```sql
      ((job_type = 'cluster_item' AND (CAST(:p_cluster AS int) IS NULL OR priority <= CAST(:p_cluster AS int)))
       OR (job_type = 'enrich_item' AND (CAST(:p_enrich AS int) IS NULL OR priority <= CAST(:p_enrich AS int))))
      ```
      so a closed stage is **never** claimed and re-released (`J-04`).
+   - If `claim_next_job` returns `None` (no higher-priority work ready) AND `eligible_reasons` is non-empty: call `enqueue_semantic_recovery_chunk(...)` (`limit = 1` if `half_open`, else `50`), commit, and if `>= 1` job was enqueued, immediately loop to claim it!
 4. **Recovery on trial success**:
    - When `embed()` succeeds in `cluster_item`: `embed_breaker.record_success()` and clear `app_settings.embed_unavailable_since`/`embed_last_error`.
-   - When `enrich_item` succeeds (real LLM call): `chat_breaker.record_success()`, clear `app_settings.llm_unavailable_since`/`llm_last_error`, and if `chat_breaker` transitioned from `half_open → closed`, trigger `_enqueue_semantic_recovery_batch(session_factory, limit=50)` so any borderline items deferred during the chat outage (`J-04`) are re-evaluated cleanly!
-5. **Gated `run-once` drain hygiene (`W-04`)**:
-   - `run_llm_once_slot` filters allowed types by `--stage` (`cluster` / `enrich` / `all`) and tracks `enrich_enabled` independently. If `embed_breaker` trips during `run-once`, `cluster_item` degrades cleanly to URL-only + `semantic_cluster_pending = TRUE` + chains `enrich_item` (completing without spinning, `Q-2`). If `chat_breaker` trips or `enrich_gate` blocks during `run-once`, `enrich_enabled` flips `False`, remaining `enrich_item` jobs are counted in `jobs_deferred`, and `run-once` finishes cleanly (`status = "partial"`).
+   - When `enrich_item` or `confirm_same_story()` succeeds (real LLM call): `chat_breaker.record_success()` and clear `app_settings.llm_unavailable_since`/`llm_last_error`.
+5. **Cron-mode (`worker run-once`) steady-state recovery & drain hygiene (`W-04`, `J-03-F1`)**:
+   - `run_llm_once_slot` filters allowed types by `--stage` (`cluster` / `enrich` / `all`) and tracks `enrich_enabled` independently.
+   - **Cron-mode recovery across runs (`J-03-F1`)**: Whenever `cluster_item` is in the requested stages (`all` or `cluster`) and `cluster_gate.allow_any` and `settings.embed_configured`:
+     - Before draining (and again whenever the `cluster_item` queue empties while `time.monotonic() < deadline`), check if any eligible `semantic_pending_reason` rows exist.
+     - On the first check in a `run-once` process when pending rows exist (before any `embed()` call has confirmed runtime health), run one `check_embed_health(force=True)` (and `check_llm_health(force=True)` if `'chat_outage'` rows exist): if unhealthy, open the respective breaker immediately without enqueuing pointless recovery jobs; if healthy, call `enqueue_semantic_recovery_chunk(..., limit=50)` and repeat after each chunk finishes until `0` eligible pending items remain or `deadline` is reached!
+   - If `embed_breaker` trips during `run-once`, new `cluster_item` jobs degrade cleanly to URL-only + `semantic_pending_reason = 'embed_outage'` + chain `enrich_item` (and no further recovery chunks are swept in this run). If `chat_breaker` trips or `enrich_gate` blocks during `run-once`, `enrich_enabled` flips `False`, remaining `enrich_item` jobs are counted in `jobs_deferred`, and `run-once` finishes cleanly (`status = "partial"`).
 
 ### 6.3 Two-Phase Lock-Free `run_cluster_item` & Updated `run_enrich_item` (`C1`, `C3`, `C10`, `J-01`, `J-03`, `J-04`)
 - **`run_cluster_item`** (`worker/stages/cluster_item.py`):
@@ -513,7 +540,7 @@ On each iteration of `run_llm_daemon_loop`:
      - Lock `Item` `FOR UPDATE` (`id ASC`).
      - Lock affected `Cluster`(s) (`item.cluster_id` if any, `target_cluster_id` if any, sorted `id ASC`) `FOR UPDATE`; re-verify `deleted_at IS NULL`, exclusions, and `item_count < 50`.
      - Fence `complete_job_with_payload` (`jobs`, recording `outcome = "degraded_url_only"` if `degraded_semantic`, `"borderline_deferred"` if `borderline_deferred`, else `None`); rollback completely on lease loss (`C3`).
-     - Assign/create cluster (applying §5.5 single-item move & `Q-5` transition sync rules), write provenance (`cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at`), set `item.semantic_cluster_pending = (degraded_semantic or borderline_deferred)` (clearing it to `False` on normal completion!).
+     - Assign/create cluster (applying §5.5 single-item move & `Q-5` transition sync rules), write provenance (`cluster_match_reason`, `cluster_match_similarity`, `cluster_matched_at`), set `item.semantic_pending_reason = 'embed_outage'` if `degraded_semantic`, `'chat_outage'` if `borderline_deferred`, else `NULL` (clearing it on normal completion!).
      - Chain `enrich_item` via `enqueue_or_mark_rerun` when `chain_enrich` is `True`, `item.state == 'unread'`, and `feed.status == 'active'` (all exact-URL inheritance is resolved lazily in `enrich_item`, `J-01`).
      - Check `ClusterInputFingerprint` + `completed_payload.get("rerun_requested")` (`W-02`); clear `embed_unavailable_since` on `embed()` success (and `llm_unavailable_since` on `confirm_same_story()` success); call `sync_log.record(session, events)` last and commit!
 - **`run_enrich_item` update (`worker/stages/enrich_item.py`)**:
@@ -527,7 +554,7 @@ On each iteration of `run_llm_daemon_loop`:
 - `smartrss worker run-once --stage cluster` (and `--stage all` includes `cluster_item`; `RunOnceSummary` and `pipeline_runs.items_clustered` report clustered count).
 - **`smartrss cluster backfill [--scope working-set|unread|all] [--since-days 14] [--semantic-pending] [--limit N] [--json]` (`Q-4`, `J-03`)**:
   - Default `--scope working-set`: idempotently enqueues `cluster_item` (`priority = 90`, `payload = {"is_backfill": True, "chain_enrich": False}`) in 500-row chunks (`D1`) for items with `cluster_id IS NULL`, `extraction_status != 'pending'`, and (`state = 'unread' OR is_starred = TRUE OR (state = 'read' AND fetched_at >= now() - make_interval(days => :since_days))`). Never overwrites existing enrichments (`J-07`).
-  - With `--semantic-pending`: targets items where `semantic_cluster_pending = TRUE` within `--since-days` (default `14`).
+  - With `--semantic-pending`: targets items where `semantic_pending_reason IS NOT NULL` within `--since-days` (default `14`, or `--all` for any age).
   - Wired into `scripts/setup-server.sh` after `smartrss db migrate` (idempotent no-op on re-runs); `setup-server.sh` also runs `smartrss llm health` (non-fatal) and prints the exact `ollama pull nomic-embed-text` hint if the embedding model is missing (`J-03`).
 - **`smartrss cluster re-embed [--model <name>] [--since-days 30] [--all] [--recluster] [--wait-slot-seconds 30] [--json]` (`J-12`)**:
   - Verifies target embedding model via `check_embed_health(force=True)` (exits `1` if missing/unreachable).
@@ -576,7 +603,7 @@ On each iteration of `run_llm_daemon_loop`:
 | :--- | :--- |
 | `GET /api/v1/clusters/{cluster_id}` | `404` if missing or `deleted_at IS NOT NULL`. Returns `{cluster: SyncClusterDTO, items: list[ClusterMemberDTO]}` (ordered by representative first, then `fetched_at ASC`, capped at 100 items, batch-hydrated with enrichments, tags, and server-side merge provenance `cluster_match_reason` + `cluster_match_similarity` for auditability, `J-14`). |
 | `GET / PATCH /api/v1/settings` | Extended with `clustering_enabled`, `cluster_window_hours` (`1..720`), `cluster_max_span_hours` (`1..2160`), `cluster_borderline_llm_enabled`, and `cluster_model_thresholds` (validated `0.50 <= borderline_threshold <= auto_merge_threshold <= 0.99`, max 20 model keys, key length `1..200`, `422` on invalid). Pause `FALSE → TRUE` also unloads `LLM_EMBED_MODEL` on Ollama post-commit (`Q-7`). |
-| `GET /api/v1/system/health` | Strictly read-only (`H-05`, `C6`): adds `embedding: EmbeddingHealthResponse` (`configured`, `enabled`, `runtime`, `model_name`, `status`, `dimensions`, `semantic_pending_count`, `unavailable_since`, `breaker_open`, `checked_at`, `error`). Reads worker-owned `app_settings.embed_unavailable_since`/`embed_last_error` and `COUNT(*) FROM items WHERE semantic_cluster_pending = TRUE` before ending the read-only DB tx, then runs cached non-blocking `check_embed_health()`. *(No `hnsw_index_present` per `Q-6`/`J-05`.)* |
+| `GET /api/v1/system/health` | Strictly read-only (`H-05`, `C6`): adds `embedding: EmbeddingHealthResponse` (`configured`, `enabled`, `runtime`, `model_name`, `status`, `dimensions`, `semantic_pending_count`, `unavailable_since`, `breaker_open`, `checked_at`, `error`). Reads worker-owned `app_settings.embed_unavailable_since`/`embed_last_error` and `COUNT(*) FROM items WHERE semantic_pending_reason IS NOT NULL` before ending the read-only DB tx, then runs cached non-blocking `check_embed_health()`. *(No `hnsw_index_present` per `Q-6`/`J-05`.)* |
 | `GET /api/v1/system/metrics` | `stage_metrics` automatically includes `cluster_item` latency (`p50`/`p95`/`avg`/`max`) and failure rate; `PipelineRunResponse` exposes `items_clustered` (already persisted on `pipeline_runs`). |
 
 ---
@@ -667,7 +694,7 @@ Walked against [docs/review-checklist.md](../review-checklist.md):
 | **`1e-T04`** | Integration (Real PG) | Alembic `0005` upgrade → downgrade → upgrade on scratch PG16+`pgvector` DB (verifying `ck_item_embeddings_dims_match` rejects mismatched dims `J-13`, and circular FK `items.cluster_id` → `clusters` downgrade order); pre-`0005` client watermark pulls 5 new `app_settings` clustering fields (`W-13`); strict `SyncLogWriter` guard (`D2`, `Q-5`) verifying singleton clusters emit zero `cluster` sync events, `1 → 2` requires `upsert`, `2 → 1` requires `delete`, and internal `items`/`app_settings` columns emit zero sync events. |
 | **`1e-T05`** | Integration (Real PG) | Exact cross-feed `canonical_url` deduplication, `fetch_full_text = false` routing (`J-02`) & lazy inheritance lifecycle (`J-01`, `J-08`): (a) Feed B (including `fetch_full_text = false` feeds!) arrives after Feed A completed enrichment → joins A's cluster, lazy `enrich_item(B)` copies enrichment (`status='inherited'`), copies tags, rebuilds `search_vector`, records `readiness_lag_ms`, makes 0 LLM calls; (b) Feed B arrives while `enrich_item(A)` is queued/running → `enrich_item(B)` defers (`inherit_deferrals=1`, no attempt consumed), then inherits atomically once `A` completes; (c) **primary A is split out** while queued, OR hits **any `enrich_item` skip path** (missing/read/muted), OR dead-letters → `B` wakes up and enriches itself cleanly (zero stranded items, `J-01`); (d) muted feed A + active feed B → `B` joins cluster and enriches normally; (e) Feed B has distinct >= 280 char linkblog commentary → joins cluster AND runs its own LLM enrichment; (f) same-feed shared-link entries (incl. `fetch_full_text = false`) NEVER collapse; (g) `poll_feed`, `extract_content`, `search reindex`, **`GET /api/v1/search?depth=...&min_tier=...`**, and **failed manual re-enrich of an inherited item** all preserve/include `status='inherited'` (`J-08`, `D7`). |
 | **`1e-T06`** | Integration (Real PG) | Semantic `pgvector` exact-window clustering & anti-snowball (`Q-6`, `J-05`, `J-14`): (a) two cross-feed items with different URLs and cosine similarity `>= auto_merge_threshold` collapse pre-enrichment and record `cluster_match_reason='embedding_auto'` + `cluster_match_similarity` (`J-14`); (b) `effective_sim` in `[borderline, auto_merge)` invokes `confirm_same_story` (`True` merges with `'embedding_llm_confirmed'`, `False` or parse error keeps separate); (c) anti-snowball test: A-B (`0.93`) and B-C (`0.93`) where A-C is `0.60` does NOT chain C into A's cluster; (d) `MAX_AUTO_CLUSTER_SIZE = 50` and `cluster_window_hours` / `cluster_max_span_hours` boundaries respected; (e) both `768d` and `4096d` exact window scans run cleanly across 200+ out-of-window rows. |
-| **`1e-T07`** | Integration (Real PG) | `cluster_item` priority ordering, URL-only mode, `Q-2` degrade-and-enrich, `J-04` borderline chat-outage anti-spin & gated `run-once`: (a) `cluster_item` claims ahead of `enrich_item` at equal priority under `LOCK_LLM_SLOT`; (b) with `LLM_BASE_URL=""` or `LLM_EMBED_MODEL=""`, exact-URL dedup runs immediately even when `enrich_item` is gated; (c) **embedding outage (`ConnectError`), `404 model_missing`, `401`, and repeated config `400`** open `embed_breaker` (`embed_unavailable_since`), degrade `cluster_item` cleanly to URL-only + `semantic_cluster_pending = TRUE`, **still enrich newly arriving items immediately** (`Q-2`/`J-03`), and automatically semantically cluster those items after `embed_breaker` recovers; (d) **borderline pair during a chat outage** with 3 more queued `cluster_item` jobs (`J-04`): all 3 other jobs complete, borderline item persists its embedding once (`embed()` called `== 1` time), marks `semantic_cluster_pending = TRUE`, zero spin, and re-evaluates after `chat_breaker` recovers; (e) gated `run-once --stage all` / `--stage cluster` exits promptly (`< 5s`, `status="partial"`, exact `jobs_deferred`); (f) dead-lettered `cluster_item` still chains `enrich_item`; (g) `clustering_enabled=False` skips clustering and chains `enrich_item`. |
+| **`1e-T07`** | Integration (Real PG) | `cluster_item` priority ordering, URL-only mode, `Q-2` degrade-and-enrich, `J-03-F1` steady-state recovery (daemon > 50 items & cron `run-once`), `J-04` borderline chat-outage anti-spin & gated `run-once`: (a) `cluster_item` claims ahead of `enrich_item` at equal priority under `LOCK_LLM_SLOT`; (b) with `LLM_BASE_URL=""` or `LLM_EMBED_MODEL=""`, exact-URL dedup runs immediately even when `enrich_item` is gated; (c) **embedding outage (`ConnectError`), `404 model_missing`, `401`, and repeated config `400`** open `embed_breaker` (`embed_unavailable_since`), degrade `cluster_item` cleanly to URL-only + `semantic_pending_reason = 'embed_outage'`, **still enrich newly arriving items immediately** (`Q-2`/`J-03`), and after accumulating **> 50** (e.g. `65`) pending items and recovering, the steady-state sweep re-clusters **all 65** to `semantic_pending_count == 0` (`J-03-F1`); also runs **two consecutive `worker run-once` invocations** across an outage (Run 1 degrades and exits; Run 2 probes healthy and drains all pending items to `0`, proving cron-mode recovery, `J-03-F1`); (d) **borderline pair during a chat outage** with 3 more queued `cluster_item` jobs (`J-04`): all 3 other jobs complete, borderline item persists its embedding once (`embed()` called `== 1` time), sets `semantic_pending_reason = 'chat_outage'`, zero spin (and is NOT re-swept while `chat_breaker` remains open), and re-evaluates to `NULL` once `chat_breaker` recovers; (e) gated `run-once --stage all` / `--stage cluster` exits promptly (`< 5s`, `status="partial"`, exact `jobs_deferred`); (f) dead-lettered `cluster_item` clears `semantic_pending_reason = NULL` and still chains `enrich_item`; (g) `clustering_enabled=False` skips clustering and chains `enrich_item`. |
 | **`1e-T08a`** | Integration (Real PG, `T6`) | `cluster_item` lease-loss rollback (`C3`) and stale-input / `rerun_requested` rerun (`C1`, `W-02`): stolen lease mid-embed rolls back cluster writes completely; content update mid-embed triggers 1 fresh `cluster_item` rerun with updated `input_hash`. |
 | **`1e-T08b`** | Integration (Real PG, `T6`, `C10`, `J-10`) | Forced-overlap lock-order tests (`max_attempts=1`, zero internal retries, barriers between locks) on **real concurrent production writer pairs**: (1) `sync/push(split_cluster + archive-restore)` vs. `enrich_item` (inheritor refresh + cluster metadata update) and vs. `cluster_item` write tx; (2) I/O pool `extract_content` / `poll_feed` calling `enqueue_or_mark_rerun("cluster_item", ...)` vs. `cluster_item` write tx; (3) reaper/dead-letter hooks (`mark_cluster_item_failed`, `mark_enrich_item_failed`) vs. `sync/push(split_cluster)` and `extract_content`. Plus secondary direct `cluster_item` vs `enrich_item` order assertion. Zero `40P01` deadlocks; each pair proven to deadlock when its lock order is inverted. |
 | **`1e-T09`** | Integration (Real PG) | Cluster move, `split_cluster` & exclusion invariants (`Q-5`, `J-01`): (a) `POST /api/v1/sync/push` `split_cluster` splits item into new singleton cluster (zero `cluster` upsert for new singleton!), records `cluster_exclusions`, recomputes source cluster (emitting `cluster` `delete` on `2 → 1` drop or `upsert` on `3 → 2`), emits `item` `upsert`; (b) re-running `cluster_item` on split item OR remaining member NEVER re-merges them (bi-directional exclusion); (c) splitting an item already in another cluster returns `superseded` (`cluster_changed`) with `SyncPushItemSnapshot.cluster_id`; splitting a singleton returns `superseded` (`already_singleton`); (d) duplicate `client_mutation_id` (and uppercase UUID variant, `K-05`) replays idempotently; (e) splitting the **primary** while its duplicate's `enrich_item` is deferred lets the duplicate enrich itself cleanly (`J-01`); (f) moving a singleton into a cluster propagates third-party exclusions. |
@@ -677,7 +704,7 @@ Walked against [docs/review-checklist.md](../review-checklist.md):
 | **`1e-T13`** | Frontend Unit (`vitest`) | `reconciliation.ts`, `outbox.ts`, `engine.ts`, `normalize.ts`: `split_cluster` optimistic overlay (`B1`) & `superseded`/`rejected` rollback via `SyncPushItemSnapshot.cluster_id`, `enqueueMarkClusterRead` `scope='items'` expansion & chunking, 48h replay journal promotion on `epoch_mismatch`, `cluster` `delete` tombstone removal (incl. `2 → 1` drops), and orphan cluster local eviction (`evictStaleLocalItems`). |
 | **`1e-T14`** | Frontend E2E (Playwright) | Grouped cluster triage & offline actions against real API/PG: cross-feed cluster renders as single grouped row (`N sources`), expands inline to show individual sources, reading one source marks only that item read (`FR-STATE-03`), `"Mark cluster read"` (`Shift+M`) marks all known members read (and works offline → reconnect flush), `"Split from Cluster"` works offline (detaches immediately, survives offline reload, syncs cleanly on reconnect, stays split), `"Inherited from primary"` badge renders safely, and Settings/System Health show clustering controls & embedding runtime status. |
 | **`1e-T15`** | Property (`hypothesis`) | Property-based test over random sequences of exact-URL arrivals, semantic merges, `split_cluster`, `enrich_item` completions/skips, and `sync/pull` replays verifying: every non-deleted cluster has `item_count == actual member count >= 1`, `representative_item_id` is always a current member, `max_relevance_tier` matches `MAX` of members, no excluded `(item, cluster)` pair is ever co-located, **no item has a non-terminal enrichment state without an active job (`J-01`)**, and synced clusters on the wire always satisfy `item_count >= 2` (`Q-5`). |
-| **`1e-T16`** | Opt-in `pytest -m live_llm` | Live embedding & clustering benchmark against local Ollama (`nomic-embed-text:latest` with `clustering: ` prefix and `qwen3-embedding:8b-q8_0` with `qwen3_story_v1` prefix) and `llama-server --embedding` on the full >= 60-pair curated corpus (same-story, same-topic-different-story, unrelated): verifies cosine separation against §5.4's calibrated thresholds (`(0.81, 0.88)` / `(0.65, 0.78)`), records single-item latency (`< 50 ms`/item target for `nomic-embed-text`), and verifies borderline `confirm_same_story()` accuracy/latency. *(Hardware note: provisional on Ryzen AI Max+ PRO 495 until re-run on target Ryzen AI Max+ 395.)* |
+| **`1e-T16`** | Opt-in `pytest -m live_llm` | Live embedding & clustering benchmark against local Ollama (`nomic-embed-text:latest` with `clustering: ` prefix and `qwen3-embedding:8b-q8_0` with `qwen3_story_v1` prefix) and `llama-server --embedding` loading the committed 60-pair corpus [`backend/tests/fixtures/clustering/calibration_pairs.json`](../../backend/tests/fixtures/clustering/calibration_pairs.json) (`J-06-F1`) and comparing against [`calibration_results_ollama_495.json`](../../backend/tests/fixtures/clustering/calibration_results_ollama_495.json): verifies cosine separation against §5.4's calibrated thresholds (`(0.81, 0.88)` / `(0.65, 0.78)`), records single-item latency (`< 50 ms`/item target for `nomic-embed-text`), and verifies borderline `confirm_same_story()` accuracy/latency. *(Hardware note: provisional on Ryzen AI Max+ PRO 495 until re-run on target Ryzen AI Max+ 395.)* |
 
 ---
 
@@ -688,7 +715,7 @@ All six owner decisions from [2026-11-28-1e-design-review.md](../reviews/2026-11
 | ID | Owner Decision | Where Reflected |
 | :--- | :--- | :--- |
 | **`Q-1`** | Default embedding model: **`nomic-embed-text:latest`** with fixed `clustering: ` input template (`nomic_clustering_v1`) and thresholds calibrated from real distributions (`(0.81, 0.88)` measured on 60 pairs on local Ollama `0.40.18`; `qwen3-embedding:8b-q8_0` `(0.65, 0.78)` with `qwen3_story_v1`). Recorded in `docs/requirements.md` §7 #3. | §2.1, §5.1, §5.4, §10.2 (`1e-T16`), `docs/requirements.md` §7 #3 |
-| **`Q-2`** | Embedding `404` / outage: **degrade and keep enriching** (`cluster_item` runs exact-URL dedup, sets `items.semantic_cluster_pending = TRUE`, chains `enrich_item`, surfaces problem in System Health, and automatically re-clusters on recovery). Draft's "hold" behavior removed. | §3.3, §6.2, §6.3, §6.4, §7.2, `1e-T07` |
+| **`Q-2`** | Embedding `404` / outage: **degrade and keep enriching** (`cluster_item` runs exact-URL dedup, sets `items.semantic_pending_reason = 'embed_outage'`, chains `enrich_item`, surfaces problem in System Health, and a steady-state chunked sweep in both daemon & cron `run-once` drains all pending items to `0` on recovery). Draft's "hold" behavior removed. | §3.3, §6.2, §6.3, §6.4, §7.2, `1e-T07` |
 | **`Q-3`** | Borderline LLM confirmation: **enabled by default** (`cluster_borderline_llm_enabled = TRUE`), toggleable in Settings, with early embedding persist + conservative zero-spin chat-outage handling (`J-04`). | §3.3, §4.3, §5.4, §6.2, §6.3, `1e-T07` |
 | **`Q-4`** | Upgrade backfill scope: **working set** (`unread` + `starred` + last 14 days `read`), wired into `scripts/setup-server.sh`, never overwriting existing enrichments (`J-07`). | §5.3, §6.4, `1e-T11` |
 | **`Q-5`** | Singleton clusters on the wire: **sync only clusters with `item_count >= 2`** (`1 → 2` emits `upsert`, `2 → 1` emits `delete`, bootstrap carries only multi-item clusters, client treats absent cluster as standalone). | §3.1, §3.4, §5.5, §7.1, §8.2, `1e-T04`, `1e-T09`, `1e-T10`, `1e-T12`, §12 |
@@ -704,7 +731,7 @@ When `1e` is implemented, update all affected specifications in the same commit:
 - **`.agents/skills/re-embed-and-recluster/SKILL.md`**: Add the model-switching re-embed/re-cluster operational skill (`data-model.md` §4.7).
 - **`docs/requirements.md` §7 #3**: Already updated with `Q-1` (`nomic-embed-text:latest` + `clustering: ` prefix); record `1e-T16` provisional 495 benchmark note after implementation.
 - **`docs/data-model.md`**:
-  - **§4.5 (`items`)**: Add `items.cluster_id`, server-only `items.semantic_cluster_pending`, `items.cluster_match_reason`, `items.cluster_match_similarity`, and `items.cluster_matched_at` (`J-03`, `J-14`).
+  - **§4.5 (`items`)**: Add `items.cluster_id`, server-only `items.semantic_pending_reason`, `items.cluster_match_reason`, `items.cluster_match_similarity`, and `items.cluster_matched_at` (`J-03`, `J-03-F1`, `J-14`).
   - **§4.6 (`item_enrichments`)**: Add `inherited_from_item_id`; confirm `1d` invariant (*"awaiting-enrichment items have no `is_current` row"*) holds in `1e` via lazy inheritance (`J-01`).
   - **§4.7 (`item_embeddings`)**: Document `input_kind` per-model template contract (`J-06`), `input_hash`, `CHECK (vector_dims(embedding) = dimensions)` (`J-13`), and note partial HNSW indexes deferred to Phase 3 (`Q-6`).
   - **§4.8 (`clusters`)**: Add `cluster_exclusions` to entity list; document the anti-snowball single-item move policy (no multi-member cluster merges, `J-11`) and note `feedback_events` split audit is deferred to `1g`.
