@@ -1,0 +1,266 @@
+# Design Review — Milestone `1e` Component Design (Deduplication, Versioned Embeddings & Story Clustering)
+
+- **Date**: 2026-11-28
+- **Scope**: [`docs/design/1e-deduplication-and-clustering.md`](../design/1e-deduplication-and-clustering.md) (status `In Design Review`, commit `fe1276d` on branch `milestone/1e`). The review also covers the existing code the design changes or depends on: `worker/stages/extract_content.py`, `worker/stages/poll_feed.py`, `worker/stages/enrich_item.py`, `worker/llm_slot.py`, `jobs/queue.py`, `search/fts.py`, `sync/schemas.py`, `sync/service.py`, `api/routes/items.py`, `api/routes/feeds.py`, and `frontend/src/db/schema.ts` / `types/sync.ts`.
+- **Specs checked against**:
+  - `requirements.md` (`FR-LLM-03`, `FR-STATE-03`, `FR-STATE-04`, `FR-SYNC-01`, `FR-SYNC-03`, `FR-SYNC-04`, `FR-UI-01`, `FR-UI-02`, `NFR-SEC-03`, `NFR-SYNC-02`, `NFR-LLM-01`, `NFR-OPS-01`, §6 `1e` row, §7 #3);
+  - `data-model.md` (§3.1, §3.2, §3.3, §4.5–§4.9, §5.1, §5.2, §6.2);
+  - `architecture.md` §4.1;
+  - ADRs `0003`, `0004` and `0006`;
+  - `development-process.md` §2.4 and §7, and `review-checklist.md`;
+  - the `1b`, `1c` and `1d` designs.
+- **Reviewer**: Claude Code (Claude Opus 5.5)
+- **Finding prefix**: `J` (`J-01`–`J-14`)
+- **Status**: `Open` — owner decisions `Q-1`–`Q-6` recorded 2026-11-28
+
+## Review outcome
+
+The design is ambitious and mostly well aligned with the existing code. Its strongest parts:
+
+- **Clustering runs before enrichment.** Exact-URL duplicates are found before any LLM call, and `cluster_item` sorts ahead of `enrich_item` at equal priority. This is the right shape for `FR-LLM-03`'s "collapse pre-enrichment" exit criterion.
+- **Embeddings are versioned by model.** `item_embeddings` is keyed by `(item_id, model_name)` with an explicit `dimensions` column and an `input_hash`. A model switch never mixes vector spaces, and re-embedding is idempotent.
+- **Anti-snowball guard.** `effective_sim = min(sim_best, sim_rep)` plus `MAX_AUTO_CLUSTER_SIZE` and a max span stop A–B–C chaining. Moving an item out of a multi-member cluster moves only that item, never the cluster.
+- **Exclusions work in both directions.** The `cluster_exclusions` check covers both "B back into C1" and "a C1 member into B's new cluster".
+- **The client side reuses proven machinery.** `split_cluster` is folded into the pure `applyOutboxToItem` overlay, "Mark cluster read" delegates to the existing `scope='items'` bulk read, the Dexie schema already has `clusters` and `items.cluster_id` (verified), and the 48 h replay journal covers both.
+- **The security boundary stays narrow.** Embedding endpoints come only from env vars, the adapter keeps `follow_redirects=False` / `trust_env=False`, vectors are validated and normalised, and the borderline prompt reuses the nonce fences.
+
+**Main risks:**
+
+1. **Items can be left `pending` forever, and enrichment can stall entirely** (`J-01`, `J-03`). The "pending inheritor" mechanism keeps an inheritor waiting for its primary's enrichment. Several paths never wake it up: the primary is split out of the cluster, or the primary's job ends through a skip path that doesn't promote. The `1d` backfill then can't rescue it either. Separately, `enrich_item` is only ever chained after `cluster_item` finishes. So an embedding outage, or a default embedding model that was never pulled, holds back enrichment of **every new item**. That is a regression from `1d`.
+2. **One borderline item can block all clustering while the chat LLM is down** (`J-04`). The design releases a borderline `cluster_item` without consuming an attempt when `confirm_same_story()` hits a chat outage. The embedding isn't persisted on release, and the same job is first in claim order again. The loop re-embeds and re-releases it forever, and every other `cluster_item` waits behind it.
+3. **Items from feeds with `fetch_full_text = false` skip clustering entirely** (`J-02`). `poll_feed` enqueues `enrich_item` for them directly, at two call sites the design doesn't mention.
+
+| Severity | Count | IDs |
+| :--- | :--- | :--- |
+| Blocker | 0 | — |
+| Major | 4 | `J-01`–`J-04` |
+| Minor | 7 | `J-05`–`J-11` |
+| Nit | 3 | `J-12`–`J-14` |
+
+**Recommendation:** resolve `J-01`–`J-04` in the design text and test matrix before approval. `J-01` has a simpler alternative that removes the `pending` rows entirely (inherit lazily inside `enrich_item(B)`). `J-03` and `J-04` need an explicit "embedding/chat unavailable" degradation rule rather than "hold". Of the Minors, `J-05` (drop HNSW for `1e`) and `J-06` (fix the embedding input template, then calibrate thresholds) are the most worth doing now: both shrink the implementation, and `J-06` changes defaults the owner is being asked to approve in `Q-1`.
+
+### Claims verified vs. inferred
+
+| Claim in design | Result |
+| :--- | :--- |
+| `pgvector 0.8.7` in `pgvector/pgvector:pg16` | **Verified** on the `db-test` container (PG 16.16, `pg_available_extensions.default_version = 0.8.7`). The compose image tag is unpinned (`pgvector/pgvector:pg16`), so the version can drift on a future pull. |
+| HNSW caps: 2000 dims for `vector`, 4000 for `halfvec` | **Verified** for `halfvec`: `CREATE INDEX … USING hnsw ((CAST(e AS halfvec(4096))) halfvec_cosine_ops)` → `ERROR: column cannot have more than 4000 dimensions for hnsw index`; `halfvec(4000)` succeeds. |
+| Partial expression HNSW index is used by the similarity query | **Only with literal predicates.** With literal `model_name`/`dimensions` the plan is `Index Scan using ix_h`. With bound parameters under `plan_cache_mode = force_generic_plan` it is `Seq Scan` + `Sort` (`J-05`). |
+| `CREATE INDEX CONCURRENTLY IF NOT EXISTS` is safe to call lazily | **Refuted.** A build cancelled by `statement_timeout` leaves `indisvalid = false`. The next `IF NOT EXISTS` call prints `already exists, skipping`, and the invalid index still appears in `pg_indexes` (`J-05`). |
+| Exact window scan is "< 5 ms" | **Verified (roughly).** 73,000 random 768-dim rows (one year at 200/day), 599 inside a 72 h window: exact `ORDER BY embedding <=> q LIMIT 10` took 5.8 ms (`J-05`). |
+| Default thresholds `0.86` / `0.78` (nomic) and `0.85` / `0.76` (qwen3-embedding) | **Partly refuted** on a small hand-written sample against local Ollama 0.40.18 (`J-06`). |
+| Ollama unloads an embedding model with `{"model": m, "input": "", "keep_alive": 0}` | **Verified.** Returns `{"model": …, "embeddings": []}`. `input: []` behaves the same. |
+| 4 MiB response cap "comfortably accommodates" 64 × 4096-dim vectors | **Verified but tight.** A real `qwen3-embedding:8b-q8_0` response is ~52 KB per vector, so 64 vectors ≈ 3.3 MB (80 % of the cap). Larger dimensions, which the design accepts up to 16,000, do not fit (`J-12`). |
+| `extract_content` is the only place that chains into `enrich_item` | **Refuted.** `poll_feed.py:853` (updated entry) and `poll_feed.py:984` (new entry) enqueue `enrich_item` directly when `fetch_full_text = false` (`J-02`). |
+| Frontend needs no Dexie version bump | **Verified.** `db/schema.ts:158` already declares `clusters: "id, max_relevance_tier, last_seen_at"`, and `items` indexes `cluster_id`. |
+| `split_cluster` exists as a reserved mutation | **Verified** (`sync/schemas.py:258`). |
+| "`clustering:` task prefix" requirement for `nomic-embed-text` | **Inferred** from the upstream model card as I know it. The measured shift in `J-06` shows that the prefix changes scores materially either way. |
+
+---
+
+## 1. Major
+
+### J-01 — The `pending` inheritor mechanism can leave items unenriched forever, and nothing sweeps them up
+
+**Location:** §5.3 Case B (lines 325–328), §5.5 step 3 (line 386), §6.3 `run_enrich_item` update (lines 430–434); `worker/stages/enrich_item.py:190-255` (skip paths), `:499-565` (`mark_enrich_item_failed`), `:568-640` (`backfill_unenriched_items`).
+
+**Problem:** in Case B, `B` gets `ItemEnrichment(is_current=TRUE, status='pending', inherited_from_item_id=A.id)` and no `enrich_item(B)` job. From then on, B depends on some later event on A to either materialise its enrichment or promote it. Several paths never deliver that event:
+
+1. **The primary is split away.** Propagation in `enrich_item(A)` only covers inheritors "still in `A.cluster_id`" (line 327). If the user splits `A` (not `B`) out of the cluster, `A.cluster_id` becomes the new cluster and `B` is no longer covered. The split logic (line 386) only clears pending inheritance on the *split item itself*, never on items that inherit *from* it. `B` stays `pending` forever.
+2. **Skip paths other than "read / muted".** `run_enrich_item` completes the job and returns `skipped` in at least two places: item or feed missing (`enrich_item.py:190-211`), and background priority with non-active feed or non-unread item (`:234-255`). There is also the `locked_item is None` path after Step B (`:371-377`). The design says to promote "if `enrich_item(A)` skips", but doesn't enumerate these paths. Today, the skip path at `:234-255` calls `complete_job_with_payload` **without locking any item**. Adding promotion there (lock B1..Bk → enqueue into `jobs`) after the job is completed takes `jobs` before `items`, which is the `C10` inversion `W-03` reproduced.
+3. **Dead-letter with `rerun_requested`.** `_maybe_enqueue_dead_letter_rerun` (`llm_slot.py:270-290`) re-enqueues `enrich_item(A)` right after a dead-letter. If promotion has already moved B's waiters to `B1`, there are now two independent enrichments. If it hasn't, it's unclear which hook runs first.
+4. **No safety net.** `backfill_unenriched_items` (`enrich_item.py:590-602`) skips any item with an `is_current` row, so a stranded `pending` row is invisible to `smartrss llm backfill`. The design also breaks the `data-model.md` §4.6 invariant this relies on ("awaiting-enrichment items have no `is_current` row in `1d`") without listing it in §12.
+5. **The case decision is made before the locks.** §6.3 step 1 checks exact-URL candidates in the short read transaction. The write transaction (step 3) locks A but doesn't say that Case A/B/C is **re-decided** after the lock. If A's enrichment committed in between (only possible today through the reaper or a re-enrich path, because both stages share `LOCK_LLM_SLOT`), Case B inserts a `pending` row for a primary whose job is already `done`.
+
+**Failure scenario:** two feeds post the same article. `A` (feed 1) gets an `enrich_item` job, and `B` (feed 2) gets `pending` from A. The user opens the cluster, decides A's feed copy is a different story, and clicks "Split from cluster" on **A**. `enrich_item(A)` completes into A's new cluster. B's row is outside the propagation filter, B never gets an `enrich_item` job, and `llm backfill` skips it. B shows "pending" in the reader indefinitely.
+
+**Suggested fix (simpler design):** drop `pending` inheritor rows and do the inheritance lazily inside `enrich_item(B)`:
+
+- `cluster_item(B)` always chains `enrich_item(B)` (same priority as A's). Claim order already puts A's earlier job first.
+- At the start of `enrich_item(B)`, before any LLM call: if B has an exact-URL primary `A` in the same cluster with a current `completed` enrichment and `not has_distinct_commentary(B, A)`, copy it (`status='inherited'`) and complete the job with no LLM call.
+- If `A` still has an active `enrich_item` job, release B's job without an attempt and with `run_after = now() + 60 s`, up to a bounded number of deferrals (for example 10). After that, enrich B itself.
+- Otherwise, enrich B normally.
+
+This removes promotion, repointing, the split special case and the inheritor lock set in Step A1. Every B always has a live job until it has a result, so the `1d` backfill and dead-letter machinery keep working unchanged. Keep "re-copy on A's re-enrichment" for rows already `inherited`, which is an update to existing rows rather than a liveness dependency: enqueue `enrich_item(B)` for each, or update them in A's transaction.
+
+**Tests to add:** in `1e-T05`/`1e-T09`, split the **primary** while it is queued, then assert the inheritor ends `inherited` or `completed`. Also exercise each `enrich_item` skip path with a waiting inheritor, and assert "no item has a non-terminal enrichment state without an active job" as a `1e-T15` property.
+
+### J-02 — Items from feeds with `fetch_full_text = false` never reach `cluster_item`
+
+**Location:** §6.1 (lines 394–398); `worker/stages/poll_feed.py:842-865` and `:979-996`.
+
+**Problem:** the design re-chains only `extract_content._set_extraction_status` → `cluster_item`. Two `poll_feed` call sites enqueue `enrich_item` directly when the feed has `fetch_full_text = false`: one for new entries and one for updated entries. Items from those feeds never get a `cluster_id`, are never URL-deduplicated or semantically clustered, and always get their own LLM enrichment. In the grouped UI they appear as standalone rows next to the cluster they belong to. The upgrade backfill (`cluster_id IS NULL`) would pick up the existing ones once, but new ones keep arriving unclustered.
+
+**Failure scenario:** the owner turns off full text for a paywalled news feed (a common reason to use the toggle). Every story that feed shares with other feeds is enriched twice and listed twice, which is exactly what `1e` is meant to prevent.
+
+**Suggested fix:** route both `poll_feed` paths through `cluster_item` with the same payload as `extract_content` (`chain_enrich=True`, `is_backfill` preserved), and state in §6.1 that `cluster_item` is the **only** stage that chains into `enrich_item` for new or updated content. Check the remaining direct enqueuers (`api/routes/items.py:88` re-enrich, `api/routes/feeds.py:362` feed re-enrich, `enrich_item.py:629` backfill, `llm_slot.py:279` dead-letter rerun) and say explicitly that they bypass clustering by design. **Test:** a `fetch_full_text=false` feed in `1e-T05`(a) and (f).
+
+### J-03 — An embedding outage, or an embedding model that was never pulled, stops enrichment of every new item
+
+**Location:** §2.1 (`LLM_EMBED_MODEL` default `nomic-embed-text:latest`, line 56), §6.1 (enrich is chained only from `cluster_item`, line 397), §6.2 (line 412), §11 `Q-2` (line 599).
+
+**Problem:** with embeddings configured, `cluster_item` obeys `embed_breaker`, and a `404` or an outage releases it without an attempt ("hold"). `enrich_item` is enqueued **only** when `cluster_item` finishes, or when it dead-letters. A held `cluster_item` does neither, so no new item reaches `enrich_item`. The design's claim that an embedding failure "must never stall `enrich_item`" holds only for items that were *already* clustered.
+
+The default makes this the expected upgrade path rather than an edge case. `LLM_EMBED_MODEL` defaults to `nomic-embed-text:latest` in `Settings`, not just in `.env.example`, so a `1d` user who upgrades without running `ollama pull nomic-embed-text` gets `model_missing`. `scripts/setup-server.sh` doesn't pull host-native models. A dedicated `llama-server --embedding` that is down has the same effect.
+
+**Failure scenario:** the owner upgrades from `1d` to `1e` and runs `make setup`. Feeds keep polling, and items appear unenriched (still within `NFR-SYNC-02`). No item gets a TL;DR or tier until someone notices the System Health card. In `1d` the same setup enriched everything.
+
+**Suggested fix:** make degradation explicit and recommend the `Q-2` alternative, scoped more narrowly. When the embedding capability is unavailable (breaker open or `model_missing`), `cluster_item` still runs exact-URL dedup, chains `enrich_item`, and records `semantic_pending = true` in the job payload or on the item. A later `smartrss cluster backfill --semantic-pending` (or the half-open recovery) re-clusters those items. Embedding health stays visible in System Health. Optionally, have `setup-server.sh` probe the embedding model and print the `ollama pull` hint. **Test:** extend `1e-T07`(c) to assert that *new* items arriving during an embedding outage are still enriched, and are semantically clustered after recovery.
+
+### J-04 — A borderline item during a chat outage spins the LLM slot and blocks all clustering behind it
+
+**Location:** §4.3 failure policy (line 254), §6.2 (lines 410–419); `worker/llm_slot.py:544-636` (single loop, one breaker gate at step 1, one `gate.allow_any`, one `claim_next_job(job_types=LLM_JOB_TYPES)`).
+
+**Problem:** the design asks for two independent breakers and per-stage gates but doesn't say how the single daemon loop uses them. Today the loop checks one breaker, then one gate, and claims any job in `LLM_JOB_TYPES`. Two concrete consequences:
+
+1. **Head-of-line spin.** If `confirm_same_story()` hits a chat outage, `cluster_item` is released without an attempt and `chat_breaker` opens. The design still allows `cluster_item` while the chat breaker is open, which it has to, to honour "a chat outage must never prevent exact-URL or non-borderline clustering". The released job keeps its `priority`/`run_after`/`id`, so it is first in `claim_next_job` order again. The embedding was computed but only persisted in the write transaction, which didn't happen. The next cycle re-embeds the same item, hits the borderline band again, and releases again. That repeats every cycle, and every other queued `cluster_item` waits behind it. The loop can't know a job is borderline before embedding it, so it can't skip it either.
+2. **Unspecified claim filtering.** With the chat breaker open, the loop must not claim `enrich_item`. With the embed breaker open, it must not claim embedding-mode `cluster_item`. The design doesn't say that `job_types` (and `max_priority`) are computed per cycle from both breakers and both gates. It also doesn't say how the single probe step (`check_llm_health`) becomes two probes. Without that, either one breaker blocks both stages, which contradicts §6.2, or a claimed job of the blocked type has to be released, which risks the same spin.
+
+**Suggested fix:**
+
+- Persist the embedding (and `input_hash`) in a short transaction as soon as `embed()` succeeds, before any borderline confirmation, so a retry never re-embeds.
+- When the chat capability is unavailable, decide a borderline candidate conservatively. Either treat it as "no match" and mark the item `borderline_recheck` for a later pass, or requeue **only that job** with `run_after = now() + backoff`, so it leaves the head of the queue.
+- Specify the per-cycle computation: `allowed = {cluster_item if cluster gate ∧ (URL-only ∨ embed breaker closed)} ∪ {enrich_item if enrich gate ∧ chat breaker closed}`, passed to `claim_next_job`, with each breaker probed independently.
+
+**Test:** in `1e-T07`, put a chat outage on a borderline pair with 3 more queued `cluster_item` jobs. Assert the other 3 complete, the borderline job doesn't run `embed()` more than once, and nothing spins (bounded number of claims).
+
+---
+
+## 2. Minor
+
+### J-05 — The dynamic partial HNSW index adds fragile machinery for no benefit at the target scale (verified)
+
+**Location:** §3.2 (lines 137–157), §4.4, §7.2 `system/health` (`hnsw_index_present`), §10.2 `1e-T06`(e)/(f).
+
+**Problem:** all clustering queries filter to a 72 h window (default; max 720 h), which is about 600 rows at 200 items/day. I measured the exact cosine scan on 73,000 random 768-dim rows with 599 in the window at **5.8 ms**. The HNSW path brings several verified hazards for that saving:
+
+- **The planner can't prove a partial-index predicate from bound parameters.** With `$1`/`$2` and a generic plan, the plan is `Seq Scan` + `Sort`. psycopg 3 server-side prepares after 5 executions, and whether PostgreSQL then keeps custom plans is a cost heuristic.
+- **`CREATE INDEX CONCURRENTLY IF NOT EXISTS` never repairs an interrupted build.** I cancelled a build with `statement_timeout`: `indisvalid = false`, the next call printed `already exists, skipping`, and the index is still listed in `pg_indexes`. System Health would report `hnsw_index_present = true` for an index that's never used.
+- **CIC blocks the LLM slot.** It waits for every transaction holding an older snapshot (for example a paginated `REPEATABLE READ` bootstrap) while the worker holds `LOCK_LLM_SLOT`.
+- **Extra scope for little gain:** `iterative_scan = 'relaxed_order'` can return rows slightly out of distance order, which needs a re-sort. On top of that come the advisory lock, the 32-entry process cache, dynamic DDL naming, discovery in `downgrade()`, and two test cases.
+
+**Suggested fix:** use the exact, window-scoped scan for **all** dimensions in `1e`, driven by `items.fetched_at`, which is already indexed. Defer HNSW to Phase 3 semantic archive search, where it is actually needed; the versioned table already supports adding it later. If HNSW is kept, check `indisvalid` and `DROP INDEX CONCURRENTLY` + recreate when invalid, inline `model_name`/`dimensions` as literals via `psycopg.sql` in the query as well as the DDL, and report `hnsw_index_valid` rather than mere presence.
+
+### J-06 — Embedding input template and default thresholds are unspecified or uncalibrated (measured)
+
+**Location:** §5.1 (line 274), §5.4 step 1 (lines 336–342), §11 `Q-1`, `1e-T16`.
+
+**Problem:** I embedded 3 same-story, 3 same-topic/different-story and 2 unrelated hand-written news pairs on local Ollama 0.40.18:
+
+| Model / input | Same story | Same topic, different story | Unrelated |
+| :--- | :--- | :--- | :--- |
+| `nomic-embed-text:latest`, no prefix | 0.939, 0.802, 0.888 | 0.625, 0.710, 0.623 | 0.398, 0.371 |
+| `nomic-embed-text:latest`, `clustering: ` prefix | 0.966, 0.877, 0.929 | 0.739, **0.799**, 0.750 | 0.594, 0.574 |
+| `qwen3-embedding:8b-q8_0`, no prefix | 0.917, **0.714**, 0.800 | 0.471, 0.513, 0.557 | 0.193, 0.138 |
+
+- With the qwen3 defaults (`0.85` / `0.76`), the Fed pair (0.714) is never considered and the earthquake pair (0.800) needs the LLM. Same-story recall is poor.
+- `nomic-embed-text` is trained with task prefixes. Adding `clustering: ` lifts every score by 0.03–0.2, and puts the Fed/ECB "different story" pair (0.799) into the borderline band. The thresholds are therefore meaningless until the input template is fixed.
+- The sample is tiny and not a calibration. It is enough to show the defaults weren't derived from data.
+
+**Suggested fix:** make the per-model input template (prefix or instruction) part of the contract. Make it part of `input_kind`, and therefore of `input_hash`, so a template change triggers re-embedding. Run `1e-T16` on a curated set of at least ~50 pairs **before** the owner approves `Q-1` and the defaults, and record the observed distributions in the design. Pick the qwen3 thresholds from data or drop that built-in entry.
+
+### J-07 — Inheritance overwrites an item's own completed enrichment during backfill or re-clustering
+
+**Location:** §5.3 (line 318: the eligibility check looks only at `B.state` and `feed.status`), §6.4 `cluster backfill`, `--recluster`.
+
+**Problem:** `smartrss cluster backfill` (wired into `setup-server.sh`) runs `cluster_item` over the working set, which after a `1d` upgrade is mostly already enriched. For an unread `B` with its own `completed` enrichment that exact-URL-matches `A`:
+
+- in Case A, B's own result is flipped `is_current = FALSE` and replaced by a copy of A's;
+- in Case B, it is replaced by a `pending` row, so the reader shows an enriched item regressing to "pending".
+
+`--recluster` after a model switch does the same.
+
+**Suggested fix:** only inherit when B has no current `completed` row, or skip inheritance for `chain_enrich = False` / backfill jobs. With the `J-01` alternative this falls out naturally, because inheritance only happens inside `enrich_item(B)`. **Test:** in `1e-T11`, a backfill over an already-enriched duplicate pair leaves both enrichments unchanged.
+
+### J-08 — Several readers still treat only `completed` as enriched (`D7` class)
+
+**Location:** §5.3 step 4 (line 332), §8.2.
+
+**Problem:** the design lists `poll_feed`, `extract_content` and `reindex_all_items`. A grep for `status == "completed"` finds more:
+
+- `search/fts.py:393` — server search filters `depth=` / `min_tier=` silently exclude every inherited item.
+- `worker/stages/enrich_item.py:527` — `mark_enrich_item_failed` preserves only `completed`. If the user clicks re-enrich on an inherited item and the LLM then fails permanently, the inherited enrichment is replaced by a `failed` current row.
+- `enrich_item.py:328` — the readiness-lag check. Inherited items never record `readiness_lag_ms`, so readiness metrics undercount exactly the items `1e` speeds up.
+
+**Suggested fix:** replace the list in §5.3 step 4 with "every reader of `ItemEnrichment.status`", name the three above, and add a static test that fails on new bare `== "completed"` comparisons against enrichment status outside an allow-list. **Test:** in `1e-T05`(g), add the search filter and the failed re-enrich of an inherited item.
+
+### J-09 — One cluster row per item roughly doubles sync traffic, and bootstrap page 1 carries all working-set clusters unpaginated
+
+**Location:** §3.1 (lines 115–117), §7.1 step 3 (lines 460–472); `sync/service.py:261-265` (items are paginated by `limit`).
+
+**Problem:** every processed item creates a singleton cluster, about 73k rows a year. Each one is a synced entity, so each ingest emits an `item` + `cluster` upsert, and each enrichment emits another `cluster` upsert, because the tier and representative change. Bootstrap page 1 returns every working-set cluster in one response. At the default 30-day expiry that is roughly 6–9k rows, plus one per starred item forever, while items are carefully paginated. The rationale (exclusions stay valid after a 2 → 1+1 split) doesn't need singleton rows: after the split, `B` stays in `C1` (count 1) and `A` gets a new cluster, or `cluster_id = NULL`, with exclusion `(A, C1)`.
+
+**Suggested fix:** either (a) page clusters with the items that reference them (send the clusters for each item page), or (b) sync only clusters with `item_count >= 2`. In (b) the client treats a missing cluster as standalone, and the server emits `cluster` `delete` when a cluster drops to 1. Option (b) also keeps Dexie small. Whichever is chosen, update `data-model.md` §5.1 / §6.2. **Test:** in `1e-T10`, bootstrap a working set of more than `limit` items in multiple clusters, with page sizes bounded.
+
+### J-10 — The lock-order test targets an interleaving production can't produce, and misses the ones it can
+
+**Location:** §3.5 (lines 196–201), §10.2 `1e-T08b` (line 580).
+
+**Problem:** `cluster_item` and `enrich_item` both run under `LOCK_LLM_SLOT`, concurrency `1` across the daemon and `run-once`, so their write transactions never overlap. `1e-T08b`'s headline case ("proven to deadlock if `enrich_item` locks `clusters` after `jobs`") is therefore only reachable by bypassing the slot. The writers that *do* run concurrently with slot jobs are:
+
+- `sync/push` (`split_cluster`, state changes that emit cluster upserts) against `enrich_item(A)` propagation and the `cluster_item` write;
+- `extract_content` / `poll_feed` (I/O pool) re-enqueueing `cluster_item(X)` via `enqueue_or_mark_rerun` while `cluster_item(X)` is running;
+- the reaper and dead-letter hooks (`mark_cluster_item_failed`, `mark_enrich_item_failed` + promotion) running in fresh transactions.
+
+The promotion-in-skip-path ordering (`J-01` item 2) is one of these.
+
+**Suggested fix:** rewrite `1e-T08b` around those real pairs, using barriers between lock acquisitions and `max_attempts=1` (`T6`). Keep the slot-bypassing test only as an extra.
+
+### J-11 — Design deviations from `data-model.md` / `architecture.md` are missing from the §12 sync plan
+
+**Location:** §12 (lines 605–614).
+
+**Problem:** the design changes approved specs in ways §12 doesn't list:
+
+- **Merging.** `data-model.md` §4.8 says "Merging cluster B into A reassigns B's items to A". The design never merges multi-member clusters, only single items (§5.5 step 2). That is the right call for anti-snowball, but two clusters of the same story that formed separately (for example during an embedding outage) are never consolidated.
+- **`pending` current rows** contradict §4.6 ("awaiting-enrichment items have no `is_current` row"); see `J-01`.
+- **`cluster_exclusions`** isn't in the §4.8 entity list, and the `1g` `feedback_events` audit is deferred.
+- **Pipeline wording.** `architecture.md` §4.1 says that inheritance applies to "an already-enriched item". The design extends it to in-flight primaries.
+
+**Suggested fix:** list each item in §12 with the target section. State the "no multi-member merge" rule as a decision, and either add a re-cluster consolidation pass to `smartrss cluster backfill` or accept the limitation explicitly.
+
+---
+
+## 3. Nit
+
+### J-12 — The embedding response cap doesn't scale with batch size or dimensions, and overflow is classified as item-specific
+
+**Location:** §2.2 (line 73), §2.1 `LLM_EMBED_BATCH_SIZE`, §4.2 step 1 (`dim <= 16000`), §6.2 Class 2.
+
+The measured ~52 KB per 4096-dim vector means `64 × 8192` dims ≈ 6.7 MB and `64 × 16000` ≈ 13 MB, both over the 4 MiB cap. An oversized **batch** in `re-embed` is a configuration problem (`L8`), not a property of one item. Derive the cap from `batch × dims × ~13 bytes`, or cap accepted dimensions at 4096 in `1e`, and treat a batch overflow as a config error that halves the batch.
+
+### J-13 — No check that stored vectors match `dimensions`
+
+**Location:** §3.2 DDL (lines 121–130).
+
+The column is untyped `VECTOR`, so a row whose `embedding` length disagrees with `dimensions` is accepted. Add `CHECK (vector_dims(embedding) = dimensions)`. It's cheap, and it guarantees the casts in any future partial index never fail on a bad row.
+
+### J-14 — Merge decisions aren't recorded anywhere
+
+**Location:** §5.4 (`match_reason`), §4.3 (`reason`).
+
+`match_reason`, the similarity, and the borderline `reason` are computed but have no column or metric. Without them the owner can't audit a bad merge or tune thresholds from production data. Store `cluster_match_reason`, `cluster_match_similarity` and `cluster_matched_at` on `items` (server-only), or in `stage_metrics`, and surface them in the Story Cluster panel or System Health.
+
+---
+
+## Owner questions
+
+| ID | Question | Reviewer view |
+| :--- | :--- | :--- |
+| `Q-1` | Default embedding model | `nomic-embed-text:latest` looks reasonable (small, fast, and on this small sample it separated better than the defaults assumed), but decide it **after** `J-06` fixes the input template and `1e-T16` records real distributions. |
+| `Q-2` | Behaviour on embedding `404` / outage | Prefer the alternative, refined as in `J-03`: degrade to exact-URL dedup, keep enriching, and re-cluster semantically on recovery. "Hold" stalls all new enrichment. |
+| `Q-3` | Borderline LLM confirmation default | Enabled is fine, provided `J-04` is fixed. Otherwise a chat outage turns every borderline item into a slot spin. |
+| `Q-4` | Upgrade backfill scope | The working set is fine, provided `J-07` is fixed so backfill never overwrites existing enrichments. |
+| `Q-5` *(new)* | Singleton clusters on the wire (`J-09`) | Recommend syncing only clusters with `item_count >= 2`. |
+| `Q-6` *(new)* | HNSW in `1e` (`J-05`) | Recommend deferring HNSW to Phase 3 and using exact window scans in `1e`. |
+
+### Owner decisions (2026-11-28)
+
+The project owner answered all six questions. The implementer folds these into the design together with the `J-` findings:
+
+- **`Q-1` — Default embedding model:** `nomic-embed-text:latest`. The input template (task prefix) is fixed first (`J-06`), and `1e-T16` records real similarity distributions, from which the default thresholds are set, before implementation. Record the decision in `requirements.md` §7 #3.
+- **`Q-2` — Embedding `404` / outage:** **degrade and keep enriching.** `cluster_item` still runs exact-URL dedup and chains `enrich_item`, flags the item for semantic re-clustering, and the item is re-clustered once embeddings recover. The problem stays visible in System Health (`J-03`). The draft's "hold" behaviour is dropped.
+- **`Q-3` — Borderline LLM confirmation:** **enabled by default** (`cluster_borderline_llm_enabled = TRUE`), toggleable in Settings, with the `J-04` chat-outage handling fixed.
+- **`Q-4` — Upgrade backfill scope:** **working set** (unread + starred + read in the last 14 days), wired into `setup-server.sh`. Backfill must never overwrite an item's existing enrichment (`J-07`).
+- **`Q-5` — Singleton clusters on the wire:** **sync only clusters with `item_count >= 2`.** The client treats a missing cluster as a standalone item. The server emits a `cluster` `delete` when a cluster drops to one member, and an `upsert` when it reaches two. Bootstrap only carries multi-item clusters (`J-09`). Update `data-model.md` §5.1 / §6.2.
+- **`Q-6` — HNSW in `1e`:** **deferred to Phase 3** (semantic archive search). `1e` uses exact, window-scoped cosine scans for every model and dimension. This removes `ensure_embedding_hnsw_index`, `LOCK_EMBED_INDEX`, the dynamic DDL and its `downgrade()` discovery, `hnsw_index_present` from System Health, and `1e-T06`(e) (`J-05`).
