@@ -11,7 +11,7 @@
   - the `1b`, `1c` and `1d` designs.
 - **Reviewer**: Claude Code (Claude Opus 5.5)
 - **Finding prefix**: `J` (`J-01`–`J-14`)
-- **Status**: `Addressed` (2026-11-28) — awaiting verification *(all findings `J-01`–`J-14` and owner decisions `Q-1`–`Q-6` addressed)*
+- **Status**: `Addressed — verification found follow-ups` (2026-11-28) — verification pass: 12 resolved, 2 partial → follow-ups `J-03-F1`, `J-06-F1`; owner decisions `Q-1`–`Q-6` incorporated
 
 ## Review outcome
 
@@ -294,3 +294,73 @@ All 14 findings (`J-01`–`J-14`) and all 6 owner decisions (`Q-1`–`Q-6`) have
 ### Owner Decisions Incorporated
 - `Q-1`–`Q-6` recorded in [`1e-deduplication-and-clustering.md`](../design/1e-deduplication-and-clustering.md) §11 (and `Q-1` recorded in [`docs/requirements.md`](../requirements.md) §7 #3).
 - `make check`: n/a (doc-only design revision; zero application code touched).
+
+## Verification pass (2026-11-28)
+
+- **Verifier**: Claude Code (Claude Opus 5.5), fresh session against `8cb0a02` (`docs(1e): address design review findings J-01..J-14 and owner decisions Q-1..Q-6`).
+- **Scope**: design-only resolution (no application code changed), so no revert-the-fix checks apply. Each resolution was read against the revised design text and the existing code it changes. The new claims were re-measured where that was cheap.
+- **`make check`**: exit `0`. Backend: 263 passed, 1 deselected, total coverage 92.67%. Second backend suite: 32 passed, 94.87%. Frontend: 67 passed, all `CRITICAL_90` / core-80 gates `OK`. Identical to the `1d` approval baseline, as expected for a docs-only change.
+
+### Re-checks run in this pass
+
+| Claim in the revised design | Result |
+| :--- | :--- |
+| `CHECK (vector_dims(embedding) = dimensions)` works on an untyped `vector` column (`J-13`) | **Verified** on PG 16.16 / `pgvector 0.8.7` (scratch DB, dropped afterwards): `(3, '[1,2,3]')` accepted, `(4, '[1,2,3]')` rejected with `violates check constraint`. |
+| Calibrated templates/thresholds separate same-story from same-topic pairs (`J-06`) | **Consistent** on the reviewer's independent 8-pair sample (local Ollama 0.40.18). `nomic-embed-text` + `clustering: ` with `(0.81, 0.88)`: same-story 0.966 / 0.877 / 0.929 → 2 auto + 1 borderline LLM; same-topic 0.739 / 0.799 / 0.750 → no match. `qwen3-embedding:8b-q8_0` + `qwen3_story_v1` with `(0.65, 0.78)`: same-story 0.898 / 0.799 / 0.821 → all auto; same-topic 0.433 / 0.504 / 0.525 → no match. |
+| The 60-pair calibration corpus behind §5.4 can be re-run by `1e-T16` | **Not found.** There is no corpus or raw-score file in the repository (`J-06-F1`). |
+| No HNSW machinery remains (`J-05`) | **Verified.** The only `hnsw` mentions in the design are the Phase 3 deferral notes (§1, §3.2, §7.2, §11, §12). |
+| All `poll_feed` `fetch_full_text = false` paths route through `cluster_item` (`J-02`) | **Verified** against `poll_feed.py:842-865` and `:979-996`. Both sites are named in §6.1, and the four intentional direct `enrich_item` enqueuers match the code (`items.py:88`, `feeds.py:362`, `enrich_item.py:629`, `llm_slot.py:279`). |
+
+### Verdicts
+
+| Finding | Severity | Verdict | Evidence |
+| :--- | :--- | :--- | :--- |
+| `J-01` | Major | ✅ resolved | §5.3 drops `pending` rows. `cluster_item` always chains `enrich_item(B)`, and inheritance is decided lazily in `enrich_item(B)`, re-verified under the `{A, B}` + cluster locks. Case 2 defers through a fenced requeue with no attempt consumed, bounded at 10 × 60 s. A primary that is split, skipped or dead-lettered no longer qualifies on wake-up. The `1d` "no `is_current` row while awaiting" invariant is restored (§3.3), so `llm backfill` can see such items again. `1e-T05`(c), `1e-T09`(e) and the `1e-T15` property cover it. Residual behaviour, not a defect: if A's job sits at backfill priority 90 behind a long queue, B enriches itself after ~10 min, costing one duplicate LLM call. |
+| `J-02` | Major | ✅ resolved | §6.1 makes `cluster_item` the sole ingestion-path chainer and enumerates both `poll_feed` sites plus the four intentional bypasses. Tested in `1e-T05`(a)/(f). |
+| `J-03` | Major | ⚠️ partially resolved | Keep-enriching degradation is specified correctly (§6.2 step 2, §6.3 step 2). The "re-cluster once embeddings recover" half of `Q-2` is not reliable → `J-03-F1`. |
+| `J-04` | Major | ✅ resolved | The embedding is persisted before any borderline call (§6.3 step 2). A chat outage declines conservatively, completes the job and chains enrich (§4.3, §6.3). Per-type claim filtering means a closed stage is never claimed (§6.2 step 3). `1e-T07`(d) asserts `embed()` runs once and the 3 other jobs complete. Recovery of the deferred borderline items shares the `J-03-F1` gap. |
+| `J-05` | Minor | ✅ resolved | HNSW is deferred (§3.2), and an exact scan over the `ix_items_fetched_at_clustered` window replaces it. All DDL, cache, lock and health-indicator pieces are removed. |
+| `J-06` | Minor | ⚠️ partially resolved | The template contract is part of `input_kind` / `input_hash` (§5.1), and the calibrated thresholds are consistent with the reviewer's spot check. The corpus isn't committed → `J-06-F1`. |
+| `J-07` | Minor | ✅ resolved | `cluster_item` never writes `item_enrichments`. Lazy inheritance skips items that already have a current `completed` row. `1e-T11` covers the already-enriched duplicate pair. |
+| `J-08` | Minor | ✅ resolved | `ENRICHED_STATUSES` is defined. All three named readers (`fts.py:393`, `enrich_item.py:527`, `:328`) are listed, a static guard is added in `1e-T01`, and integration coverage is in `1e-T05`(g). |
+| `J-09` | Minor | ✅ resolved | Wire sync is `item_count >= 2` only, with explicit `1 → 2` upsert and `2 → 1` / soft-delete tombstones (§3.1, §5.5, §7.1). There is a transition-aware `SyncLogWriter` guard (§3.4), pull emits `delete` for `item_count < 2`, and the client treats an absent cluster as a standalone item (§8.2). `1e-T04`/`T10`/`T12`/`T15` cover it. |
+| `J-10` | Minor | ✅ resolved | `1e-T08b` is rewritten around the three real concurrent writer pairs, with barriers and `max_attempts=1`. |
+| `J-11` | Minor | ✅ resolved | §12 lists the `data-model.md` §4.5–§4.9 / §5.1 / §6.2, `architecture.md` §4.1 and `requirements.md` §7 #3 targets. The no-multi-member-merge rule is stated as a decision, and outage-fragmented singletons are consolidated through the recovery pass (§5.5 #2). |
+| `J-12` | Nit | ✅ resolved | Dimensions capped at 4096. `compute_embed_max_bytes` scales with the batch (64 × 96 KB ≈ 6.1 MB against ~3.3 MB measured at 4096 dims). A batch overflow halves the batch size (`L8`). |
+| `J-13` | Nit | ✅ resolved | `ck_item_embeddings_dims_match` is added; the constraint was verified on PG16 in this pass. |
+| `J-14` | Nit | ✅ resolved | Server-only `cluster_match_reason` / `_similarity` / `_matched_at` on `items`, exposed on `GET /api/v1/clusters/{id}`. The borderline `reason` is logged. |
+| `Q-1`–`Q-6` | Owner | ✅ incorporated | §11 table. `Q-1` is recorded in `requirements.md` §7 #3. |
+
+**Counts:** 12 resolved, 2 partially resolved (`J-03`, `J-06`), 0 not resolved.
+
+### Follow-ups
+
+#### `J-03-F1` (Minor) — Semantic re-clustering after an outage is capped at 50 items and never happens in cron mode
+
+**Location:** §6.2 steps 1 and 4 (`_enqueue_semantic_recovery_batch(session_factory, limit=50)`), §6.2 step 5 (`run-once`), §6.4 `--semantic-pending`.
+
+**Problem:** recovery is triggered only on a breaker *state transition* inside the daemon loop: `embed_breaker` half-open after a healthy probe, or `chat_breaker` `half_open → closed`. Each transition enqueues at most 50 items. Two consequences:
+
+- **Long outages lose most of their recovery.** After a day with the embedding model unpulled (~200 items), only 50 are ever re-clustered automatically. The rest stay `semantic_cluster_pending = TRUE` until someone runs `smartrss cluster backfill --semantic-pending` by hand.
+- **Cron mode never recovers.** Breakers are process-local. With `WORKER_MODE=cron`, `run-once` trips the breaker in one run and exits. The next run starts with a closed breaker, so no transition ever happens and nothing is enqueued.
+
+The same applies to borderline items deferred during a chat outage (`J-04`). This doesn't strand enrichment, but `Q-2`'s "re-clustered once embeddings recover" isn't met.
+
+**Expected fix:** make recovery a steady-state sweep rather than an edge-triggered batch. On each daemon cycle, and at the start of each `run-once`, when the embedding capability (and, for borderline-deferred items, chat) is healthy and the cluster gate allows it, enqueue the next chunk of `semantic_cluster_pending = TRUE` items (for example 50, ordered by `fetched_at DESC`, priority 90, `chain_enrich=False`). The dedupe key keeps this idempotent. Repeat until the count reaches 0. **Test:** in `1e-T07`(c)/(d), accumulate more than 50 pending items, recover, and assert all are re-clustered. Also run two consecutive `run-once` invocations across an outage and assert the second one re-clusters the first one's pending items.
+
+#### `J-06-F1` (Minor) — The calibration corpus and raw scores behind §5.4 aren't in the repository
+
+**Location:** §5.4 calibration table, `1e-T16` ("the full >= 60-pair curated corpus").
+
+**Problem:** the calibrated thresholds `(0.81, 0.88)` and `(0.65, 0.78)` come from a 60-pair run, but neither the pairs nor the per-pair scores are committed. `1e-T16` therefore names a corpus that doesn't exist. The owner can't reproduce the numbers on the target Ryzen AI Max+ 395, and a future template or threshold change has nothing to compare against (`T8` spirit: record the evidence, not just the conclusion).
+
+**Expected fix:** commit the corpus (for example `backend/tests/fixtures/clustering/calibration_pairs.json`, labelled `same_story` / `same_topic_diff` / `unrelated`, using hand-written or public-domain text only), the per-pair similarity results per `(model, input_kind)`, and the Ollama version and host they were measured on. Point §5.4 and `1e-T16` at the file. Either do this before design approval, or have the owner explicitly accept it as an implementation-phase `1e-T16` deliverable.
+
+### Residual risks for owner acceptance
+
+- **`RR-J1` — Duplicate LLM calls when the primary is queued far behind.** With lazy inheritance (`J-01`), a duplicate whose primary sits behind a long backfill queue enriches itself after 10 deferrals (~10 min). This is a deliberate, bounded cost-for-liveness trade.
+- **`RR-J2` — Same-story clusters formed separately never merge as wholes.** Merges are always single-item moves (`J-11`), so two multi-member clusters of the same story stay separate. Only pending singletons are consolidated by the recovery pass.
+
+### Status
+
+`Addressed — verification found follow-ups` (`J-03-F1`, `J-06-F1`). Hand back to Antigravity (`address-review-findings`).
