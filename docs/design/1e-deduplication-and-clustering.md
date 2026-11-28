@@ -1,6 +1,6 @@
 # Component Design 1e: Deduplication, Versioned Embeddings & Story Clustering
 
-> **Status:** **In Design Review** *(Drafted 2026-11-28 on `milestone/1e`; findings [`J-01`–`J-14`](../reviews/2026-11-28-1e-design-review.md), follow-ups `J-03-F1` & `J-06-F1`, and owner decisions `Q-1`–`Q-6` addressed 2026-11-28 — awaiting Claude Code verification pass 2 and owner approval)*
+> **Status:** **Approved** *(2026-11-28, by project owner; design review [`J-01`–`J-14`](../reviews/2026-11-28-1e-design-review.md) and follow-ups `J-03-F1` & `J-06-F1` Verified 2026-11-28; owner decisions `Q-1`–`Q-6` incorporated; residual risks `RR-J1`–`RR-J3` accepted)*
 > **Milestone:** `1e` — Deduplication & Story Clustering ([Requirements §6](../requirements.md#6-milestones--phasing))
 > **Requirements Covered:** `FR-LLM-03`, `FR-STATE-03` (grouped clusters & 1-click "Mark cluster read"), `FR-STATE-04` (FTS & filter parity for inherited enrichments), `FR-SYNC-01`, `FR-SYNC-03` (offline `split_cluster` & `mark_cluster_read`), `FR-SYNC-04`, `FR-UI-01`, `FR-UI-02`, `NFR-SEC-03`, `NFR-SEC-04`, `NFR-SYNC-01`, `NFR-SYNC-02`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)

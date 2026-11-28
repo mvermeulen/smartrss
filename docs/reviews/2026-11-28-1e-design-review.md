@@ -11,7 +11,7 @@
   - the `1b`, `1c` and `1d` designs.
 - **Reviewer**: Claude Code (Claude Opus 5.5)
 - **Finding prefix**: `J` (`J-01`–`J-14`)
-- **Status**: `Addressed` (2026-11-28) — awaiting verification pass 2 *(findings `J-01`–`J-14`, follow-ups `J-03-F1` & `J-06-F1`, and owner decisions `Q-1`–`Q-6` addressed)*
+- **Status**: `Verified (2026-11-28)` — pass 1: 12 resolved, 2 partial → follow-ups `J-03-F1`, `J-06-F1`; pass 2: both resolved; owner decisions `Q-1`–`Q-6` incorporated; residual risks `RR-J1`–`RR-J3` accepted by owner 2026-11-28 (`RR-J3` with a post-launch calibration check) — project owner marked the `1e` design **`Approved`** on 2026-11-28
 
 ## Review outcome
 
@@ -381,3 +381,52 @@ The same applies to borderline items deferred during a chat outage (`J-04`). Thi
   - [`backend/tests/fixtures/clustering/README.md`](../../backend/tests/fixtures/clustering/README.md) — fixture provenance and reproduction notes.
 - **Residual risks (`RR-J1`, `RR-J2`)**: Noted for explicit project owner acknowledgement alongside Design Approval.
 
+
+## Verification pass 2 (2026-11-28)
+
+- **Verifier**: Claude Code (Claude Opus 5.5), fresh session against `288cc15` (`docs(1e): address verification follow-ups J-03-F1 and J-06-F1`).
+- **Scope**: the two pass-1 follow-ups. This is a design-only resolution plus test fixtures; no application code changed, so no revert-the-fix checks apply.
+- **`make check`**: exit `0`. Backend: 263 passed, 1 deselected, total coverage 92.68% (pass 1: 92.67%, within run-to-run variation). Second backend suite: 32 passed, 94.87%. Frontend: 67 passed, all gates `OK`. Test counts unchanged; the new JSON fixtures are not collected as tests.
+
+### Re-checks run in this pass
+
+| Claim | Result |
+| :--- | :--- |
+| The committed corpus is original synthetic text (`J-06-F1`) | **Consistent.** `calibration_pairs.json` declares `license_and_origin: "Original synthetic hand-written text created for SmartRSS tests"`, has 60 labelled pairs (20 / 20 / 20), and the sampled pairs read as hand-written. |
+| The recorded per-pair scores are reproducible (`J-06-F1`) | **Verified.** I re-embedded all 60 pairs on local Ollama 0.40.18 with the §5.1 template (`prefix + title[:300] + "\n\n" + body[:1500]`). `nomic-embed-text:latest` / `nomic_clustering_v1`: max \|reviewer − recorded\| = **0.0000**. `qwen3-embedding:8b-q8_0` / `qwen3_story_v1`: max \|Δ\| = **0.0022**. |
+| §5.4 distributions and band counts match the fixtures (`J-06-F1`) | **Verified.** Recomputed from `per_pair`. nomic at `(0.81, 0.88)`: same-story 20/20 auto; same-topic 3 borderline, 17 none; unrelated 20 none. qwen3 at `(0.65, 0.78)`: same-story 19 auto, 1 borderline; same-topic and unrelated 40/40 none. Both match the design table, and min/max match to 3 decimals. (The qwen3 same-topic p50 differs slightly, 0.446 vs 0.420; that is a median convention on an even-sized set and has no effect on bands.) |
+| Recovery drains every pending item, in daemon and cron mode (`J-03-F1`) | **Specified.** §6.2 replaces the edge-triggered 50-item batch with `enqueue_semantic_recovery_chunk`. It runs whenever the daemon's claim finds no ready work, and at the start of each `run-once` and whenever the cluster queue empties before the deadline. It sweeps 50-item chunks (1 during half-open) until the count reaches `0`. `'embed_outage'` and `'chat_outage'` rows have separate eligibility, so chat-deferred items are never re-swept while chat is down. A fresh `run-once` process probes health once before its first chunk. `1e-T07`(c)/(d) now cover more than 50 items and two consecutive `run-once` runs. |
+| The sweep can't loop forever on one item (`J-03-F1`, new-code check) | **Verified in the spec.** Every normal `cluster_item` completion goes through Step 3, which sets `semantic_pending_reason` from this run's flags or clears it to `NULL` (§6.3). That includes `clustering_enabled = FALSE` and exact-URL matches. A permanently failing item is cleared by `mark_cluster_item_failed` (§6.1). A Class 1 re-failure re-opens the breaker, which makes the reason ineligible until recovery. |
+
+### Verdicts
+
+| Finding | Severity | Verdict | Evidence |
+| :--- | :--- | :--- | :--- |
+| `J-03-F1` | Minor | ✅ resolved | Steady-state chunked sweep in both modes (§6.2), separate `embed_outage` / `chat_outage` reasons (§3.3), poison clearing (§6.1), and the `1e-T07`(c)/(d) drain-to-zero and cross-run cases. Pass-1 `J-03` is therefore ✅. |
+| `J-06-F1` | Minor | ✅ resolved | Corpus, verbatim results and provenance are committed under `backend/tests/fixtures/clustering/` and linked from §5.4 and `1e-T16`. Scores reproduced independently (max \|Δ\| 0.0022). Pass-1 `J-06` is therefore ✅. |
+
+**Totals across both passes:** `J-01`–`J-14` and follow-ups `J-03-F1` and `J-06-F1` are all resolved. Owner decisions `Q-1`–`Q-6` are incorporated.
+
+### Non-blocking notes for the implementation review
+
+- **Stale pending count after a config change.** `'embed_outage'` rows are only eligible while `settings.embed_configured`, and `'chat_outage'` rows only while `llm_adapter.configured`. If the owner later sets `LLM_EMBED_MODEL=""` or `LLM_BASE_URL=""`, those rows are never swept or cleared. The only effect is a permanently non-zero `semantic_pending_count` in System Health. Clear them, or exclude them from the count, when the corresponding capability is unconfigured.
+- **Window asymmetry.** The §5.4 semantic window is now symmetric (`±window_hours`), while the §5.2 exact-URL lookup keeps a lower bound only. That's harmless, but worth one sentence in the design or a matching change during implementation.
+
+### Residual risks for owner acceptance
+
+- **`RR-J1`** and **`RR-J2`** (pass 1) still stand.
+- **`RR-J3` — Thresholds are calibrated on synthetic pairs written by the implementer.** The corpus is clean and reproducible, but real feeds are noisier: syndicated rewrites, live blogs, roundups. The `(0.81, 0.88)` defaults may separate less well in production. Mitigations already in the design: the borderline LLM check is on by default (`Q-3`), merge provenance is recorded (`J-14`), and thresholds are editable per model. Suggestion: after the first week of real traffic, review `cluster_match_similarity` on merged and unmerged pairs, then re-run `1e-T16` on the target 395.
+
+### Status
+
+`Verified (2026-11-28)`. No follow-ups remain. The `1e` design is ready for the project owner's approval decision, including acceptance of `RR-J1`–`RR-J3`.
+
+### Owner decisions on residual risks (2026-11-28)
+
+- **`RR-J1` — accepted as designed.** A duplicate whose primary is queued far behind defers at most `MAX_INHERIT_DEFERRALS = 10` × 60 s, then enriches itself. The bounded duplicate LLM call is an accepted price for liveness.
+- **`RR-J2` — accepted as designed.** `1e` never merges two multi-member clusters. Only single items move, and the recovery sweep consolidates outage singletons. Two grouped rows for one story is an accepted, rare outcome.
+- **`RR-J3` — accepted, with a post-launch check.** The synthetic-corpus calibration is accepted for the defaults. The implementer adds a `1e` exit task to the design's test plan / §12 when implementation starts: after ~1 week of real traffic, review `cluster_match_similarity` on merged and unmerged pairs, re-run `1e-T16` on the target Ryzen AI Max+ 395, and adjust the default thresholds if needed (recording the result in §5.4 and the fixtures).
+
+### Owner approval (2026-11-28)
+
+The project owner approved the `1e` component design on 2026-11-28. `1e` implementation may start on `milestone/1e`.
