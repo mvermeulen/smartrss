@@ -36,6 +36,11 @@ Testing is an integral part of every code change, not an optional verification s
 | **Client Offline, Security & E2E Tests** | Dexie.js IndexedDB cache, persistent outbox queueing, optimistic rollback on `rejected`, detached local search, Service Worker offline reload, DOMPurify XSS neutralization, strict CSP | `vitest` + `fake-indexeddb` + Playwright E2E | Must include an offline-reload E2E test: load app → disconnect LAN API → reload → search locally + perform offline mutations → reconnect → verify zero lost mutations. |
 | **Opt-In Live-LLM Smoke & Eval Suite** | Real MoE structured-output reliability, throughput benchmarking, and offline relevance evaluation against historical thumbs up/down feedback | `pytest -m live_llm` (opt-in, excluded from default fast suite) | Run during `1d` model benchmarking, `1g` eval setup, and whenever upgrading models or editing prompts/Interest Profile. |
 
+**Test infrastructure notes:**
+- **One shared test database.** All integration tests use the same PostgreSQL test database, and an autouse fixture truncates tables between tests. Never run two pytest sessions at once (for example a reproduction or revert check alongside `make check`): the runs corrupt each other and produce spurious failures. Run them sequentially.
+- **Development vs. deployment hardware.** Development and live benchmarks (`pytest -m live_llm`) run on the owner's Ryzen AI Max+ PRO 495 with the `mev_ryzen495` branch of the owner's llama.cpp build (`/home/mev/source/llama.cpp`, per-platform `mev_ryzen*` branches, binaries in `build-rocm/` and `build-vulkan/`). The deployment target is a Ryzen AI Max+ 395 running `mev_ryzen395`. The branches are kept generally consistent, but benchmark figures from the 495 are **provisional** until re-run on the 395, and recorded fixtures note the branch they came from.
+- **Real runtimes are available locally.** Ollama runs at `http://127.0.0.1:11434` with the default models (Modelfiles in `/home/mev/source/2604/modelfiles/`), and `llama-server` is built as above. Check these before declaring a runtime unavailable, and record boundary fixtures from them (checklist `T8`).
+
 ### 2.2 Coverage Expectations
 - **Target Coverage**:
   - **Backend overall**: **>= 80%** line coverage (`pytest --cov`).

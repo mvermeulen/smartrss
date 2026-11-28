@@ -18,6 +18,7 @@ Process reference: [`docs/development-process.md` §7](../../../docs/development
 2. **Self-check against `docs/review-checklist.md`**
    - Walk every section that applies (security, concurrency, long-running processes, DB, encoding, tests/docs).
    - For each hit, fix it now. Don't leave known issues for the reviewer to find.
+   - In particular for LLM or other runtime work: run the daemon/recovery loops end to end (L7), classify shared-configuration failures as slot-level (L8), check every writer of derived columns (D7), and record boundary fixtures from the real runtimes available on the owner's machine (T8, [development-process.md §2.1](../../../docs/development-process.md#21-test-layers--infrastructure)).
 
 3. **Spec conformance**
    - Re-read the milestone's component design. Every deviation must be either reverted or written back into the design doc (same commit).

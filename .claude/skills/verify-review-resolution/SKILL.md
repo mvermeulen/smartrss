@@ -12,14 +12,15 @@ Don't fix the gaps yourself unless the owner asks; record them as follow-ups. Yo
 ## Steps
 
 1. **Load the review**: list every finding ID, its severity, and its claimed resolution. Note any findings with no resolution entry; each one is a gap.
-2. **Run `make check`**: record the test count, total coverage, and the critical gate table. Compare them with the numbers the review recorded. A coverage difference under 0.1 point is normal run-to-run variation; a different test count is not.
+2. **Run `make check`**: record the test count, total coverage, and the critical gate table. Compare them with the numbers the review recorded. A coverage difference under 0.1 point is normal run-to-run variation; a different test count is not. Let it finish before running any other test: the test database is shared, and a concurrent run causes spurious failures. Capture its exit status explicitly (a trailing `; echo` masks it).
 3. **For each finding, in order of severity**:
    - **Fix present?** Read the changed code at the cited location. Does it address the root cause the finding describes, not just the example given?
    - **All paths?** Search for sibling paths with the same shape (success, error, `304`/`410`/`429`, unexpected-exception hooks, the reaper, CLI variants, bulk/import variants) and confirm each one has the same guard. Include *inputs* with the same shape: if the fix validates `category_id` on one path, look for every other request field that sets the same column (defaults, optional fields; `K-01-F1`). Reproduce any suspected gap with a temporary test, then delete it.
+   - **Original reproduction still fails to reproduce?** Re-run the review's original reproduction against the fix. Then check the fix's *new* code for the same terminal state under each runtime and configuration variant (Ollama vs llama.cpp, default model vs override, single vs multi-model). In `1d`, both `H-01-F1` and `H-01-F2` were new routes into the original "breaker stuck open forever" state, introduced by the fixes.
    - **Test reaches the fix?** Check the `term-missing` coverage output for the fixed lines. For **every finding with a code fix** (Nits optional), do the revert-the-fix check yourself, **once per fixed path**:
      1. Copy the file to the scratchpad.
      2. Disable that path's fix with a minimal edit (one path at a time).
-     3. Run the cited test and confirm it **fails**. If the resolution names no test for that path, run the **full** suite: if it stays green, the path is untested (a follow-up).
+     3. Run the cited test (select it with `-k <name>`; don't guess node IDs) and confirm it **fails**. For lock-order or interleaving tests, the revert must keep the test's barrier *between* the two lock acquisitions; a revert that moves both locks to one side of the barrier passes trivially and proves nothing (`1d-T09d`). If the resolution names no test for that path, run the **full** suite: if it stays green, the path is untested (a follow-up).
      4. Restore the file from the copy and confirm it passes.
      5. Confirm the restore with `grep`/`diff`. Never leave the tree modified.
    - **Docs synced?** The design-doc deviations, env comments, and index rows that the finding touches are updated.

@@ -28,15 +28,23 @@ Process: [`docs/development-process.md` §7](../../../docs/development-process.m
    - every lock-ordered pre-select followed by an `UPDATE` (C9);
    - per-request worst-case CPU on the event loop (L3);
    - concurrency tests that cannot fail (T6).
+
+   In `1d` the yield came from:
+   - circuit-breaker and health-probe recovery loops: run the daemon loop itself, not just the per-job handler (L7, `H-01`);
+   - failures caused by shared configuration but classified per item, which dead-letter the backlog (L8, `H-02`);
+   - every writer of a derived column such as `search_vector` (D7, `H-03`);
+   - any check that matches by name across runtimes or configs, such as model names, aliases and overrides (`H-01-F1`, `H-01-F2`);
+   - hand-written boundary fixtures (T8, `H-04`).
 6. **Test quality**:
    - Map each row of the design's test-matrix section to a test. Missing rows are findings.
    - Read the coverage `Missing` column for error, shutdown, and fallback paths in the worker and stage modules. Uncovered error handling is where bugs hide (`I-02`).
    - Check for property tests where the design or `development-process.md` asks for them, and for recorded fixtures under `backend/tests/fixtures/`.
-7. **Reproduce before asserting**: for each suspected Blocker or Major, try a minimal reproduction (a snippet in the project venv, a targeted test in the scratchpad). Mark each finding *verified by reproduction* or *found by code reading*.
+7. **Reproduce before asserting**: for each suspected Blocker or Major, try a minimal reproduction (a snippet in the project venv, a targeted test in the scratchpad). Mark each finding *verified by reproduction* or *found by code reading*. When a live runtime is available (local Ollama, the owner's `llama-server` builds; see [development-process.md §2.1](../../../docs/development-process.md#21-test-layers--infrastructure)), use it to settle runtime-behaviour questions instead of inferring them. Never run a reproduction while `make check` is running: the test database is shared.
 8. **Docs**: status headers, `docs/README.md` rows, env-var comments, `README.md`, data-model and architecture drift.
 9. **Write** `docs/reviews/YYYY-MM-DD-<milestone>-implementation-review.md` using the §7.2 format:
    - Outcome summary: what's solid, the severity table, and a recommendation on what must be fixed before committing or approving.
    - Findings with `path:line`, impact, a failure scenario, and the fix plus regression test.
+   - **State the invariant in every suggested fix**, not only a mechanism ("probe the model enrichment actually uses", not "check `LLM_CHAT_MODEL` and every override"). The implementer follows the wording; in `1d` an imprecise fix text produced follow-up `H-01-F1`.
    - A "Verification performed" section with the `make check` output and the reproductions.
    - Add one row to `docs/README.md` (status `Open`).
 10. **Report to the owner**: give the counts and the blockers. The next step is for Antigravity to run `address-review-findings`, then for Claude to run `verify-review-resolution`.
