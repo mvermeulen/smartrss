@@ -154,6 +154,7 @@ LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and 
    ```bash
    LLM_BASE_URL=http://127.0.0.1:11434 uv run --directory backend pytest -m live_llm -s
    ```
+   *(Provisional 2026-11-28 result on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S, Ollama `0.40.18`, `qwen3.5:35b-a3b-q8_0-ctx256k`: `10/10` valid JSON, `0` parse retries, `48.0 tok/s`, `17.5 min/day` warm / `25.8 min/day` cold-start projected for 200 items/day vs. `< 85 min/day` budget — re-run on the Ryzen AI Max+ 395 target server before treating capacity figures as final.)*
 
 ## Backups & Restore Runbook
 

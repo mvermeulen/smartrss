@@ -17,6 +17,7 @@ from smartrss.api.schemas import (
     PromptVersionResponse,
 )
 from smartrss.db.models import Device, PromptConfig
+from smartrss.jobs.locks import LOCK_PROMPT_SEED, advisory_xact_lock
 from smartrss.llm.adapter import LLMAdapter
 from smartrss.llm.profiles import normalize_ollama_model_tag
 from smartrss.llm.prompts import (
@@ -138,6 +139,8 @@ async def update_prompt(
             detail=str(exc),
         ) from exc
 
+    # H-07: Serialize concurrent writers & prompt seeding so READ COMMITTED losers get 409 (not 404)
+    await advisory_xact_lock(session, LOCK_PROMPT_SEED)
     active = (
         await session.execute(
             sa.select(PromptConfig)
@@ -221,6 +224,8 @@ async def reset_prompt_to_default(
     if name not in VALID_PROMPT_NAMES:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prompt not found")
 
+    # H-07: Serialize concurrent writers & prompt seeding so READ COMMITTED losers get 409 (not 404)
+    await advisory_xact_lock(session, LOCK_PROMPT_SEED)
     active = (
         await session.execute(
             sa.select(PromptConfig)

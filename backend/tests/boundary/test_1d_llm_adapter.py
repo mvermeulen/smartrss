@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -28,6 +29,13 @@ from smartrss.llm.prompts import (
     BuiltEnrichmentPrompt,
     build_enrichment_prompt,
 )
+
+FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "llm"
+
+
+def _load_fixture(name: str) -> dict[str, Any]:
+    return dict(json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8")))
+
 
 VALID_ENRICHMENT_JSON = json.dumps(
     {
@@ -102,6 +110,101 @@ def _llamacpp_ok_body(
             "predicted_ms": predicted_ms,
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_1d_t05_recorded_ollama_and_llamacpp_contract_fixtures() -> None:
+    """H-04 / T7: Exercise LLMAdapter against recorded Ollama 0.40.18 & llama.cpp fixtures."""
+    ollama_tags = _load_fixture("ollama_tags.json")
+    ollama_cold = _load_fixture("ollama_chat_cold.json")
+    ollama_warm = _load_fixture("ollama_chat_warm.json")
+    ollama_calls = 0
+
+    def ollama_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal ollama_calls
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=ollama_tags)
+        if req.url.path == "/api/chat":
+            ollama_calls += 1
+            return httpx.Response(200, json=ollama_cold if ollama_calls == 1 else ollama_warm)
+        return httpx.Response(404)
+
+    settings_ol = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+    )
+    ol_adapter = LLMAdapter(settings_ol, transport=httpx.MockTransport(ollama_handler))
+    try:
+        h = await ol_adapter.check_llm_health(force=True)
+        assert h.status == "ok" and h.available_models_count >= 1
+        # Extra model override missing -> status="model_missing" (H-01)
+        h_miss = await ol_adapter.check_llm_health(force=True, extra_models=["nonexistent:7b"])
+        assert h_miss.status == "model_missing" and "nonexistent:7b" in (h_miss.error or "")
+
+        p = _sample_prompt()
+        r_cold = await ol_adapter.enrich(
+            p.messages,
+            estimated_prompt_tokens=p.estimated_prompt_tokens,
+            estimated_system_tokens=p.estimated_system_tokens,
+        )
+        r_warm = await ol_adapter.enrich(
+            p.messages,
+            estimated_prompt_tokens=p.estimated_prompt_tokens,
+            estimated_system_tokens=p.estimated_system_tokens,
+        )
+        assert r_cold.output.tldr and r_warm.output.tldr
+        assert r_cold.metrics.prompt_tokens == ollama_cold["prompt_eval_count"]
+        assert r_warm.metrics.prompt_tokens == ollama_warm["prompt_eval_count"]
+        assert (r_warm.metrics.prompt_eval_ms or 0) < (r_cold.metrics.prompt_eval_ms or 0)
+    finally:
+        await ol_adapter.aclose()
+
+    lc_health = _load_fixture("llamacpp_health.json")
+    lc_models = _load_fixture("llamacpp_models.json")
+    lc_props = _load_fixture("llamacpp_props.json")
+    lc_cold = _load_fixture("llamacpp_chat_cold.json")
+    lc_warm = _load_fixture("llamacpp_chat_warm.json")
+    lc_calls = 0
+
+    def lc_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal lc_calls
+        if req.url.path == "/health":
+            return httpx.Response(200, json=lc_health)
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json=lc_models)
+        if req.url.path == "/props":
+            return httpx.Response(200, json=lc_props)
+        if req.url.path == "/v1/chat/completions":
+            lc_calls += 1
+            return httpx.Response(200, json=lc_cold if lc_calls == 1 else lc_warm)
+        return httpx.Response(404)
+
+    settings_lc = Settings(
+        LLM_RUNTIME="llamacpp",
+        LLM_BASE_URL="http://127.0.0.1:8081",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+        LLM_NUM_CTX=16384,
+    )
+    lc_adapter = LLMAdapter(settings_lc, transport=httpx.MockTransport(lc_handler))
+    try:
+        h_lc = await lc_adapter.check_llm_health(force=True)
+        assert h_lc.status == "ok"
+        assert lc_adapter.effective_num_ctx == 4096  # clamped from recorded /props
+        # H-01: changing extra_models bypasses stale cache entry and flags missing llama.cpp model
+        h_lc_miss = await lc_adapter.check_llm_health(
+            force=False, extra_models=["missing-lc-override:7b"]
+        )
+        assert h_lc_miss.status == "model_missing"
+        assert "missing-lc-override:7b" in (h_lc_miss.error or "")
+        p = _sample_prompt()
+        rc = await lc_adapter.enrich(p.messages)
+        rw = await lc_adapter.enrich(p.messages)
+        assert rc.metrics.prompt_tokens == 740
+        assert rw.metrics.prompt_tokens == 60  # evaluated prompt_n, excluding cache_n=680
+        assert rc.output.relevance_tier == 5
+    finally:
+        await lc_adapter.aclose()
 
 
 @pytest.mark.asyncio

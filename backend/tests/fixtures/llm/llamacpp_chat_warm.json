@@ -1,0 +1,32 @@
+{
+  "id": "chatcmpl-llamacpp-warm-002",
+  "object": "chat.completion",
+  "created": 1764300005,
+  "model": "qwen3.5:35b-a3b-q8_0-ctx256k",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "{\"tldr\": \"PostgreSQL 17 introduces TidStore, a radix tree replacing the fixed dead-tuple array in VACUUM.\", \"takeaways\": [\"TidStore cuts VACUUM memory overhead by up to 20x.\", \"Removes the legacy 1 GB maintenance_work_mem limit for dead tuple tracking.\"], \"tags\": [\"postgresql\", \"vacuum\", \"databases\"], \"depth_type\": \"deep-dive\", \"relevance_tier\": 5, \"relevance_rationale\": \"Direct hit on PostgreSQL internals and storage engine improvements.\"}"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 115,
+    "total_tokens": 175
+  },
+  "timings": {
+    "cache_n": 680,
+    "prompt_n": 60,
+    "prompt_ms": 62.4,
+    "prompt_per_token_ms": 1.04,
+    "prompt_per_second": 961.5,
+    "predicted_n": 115,
+    "predicted_ms": 2410.0,
+    "predicted_per_token_ms": 20.96,
+    "predicted_per_second": 47.72
+  }
+}

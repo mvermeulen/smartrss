@@ -33,8 +33,8 @@ from smartrss.jobs.queue import (
     enqueue_job,
     release_job_without_attempt,
 )
-from smartrss.llm.adapter import LLMAdapter, LLMCallMetrics
-from smartrss.llm.prompts import build_enrichment_prompt
+from smartrss.llm.adapter import LLMAdapter, LLMCallMetrics, LLMConfigOverflowError
+from smartrss.llm.prompts import PromptConfigOverflowError, build_enrichment_prompt
 from smartrss.llm.schema import NormalizedTag
 from smartrss.search.fts import rebuild_item_search_vector
 
@@ -264,22 +264,25 @@ async def run_enrich_item(
     )
 
     # Step 3: Prompt assembly & lock-free LLM HTTP I/O
-    built = build_enrichment_prompt(
-        system_template=sys_prompt.template_text,
-        user_template=usr_prompt.template_text,
-        feed_title=feed_row.title,
-        feed_curation_instructions=feed_row.curation_instructions,
-        interest_profile_markdown=profile_md,
-        item_title=item_row.title,
-        item_author=item_row.author,
-        item_raw_url=item_row.raw_url,
-        item_published_at=item_row.published_at,
-        item_extraction_status=item_row.extraction_status,
-        item_extracted_text=item_row.extracted_text,
-        item_raw_summary=item_row.raw_summary,
-        effective_num_ctx=llm_adapter.effective_num_ctx,
-        max_output_tokens=cfg.llm_max_output_tokens,
-    )
+    try:
+        built = build_enrichment_prompt(
+            system_template=sys_prompt.template_text,
+            user_template=usr_prompt.template_text,
+            feed_title=feed_row.title,
+            feed_curation_instructions=feed_row.curation_instructions,
+            interest_profile_markdown=profile_md,
+            item_title=item_row.title,
+            item_author=item_row.author,
+            item_raw_url=item_row.raw_url,
+            item_published_at=item_row.published_at,
+            item_extraction_status=item_row.extraction_status,
+            item_extracted_text=item_row.extracted_text,
+            item_raw_summary=item_row.raw_summary,
+            effective_num_ctx=llm_adapter.effective_num_ctx,
+            max_output_tokens=cfg.llm_max_output_tokens,
+        )
+    except PromptConfigOverflowError as exc:
+        raise LLMConfigOverflowError(str(exc)) from exc
     effective_model = (
         (sys_prompt.model_override or "").strip()
         or (usr_prompt.model_override or "").strip()

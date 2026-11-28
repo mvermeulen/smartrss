@@ -12,6 +12,7 @@ from smartrss.api.deps import get_current_device, get_db_session
 from smartrss.api.schemas import InterestProfileResponse, InterestProfileUpdateRequest
 from smartrss.db.models import Device, InterestProfile
 from smartrss.db.sync_log import INTEREST_PROFILE_ENTITY_ID, SyncEvent, execute_synced, sync_log
+from smartrss.jobs.locks import LOCK_INTEREST_PROFILE, advisory_xact_lock
 from smartrss.llm.prompts import INTEREST_PROFILE_BUDGET_TOKENS, estimate_tokens
 
 router = APIRouter(prefix="/api/v1/interest-profile", tags=["interest-profile"])
@@ -49,6 +50,9 @@ async def update_interest_profile(
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
 ) -> InterestProfileResponse:
+    # H-07: Serialize concurrent writers so READ COMMITTED losers see the new active row
+    # (returning 409 instead of 404).
+    await advisory_xact_lock(session, LOCK_INTEREST_PROFILE)
     active = (
         await session.execute(
             sa.select(InterestProfile).where(InterestProfile.is_active.is_(True)).with_for_update()

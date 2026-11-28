@@ -32,7 +32,11 @@ from smartrss.jobs.queue import (
     enqueue_job,
     enqueue_or_mark_rerun,
 )
-from smartrss.search.fts import SearchVectorInput, rebuild_items_search_vectors_batch
+from smartrss.search.fts import (
+    SearchVectorInput,
+    _load_batch_enrichment_and_tags,
+    rebuild_items_search_vectors_batch,
+)
 from smartrss.security.safe_http import FetchResult, SafeHttpClient, SafeHttpError
 
 logger = logging.getLogger(__name__)
@@ -773,70 +777,92 @@ async def _poll_after_precheck(
         # Handle existing entries in strict item.id ASC order (§5.1, P-04)
         matched_existing.sort(key=lambda pair: pair[0].id)
         update_cutoff = fetched_at - timedelta(days=UPDATE_WINDOW_DAYS)
-        fts_entries: list[SearchVectorInput] = []
-        for existing_item, entry in matched_existing:
+        to_update = [
+            (existing_item, entry)
+            for existing_item, entry in matched_existing
             if (
                 existing_item.state == "unread"
                 and existing_item.fetched_at >= update_cutoff
                 and entry.entry_hash != existing_item.entry_hash
-            ):
-                next_extract_status = "pending" if feed_row.fetch_full_text else "fallback_rss"
-                item_id_for_event = existing_item.id
+            )
+        ]
+        # H-03: Preserve current enrichment & tag FTS terms when existing items update at poll time
+        upd_enr_map, upd_tags_map = (
+            await _load_batch_enrichment_and_tags(session, [ex.id for ex, _ in to_update])
+            if to_update
+            else ({}, {})
+        )
+        fts_entries: list[SearchVectorInput] = []
+        for existing_item, entry in to_update:
+            next_extract_status = "pending" if feed_row.fetch_full_text else "fallback_rss"
+            item_id_for_event = existing_item.id
 
-                def _upd_event(
-                    _res: object, _iid: uuid.UUID = item_id_for_event
-                ) -> list[SyncEvent]:
-                    return [SyncEvent("item", _iid, "upsert")]
+            def _upd_event(_res: object, _iid: uuid.UUID = item_id_for_event) -> list[SyncEvent]:
+                return [SyncEvent("item", _iid, "upsert")]
 
-                _, upd_events = await execute_synced(
+            _, upd_events = await execute_synced(
+                session,
+                sa.update(Item)
+                .where(Item.id == item_id_for_event)
+                .values(
+                    title=entry.title,
+                    raw_summary=entry.raw_summary,
+                    entry_hash=entry.entry_hash,
+                    content_hash=entry.entry_hash,
+                    extraction_status=next_extract_status,
+                    updated_at=fetched_at,
+                ),
+                _upd_event,
+            )
+            all_events.extend(upd_events)
+            cur_enr = upd_enr_map.get(existing_item.id)
+            cur_tldr = (
+                cur_enr["tldr"]
+                if cur_enr is not None and cur_enr["status"] == "completed"
+                else None
+            )
+            cur_takeaways = (
+                tuple(cur_enr["takeaways"])
+                if cur_enr is not None and cur_enr["status"] == "completed"
+                else ()
+            )
+            fts_entries.append(
+                SearchVectorInput(
+                    item_id=existing_item.id,
+                    title=entry.title,
+                    author=existing_item.author,
+                    raw_summary=entry.raw_summary,
+                    extracted_text=existing_item.extracted_text,
+                    tldr=cur_tldr,
+                    takeaways=cur_takeaways,
+                    tags=tuple(upd_tags_map.get(existing_item.id, ())),
+                )
+            )
+            items_updated += 1
+            if feed_row.fetch_full_text:
+                await enqueue_job(
                     session,
-                    sa.update(Item)
-                    .where(Item.id == item_id_for_event)
-                    .values(
-                        title=entry.title,
-                        raw_summary=entry.raw_summary,
-                        entry_hash=entry.entry_hash,
-                        content_hash=entry.entry_hash,
-                        extraction_status=next_extract_status,
-                        updated_at=fetched_at,
-                    ),
-                    _upd_event,
+                    job_type="extract_content",
+                    dedupe_key=f"item:{existing_item.id}",
+                    feed_id=feed_id,
+                    item_id=existing_item.id,
+                    run_id=run_id,
+                    priority=50,
+                    payload={"is_backfill": False},
                 )
-                all_events.extend(upd_events)
-                fts_entries.append(
-                    SearchVectorInput(
-                        item_id=existing_item.id,
-                        title=entry.title,
-                        author=existing_item.author,
-                        raw_summary=entry.raw_summary,
-                        extracted_text=existing_item.extracted_text,
-                    )
+            elif feed_row.status == "active":
+                await enqueue_or_mark_rerun(
+                    session,
+                    job_type="enrich_item",
+                    dedupe_key=f"item:{existing_item.id}",
+                    feed_id=feed_id,
+                    item_id=existing_item.id,
+                    run_id=run_id,
+                    priority=50,
+                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                    payload={"is_backfill": False},
+                    bump_existing=True,
                 )
-                items_updated += 1
-                if feed_row.fetch_full_text:
-                    await enqueue_job(
-                        session,
-                        job_type="extract_content",
-                        dedupe_key=f"item:{existing_item.id}",
-                        feed_id=feed_id,
-                        item_id=existing_item.id,
-                        run_id=run_id,
-                        priority=50,
-                        payload={"is_backfill": False},
-                    )
-                elif feed_row.status == "active":
-                    await enqueue_or_mark_rerun(
-                        session,
-                        job_type="enrich_item",
-                        dedupe_key=f"item:{existing_item.id}",
-                        feed_id=feed_id,
-                        item_id=existing_item.id,
-                        run_id=run_id,
-                        priority=50,
-                        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                        payload={"is_backfill": False},
-                        bump_existing=True,
-                    )
 
         # Handle new entries
         muted_state = "read" if feed_row.status == "muted" else "unread"

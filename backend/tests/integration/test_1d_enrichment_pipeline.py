@@ -184,7 +184,9 @@ class FakeLLMAdapter(LLMAdapter):
             raise res
         return res
 
-    async def check_llm_health(self, *, force: bool = False) -> LLMHealthStatus:
+    async def check_llm_health(
+        self, *, force: bool = False, extra_models: Any = ()
+    ) -> LLMHealthStatus:
         return self._health
 
     async def unload_models(self, model_names: Any) -> LLMUnloadResult:
@@ -1566,7 +1568,9 @@ async def test_1d_llm_slot_daemon_recovery_unexpected_errors_and_fingerprint_rer
     probe_count = 0
 
     class _RecoveringAdapter(FakeLLMAdapter):
-        async def check_llm_health(self, *, force: bool = False) -> LLMHealthStatus:
+        async def check_llm_health(
+            self, *, force: bool = False, extra_models: Any = ()
+        ) -> LLMHealthStatus:
             nonlocal probe_count
             probe_count += 1
             if probe_count == 1:

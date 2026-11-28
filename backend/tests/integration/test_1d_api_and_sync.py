@@ -78,8 +78,11 @@ async def test_1d_t11_run_once_enrich_and_cli_commands(
     assert summary.items_enriched == 1
     assert summary.total_llm_ms > 0
 
+    from smartrss.config import get_settings
+
     monkeypatch.setenv("DATABASE_URL", test_db_url)
     monkeypatch.setenv("LLM_BASE_URL", "")
+    get_settings.cache_clear()
     runner = CliRunner()
 
     r_health = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health"])

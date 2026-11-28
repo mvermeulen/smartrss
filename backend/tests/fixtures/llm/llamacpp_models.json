@@ -1,0 +1,11 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen3.5:35b-a3b-q8_0-ctx256k",
+      "object": "model",
+      "created": 1764300000,
+      "owned_by": "llamacpp"
+    }
+  ]
+}

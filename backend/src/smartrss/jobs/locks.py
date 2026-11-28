@@ -16,6 +16,12 @@ LOCK_REAPER = 0x5352_0002
 LOCK_RUN_ONCE = 0x5352_0003
 LOCK_LLM_SLOT = 0x5352_0004
 LOCK_PROMPT_SEED = 0x5352_0005
+LOCK_INTEREST_PROFILE = 0x5352_0006
+
+
+async def advisory_xact_lock(session: AsyncSession, key: int) -> None:
+    """Acquire a blocking transaction-scoped advisory lock (released on commit/rollback)."""
+    await session.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
 
 async def try_advisory_xact_lock(session: AsyncSession, key: int) -> bool:

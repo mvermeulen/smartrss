@@ -7,9 +7,12 @@ Run with:
 from __future__ import annotations
 
 import os
+import platform
 import statistics
+import subprocess
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -124,13 +127,36 @@ INTEREST_PROFILE = (
 )
 
 
+def _detect_host_hardware() -> tuple[str, str]:
+    """Capture host CPU and GPU model strings for benchmark attribution (H-04, §11)."""
+    cpu = platform.processor() or "unknown"
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    gpu = "unknown"
+    try:
+        out = subprocess.check_output(["lspci"], text=True, timeout=3)
+        for line in out.splitlines():
+            low = line.lower()
+            if any(k in low for k in ("vga", "display controller", "3d controller")):
+                gpu = line.split(":", 2)[-1].strip()
+                break
+    except (OSError, subprocess.SubprocessError):
+        gpu = "unknown"
+    return cpu, gpu
+
+
 @pytest.mark.live_llm
 @pytest.mark.asyncio
 async def test_1d_t16_live_llm_smoke_kv_cache_and_throughput() -> None:
-    """Run 10 diverse articles + back-to-back KV-cache check against host Ollama/llama.cpp."""
+    """Run 10 articles + KV-cache check + parse-retry probe against host Ollama/llama.cpp."""
     base_url = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:11434").strip()
     runtime = os.environ.get("LLM_RUNTIME", "ollama").strip()
     model = os.environ.get("LLM_CHAT_MODEL", "qwen3.5:35b-a3b-q8_0-ctx256k").strip()
+    cpu, gpu = _detect_host_hardware()
 
     settings = Settings(
         LLM_RUNTIME=runtime,  # type: ignore[arg-type]
@@ -193,7 +219,7 @@ async def test_1d_t16_live_llm_smoke_kv_cache_and_throughput() -> None:
                 prompt_tokens_list.append(res.metrics.prompt_tokens)
             retries_total += res.metrics.parse_retries
 
-        # Back-to-back identical prompt to empirically confirm KV-cache prompt_eval_count (W-07-F1)
+        # Back-to-back identical prompt to confirm KV-cache prompt_eval_count (W-07-F1)
         same_prompt = build_enrichment_prompt(
             system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
             user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
@@ -221,12 +247,32 @@ async def test_1d_t16_live_llm_smoke_kv_cache_and_throughput() -> None:
             estimated_system_tokens=same_prompt.estimated_system_tokens,
         )
 
+        # Simulated 1-turn parse-retry call to observe multi-turn corrective recovery (H-04)
+        retry_msgs = [
+            *same_prompt.messages,
+            {
+                "role": "user",
+                "content": (
+                    "Your previous response did not match the required JSON schema. "
+                    "Validation error: takeaways must contain at least 2 items. "
+                    "Return ONLY a valid JSON object matching the schema."
+                ),
+            },
+        ]
+        retry_res = await adapter.enrich(
+            retry_msgs,
+            estimated_prompt_tokens=same_prompt.estimated_prompt_tokens + 60,
+            estimated_system_tokens=same_prompt.estimated_system_tokens,
+        )
+        assert 2 <= len(retry_res.output.takeaways) <= 5
+
         avg_wall_ms = statistics.mean(durations_ms)
         avg_tps = statistics.mean(tps_list) if tps_list else 0.0
         projected_200_min = (avg_wall_ms * 200) / 60_000.0
 
         print(
-            f"\n[1d-T16 LIVE BENCHMARK] runtime={runtime} model={model}\n"
+            f"\n[1d-T16 LIVE BENCHMARK] host_cpu={cpu} | host_gpu={gpu}\n"
+            f"  runtime={runtime} model={model}\n"
             f"  items=10/10 valid | parse_retries={retries_total} | "
             f"think_param_supported={adapter._supports_think_param}\n"
             f"  avg_wall_ms={avg_wall_ms:.0f} | "
@@ -236,7 +282,10 @@ async def test_1d_t16_live_llm_smoke_kv_cache_and_throughput() -> None:
             f"  avg_tokens_per_sec={avg_tps:.1f} | "
             f"prompt_tokens_range=({min(prompt_tokens_list)}..{max(prompt_tokens_list)})\n"
             f"  kv_cache_probe: cold={cold.metrics.prompt_tokens} "
-            f"(est={same_prompt.estimated_prompt_tokens}), warm={warm.metrics.prompt_tokens}\n"
+            f"({cold.metrics.prompt_eval_ms}ms), warm={warm.metrics.prompt_tokens} "
+            f"({warm.metrics.prompt_eval_ms}ms) (est={same_prompt.estimated_prompt_tokens})\n"
+            f"  parse_retry_probe: prompt_tokens={retry_res.metrics.prompt_tokens}, "
+            f"gen_ms={retry_res.metrics.generation_ms}, valid=True\n"
             f"  projected_200_items_gpu_minutes={projected_200_min:.1f} (budget < 85.0 min/day)"
         )
 

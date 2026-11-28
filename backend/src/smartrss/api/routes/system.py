@@ -25,6 +25,7 @@ from smartrss.jobs.queue import (
     retry_dead_letter_job,
 )
 from smartrss.llm.adapter import LLMAdapter
+from smartrss.worker.llm_slot import load_active_model_overrides
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
@@ -63,20 +64,27 @@ async def system_health(
         .scalars()
         .all()
     )
+    active_overrides = await load_active_model_overrides(session)
 
-    llm_probe = await llm_adapter.check_llm_health(force=False)
+    # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM probe (H-05, C6)
+    instance_epoch = sync_state.instance_epoch
+    current_seq = sync_state.current_seq
     unavailable_since = settings_row.llm_unavailable_since if settings_row is not None else None
     worker_err = settings_row.llm_last_error if settings_row is not None else None
+    recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
+    await session.rollback()
+
+    llm_probe = await llm_adapter.check_llm_health(force=False, extra_models=active_overrides)
     breaker_open = unavailable_since is not None
     combined_error = llm_probe.error or worker_err
 
     return SystemHealthResponse(
         db="ok" if db_ok else "error",
-        instance_epoch=sync_state.instance_epoch,
-        current_seq=sync_state.current_seq,
+        instance_epoch=instance_epoch,
+        current_seq=current_seq,
         queue_counts=queue_counts,
         dead_letter_count=dead_letter_count,
-        recent_runs=[PipelineRunResponse.model_validate(r) for r in recent_runs],
+        recent_runs=recent_run_dtos,
         llm=LLMHealthResponse(
             configured=llm_probe.configured,
             runtime=llm_probe.runtime,

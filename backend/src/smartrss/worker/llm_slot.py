@@ -34,6 +34,7 @@ from smartrss.llm.adapter import (
     LLMAdapter,
     LLMAuthError,
     LLMClientError,
+    LLMConfigOverflowError,
     LLMContextLengthError,
     LLMContextTruncatedError,
     LLMModelNotFoundError,
@@ -63,9 +64,10 @@ class LLMCountersLike(Protocol):
 
 @dataclass(slots=True)
 class LLMCircuitBreaker:
-    """Process-local LLM slot circuit breaker with consecutive config-error guard (W-01)."""
+    """Process-local LLM slot circuit breaker with half-open & config-error guard (W-01, H-01)."""
 
     is_open: bool = False
+    half_open: bool = False
     reason: str | None = None
     last_error: str | None = None
     consecutive_failures: int = 0
@@ -77,8 +79,14 @@ class LLMCircuitBreaker:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
         return BREAKER_BACKOFF_SECONDS[idx]
 
+    def enter_half_open(self) -> None:
+        """Allow one trial enrichment after a passing probe while keeping escalation state."""
+        self.is_open = False
+        self.half_open = True
+
     def record_success(self) -> None:
         self.is_open = False
+        self.half_open = False
         self.reason = None
         self.last_error = None
         self.consecutive_failures = 0
@@ -89,6 +97,7 @@ class LLMCircuitBreaker:
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
         self.is_open = True
+        self.half_open = False
         self.reason = reason
         self.last_error = error[:300]
         self.consecutive_failures += 1
@@ -102,11 +111,13 @@ class LLMCircuitBreaker:
         signature: tuple[int, str],
         item_id: uuid.UUID,
     ) -> bool:
-        """Return True iff the same normalized 400 repeated on 2 distinct items (W-01-F1)."""
-        if (
-            self.last_client_error_sig == signature
-            and self.last_client_error_item_id is not None
-            and self.last_client_error_item_id != item_id
+        """Return True iff the same normalized 400 repeated on 2 distinct items or in half-open."""
+        if self.last_client_error_sig == signature and (
+            self.half_open
+            or (
+                self.last_client_error_item_id is not None
+                and self.last_client_error_item_id != item_id
+            )
         ):
             return True
         self.last_client_error_sig = signature
@@ -157,6 +168,24 @@ async def clear_worker_llm_outage(
             lambda _res: [],
         )
         await session.commit()
+
+
+async def load_active_model_overrides(session: AsyncSession) -> list[str]:
+    """Return distinct non-empty model_override values on active enrichment prompts (H-01)."""
+    rows = (
+        (
+            await session.execute(
+                sa.select(PromptConfig.model_override).where(
+                    PromptConfig.is_active.is_(True),
+                    PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
+                    PromptConfig.model_override.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return sorted({r.strip() for r in rows if r and r.strip()})
 
 
 async def check_prompts_seeded(session: AsyncSession) -> bool:
@@ -298,20 +327,29 @@ async def execute_enrich_job_with_breaker(
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost:
             breaker.record_success()
+            await clear_worker_llm_outage(session_factory)
             if counters is not None:
                 counters.items_enriched += 1
                 counters.total_llm_ms += outcome.llm_latency_ms
         return outcome.release_reason
     except asyncio.CancelledError:
         raise
-    except (LLMUnconfiguredError, LLMUnavailableError, LLMModelNotFoundError, LLMAuthError) as exc:
-        # Class 1: Slot/runtime unavailable -> NEVER consume attempts, NEVER dead-letter (W-01, Q-4)
+    except (
+        LLMUnconfiguredError,
+        LLMUnavailableError,
+        LLMModelNotFoundError,
+        LLMAuthError,
+        LLMConfigOverflowError,
+    ) as exc:
+        # Class 1: Slot/runtime/config unavailable -> NEVER consume attempts, NEVER dead-letter
         if isinstance(exc, LLMUnconfiguredError):
             reason = "llm_unconfigured"
         elif isinstance(exc, LLMModelNotFoundError):
             reason = "model_missing"
         elif isinstance(exc, LLMAuthError):
             reason = "auth_failed"
+        elif isinstance(exc, LLMConfigOverflowError):
+            reason = "config_overflow"
         else:
             reason = "llm_unavailable"
 
@@ -498,7 +536,7 @@ async def run_llm_daemon_loop(
 
     while not stop.is_set():
         try:
-            # 1. If circuit breaker is open, wait until backoff expires and probe health
+            # 1. If circuit breaker is open, wait until backoff expires and probe effective models
             if slot_breaker.is_open:
                 remaining = slot_breaker.next_probe_mono - time.monotonic()
                 if remaining > 0:
@@ -506,10 +544,15 @@ async def run_llm_daemon_loop(
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(stop.wait(), timeout=wait_s)
                     continue
-                health = await llm_adapter.check_llm_health(force=True)
+                async with session_factory() as session:
+                    active_overrides = await load_active_model_overrides(session)
+                health = await llm_adapter.check_llm_health(
+                    force=True, extra_models=active_overrides
+                )
                 if health.status == "ok":
-                    slot_breaker.record_success()
-                    await clear_worker_llm_outage(session_factory)
+                    # H-01: Half-open trial — keep escalation state & outage timestamp until a
+                    # real enrichment succeeds so a chat-only 400/500 never cycles or dead-letters.
+                    slot_breaker.enter_half_open()
                 else:
                     err_msg = health.error or f"LLM health status={health.status}"
                     slot_breaker.record_outage(reason=health.status, error=err_msg)
