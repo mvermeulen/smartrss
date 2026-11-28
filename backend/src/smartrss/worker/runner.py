@@ -1,4 +1,4 @@
-"""Worker execution modes: continuous daemon and cron-friendly one-shot batch mode (§8.3)."""
+"""Worker execution modes: continuous daemon and cron-friendly one-shot batch mode (§8.3, 1d §6)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,10 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from smartrss.config import Settings, get_settings
 from smartrss.db.models import Job
 from smartrss.jobs.locks import LOCK_RUN_ONCE, advisory_session_lock
 from smartrss.jobs.metrics import create_pipeline_run, finalize_pipeline_run
@@ -31,8 +33,19 @@ from smartrss.jobs.queue import (
     reap_stale_leases,
     release_job_on_shutdown,
 )
+from smartrss.llm.adapter import LLMAdapter
+from smartrss.llm.prompts import ensure_default_prompts
 from smartrss.security.safe_http import DomainRateLimiter, SafeHttpClient
+from smartrss.worker.llm_slot import (
+    LLM_JOB_TYPES,
+    LLMCircuitBreaker,
+    LLMSlotOnceResult,
+    load_effective_model,
+    run_llm_daemon_loop,
+    run_llm_once_slot,
+)
 from smartrss.worker.scheduler import dispatch_due_jobs, run_scheduler_tick
+from smartrss.worker.stages.enrich_item import mark_enrich_item_failed
 from smartrss.worker.stages.expire_items import run_expire_items
 from smartrss.worker.stages.extract_content import (
     TransientExtractionError,
@@ -48,17 +61,20 @@ from smartrss.worker.stages.poll_feed import (
 
 logger = logging.getLogger(__name__)
 
-ALL_1A_JOB_TYPES: tuple[str, ...] = (
+IO_JOB_TYPES: tuple[str, ...] = (
     "poll_feed",
     "extract_content",
     "expire_items",
     "retention_cleanup",
 )
+ALL_1A_JOB_TYPES: tuple[str, ...] = IO_JOB_TYPES
+ALL_1D_JOB_TYPES: tuple[str, ...] = IO_JOB_TYPES + LLM_JOB_TYPES
 
 STAGE_TO_JOB_TYPES: dict[str, tuple[str, ...]] = {
-    "all": ALL_1A_JOB_TYPES,
+    "all": ALL_1D_JOB_TYPES,
     "poll": ("poll_feed",),
     "extract": ("extract_content",),
+    "enrich": LLM_JOB_TYPES,
     "expire": ("expire_items",),
     "maintenance": ("retention_cleanup",),
 }
@@ -75,6 +91,8 @@ class _RunCounters:
     feeds_not_modified: int = 0
     items_polled: int = 0
     items_extracted: int = 0
+    items_enriched: int = 0
+    total_llm_ms: int = 0
     jobs_failed: int = 0
 
 
@@ -90,10 +108,13 @@ class RunOnceSummary:
     items_ingested: int = 0
     items_polled: int = 0
     items_extracted: int = 0
+    items_enriched: int = 0
+    total_llm_ms: int = 0
     jobs_failed: int = 0
     jobs_deferred: int = 0
     reaped_requeued: int = 0
     reaped_dead_lettered: int = 0
+    notes: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -147,7 +168,7 @@ async def execute_claimed_job(
     heartbeat_interval: float = HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
 ) -> None:
-    """Execute a single claimed job with heartbeat renewal and lease-fenced completion/failure."""
+    """Execute a single claimed I/O job with heartbeat renewal and lease-fenced completion."""
     claimed_attempt = job.attempts
     queue_wait_ms = compute_queue_wait_ms(job)
     started_monotonic = time.monotonic()
@@ -163,6 +184,7 @@ async def execute_claimed_job(
         )
     )
 
+    is_backfill = bool((job.payload or {}).get("is_backfill", False))
     try:
         metric_status = "ok"
         metric_outcome: str | None = None
@@ -194,6 +216,8 @@ async def execute_claimed_job(
                 http_client,
                 rate_limiter,
                 item_id=job.item_id,
+                is_backfill=is_backfill,
+                run_id=job.run_id,
             )
             metric_status = ext_outcome.metric_status
             if counters is not None and ext_outcome.extraction_status == "ok":
@@ -259,7 +283,9 @@ async def execute_claimed_job(
             )
             await session.commit()
         if fenced_ok and dead_lettered and job.item_id is not None:
-            await mark_extract_content_failed(session_factory, job.item_id)
+            await mark_extract_content_failed(
+                session_factory, job.item_id, is_backfill=is_backfill, run_id=job.run_id
+            )
     except Exception as exc:
         logger.exception("Unhandled error in job %s (%s)", job.id, job.job_type)
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
@@ -306,7 +332,9 @@ async def execute_claimed_job(
                         )
                         await session.commit()
             elif job.job_type == "extract_content" and dead_lettered and job.item_id is not None:
-                await mark_extract_content_failed(session_factory, job.item_id)
+                await mark_extract_content_failed(
+                    session_factory, job.item_id, is_backfill=is_backfill, run_id=job.run_id
+                )
     finally:
         hb_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -319,49 +347,65 @@ async def _count_ready_running_and_deferred(
     job_types: Sequence[str],
     worker_prefix: str,
     feed_id: uuid.UUID | None = None,
+    gated_job_types: Sequence[str] = (),
 ) -> tuple[int, int]:
-    """Return (ready_or_own_running, deferred_count) scoped to this invocation (I-03).
+    """Return (ready_or_own_running, deferred_count) scoped to this invocation (I-03, W-04).
 
-    Foreign running jobs (e.g. unexpired leases from a killed previous run) are counted
-    as deferred rather than spinning this run until --max-duration.
+    Gated job types (e.g. enrich_item when LLM is unconfigured/paused/busy) are excluded from
+    ready_or_own_running and counted as deferred so run-once exits cleanly instead of spinning.
     """
+    if not job_types:
+        return 0, 0
+
+    gated_set = set(gated_job_types)
+    active_types = [jt for jt in job_types if jt not in gated_set]
+
     base_conds: list[sa.ColumnElement[bool]] = [Job.job_type.in_(job_types)]
     if feed_id is not None:
         base_conds.append(Job.feed_id == feed_id)
 
     own_like = f"{worker_prefix}:%"
 
-    ready_or_own_running = (
-        await session.execute(
-            sa.select(sa.func.count())
-            .select_from(Job)
-            .where(
-                *base_conds,
-                sa.or_(
-                    sa.and_(Job.status == "running", Job.locked_by.like(own_like)),
-                    sa.and_(Job.status == "queued", Job.run_after <= sa.func.now()),
-                ),
+    if active_types:
+        ready_or_own_running = (
+            await session.execute(
+                sa.select(sa.func.count())
+                .select_from(Job)
+                .where(
+                    Job.job_type.in_(active_types),
+                    *([Job.feed_id == feed_id] if feed_id is not None else []),
+                    sa.or_(
+                        sa.and_(Job.status == "running", Job.locked_by.like(own_like)),
+                        sa.and_(Job.status == "queued", Job.run_after <= sa.func.now()),
+                    ),
+                )
+            )
+        ).scalar_one()
+    else:
+        ready_or_own_running = 0
+
+    deferred_conds: list[sa.ColumnElement[bool]] = [
+        sa.and_(Job.status == "queued", Job.run_after > sa.func.now()),
+        sa.and_(
+            Job.status == "running",
+            sa.or_(
+                Job.locked_by.is_(None),
+                sa.not_(Job.locked_by.like(own_like)),
+            ),
+        ),
+    ]
+    if gated_set:
+        deferred_conds.append(
+            sa.and_(
+                Job.job_type.in_(list(gated_set)),
+                Job.status == "queued",
+                Job.run_after <= sa.func.now(),
             )
         )
-    ).scalar_one()
 
     deferred = (
         await session.execute(
-            sa.select(sa.func.count())
-            .select_from(Job)
-            .where(
-                *base_conds,
-                sa.or_(
-                    sa.and_(Job.status == "queued", Job.run_after > sa.func.now()),
-                    sa.and_(
-                        Job.status == "running",
-                        sa.or_(
-                            Job.locked_by.is_(None),
-                            sa.not_(Job.locked_by.like(own_like)),
-                        ),
-                    ),
-                ),
-            )
+            sa.select(sa.func.count()).select_from(Job).where(*base_conds, sa.or_(*deferred_conds))
         )
     ).scalar_one()
 
@@ -379,244 +423,368 @@ async def run_worker_once(
     max_duration_seconds: float = 1800.0,
     concurrency: int = 4,
     rate_limiter: DomainRateLimiter | None = None,
+    llm_adapter: LLMAdapter | None = None,
+    settings: Settings | None = None,
     install_signals: bool = True,
 ) -> RunOnceSummary:
-    """Execute a single cron-friendly batch run under LOCK_RUN_ONCE (§8.3)."""
+    """Execute a single cron-friendly batch run under LOCK_RUN_ONCE (§8.3, 1d §6.1, §6.5)."""
     if stage not in STAGE_TO_JOB_TYPES:
         raise ValueError(f"Invalid stage: {stage!r}")
 
+    cfg = settings or get_settings()
     job_types = STAGE_TO_JOB_TYPES[stage]
+    io_job_types = tuple(jt for jt in job_types if jt not in LLM_JOB_TYPES)
+    include_llm = any(jt in LLM_JOB_TYPES for jt in job_types)
+
     worker_prefix = make_worker_id("run-once")
     limiter = rate_limiter or DomainRateLimiter()
+    owns_adapter = llm_adapter is None
+    active_adapter = llm_adapter or LLMAdapter(cfg)
 
-    async with advisory_session_lock(engine, LOCK_RUN_ONCE) as acquired:
-        if not acquired:
-            logger.info("worker_run_once_skipped_locked")
-            return RunOnceSummary(status="skipped_locked", exit_code=0, stages=list(job_types))
+    try:
+        async with advisory_session_lock(engine, LOCK_RUN_ONCE) as acquired:
+            if not acquired:
+                logger.info("worker_run_once_skipped_locked")
+                return RunOnceSummary(status="skipped_locked", exit_code=0, stages=list(job_types))
 
-        started = time.monotonic()
+            started = time.monotonic()
 
-        # 1. Always run stale-lease reaper first
-        reap_res = await reap_stale_leases(
-            session_factory,
-            on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
-                session_factory, fid, err
-            ),
-            on_extract_dead_letter=lambda iid: mark_extract_content_failed(session_factory, iid),
-        )
-
-        # 2. Create pipeline_runs row & dispatch due jobs
-        async with session_factory() as session:
-            run = await create_pipeline_run(session, trigger="cron_cli", stages=job_types)
-            run_id = run.id
-            await dispatch_due_jobs(
-                session,
-                job_types=job_types,
-                feed_id=feed_id,
-                force_poll=force_poll,
-                run_id=run_id,
-                force_maintenance=(stage == "maintenance"),
+            # 1. Always run stale-lease reaper first
+            reap_res = await reap_stale_leases(
+                session_factory,
+                on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
+                    session_factory, fid, err
+                ),
+                on_extract_dead_letter=lambda iid: mark_extract_content_failed(
+                    session_factory, iid
+                ),
+                on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
+                    session_factory, iid, error_message=err
+                ),
             )
-            await session.commit()
 
-        counters = _RunCounters()
-        timed_out = False
-        cancelled_by_signal = False
-        deadline = started + max_duration_seconds
-        work_changed = asyncio.Event()
-        active_slots = 0
-
-        async def _worker_loop(slot_idx: int) -> None:
-            nonlocal timed_out, active_slots
-            slot_worker_id = f"{worker_prefix}:{slot_idx}"
-            while True:
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    work_changed.set()
-                    return
-
-                async with session_factory() as session:
-                    job = await claim_next_job(
+            # 2. Create pipeline_runs row & dispatch due I/O jobs
+            async with session_factory() as session:
+                run = await create_pipeline_run(session, trigger="cron_cli", stages=job_types)
+                run_id = run.id
+                if io_job_types:
+                    await dispatch_due_jobs(
                         session,
-                        worker_id=slot_worker_id,
-                        job_types=job_types,
+                        job_types=io_job_types,
                         feed_id=feed_id,
+                        force_poll=force_poll,
+                        run_id=run_id,
+                        force_maintenance=(stage == "maintenance"),
                     )
-                    await session.commit()
+                await session.commit()
 
-                if job is None:
-                    # Wait for sibling slots to finish (may enqueue follow-up jobs) via Event
-                    work_changed.clear()
+            counters = _RunCounters()
+            timed_out = False
+            cancelled_by_signal = False
+            deadline = started + max_duration_seconds
+            work_changed = asyncio.Event()
+            io_done = asyncio.Event()
+            active_io_slots = 0
+
+            async def _io_worker_loop(slot_idx: int) -> None:
+                nonlocal timed_out, active_io_slots
+                slot_worker_id = f"{worker_prefix}:io:{slot_idx}"
+                while True:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        work_changed.set()
+                        return
+
                     async with session_factory() as session:
-                        ready_or_own, _ = await _count_ready_running_and_deferred(
+                        job = await claim_next_job(
                             session,
-                            job_types=job_types,
-                            worker_prefix=worker_prefix,
+                            worker_id=slot_worker_id,
+                            job_types=io_job_types,
                             feed_id=feed_id,
                         )
-                    if ready_or_own == 0 and active_slots == 0:
-                        return
-                    wait_budget = min(0.5, max(0.05, deadline - time.monotonic()))
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(work_changed.wait(), timeout=wait_budget)
-                    continue
-
-                active_slots += 1
-                try:
-                    await execute_claimed_job(
-                        session_factory,
-                        http_client,
-                        limiter,
-                        job=job,
-                        worker_id=slot_worker_id,
-                        counters=counters,
-                    )
-                except asyncio.CancelledError:
-                    async with session_factory() as session:
-                        await release_job_on_shutdown(
-                            session,
-                            job_id=job.id,
-                            worker_id=slot_worker_id,
-                            claimed_attempt=job.attempts,
-                        )
                         await session.commit()
-                    raise
+
+                    if job is None:
+                        work_changed.clear()
+                        async with session_factory() as session:
+                            ready_or_own, _ = await _count_ready_running_and_deferred(
+                                session,
+                                job_types=io_job_types,
+                                worker_prefix=worker_prefix,
+                                feed_id=feed_id,
+                            )
+                        if ready_or_own == 0 and active_io_slots == 0:
+                            return
+                        wait_budget = min(0.5, max(0.05, deadline - time.monotonic()))
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(work_changed.wait(), timeout=wait_budget)
+                        continue
+
+                    active_io_slots += 1
+                    try:
+                        await execute_claimed_job(
+                            session_factory,
+                            http_client,
+                            limiter,
+                            job=job,
+                            worker_id=slot_worker_id,
+                            counters=counters,
+                        )
+                    except asyncio.CancelledError:
+                        async with session_factory() as session:
+                            await release_job_on_shutdown(
+                                session,
+                                job_id=job.id,
+                                worker_id=slot_worker_id,
+                                claimed_attempt=job.attempts,
+                            )
+                            await session.commit()
+                        raise
+                    finally:
+                        active_io_slots -= 1
+                        work_changed.set()
+
+            io_tasks: list[asyncio.Task[object]] = []
+            if io_job_types:
+                io_tasks = [
+                    asyncio.create_task(_io_worker_loop(i)) for i in range(max(1, concurrency))
+                ]
+            else:
+                io_done.set()
+
+            async def _io_coordinator() -> None:
+                if not io_tasks:
+                    return
+                try:
+                    await asyncio.gather(*io_tasks)
                 finally:
-                    active_slots -= 1
+                    io_done.set()
                     work_changed.set()
 
-        worker_tasks = [asyncio.create_task(_worker_loop(i)) for i in range(max(1, concurrency))]
+            all_tasks: list[asyncio.Task[object]] = []
+            io_coord_task: asyncio.Task[object] | None = None
+            if io_tasks:
+                io_coord_task = asyncio.create_task(_io_coordinator())
+                all_tasks.append(io_coord_task)
 
-        # I-03: Install SIGTERM/SIGINT handler so worker tasks cancel & release leases cleanly
-        loop = asyncio.get_running_loop()
-        installed_sigs: list[signal.Signals] = []
-        if install_signals:
+            llm_task: asyncio.Task[LLMSlotOnceResult] | None = None
+            if include_llm:
+                llm_task = asyncio.create_task(
+                    run_llm_once_slot(
+                        engine,
+                        session_factory,
+                        active_adapter,
+                        worker_id=f"{worker_prefix}:llm:0",
+                        deadline=deadline,
+                        work_changed=work_changed,
+                        io_done=io_done,
+                        feed_id=feed_id,
+                        settings=cfg,
+                        counters=counters,
+                    )
+                )
+                all_tasks.append(llm_task)
 
-            def _cancel_workers() -> None:
-                nonlocal cancelled_by_signal
-                cancelled_by_signal = True
-                for task in worker_tasks:
-                    task.cancel()
+            loop = asyncio.get_running_loop()
+            installed_sigs: list[signal.Signals] = []
+            if install_signals:
 
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                with contextlib.suppress(NotImplementedError, RuntimeError):
-                    loop.add_signal_handler(sig, _cancel_workers)
-                    installed_sigs.append(sig)
+                def _cancel_workers() -> None:
+                    nonlocal cancelled_by_signal
+                    cancelled_by_signal = True
+                    for task in [*io_tasks, *all_tasks]:
+                        task.cancel()
 
-        try:
-            remaining = max(0.1, deadline - time.monotonic())
-            done, pending = await asyncio.wait(worker_tasks, timeout=remaining)
-            if pending:
-                timed_out = True
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc is not None:
-                    raise exc
-        except Exception as exc:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    with contextlib.suppress(NotImplementedError, RuntimeError):
+                        loop.add_signal_handler(sig, _cancel_workers)
+                        installed_sigs.append(sig)
+
+            llm_gate_reason: str | None = None
+            try:
+                remaining = max(0.1, deadline - time.monotonic())
+                done, pending = await asyncio.wait(all_tasks, timeout=remaining)
+                if pending:
+                    timed_out = True
+                    for task in [*io_tasks, *pending]:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+                if llm_task is not None and llm_task.done() and not llm_task.cancelled():
+                    llm_res = llm_task.result()
+                    llm_gate_reason = llm_res.gate_reason
+                    if llm_res.timed_out:
+                        timed_out = True
+            except Exception as exc:
+                async with session_factory() as session:
+                    await finalize_pipeline_run(
+                        session,
+                        run_id=run_id,
+                        status="failed",
+                        feeds_polled=counters.feeds_polled,
+                        feeds_not_modified=counters.feeds_not_modified,
+                        items_polled=counters.items_polled,
+                        items_extracted=counters.items_extracted,
+                        items_enriched=counters.items_enriched,
+                        jobs_failed=counters.jobs_failed,
+                        total_llm_ms=counters.total_llm_ms,
+                        notes=f"Fatal error: {type(exc).__name__}: {exc}",
+                    )
+                    await session.commit()
+                return RunOnceSummary(
+                    status="failed",
+                    exit_code=1,
+                    run_id=str(run_id),
+                    stages=list(job_types),
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    feeds_polled=counters.feeds_polled,
+                    feeds_not_modified=counters.feeds_not_modified,
+                    items_ingested=counters.items_polled,
+                    items_polled=counters.items_polled,
+                    items_extracted=counters.items_extracted,
+                    items_enriched=counters.items_enriched,
+                    total_llm_ms=counters.total_llm_ms,
+                    jobs_failed=counters.jobs_failed,
+                    reaped_requeued=reap_res.requeued_count,
+                    reaped_dead_lettered=reap_res.dead_lettered_count,
+                )
+            finally:
+                for sig in installed_sigs:
+                    loop.remove_signal_handler(sig)
+
+            gated_types: tuple[str, ...] = LLM_JOB_TYPES if llm_gate_reason is not None else ()
             async with session_factory() as session:
-                await finalize_pipeline_run(
+                ready_or_own, deferred_count = await _count_ready_running_and_deferred(
+                    session,
+                    job_types=job_types,
+                    worker_prefix=worker_prefix,
+                    feed_id=feed_id,
+                    gated_job_types=gated_types,
+                )
+                is_partial = (
+                    timed_out
+                    or cancelled_by_signal
+                    or ready_or_own > 0
+                    or counters.jobs_failed > 0
+                    or (llm_gate_reason is not None and deferred_count > 0)
+                )
+                final_status = "partial" if is_partial else "completed"
+                notes_parts: list[str] = []
+                if llm_gate_reason is not None:
+                    notes_parts.append(llm_gate_reason)
+                if deferred_count > 0:
+                    notes_parts.append(f"jobs_deferred={deferred_count}")
+                if timed_out:
+                    notes_parts.append("max_duration_reached")
+                if cancelled_by_signal:
+                    notes_parts.append("cancelled_by_signal")
+                notes = "; ".join(notes_parts) if notes_parts else None
+
+                finalized = await finalize_pipeline_run(
                     session,
                     run_id=run_id,
-                    status="failed",
+                    status=final_status,
                     feeds_polled=counters.feeds_polled,
                     feeds_not_modified=counters.feeds_not_modified,
                     items_polled=counters.items_polled,
                     items_extracted=counters.items_extracted,
+                    items_enriched=counters.items_enriched,
                     jobs_failed=counters.jobs_failed,
-                    notes=f"Fatal error: {type(exc).__name__}: {exc}",
+                    total_llm_ms=counters.total_llm_ms,
+                    notes=notes,
                 )
                 await session.commit()
+
             return RunOnceSummary(
-                status="failed",
-                exit_code=1,
+                status=final_status,
+                exit_code=2 if final_status == "partial" else 0,
                 run_id=str(run_id),
                 stages=list(job_types),
-                duration_ms=int((time.monotonic() - started) * 1000),
+                duration_ms=finalized.duration_ms or 0,
                 feeds_polled=counters.feeds_polled,
                 feeds_not_modified=counters.feeds_not_modified,
                 items_ingested=counters.items_polled,
                 items_polled=counters.items_polled,
                 items_extracted=counters.items_extracted,
+                items_enriched=counters.items_enriched,
+                total_llm_ms=counters.total_llm_ms,
                 jobs_failed=counters.jobs_failed,
+                jobs_deferred=deferred_count,
                 reaped_requeued=reap_res.requeued_count,
                 reaped_dead_lettered=reap_res.dead_lettered_count,
-            )
-        finally:
-            for sig in installed_sigs:
-                loop.remove_signal_handler(sig)
-
-        async with session_factory() as session:
-            ready_or_own, deferred_count = await _count_ready_running_and_deferred(
-                session,
-                job_types=job_types,
-                worker_prefix=worker_prefix,
-                feed_id=feed_id,
-            )
-            is_partial = (
-                timed_out or cancelled_by_signal or ready_or_own > 0 or counters.jobs_failed > 0
-            )
-            final_status = "partial" if is_partial else "completed"
-            notes_parts: list[str] = []
-            if deferred_count > 0:
-                notes_parts.append(f"jobs_deferred={deferred_count}")
-            if timed_out:
-                notes_parts.append("max_duration_reached")
-            if cancelled_by_signal:
-                notes_parts.append("cancelled_by_signal")
-            notes = "; ".join(notes_parts) if notes_parts else None
-
-            finalized = await finalize_pipeline_run(
-                session,
-                run_id=run_id,
-                status=final_status,
-                feeds_polled=counters.feeds_polled,
-                feeds_not_modified=counters.feeds_not_modified,
-                items_polled=counters.items_polled,
-                items_extracted=counters.items_extracted,
-                jobs_failed=counters.jobs_failed,
                 notes=notes,
             )
-            await session.commit()
-
-        return RunOnceSummary(
-            status=final_status,
-            exit_code=2 if final_status == "partial" else 0,
-            run_id=str(run_id),
-            stages=list(job_types),
-            duration_ms=finalized.duration_ms or 0,
-            feeds_polled=counters.feeds_polled,
-            feeds_not_modified=counters.feeds_not_modified,
-            items_ingested=counters.items_polled,
-            items_polled=counters.items_polled,
-            items_extracted=counters.items_extracted,
-            jobs_failed=counters.jobs_failed,
-            jobs_deferred=deferred_count,
-            reaped_requeued=reap_res.requeued_count,
-            reaped_dead_lettered=reap_res.dead_lettered_count,
-        )
+    finally:
+        if owns_adapter:
+            await active_adapter.aclose()
 
 
 async def run_worker_daemon(
     session_factory: async_sessionmaker[AsyncSession],
     http_client: SafeHttpClient,
     *,
+    engine: AsyncEngine | None = None,
     concurrency: int = 4,
     poll_interval_seconds: float = 30.0,
     shutdown_event: asyncio.Event | None = None,
     shutdown_grace_seconds: float = SHUTDOWN_GRACE_SECONDS,
     heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
     idle_poll_seconds: float = 1.0,
+    llm_adapter: LLMAdapter | None = None,
+    settings: Settings | None = None,
 ) -> None:
-    """Run continuous daemon supervisor with scheduler, reaper, I/O pool, and graceful shutdown."""
+    """Run continuous daemon supervisor: scheduler, reaper, I/O pool + 1 LLM slot."""
+    cfg = settings or get_settings()
     stop = shutdown_event or asyncio.Event()
     worker_prefix = make_worker_id("daemon")
     rate_limiter = DomainRateLimiter()
     in_flight: dict[str, tuple[int, int]] = {}  # slot_worker_id -> (job_id, attempt)
+
+    # Best-effort prompt seeding on worker startup (never crashes on pre-migration schema, W-06)
+    try:
+        async with session_factory() as session:
+            await ensure_default_prompts(session)
+            await session.commit()
+    except ProgrammingError:
+        logger.warning("prompt_seed_skipped_schema_not_ready")
+    except Exception:
+        logger.exception("Best-effort prompt seeding failed on worker startup")
+
+    owns_adapter = llm_adapter is None
+    active_adapter = llm_adapter or LLMAdapter(cfg)
+    effective_model = cfg.llm_chat_model
+    try:
+        async with session_factory() as session:
+            effective_model = await load_effective_model(session, cfg)
+    except Exception as exc:
+        logger.debug("Using default LLM_CHAT_MODEL for startup health check: %s", exc)
+    startup_health = await active_adapter.check_llm_health(force=True, model=effective_model)
+    logger.info(
+        "llm_startup_health",
+        extra={
+            "configured": startup_health.configured,
+            "runtime": startup_health.runtime,
+            "model": startup_health.model_name,
+            "status": startup_health.status,
+            "error": startup_health.error,
+            "warnings": startup_health.warnings,
+        },
+    )
+
+    resolved_engine = engine
+    if resolved_engine is None:
+        bound = session_factory.kw.get("bind")
+        if isinstance(bound, AsyncEngine):
+            resolved_engine = bound
+    if resolved_engine is None:
+        raise RuntimeError(
+            "run_worker_daemon requires an AsyncEngine via engine= or session_factory bind"
+        )
 
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
@@ -653,6 +821,9 @@ async def run_worker_daemon(
                     on_extract_dead_letter=lambda iid: mark_extract_content_failed(
                         session_factory, iid
                     ),
+                    on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
+                        session_factory, iid, error_message=err
+                    ),
                 )
             except Exception:
                 logger.exception("Reaper pass error")
@@ -660,7 +831,7 @@ async def run_worker_daemon(
                 await asyncio.wait_for(stop.wait(), timeout=REAPER_INTERVAL_SECONDS)
 
     async def _io_worker_loop(slot_idx: int) -> None:
-        slot_worker_id = f"{worker_prefix}:{slot_idx}"
+        slot_worker_id = f"{worker_prefix}:io:{slot_idx}"
         while not stop.is_set():
             job: Job | None = None
             try:
@@ -668,7 +839,7 @@ async def run_worker_daemon(
                     job = await claim_next_job(
                         session,
                         worker_id=slot_worker_id,
-                        job_types=ALL_1A_JOB_TYPES,
+                        job_types=IO_JOB_TYPES,
                     )
                     await session.commit()
             except Exception:
@@ -703,7 +874,6 @@ async def run_worker_daemon(
                     await session.commit()
                 raise
             except Exception:
-                # I-02: Survive transient DB errors in heartbeat/completion without killing slot
                 logger.exception(
                     "Transient error executing job %s in slot %s; slot continuing",
                     job.id,
@@ -717,6 +887,20 @@ async def run_worker_daemon(
     sched_task = asyncio.create_task(_scheduler_loop())
     reaper_task = asyncio.create_task(_reaper_loop())
     io_tasks = [asyncio.create_task(_io_worker_loop(i)) for i in range(max(1, concurrency))]
+    llm_task = asyncio.create_task(
+        run_llm_daemon_loop(
+            resolved_engine,
+            session_factory,
+            active_adapter,
+            worker_id=f"{worker_prefix}:llm:0",
+            stop=stop,
+            settings=cfg,
+            in_flight=in_flight,
+            breaker=LLMCircuitBreaker(),
+            idle_poll_seconds=idle_poll_seconds,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+        )
+    )
     stop_task = asyncio.create_task(stop.wait())
 
     all_io_dead = False
@@ -735,8 +919,8 @@ async def run_worker_daemon(
         reaper_task.cancel()
         await asyncio.gather(sched_task, reaper_task, return_exceptions=True)
 
-        # Wait up to shutdown_grace_seconds for in-flight I/O jobs to finish cleanly
-        _done, pending = await asyncio.wait(io_tasks, timeout=shutdown_grace_seconds)
+        worker_group: list[asyncio.Task[object]] = [*io_tasks, llm_task]
+        _done, pending = await asyncio.wait(worker_group, timeout=shutdown_grace_seconds)
         if pending:
             logger.warning(
                 "Cancelling %d in-flight worker task(s) after grace timeout", len(pending)
@@ -762,6 +946,8 @@ async def run_worker_daemon(
                     await session.commit()
             except Exception:
                 logger.warning("Failed releasing job %s on shutdown", job_id)
+        if owns_adapter:
+            await active_adapter.aclose()
         logger.info("Worker daemon stopped at %s", datetime.now(UTC).isoformat())
 
     if all_io_dead:

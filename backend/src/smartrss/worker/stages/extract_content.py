@@ -1,4 +1,4 @@
-"""Full-text article fetch and isolated HTML extraction stage (extract_content, §9.2)."""
+"""Full-text article fetch and isolated HTML extraction stage (extract_content, §9.2, 1d §6.2)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from smartrss.config import get_settings
-from smartrss.db.models import Feed, Item
+from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, Tag
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.url_canon import compute_text_hash
 from smartrss.extract.client import extract_html_isolated
+from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
 from smartrss.search.fts import rebuild_item_search_vector
 from smartrss.security.safe_http import (
     DomainRateLimiter,
@@ -75,6 +76,9 @@ async def _set_extraction_status(
     extraction_status: str,
     extracted_text: str | None = None,
     content_hash: str | None = None,
+    is_backfill: bool = False,
+    run_id: uuid.UUID | None = None,
+    on_before_enqueue_enrich: object | None = None,
 ) -> None:
     now = datetime.now(UTC)
     values: dict[str, object] = {
@@ -86,42 +90,106 @@ async def _set_extraction_status(
     if content_hash is not None:
         values["content_hash"] = content_hash
 
+    # Lock order: items (UPDATE lock) -> jobs (enqueue_or_mark_rerun) -> sync_state (W-03)
     _, events = await execute_synced(
         session,
         sa.update(Item).where(Item.id == item_id).values(**values),
         lambda _res: [SyncEvent("item", item_id, "upsert")],
     )
-    if extraction_status == "ok" and extracted_text is not None:
-        item_meta = (
+
+    item_feed = (
+        await session.execute(
+            sa.select(
+                Item.feed_id,
+                Item.state,
+                Item.title,
+                Item.author,
+                Item.raw_summary,
+                Feed.status.label("feed_status"),
+            )
+            .join(Feed, Feed.id == Item.feed_id)
+            .where(Item.id == item_id)
+        )
+    ).one_or_none()
+
+    if extraction_status == "ok" and extracted_text is not None and item_feed is not None:
+        # Preserve any existing enriched FTS terms if re-extracting an already-enriched item (§7.2)
+        cur_enr = (
             await session.execute(
-                sa.select(Item.title, Item.author, Item.raw_summary).where(Item.id == item_id)
+                sa.select(ItemEnrichment.tldr, ItemEnrichment.takeaways).where(
+                    ItemEnrichment.item_id == item_id,
+                    ItemEnrichment.is_current.is_(True),
+                    ItemEnrichment.status == "completed",
+                )
             )
         ).one_or_none()
-        if item_meta is not None:
-            await rebuild_item_search_vector(
-                session,
-                item_id=item_id,
-                title=item_meta.title,
-                author=item_meta.author,
-                raw_summary=item_meta.raw_summary,
-                extracted_text=extracted_text,
-                fts_language=get_settings().fts_language,
+        tag_slugs = list(
+            (
+                await session.execute(
+                    sa.select(Tag.slug)
+                    .join(ItemTag, ItemTag.tag_id == Tag.id)
+                    .where(ItemTag.item_id == item_id)
+                    .order_by(Tag.slug.asc())
+                )
             )
+            .scalars()
+            .all()
+        )
+        await rebuild_item_search_vector(
+            session,
+            item_id=item_id,
+            title=item_feed.title,
+            author=item_feed.author,
+            raw_summary=item_feed.raw_summary,
+            extracted_text=extracted_text,
+            tldr=cur_enr.tldr if cur_enr is not None else None,
+            takeaways=list(cur_enr.takeaways) if cur_enr is not None and cur_enr.takeaways else (),
+            tags=tag_slugs,
+            fts_language=get_settings().fts_language,
+        )
+
+    if callable(on_before_enqueue_enrich):
+        await on_before_enqueue_enrich()
+
+    # Chain extract_content -> enrich_item for active feeds & unread items (FR-FEED-05, Q-2, W-02)
+    if item_feed is not None and item_feed.state == "unread" and item_feed.feed_status == "active":
+        await enqueue_or_mark_rerun(
+            session,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_id}",
+            feed_id=item_feed.feed_id,
+            item_id=item_id,
+            run_id=run_id,
+            priority=90 if is_backfill else 50,
+            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+            payload={"is_backfill": is_backfill},
+            bump_existing=not is_backfill,
+        )
+
     await sync_log.record(session, events)
 
 
 async def mark_extract_content_failed(
     session_factory: async_sessionmaker[AsyncSession],
     item_id: uuid.UUID,
+    *,
+    is_backfill: bool = False,
+    run_id: uuid.UUID | None = None,
 ) -> None:
-    """Final-attempt / reaper dead-letter hook: set extraction_status='failed' (§8.1, §9.2)."""
+    """Final-attempt / reaper dead-letter hook: set extraction_status='failed' & chain enrich."""
     async with session_factory() as session:
         exists = (
             await session.execute(sa.select(Item.id).where(Item.id == item_id))
         ).scalar_one_or_none()
         if exists is None:
             return
-        await _set_extraction_status(session, item_id=item_id, extraction_status="failed")
+        await _set_extraction_status(
+            session,
+            item_id=item_id,
+            extraction_status="failed",
+            is_backfill=is_backfill,
+            run_id=run_id,
+        )
         await session.commit()
 
 
@@ -131,6 +199,8 @@ async def run_extract_content(
     rate_limiter: DomainRateLimiter,
     *,
     item_id: uuid.UUID,
+    is_backfill: bool = False,
+    run_id: uuid.UUID | None = None,
 ) -> ExtractContentOutcome:
     """Execute full-text fetch + isolated HTML extraction for a single item."""
     async with session_factory() as session:
@@ -152,7 +222,13 @@ async def run_extract_content(
 
     if not row.fetch_full_text:
         async with session_factory() as session:
-            await _set_extraction_status(session, item_id=item_id, extraction_status="fallback_rss")
+            await _set_extraction_status(
+                session,
+                item_id=item_id,
+                extraction_status="fallback_rss",
+                is_backfill=is_backfill,
+                run_id=run_id,
+            )
             await session.commit()
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
@@ -169,7 +245,11 @@ async def run_extract_content(
         ):
             async with session_factory() as session:
                 await _set_extraction_status(
-                    session, item_id=item_id, extraction_status="fallback_rss"
+                    session,
+                    item_id=item_id,
+                    extraction_status="fallback_rss",
+                    is_backfill=is_backfill,
+                    run_id=run_id,
                 )
                 await session.commit()
             return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
@@ -179,7 +259,13 @@ async def run_extract_content(
     status_code = fetch_result.status_code
     if 400 <= status_code < 500:
         async with session_factory() as session:
-            await _set_extraction_status(session, item_id=item_id, extraction_status="fallback_rss")
+            await _set_extraction_status(
+                session,
+                item_id=item_id,
+                extraction_status="fallback_rss",
+                is_backfill=is_backfill,
+                run_id=run_id,
+            )
             await session.commit()
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
@@ -188,7 +274,13 @@ async def run_extract_content(
 
     if not _is_html_content_type(fetch_result.content_type):
         async with session_factory() as session:
-            await _set_extraction_status(session, item_id=item_id, extraction_status="fallback_rss")
+            await _set_extraction_status(
+                session,
+                item_id=item_id,
+                extraction_status="fallback_rss",
+                is_backfill=is_backfill,
+                run_id=run_id,
+            )
             await session.commit()
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
@@ -204,10 +296,18 @@ async def run_extract_content(
                 extraction_status="ok",
                 extracted_text=extracted.text,
                 content_hash=new_content_hash,
+                is_backfill=is_backfill,
+                run_id=run_id,
             )
             await session.commit()
             return ExtractContentOutcome(metric_status="ok", extraction_status="ok")
 
-        await _set_extraction_status(session, item_id=item_id, extraction_status="fallback_rss")
+        await _set_extraction_status(
+            session,
+            item_id=item_id,
+            extraction_status="fallback_rss",
+            is_backfill=is_backfill,
+            run_id=run_id,
+        )
         await session.commit()
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")

@@ -18,8 +18,10 @@ from smartrss.api.schemas import (
     FeedUpdateRequest,
     OpmlImportRequest,
     OpmlImportResponse,
+    ReEnrichFeedRequest,
+    ReEnrichFeedResponse,
 )
-from smartrss.db.models import Category, Device, Feed
+from smartrss.db.models import Category, Device, Feed, Item
 from smartrss.db.sync_log import SyncEvent, sync_log
 from smartrss.domain.sync_merge import apply_feed_status_transition
 from smartrss.feeds.service import (
@@ -34,7 +36,7 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import enqueue_job
+from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_job
 from smartrss.security.safe_http import SSRFPolicy
 
 router = APIRouter(prefix="/api/v1/feeds", tags=["feeds"])
@@ -323,3 +325,57 @@ async def trigger_manual_poll(
     )
     await session.commit()
     return FeedPollTriggerResponse(feed_id=feed.id, job_id=job_id, queued=job_id is not None)
+
+
+@router.post("/{feed_id}/re-enrich-unread", response_model=ReEnrichFeedResponse)
+async def re_enrich_feed_unread(
+    feed_id: uuid.UUID,
+    body: ReEnrichFeedRequest | None = None,
+    limit: int | None = Query(default=None, ge=1, le=200),
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ReEnrichFeedResponse:
+    """Enqueue backfill-priority enrichment for up to `limit` newest unread items in a feed."""
+    feed = await session.get(Feed, feed_id)
+    if feed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
+
+    eff_limit = limit if limit is not None else (body.limit if body is not None else 50)
+    item_ids = list(
+        (
+            await session.execute(
+                sa.select(Item.id)
+                .where(Item.feed_id == feed_id, Item.state == "unread")
+                .order_by(Item.fetched_at.desc(), Item.id.desc())
+                .limit(eff_limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    enqueued_count = 0
+    already_active_count = 0
+    for iid in item_ids:
+        job_id = await enqueue_job(
+            session,
+            job_type="enrich_item",
+            dedupe_key=f"item:{iid}",
+            feed_id=feed_id,
+            item_id=iid,
+            priority=90,
+            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+            payload={"is_backfill": True},
+            bump_existing=False,
+        )
+        if job_id is not None:
+            enqueued_count += 1
+        else:
+            already_active_count += 1
+
+    await session.commit()
+    return ReEnrichFeedResponse(
+        feed_id=feed_id,
+        enqueued_count=enqueued_count,
+        already_active_count=already_active_count,
+    )

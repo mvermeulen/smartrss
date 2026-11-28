@@ -1,0 +1,232 @@
+"""Strict Pydantic enrichment output schema, <think> stripping, and tag normalization (§4.2)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+DepthType = Literal[
+    "news-brief",
+    "deep-dive",
+    "paper-report",
+    "opinion",
+    "release-notes",
+    "discussion",
+]
+
+VALID_DEPTH_TYPES: tuple[str, ...] = (
+    "news-brief",
+    "deep-dive",
+    "paper-report",
+    "opinion",
+    "release-notes",
+    "discussion",
+)
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*?(?=\{)", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizedTag:
+    """Canonical tag slug paired with its first-seen human-readable display_name (W-19)."""
+
+    slug: str
+    display_name: str
+
+
+def normalize_tag_pair(raw: str) -> NormalizedTag | None:
+    """Normalize a raw LLM tag label into (slug, display_name) or None if invalid (W-19)."""
+    cleaned_display = _WHITESPACE_RE.sub(" ", raw.strip())[:48].strip()
+    slug = _NON_ALNUM_RE.sub("-", cleaned_display.lower()).strip("-")[:48].strip("-")
+    if not slug or not _SLUG_RE.match(slug):
+        return None
+    display_name = cleaned_display or slug
+    return NormalizedTag(slug=slug, display_name=display_name)
+
+
+def normalize_tag_list(raw_tags: list[Any]) -> list[NormalizedTag]:
+    """Normalize, deduplicate (preserving order), and cap LLM tags at 6."""
+    seen: set[str] = set()
+    out: list[NormalizedTag] = []
+    for entry in raw_tags:
+        if not isinstance(entry, str):
+            continue
+        pair = normalize_tag_pair(entry)
+        if pair is None or pair.slug in seen:
+            continue
+        seen.add(pair.slug)
+        out.append(pair)
+        if len(out) >= 6:
+            break
+    return out
+
+
+class EnrichmentOutput(BaseModel):
+    """Strict validated structured output contract for item enrichment (§4.2)."""
+
+    model_config = ConfigDict(extra="ignore", strict=False)
+
+    tldr: str = Field(min_length=1, max_length=600)
+    takeaways: list[str]
+    tags: list[str]
+    depth_type: DepthType
+    relevance_tier: int
+    relevance_rationale: str = Field(min_length=1, max_length=400)
+
+    @field_validator("tldr", mode="before")
+    @classmethod
+    def _clean_tldr(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("tldr must be a string")
+        cleaned = _WHITESPACE_RE.sub(" ", value.strip())
+        if not cleaned:
+            raise ValueError("tldr must be non-empty")
+        return cleaned[:600]
+
+    @field_validator("relevance_rationale", mode="before")
+    @classmethod
+    def _clean_rationale(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("relevance_rationale must be a string")
+        cleaned = _WHITESPACE_RE.sub(" ", value.strip())
+        if not cleaned:
+            raise ValueError("relevance_rationale must be non-empty")
+        return cleaned[:400]
+
+    @field_validator("takeaways", mode="before")
+    @classmethod
+    def _clean_takeaways(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError("takeaways must be a list of strings")
+        cleaned: list[str] = []
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("each takeaway must be a string")
+            item = _WHITESPACE_RE.sub(" ", entry.strip())
+            if item:
+                cleaned.append(item[:300])
+            if len(cleaned) == 5:
+                break
+        if len(cleaned) < 2:
+            raise ValueError("takeaways must contain at least 2 non-empty bullets")
+        return cleaned
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _clean_tags(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError("tags must be a list of strings")
+        return [pair.slug for pair in normalize_tag_list(value)]
+
+    @field_validator("relevance_tier", mode="before")
+    @classmethod
+    def _strict_tier(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("relevance_tier must be an integer 1..5 (booleans/floats rejected)")
+        if value < 1 or value > 5:
+            raise ValueError("relevance_tier must be between 1 and 5")
+        return int(value)
+
+
+def enrichment_json_schema() -> dict[str, Any]:
+    """Return strict JSON Schema for Ollama `format` and llama.cpp `response_format`."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "tldr",
+            "takeaways",
+            "tags",
+            "depth_type",
+            "relevance_tier",
+            "relevance_rationale",
+        ],
+        "properties": {
+            "tldr": {"type": "string", "minLength": 1, "maxLength": 600},
+            "takeaways": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                "minItems": 2,
+                "maxItems": 5,
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 48},
+                "minItems": 1,
+                "maxItems": 6,
+            },
+            "depth_type": {"type": "string", "enum": list(VALID_DEPTH_TYPES)},
+            "relevance_tier": {"type": "integer", "minimum": 1, "maximum": 5},
+            "relevance_rationale": {"type": "string", "minLength": 1, "maxLength": 400},
+        },
+    }
+
+
+def strip_think_blocks(raw_text: str) -> str:
+    """Remove <think>...</think> segments and unclosed <think> prefixes before JSON."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+    if "<think>" in cleaned.lower():
+        cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def unwrap_markdown_fence(text: str) -> str:
+    """Extract inner content if wrapped in ```json ... ``` or ``` ... ``` fences."""
+    match = _CODE_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return text.strip()
+
+
+def extract_and_validate_enrichment(
+    raw_text: str,
+    *,
+    require_nonempty_tags: bool = True,
+) -> tuple[EnrichmentOutput, list[NormalizedTag]]:
+    """Strip thinking/fences, parse JSON object, and validate strict EnrichmentOutput."""
+    cleaned = unwrap_markdown_fence(strip_think_blocks(raw_text))
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM enrichment output must be a JSON object")
+
+    raw_tags = parsed.get("tags")
+    tag_pairs = normalize_tag_list(raw_tags) if isinstance(raw_tags, list) else []
+    model = EnrichmentOutput.model_validate(parsed)
+
+    if require_nonempty_tags and not model.tags:
+        raise ValueError("tags must contain at least 1 valid tag slug")
+
+    return model, tag_pairs
+
+
+def format_validation_errors(exc: Exception) -> str:
+    """Format a compact, safe error summary for bounded parse-retry turns (<= 600 chars)."""
+    if isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors()[:6]:
+            loc = ".".join(str(p) for p in err.get("loc", ()))
+            msg = str(err.get("msg", "invalid"))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        return "; ".join(parts)[:600]
+    return _WHITESPACE_RE.sub(" ", str(exc))[:600]
+
+
+def sanitize_error_summary(error: str | None, *, max_chars: int = 200) -> str | None:
+    """Return a single-line, length-capped summary safe for ItemEnrichmentDTO (W-15)."""
+    if not error:
+        return None
+    cleaned = _WHITESPACE_RE.sub(" ", error.replace("\x00", " ").strip())
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[: max_chars - 3].rstrip()}..."

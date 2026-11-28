@@ -736,8 +736,8 @@ async def test_e08_e12_migration_0003_upgrade_downgrade_on_populated_db(
                     {"rid": run_id, "fid": feed_id},
                 )
 
-            # Upgrade to head (0003)
-            alembic_command.upgrade(cfg, "head")
+            # Upgrade specifically to 0003 (the revision under test)
+            alembic_command.upgrade(cfg, "0003_user_test_metrics_canon")
 
             with sync_engine.begin() as conn:
                 # BBC canonical_url was stripped and sync_changes item upsert emitted

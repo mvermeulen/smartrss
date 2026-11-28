@@ -2,13 +2,15 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { SmartRSSApiClient } from "../../api/client";
 import type { AuthMeta, FailedMutationRow, OutboxRow } from "../../db/schema";
 import type { CreatePairingCodeResponse, DevicePlatform, DeviceResponse } from "../../types/api";
-import type { SyncAppSettingsDTO } from "../../types/sync";
+import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../../types/sync";
+import { CurationSettingsPanel } from "./CurationSettingsPanel";
 
 export function SettingsDevicesView({
   isOnline,
   apiClient,
   authMeta,
   appSettings,
+  interestProfile,
   outboxRows,
   failedRows,
   onSyncNow,
@@ -23,6 +25,7 @@ export function SettingsDevicesView({
   apiClient: SmartRSSApiClient | null;
   authMeta: AuthMeta | null;
   appSettings: SyncAppSettingsDTO | null;
+  interestProfile: SyncInterestProfileDTO | null;
   outboxRows: readonly OutboxRow[];
   failedRows: readonly FailedMutationRow[];
   onSyncNow: () => void;
@@ -242,6 +245,15 @@ export function SettingsDevicesView({
             )}
           </div>
         </div>
+
+        {/* 1d Curation, LLM Scheduling, Interest Profile & Prompt Templates */}
+        <CurationSettingsPanel
+          isOnline={isOnline}
+          apiClient={apiClient}
+          appSettings={appSettings}
+          cachedInterestProfile={interestProfile}
+          onSettingsUpdated={onSettingsUpdated}
+        />
 
         {/* Paired Devices Table */}
         <div className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900">

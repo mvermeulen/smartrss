@@ -16,7 +16,17 @@ from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, SessionTransaction
 
-from smartrss.db.models import AppSettings, Category, Feed, Item, SyncChange, SyncState
+from smartrss.db.models import (
+    AppSettings,
+    Category,
+    Feed,
+    InterestProfile,
+    Item,
+    ItemEnrichment,
+    ItemTag,
+    SyncChange,
+    SyncState,
+)
 
 APP_SETTINGS_ENTITY_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 INTEREST_PROFILE_ENTITY_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
@@ -82,12 +92,30 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "default_expiration_days",
         "backfill_cap",
         "default_poll_interval_minutes",
+        "llm_paused",
+        "llm_quiet_hours_enabled",
+        "llm_quiet_hours_start",
+        "llm_quiet_hours_end",
+        "enrichment_schedule_mode",
+        "enrichment_cron_expression",
+        "enrichment_window_minutes",
+        "enrichment_timezone",
     }
 )
 
 SYNC_CHANGE_INSERT_CHUNK_SIZE = 1000
 
-SYNCED_TABLES: frozenset[str] = frozenset({"categories", "feeds", "items", "app_settings"})
+SYNCED_TABLES: frozenset[str] = frozenset(
+    {
+        "categories",
+        "feeds",
+        "items",
+        "app_settings",
+        "interest_profiles",
+        "item_enrichments",
+        "item_tags",
+    }
+)
 
 _WRITE_TABLE_RE = re.compile(
     r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:ONLY\s+)?(?:\"?public\"?\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
@@ -229,6 +257,12 @@ def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | 
             if state.attrs[col].history.has_changes():
                 return ("app_settings", APP_SETTINGS_ENTITY_ID)
         return None
+    if isinstance(obj, InterestProfile):
+        return ("interest_profile", INTEREST_PROFILE_ENTITY_ID)
+    if isinstance(obj, ItemEnrichment):
+        return ("item", obj.item_id)
+    if isinstance(obj, ItemTag):
+        return ("item", obj.item_id)
     return None
 
 

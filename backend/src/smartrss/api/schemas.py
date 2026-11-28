@@ -6,7 +6,11 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+
+from smartrss.llm.prompts import FEED_INSTRUCTIONS_BUDGET_TOKENS, estimate_tokens
+from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
+from smartrss.sync.schemas import ItemEnrichmentDTO
 
 
 class HealthResponse(BaseModel):
@@ -126,6 +130,16 @@ class FeedResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def curation_instructions_estimated_tokens(self) -> int:
+        return estimate_tokens(self.curation_instructions)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def curation_instructions_budget_tokens(self) -> int:
+        return FEED_INSTRUCTIONS_BUDGET_TOKENS
+
 
 class FeedPollTriggerResponse(BaseModel):
     feed_id: uuid.UUID
@@ -229,6 +243,26 @@ class DeadLetterListResponse(BaseModel):
     offset: int
 
 
+class LLMHealthResponse(BaseModel):
+    configured: bool
+    runtime: Literal["ollama", "llamacpp"]
+    model_name: str
+    status: Literal["ok", "unconfigured", "model_missing", "unreachable"]
+    available_models_count: int
+    server_n_ctx: int | None = None
+    unavailable_since: datetime | None = None
+    breaker_open: bool = False
+    checked_at: datetime
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class LLMUnloadResponse(BaseModel):
+    attempted: bool
+    unloaded_models: list[str] = Field(default_factory=list)
+    errors: dict[str, str] = Field(default_factory=dict)
+
+
 class SystemHealthResponse(BaseModel):
     db: Literal["ok", "error"]
     instance_epoch: uuid.UUID
@@ -236,6 +270,7 @@ class SystemHealthResponse(BaseModel):
     queue_counts: dict[str, dict[str, int]]
     dead_letter_count: int
     recent_runs: list[PipelineRunResponse]
+    llm: LLMHealthResponse
 
 
 class AppSettingsResponse(BaseModel):
@@ -244,13 +279,44 @@ class AppSettingsResponse(BaseModel):
     default_expiration_days: int
     backfill_cap: int
     default_poll_interval_minutes: int
+    llm_paused: bool = False
+    llm_quiet_hours_enabled: bool = False
+    llm_quiet_hours_start: int = 9
+    llm_quiet_hours_end: int = 17
+    enrichment_schedule_mode: str = "continuous"
+    enrichment_cron_expression: str = "0 */2 * * *"
+    enrichment_window_minutes: int = 60
+    enrichment_timezone: str = "UTC"
     updated_at: datetime
+    llm_unload: LLMUnloadResponse | None = None
 
 
 class AppSettingsUpdateRequest(BaseModel):
     default_expiration_days: int | None = Field(default=None, ge=0, le=3650)
     backfill_cap: int | None = Field(default=None, ge=0, le=500)
     default_poll_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
+    llm_paused: bool | None = None
+    llm_quiet_hours_enabled: bool | None = None
+    llm_quiet_hours_start: int | None = Field(default=None, ge=0, le=23)
+    llm_quiet_hours_end: int | None = Field(default=None, ge=0, le=23)
+    enrichment_schedule_mode: Literal["continuous", "cron_window"] | None = None
+    enrichment_cron_expression: str | None = Field(default=None, min_length=5, max_length=120)
+    enrichment_window_minutes: int | None = Field(default=None, ge=5, le=1440)
+    enrichment_timezone: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("enrichment_cron_expression")
+    @classmethod
+    def _check_cron(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_cron_expression(value)
+
+    @field_validator("enrichment_timezone")
+    @classmethod
+    def _check_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_timezone_name(value)
 
     @model_validator(mode="after")
     def _reject_explicit_nulls(self) -> AppSettingsUpdateRequest:
@@ -258,6 +324,79 @@ class AppSettingsUpdateRequest(BaseModel):
             if getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null")
         return self
+
+
+class InterestProfileResponse(BaseModel):
+    version: int
+    profile_markdown: str
+    estimated_tokens: int
+    budget_tokens: int
+    created_at: datetime
+
+
+class InterestProfileUpdateRequest(BaseModel):
+    expected_version: int = Field(ge=1)
+    profile_markdown: str = Field(max_length=32768)
+
+
+class PromptVersionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    version: int
+    origin: str
+    default_revision: str | None
+    template_text: str
+    model_override: str | None
+    is_active: bool
+    notes: str
+    created_at: datetime
+
+
+class PromptConfigResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    version: int
+    origin: str
+    default_revision: str | None
+    template_text: str
+    model_override: str | None
+    notes: str
+    created_at: datetime
+    estimated_tokens: int
+    budget_tokens: int
+    has_newer_default: bool
+    latest_default_version: int | None
+    latest_default_template_text: str | None
+
+
+class PromptConfigUpdateRequest(BaseModel):
+    expected_version: int = Field(ge=1)
+    template_text: str = Field(min_length=1, max_length=32768)
+    model_override: str | None = Field(default=None, max_length=200)
+    notes: str = Field(default="", max_length=500)
+
+
+class PromptConfigUpdateResponse(PromptConfigResponse):
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ReEnrichItemResponse(BaseModel):
+    item_id: uuid.UUID
+    queued: bool
+    job_id: int | None = None
+    after_running_job: int | None = None
+
+
+class ReEnrichFeedRequest(BaseModel):
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class ReEnrichFeedResponse(BaseModel):
+    feed_id: uuid.UUID
+    enqueued_count: int
+    already_active_count: int
 
 
 class SnippetFragmentDTO(BaseModel):
@@ -288,7 +427,7 @@ class SearchItemDTO(BaseModel):
     read_state_updated_at: datetime
     starred_updated_at: datetime
     ingest_sync_seq: int
-    enrichment: Any | None = None
+    enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
     research_sources: list[Any] = Field(default_factory=list)
     user_feedback: Any | None = None

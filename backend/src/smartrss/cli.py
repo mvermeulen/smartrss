@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.config import get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
-from smartrss.db.models import AppSettings, Device, SyncState
+from smartrss.db.models import AppSettings, Device, PromptConfig, SyncState
 from smartrss.db.recanonicalize import recanonicalize_all_items
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.feeds.service import (
@@ -33,11 +33,16 @@ from smartrss.feeds.service import (
     import_opml_subscriptions,
     list_feeds_query,
 )
+from smartrss.llm.adapter import LLMAdapter
+from smartrss.llm.prompts import ensure_default_prompts
+from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
 from smartrss.logging import configure_logging
 from smartrss.search.fts import reindex_all_items
 from smartrss.security.auth import create_pairing_code, revoke_device
 from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
+from smartrss.worker.llm_slot import load_effective_model
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
+from smartrss.worker.stages.enrich_item import backfill_unenriched_items
 
 app = typer.Typer(name="smartrss", no_args_is_help=True)
 pair_app = typer.Typer(help="Device pairing commands", no_args_is_help=True)
@@ -47,6 +52,7 @@ settings_app = typer.Typer(help="Database app_settings commands", no_args_is_hel
 db_app = typer.Typer(help="Database migration and operational commands", no_args_is_help=True)
 search_app = typer.Typer(help="Full-text search index commands", no_args_is_help=True)
 feeds_app = typer.Typer(help="Headless feed management commands", no_args_is_help=True)
+llm_app = typer.Typer(help="Local LLM health and backfill commands", no_args_is_help=True)
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -55,6 +61,7 @@ app.add_typer(settings_app, name="settings")
 app.add_typer(db_app, name="db")
 app.add_typer(search_app, name="search")
 app.add_typer(feeds_app, name="feeds")
+app.add_typer(llm_app, name="llm")
 
 EX_CONFIG = 78
 
@@ -62,7 +69,25 @@ VALID_SETTINGS_MIN: dict[str, int] = {
     "backfill_cap": 0,
     "default_expiration_days": 0,
     "default_poll_interval_minutes": 5,
+    "llm_quiet_hours_start": 0,
+    "llm_quiet_hours_end": 0,
+    "enrichment_window_minutes": 5,
 }
+VALID_SETTINGS_MAX: dict[str, int] = {
+    "backfill_cap": 500,
+    "default_expiration_days": 3650,
+    "default_poll_interval_minutes": 10080,
+    "llm_quiet_hours_start": 23,
+    "llm_quiet_hours_end": 23,
+    "enrichment_window_minutes": 1440,
+}
+BOOL_SETTING_KEYS: frozenset[str] = frozenset({"llm_paused", "llm_quiet_hours_enabled"})
+STR_SETTING_KEYS: frozenset[str] = frozenset(
+    {"enrichment_schedule_mode", "enrichment_cron_expression", "enrichment_timezone"}
+)
+ALL_SETTING_KEYS: frozenset[str] = (
+    frozenset(VALID_SETTINGS_MIN) | BOOL_SETTING_KEYS | STR_SETTING_KEYS
+)
 
 
 def _find_alembic_ini() -> Path:
@@ -180,8 +205,10 @@ def worker_run() -> None:
                 await run_worker_daemon(
                     factory,
                     http_client,
+                    engine=engine,
                     concurrency=cfg.worker_io_concurrency,
                     poll_interval_seconds=float(cfg.worker_poll_interval_seconds),
+                    settings=cfg,
                 )
             finally:
                 await engine.dispose()
@@ -191,7 +218,7 @@ def worker_run() -> None:
 
 @worker_app.command("run-once")
 def worker_run_once_cmd(
-    stage: Literal["all", "poll", "extract", "expire", "maintenance"] = typer.Option(
+    stage: Literal["all", "poll", "extract", "enrich", "expire", "maintenance"] = typer.Option(
         "all", "--stage", help="Pipeline stage(s) to run"
     ),
     feed: uuid.UUID | None = typer.Option(None, "--feed", help="Restrict to single feed UUID"),
@@ -221,6 +248,7 @@ def worker_run_once_cmd(
                     force_poll=force_poll,
                     max_duration_seconds=float(max_duration),
                     concurrency=cfg.worker_io_concurrency,
+                    settings=cfg,
                 )
             finally:
                 await engine.dispose()
@@ -232,12 +260,47 @@ def worker_run_once_cmd(
                 f"status={summary.status} duration_ms={summary.duration_ms} "
                 f"feeds_polled={summary.feeds_polled} not_modified={summary.feeds_not_modified} "
                 f"ingested={summary.items_ingested} extracted={summary.items_extracted} "
+                f"enriched={summary.items_enriched} llm_ms={summary.total_llm_ms} "
                 f"failed={summary.jobs_failed} deferred={summary.jobs_deferred}"
             )
         return summary.exit_code
 
     exit_code = asyncio.run(_run())
     raise typer.Exit(code=exit_code)
+
+
+def _parse_and_validate_setting(key: str, raw_value: str | int | bool) -> int | bool | str:
+    if key not in ALL_SETTING_KEYS:
+        raise ValueError(f"Unsupported key {key!r}. Allowed: {', '.join(sorted(ALL_SETTING_KEYS))}")
+    if key in BOOL_SETTING_KEYS:
+        if isinstance(raw_value, bool):
+            return raw_value
+        cleaned = str(raw_value).strip().lower()
+        if cleaned in ("true", "1", "yes", "on"):
+            return True
+        if cleaned in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"{key} must be a boolean (true/false), got {raw_value!r}")
+    if key in VALID_SETTINGS_MIN:
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{key} must be an integer, got boolean")
+        try:
+            int_val = int(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer, got {raw_value!r}") from exc
+        min_val = VALID_SETTINGS_MIN[key]
+        max_val = VALID_SETTINGS_MAX[key]
+        if int_val < min_val or int_val > max_val:
+            raise ValueError(f"{key} must be between {min_val} and {max_val}, got {int_val}")
+        return int_val
+    str_val = str(raw_value).strip()
+    if key == "enrichment_schedule_mode":
+        if str_val not in ("continuous", "cron_window"):
+            raise ValueError("enrichment_schedule_mode must be 'continuous' or 'cron_window'")
+        return str_val
+    if key == "enrichment_cron_expression":
+        return validate_cron_expression(str_val)
+    return validate_timezone_name(str_val)
 
 
 @settings_app.command("get")
@@ -260,6 +323,14 @@ def settings_get() -> None:
                             "backfill_cap": row.backfill_cap,
                             "default_expiration_days": row.default_expiration_days,
                             "default_poll_interval_minutes": row.default_poll_interval_minutes,
+                            "llm_paused": row.llm_paused,
+                            "llm_quiet_hours_enabled": row.llm_quiet_hours_enabled,
+                            "llm_quiet_hours_start": row.llm_quiet_hours_start,
+                            "llm_quiet_hours_end": row.llm_quiet_hours_end,
+                            "enrichment_schedule_mode": row.enrichment_schedule_mode,
+                            "enrichment_cron_expression": row.enrichment_cron_expression,
+                            "enrichment_window_minutes": row.enrichment_window_minutes,
+                            "enrichment_timezone": row.enrichment_timezone,
                             "last_retention_cleanup_at": (
                                 row.last_retention_cleanup_at.isoformat()
                                 if row.last_retention_cleanup_at
@@ -280,32 +351,55 @@ def settings_get() -> None:
 def settings_set(
     key: str = typer.Argument(
         ...,
-        help="Setting key: backfill_cap | default_expiration_days | default_poll_interval_minutes",
+        help="Setting key (e.g. backfill_cap, llm_paused, enrichment_schedule_mode, ...)",
     ),
-    value: int = typer.Argument(..., help="Integer value"),
+    value: str = typer.Argument(..., help="Setting value"),
 ) -> None:
     """Update a database app_settings key and emit an app_settings sync event."""
-    if key not in VALID_SETTINGS_MIN:
-        typer.echo(
-            f"Unsupported key {key!r}. Allowed: {', '.join(sorted(VALID_SETTINGS_MIN))}",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    min_val = VALID_SETTINGS_MIN[key]
-    if value < min_val:
-        typer.echo(f"{key} must be >= {min_val}, got {value}", err=True)
-        raise typer.Exit(code=2)
+    try:
+        parsed_val = _parse_and_validate_setting(key, value)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
 
     cfg = get_settings()
 
     async def _run() -> None:
         engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
         factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        models_to_unload: list[str | None] = []
+        paused_now = False
         try:
             async with factory() as session:
-                await update_app_setting(session, key=key, value=value)
+                row_before = await session.get(AppSettings, 1)
+                was_paused = bool(row_before.llm_paused) if row_before is not None else False
+                row_after = await update_app_setting(session, key=key, value=parsed_val)
+                paused_now = (not was_paused) and bool(row_after.llm_paused)
+                if paused_now:
+                    models_to_unload.append(cfg.llm_chat_model)
+                    overrides = (
+                        (
+                            await session.execute(
+                                sa.select(PromptConfig.model_override).where(
+                                    PromptConfig.is_active.is_(True),
+                                    PromptConfig.model_override.is_not(None),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    models_to_unload.extend(overrides)
                 await session.commit()
-            typer.echo(f"Updated {key}={value}")
+            typer.echo(f"Updated {key}={parsed_val}")
+            if paused_now:
+                async with LLMAdapter(cfg) as adapter:
+                    unload_res = await adapter.unload_models(models_to_unload)
+                if unload_res.errors:
+                    typer.echo(
+                        f"Warning: LLM unload on pause had errors: {unload_res.errors}",
+                        err=True,
+                    )
         finally:
             await engine.dispose()
 
@@ -316,19 +410,15 @@ async def update_app_setting(
     session: AsyncSession,
     *,
     key: str,
-    value: int,
+    value: int | bool | str,
 ) -> AppSettings:
     """Update an app_settings column, stamp updated_at, and emit app_settings sync upsert."""
-    if key not in VALID_SETTINGS_MIN:
-        raise ValueError(f"Unsupported setting key: {key!r}")
-    if value < VALID_SETTINGS_MIN[key]:
-        raise ValueError(f"{key} must be >= {VALID_SETTINGS_MIN[key]}")
-
+    validated = _parse_and_validate_setting(key, value)
     row = await session.get(AppSettings, 1)
     if row is None:
         raise RuntimeError("app_settings singleton row (id=1) is missing")
 
-    setattr(row, key, value)
+    setattr(row, key, validated)
     row.updated_at = datetime.now(UTC)
     await session.flush()
     await sync_log.record(session, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")])
@@ -339,14 +429,27 @@ async def update_app_setting(
 def db_migrate(
     database_url: str | None = typer.Option(None, "--database-url", help="Override DATABASE_URL"),
 ) -> None:
-    """Apply Alembic migrations up to head."""
+    """Apply Alembic migrations up to head and seed default prompt revisions (W-06)."""
     ini_path = _find_alembic_ini()
     alembic_cfg = AlembicConfig(str(ini_path))
     alembic_cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
     url = database_url or os.environ.get("DATABASE_URL") or get_settings().database_url
     alembic_cfg.set_main_option("sqlalchemy.url", url)
     alembic_command.upgrade(alembic_cfg, "head")
-    typer.echo("Database migrated to head.")
+
+    async def _seed_prompts() -> int:
+        engine = build_engine(url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                inserted = await ensure_default_prompts(session)
+                await session.commit()
+                return inserted
+        finally:
+            await engine.dispose()
+
+    seeded = asyncio.run(_seed_prompts())
+    typer.echo(f"Database migrated to head (default prompts added: {seeded}).")
 
 
 @db_app.command("rotate-epoch")
@@ -725,6 +828,101 @@ def feeds_export_opml(
         if tmp.exists():
             tmp.unlink()
         raise
+
+
+@llm_app.command("health")
+def llm_health_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON health status to stdout"),
+) -> None:
+    """Probe the configured host-native LLM runtime (exit 0 when status='ok', 1 otherwise)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        # H-01-F2: resolve the effective model (including active prompt model_override) best-effort
+        # so CLI matches /system/health & worker probes while still working before db migrate.
+        effective_model = cfg.llm_chat_model
+        try:
+            engine = build_engine(cfg.database_url)
+            factory = build_sessionmaker(engine)
+            try:
+                async with factory() as session:
+                    effective_model = await load_effective_model(session, cfg)
+            finally:
+                await engine.dispose()
+        except Exception:
+            effective_model = cfg.llm_chat_model
+
+        async with LLMAdapter(cfg) as adapter:
+            st = await adapter.check_llm_health(force=True, model=effective_model)
+        return {
+            "configured": st.configured,
+            "runtime": st.runtime,
+            "model_name": st.model_name,
+            "status": st.status,
+            "available_models_count": st.available_models_count,
+            "server_n_ctx": st.server_n_ctx,
+            "checked_at": st.checked_at.isoformat(),
+            "error": st.error,
+            "warnings": st.warnings,
+        }
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"status={payload['status']} runtime={payload['runtime']} "
+            f"model={payload['model_name']} available_models={payload['available_models_count']}"
+            + (f" server_n_ctx={payload['server_n_ctx']}" if payload["server_n_ctx"] else "")
+            + (f" error={payload['error']}" if payload["error"] else "")
+        )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for warn in warnings:
+                typer.echo(f"WARNING: {warn}")
+    if payload["status"] != "ok":
+        raise typer.Exit(code=1)
+
+
+@llm_app.command("backfill")
+def llm_backfill_cmd(
+    state: Literal["unread", "all"] = typer.Option(
+        "unread", "--state", help="Item state scope: unread (default) or all (non-expired)"
+    ),
+    since_days: int | None = typer.Option(
+        None, "--since-days", min=1, help="Restrict to items fetched within the last N days"
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", min=1, help="Maximum number of eligible items to enqueue"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Idempotently enqueue priority-90 enrichment for unenriched items from active feeds (Q-5)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, int]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            res = await backfill_unenriched_items(
+                factory, state=state, since_days=since_days, limit=limit
+            )
+            return {
+                "eligible_count": res.eligible_count,
+                "enqueued_count": res.enqueued_count,
+                "already_active_count": res.already_active_count,
+            }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload))
+    else:
+        typer.echo(
+            f"eligible={payload['eligible_count']} enqueued={payload['enqueued_count']} "
+            f"already_active={payload['already_active_count']}"
+        )
 
 
 if __name__ == "__main__":

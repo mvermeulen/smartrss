@@ -8,6 +8,7 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from smartrss.db.models import Device
+from smartrss.llm.adapter import LLMAdapter
 from smartrss.security.auth import (
     GlobalSlidingWindowRateLimiter,
     authenticate_bearer_token,
@@ -33,6 +34,11 @@ def get_ssrf_policy(request: Request) -> SSRFPolicy:
 def get_pair_rate_limiter(request: Request) -> GlobalSlidingWindowRateLimiter:
     limiter: GlobalSlidingWindowRateLimiter = request.app.state.pair_rate_limiter
     return limiter
+
+
+def get_llm_adapter(request: Request) -> LLMAdapter:
+    adapter: LLMAdapter = request.app.state.llm_adapter
+    return adapter
 
 
 async def get_db_session(

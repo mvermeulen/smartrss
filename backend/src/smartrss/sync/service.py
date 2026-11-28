@@ -17,10 +17,14 @@ from smartrss.db.models import (
     AppSettings,
     Category,
     Feed,
+    InterestProfile,
     Item,
+    ItemEnrichment,
+    ItemTag,
     SyncChange,
     SyncMutation,
     SyncState,
+    Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.sync_merge import (
@@ -40,8 +44,10 @@ from smartrss.domain.sync_merge import (
     parse_field_timestamp,
 )
 from smartrss.jobs.queue import enqueue_job
+from smartrss.llm.schema import sanitize_error_summary
 from smartrss.sync.schemas import (
     FeedSetFieldMutation,
+    ItemEnrichmentDTO,
     ItemMarkBulkReadMutation,
     ItemSetStarredMutation,
     ItemSetStateMutation,
@@ -51,6 +57,7 @@ from smartrss.sync.schemas import (
     SyncCategoryDTO,
     SyncChangeData,
     SyncFeedDTO,
+    SyncInterestProfileDTO,
     SyncItemDTO,
     SyncMutationInput,
     SyncPullChange,
@@ -102,7 +109,12 @@ def _item_hydration_columns() -> tuple[Any, ...]:
     )
 
 
-def _row_to_sync_item_dto(row: Any) -> SyncItemDTO:
+def _row_to_sync_item_dto(
+    row: Any,
+    *,
+    enrichment: ItemEnrichmentDTO | None = None,
+    tags: list[str] | None = None,
+) -> SyncItemDTO:
     capped_summary, truncated = cap_raw_summary(row.raw_summary_slice)
     lead_excerpt = derive_lead_excerpt(
         extracted_text=row.extracted_text_slice,
@@ -131,12 +143,66 @@ def _row_to_sync_item_dto(row: Any) -> SyncItemDTO:
         read_state_updated_at=row.read_state_updated_at,
         starred_updated_at=row.starred_updated_at,
         ingest_sync_seq=row.ingest_sync_seq,
-        enrichment=None,
-        tags=[],
+        enrichment=enrichment,
+        tags=list(tags) if tags is not None else [],
         research_sources=[],
         user_feedback=None,
         updated_at=row.updated_at,
     )
+
+
+async def _hydrate_items_enrichments_and_tags(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+) -> tuple[dict[uuid.UUID, ItemEnrichmentDTO], dict[uuid.UUID, list[str]]]:
+    """Chunked 500-ID batch hydration of current enrichments & tags (D1, D5, L3, §7.1)."""
+    enr_map: dict[uuid.UUID, ItemEnrichmentDTO] = {}
+    tags_map: dict[uuid.UUID, list[str]] = {}
+    if not item_ids:
+        return enr_map, tags_map
+
+    for start in range(0, len(item_ids), HYDRATION_CHUNK_SIZE):
+        chunk = list(item_ids[start : start + HYDRATION_CHUNK_SIZE])
+        enr_rows = (
+            (
+                await session.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))),
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for enr in enr_rows:
+            enr_map[enr.item_id] = ItemEnrichmentDTO(
+                status=enr.status,
+                tldr=enr.tldr,
+                takeaways=list(enr.takeaways or []),
+                depth_type=enr.depth_type,
+                relevance_tier=enr.relevance_tier,
+                relevance_rationale=enr.relevance_rationale,
+                research_context=enr.research_context,
+                model_name=enr.model_name,
+                error_summary=(
+                    sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
+                ),
+                created_at=enr.created_at,
+            )
+
+        tag_rows = (
+            await session.execute(
+                sa.select(ItemTag.item_id, Tag.slug)
+                .join(Tag, Tag.id == ItemTag.tag_id)
+                .where(ItemTag.item_id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))))
+                .order_by(Tag.slug.asc())
+            )
+        ).all()
+        for iid, slug in tag_rows:
+            tags_map.setdefault(iid, []).append(slug)
+
+    return enr_map, tags_map
 
 
 def _feed_to_sync_dto(feed: Feed) -> SyncFeedDTO:
@@ -198,7 +264,13 @@ async def sync_bootstrap(
     has_more = len(raw_items) > limit
     page_items = raw_items[:limit]
     next_cursor = page_items[-1].id if has_more else None
-    item_dtos = [_row_to_sync_item_dto(r) for r in page_items]
+    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(
+        session, [r.id for r in page_items]
+    )
+    item_dtos = [
+        _row_to_sync_item_dto(r, enrichment=enr_map.get(r.id), tags=tags_map.get(r.id))
+        for r in page_items
+    ]
 
     if cursor is not None:
         return SyncBootstrapResponse(
@@ -230,6 +302,12 @@ async def sync_bootstrap(
     settings_row = (
         await session.execute(sa.select(AppSettings).where(AppSettings.id == 1))
     ).scalar_one()
+    profile_row = (
+        await session.execute(sa.select(InterestProfile).where(InterestProfile.is_active.is_(True)))
+    ).scalar_one_or_none()
+    profile_dto = (
+        SyncInterestProfileDTO.model_validate(profile_row) if profile_row is not None else None
+    )
 
     return SyncBootstrapResponse(
         instance_epoch=sync_state.instance_epoch,
@@ -238,7 +316,7 @@ async def sync_bootstrap(
         categories=[SyncCategoryDTO.model_validate(c) for c in cat_rows],
         feeds=[_feed_to_sync_dto(f) for f in feed_rows],
         clusters=[],
-        interest_profile=None,
+        interest_profile=profile_dto,
         app_settings=SyncAppSettingsDTO.model_validate(settings_row),
         items=item_dtos,
         next_cursor=next_cursor,
@@ -347,13 +425,20 @@ async def sync_pull(
             feeds_map[f.id] = _feed_to_sync_dto(f)
 
     items_map: dict[uuid.UUID, SyncItemDTO] = {}
-    for start in range(0, len(upsert_ids.get("item", [])), HYDRATION_CHUNK_SIZE):
-        chunk = upsert_ids["item"][start : start + HYDRATION_CHUNK_SIZE]
-        item_rows = (
-            await session.execute(sa.select(*_item_hydration_columns()).where(Item.id.in_(chunk)))
-        ).all()
-        for r in item_rows:
-            items_map[r.id] = _row_to_sync_item_dto(r)
+    pull_item_ids = upsert_ids.get("item", [])
+    if pull_item_ids:
+        enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, pull_item_ids)
+        for start in range(0, len(pull_item_ids), HYDRATION_CHUNK_SIZE):
+            chunk = pull_item_ids[start : start + HYDRATION_CHUNK_SIZE]
+            item_rows = (
+                await session.execute(
+                    sa.select(*_item_hydration_columns()).where(Item.id.in_(chunk))
+                )
+            ).all()
+            for r in item_rows:
+                items_map[r.id] = _row_to_sync_item_dto(
+                    r, enrichment=enr_map.get(r.id), tags=tags_map.get(r.id)
+                )
 
     app_settings_dto: SyncAppSettingsDTO | None = None
     if upsert_ids.get("app_settings"):
@@ -362,6 +447,16 @@ async def sync_pull(
         ).scalar_one_or_none()
         if settings_row is not None:
             app_settings_dto = SyncAppSettingsDTO.model_validate(settings_row)
+
+    interest_profile_dto: SyncInterestProfileDTO | None = None
+    if upsert_ids.get("interest_profile"):
+        profile_row = (
+            await session.execute(
+                sa.select(InterestProfile).where(InterestProfile.is_active.is_(True))
+            )
+        ).scalar_one_or_none()
+        if profile_row is not None:
+            interest_profile_dto = SyncInterestProfileDTO.model_validate(profile_row)
 
     changes: list[SyncPullChange] = []
     for row in coalesced_rows:
@@ -378,6 +473,8 @@ async def sync_pull(
                 data = items_map.get(eid)
             elif etype == "app_settings":
                 data = app_settings_dto
+            elif etype == "interest_profile":
+                data = interest_profile_dto
             if data is None:
                 op = "delete"
 

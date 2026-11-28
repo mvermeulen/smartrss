@@ -1,0 +1,17 @@
+{
+  "model": "qwen3.5:35b-a3b-q8_0-ctx256k",
+  "created_at": "2026-11-28T20:41:57.406048002Z",
+  "message": {
+    "role": "assistant",
+    "content": "{\n  \"depth_type\": \"release-notes\",\n  \"relevance_rationale\": \"Directly addresses PostgreSQL internals with a significant performance optimization (20x memory reduction) in version 17, perfectly matching the global interest profile.\",\n  \"relevance_tier\": 4,\n  \"tags\": [\n    \"postgresql\",\n    \"vacuum\",\n    \"database-optimization\",\n    \"memory-management\",\n    \"radix-tree\"\n  ],\n  \"takeaways\": [\n    \"PostgreSQL 17 replaces the fixed-size dead-tuple array in VACUUM with a radix tree named TidStore.\",\n    \"The TidStore implementation reduces memory usage by up to 20x during vacuum operations.\",\n    \"This change represents a major internal optimization for handling dead tuples in PostgreSQL.\"\n  ],\n  \"tldr\": \"PostgreSQL 17 introduces TidStore, a radix tree replacing the fixed-size dead-tuple array in VACUUM, achieving up to 20x reduction in memory usage.\"\n}"
+  },
+  "done": true,
+  "done_reason": "stop",
+  "total_duration": 27494775300,
+  "load_duration": 22034264005,
+  "prompt_eval_count": 655,
+  "prompt_eval_cached_count": 0,
+  "prompt_eval_duration": 676390000,
+  "eval_count": 229,
+  "eval_duration": 4774139000
+}

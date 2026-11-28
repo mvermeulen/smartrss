@@ -1,4 +1,4 @@
-"""PostgreSQL SKIP LOCKED job queue with dedupe keys, lease fencing, and reaper (§8.1)."""
+"""PostgreSQL SKIP LOCKED job queue with dedupe keys, lease fencing, rerun markers & reaper."""
 
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ from smartrss.jobs.locks import LOCK_REAPER, try_advisory_xact_lock
 logger = logging.getLogger(__name__)
 
 DEFAULT_LEASE_SECONDS = 120
+DEFAULT_LLM_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
+DEFAULT_ENRICH_MAX_ATTEMPTS = 3
 LEASE_EXPIRED_ERROR = "lease expired (worker crash/timeout)"
 
 
@@ -40,6 +42,23 @@ class ReapResult:
     dead_lettered_count: int
     dead_lettered_poll_feeds: tuple[uuid.UUID, ...]
     dead_lettered_extract_items: tuple[uuid.UUID, ...]
+    dead_lettered_enrich_items: tuple[uuid.UUID, ...] = ()
+
+
+def _requeue_priority_expr() -> Any:
+    """Carry over any higher rerun_priority when returning a job to queued (W-02-F1)."""
+    return sa.func.least(
+        Job.priority,
+        sa.func.coalesce(
+            sa.cast(Job.payload["rerun_priority"].astext, sa.Integer()),
+            Job.priority,
+        ),
+    )
+
+
+def _strip_rerun_payload_expr() -> Any:
+    """Strip rerun_requested / rerun_priority keys from payload on requeue (W-02-F1)."""
+    return sa.text("COALESCE(payload, '{}'::jsonb) - 'rerun_requested' - 'rerun_priority'")
 
 
 async def enqueue_job(
@@ -92,6 +111,100 @@ async def enqueue_job(
     return result.scalar_one_or_none()
 
 
+async def mark_running_job_rerun(
+    session: AsyncSession,
+    *,
+    job_type: str,
+    dedupe_key: str,
+    priority: int = 50,
+) -> int | None:
+    """Mark an active running job with rerun_requested=true and min priority (W-02)."""
+    sql = sa.text(
+        """
+        UPDATE jobs
+        SET payload = COALESCE(payload, CAST('{}' AS jsonb)) || jsonb_build_object(
+                'rerun_requested', true,
+                'rerun_priority', LEAST(
+                    COALESCE(CAST(payload->>'rerun_priority' AS int), CAST(:priority AS int)),
+                    CAST(:priority AS int)
+                )
+            ),
+            updated_at = now()
+        WHERE job_type = :job_type
+          AND dedupe_key = :dedupe_key
+          AND status = 'running'
+        RETURNING id
+        """
+    )
+    result = await session.execute(
+        sql,
+        {
+            "job_type": job_type,
+            "dedupe_key": dedupe_key,
+            "priority": priority,
+        },
+    )
+    return result.scalar_one_or_none()
+
+
+async def enqueue_or_mark_rerun(
+    session: AsyncSession,
+    *,
+    job_type: str,
+    dedupe_key: str,
+    payload: dict[str, Any] | None = None,
+    feed_id: uuid.UUID | None = None,
+    item_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
+    priority: int = 50,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    bump_existing: bool = True,
+) -> tuple[int | None, int | None]:
+    """Enqueue a job or durably mark an active running job for rerun (W-02, C4).
+
+    Returns (enqueued_or_bumped_job_id, after_running_job_id). If the running job finishes
+    between enqueue_job and mark_running_job_rerun, retries enqueue_job once.
+    """
+    job_id = await enqueue_job(
+        session,
+        job_type=job_type,
+        dedupe_key=dedupe_key,
+        payload=payload,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        bump_existing=bump_existing,
+    )
+    if job_id is not None:
+        return job_id, None
+
+    running_id = await mark_running_job_rerun(
+        session,
+        job_type=job_type,
+        dedupe_key=dedupe_key,
+        priority=priority,
+    )
+    if running_id is not None:
+        return None, running_id
+
+    # Running job finished right between statements; retry enqueue once
+    retry_id = await enqueue_job(
+        session,
+        job_type=job_type,
+        dedupe_key=dedupe_key,
+        payload=payload,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        bump_existing=bump_existing,
+    )
+    return retry_id, None
+
+
 async def claim_next_job(
     session: AsyncSession,
     *,
@@ -99,6 +212,7 @@ async def claim_next_job(
     job_types: Sequence[str],
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     feed_id: uuid.UUID | None = None,
+    max_priority: int | None = None,
 ) -> Job | None:
     """Atomically claim the next ready job using FOR UPDATE SKIP LOCKED."""
     if not job_types:
@@ -112,6 +226,7 @@ async def claim_next_job(
               AND run_after <= now()
               AND job_type = ANY(:job_types)
               AND (CAST(:feed_id AS uuid) IS NULL OR feed_id = CAST(:feed_id AS uuid))
+              AND (CAST(:max_priority AS int) IS NULL OR priority <= CAST(:max_priority AS int))
             ORDER BY priority ASC, run_after ASC, id ASC
             FOR UPDATE SKIP LOCKED
             LIMIT 1
@@ -135,6 +250,7 @@ async def claim_next_job(
         "worker_id": worker_id,
         "lease_seconds": lease_seconds,
         "feed_id": feed_id,
+        "max_priority": max_priority,
     }
 
     result = await session.execute(sql, params)
@@ -181,7 +297,7 @@ async def heartbeat_job(
     return True
 
 
-async def complete_job(
+async def complete_job_with_payload(
     session: AsyncSession,
     *,
     job_id: int,
@@ -196,12 +312,21 @@ async def complete_job(
     feed_id: uuid.UUID | None = None,
     item_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
-) -> bool:
-    """Mark a job done under lease fence and record stage_metrics only if still lease owner."""
+    model_name: str | None = None,
+    prompt_config_id: uuid.UUID | None = None,
+    user_prompt_config_id: uuid.UUID | None = None,
+    interest_profile_version: int | None = None,
+    prompt_truncated: bool = False,
+    llm_prompt_ms: int | None = None,
+    llm_gen_ms: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    readiness_lag_ms: int | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Mark a job done under lease fence, returning (completed, job_payload) & recording metrics."""
     clamped_wait = max(0, queue_wait_ms)
     clamped_duration = max(0, duration_ms)
-    result = cast(
-        CursorResult[Any],
+    row = (
         await session.execute(
             sa.update(Job)
             .where(
@@ -218,14 +343,15 @@ async def complete_job(
                 last_error=None,
                 updated_at=sa.func.now(),
             )
-        ),
-    )
-    if (result.rowcount or 0) == 0:
+            .returning(Job.payload)
+        )
+    ).one_or_none()
+    if row is None:
         logger.warning(
             "job_lease_lost",
             extra={"job_id": job_id, "worker_id": worker_id, "attempt": claimed_attempt},
         )
-        return False
+        return False, None
 
     session.add(
         StageMetric(
@@ -233,17 +359,83 @@ async def complete_job(
             job_type=job_type,
             feed_id=feed_id,
             item_id=item_id,
+            model_name=model_name,
+            prompt_config_id=prompt_config_id,
+            user_prompt_config_id=user_prompt_config_id,
+            interest_profile_version=interest_profile_version,
+            prompt_truncated=prompt_truncated,
             status=metric_status,
             outcome=metric_outcome,
             http_status=http_status,
             queue_wait_ms=clamped_wait,
             duration_ms=clamped_duration,
+            llm_prompt_ms=llm_prompt_ms,
+            llm_gen_ms=llm_gen_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            readiness_lag_ms=readiness_lag_ms,
         )
     )
-    return True
+    payload_dict = dict(row[0]) if isinstance(row[0], dict) else {}
+    return True, payload_dict
 
 
-async def fail_job(
+async def complete_job(
+    session: AsyncSession,
+    *,
+    job_id: int,
+    job_type: str,
+    worker_id: str,
+    claimed_attempt: int,
+    queue_wait_ms: int,
+    duration_ms: int,
+    metric_status: str = "ok",
+    metric_outcome: str | None = None,
+    http_status: int | None = None,
+    feed_id: uuid.UUID | None = None,
+    item_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
+    model_name: str | None = None,
+    prompt_config_id: uuid.UUID | None = None,
+    user_prompt_config_id: uuid.UUID | None = None,
+    interest_profile_version: int | None = None,
+    prompt_truncated: bool = False,
+    llm_prompt_ms: int | None = None,
+    llm_gen_ms: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    readiness_lag_ms: int | None = None,
+) -> bool:
+    """Mark a job done under lease fence and record stage_metrics only if still lease owner."""
+    completed, _ = await complete_job_with_payload(
+        session,
+        job_id=job_id,
+        job_type=job_type,
+        worker_id=worker_id,
+        claimed_attempt=claimed_attempt,
+        queue_wait_ms=queue_wait_ms,
+        duration_ms=duration_ms,
+        metric_status=metric_status,
+        metric_outcome=metric_outcome,
+        http_status=http_status,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        model_name=model_name,
+        prompt_config_id=prompt_config_id,
+        user_prompt_config_id=user_prompt_config_id,
+        interest_profile_version=interest_profile_version,
+        prompt_truncated=prompt_truncated,
+        llm_prompt_ms=llm_prompt_ms,
+        llm_gen_ms=llm_gen_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        readiness_lag_ms=readiness_lag_ms,
+    )
+    return completed
+
+
+async def fail_job_with_payload(
     session: AsyncSession,
     *,
     job_id: int,
@@ -258,8 +450,21 @@ async def fail_job(
     feed_id: uuid.UUID | None = None,
     item_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
-) -> tuple[bool, bool]:
-    """Fail a job under lease fence (retry or dead-letter). Returns (fenced_ok, dead_lettered)."""
+    model_name: str | None = None,
+    prompt_config_id: uuid.UUID | None = None,
+    user_prompt_config_id: uuid.UUID | None = None,
+    interest_profile_version: int | None = None,
+    prompt_truncated: bool = False,
+    llm_prompt_ms: int | None = None,
+    llm_gen_ms: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> tuple[bool, bool, dict[str, Any] | None]:
+    """Fail a job under lease fence (retry or dead-letter).
+
+    Returns (fenced_ok, dead_lettered, payload). On retry requeue, atomically strips
+    rerun_requested/rerun_priority and carries over bumped priority (W-02-F1).
+    """
     clamped_wait = max(0, queue_wait_ms)
     clamped_duration = max(0, duration_ms)
     dead_lettered = permanent or (claimed_attempt >= max_attempts)
@@ -284,11 +489,137 @@ async def fail_job(
             "lease_expires_at": None,
             "heartbeat_at": None,
             "run_after": sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, retry_delay_secs),
+            "priority": _requeue_priority_expr(),
+            "payload": _strip_rerun_payload_expr(),
             "queue_wait_ms": clamped_wait,
             "duration_ms": clamped_duration,
             "last_error": truncated_err,
             "updated_at": sa.func.now(),
         }
+
+    row = (
+        await session.execute(
+            sa.update(Job)
+            .where(
+                Job.id == job_id,
+                Job.status == "running",
+                Job.locked_by == worker_id,
+                Job.attempts == claimed_attempt,
+            )
+            .values(**values)
+            .returning(Job.payload)
+        )
+    ).one_or_none()
+    if row is None:
+        logger.warning(
+            "job_lease_lost",
+            extra={"job_id": job_id, "worker_id": worker_id, "attempt": claimed_attempt},
+        )
+        return False, False, None
+
+    session.add(
+        StageMetric(
+            run_id=run_id,
+            job_type=job_type,
+            feed_id=feed_id,
+            item_id=item_id,
+            model_name=model_name,
+            prompt_config_id=prompt_config_id,
+            user_prompt_config_id=user_prompt_config_id,
+            interest_profile_version=interest_profile_version,
+            prompt_truncated=prompt_truncated,
+            status="failed",
+            queue_wait_ms=clamped_wait,
+            duration_ms=clamped_duration,
+            llm_prompt_ms=llm_prompt_ms,
+            llm_gen_ms=llm_gen_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+    )
+    payload_dict = dict(row[0]) if isinstance(row[0], dict) else {}
+    return True, dead_lettered, payload_dict
+
+
+async def fail_job(
+    session: AsyncSession,
+    *,
+    job_id: int,
+    job_type: str,
+    worker_id: str,
+    claimed_attempt: int,
+    max_attempts: int,
+    error: str,
+    queue_wait_ms: int,
+    duration_ms: int,
+    permanent: bool = False,
+    feed_id: uuid.UUID | None = None,
+    item_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
+    model_name: str | None = None,
+    prompt_config_id: uuid.UUID | None = None,
+    user_prompt_config_id: uuid.UUID | None = None,
+    interest_profile_version: int | None = None,
+    prompt_truncated: bool = False,
+    llm_prompt_ms: int | None = None,
+    llm_gen_ms: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> tuple[bool, bool]:
+    """Fail a job under lease fence (retry or dead-letter). Returns (fenced_ok, dead_lettered)."""
+    fenced_ok, dead_lettered, _ = await fail_job_with_payload(
+        session,
+        job_id=job_id,
+        job_type=job_type,
+        worker_id=worker_id,
+        claimed_attempt=claimed_attempt,
+        max_attempts=max_attempts,
+        error=error,
+        queue_wait_ms=queue_wait_ms,
+        duration_ms=duration_ms,
+        permanent=permanent,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        model_name=model_name,
+        prompt_config_id=prompt_config_id,
+        user_prompt_config_id=user_prompt_config_id,
+        interest_profile_version=interest_profile_version,
+        prompt_truncated=prompt_truncated,
+        llm_prompt_ms=llm_prompt_ms,
+        llm_gen_ms=llm_gen_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    return fenced_ok, dead_lettered
+
+
+async def release_job_without_attempt(
+    session: AsyncSession,
+    *,
+    job_id: int,
+    worker_id: str,
+    claimed_attempt: int,
+    run_after_delay_seconds: int = 30,
+    error: str | None = None,
+) -> bool:
+    """Release a running job back to queued WITHOUT consuming an attempt (W-01, Q-4, W-02-F1)."""
+    delay = max(0, int(run_after_delay_seconds))
+    values: dict[str, Any] = {
+        "status": "queued",
+        "locked_by": None,
+        "locked_at": None,
+        "started_at": None,
+        "lease_expires_at": None,
+        "heartbeat_at": None,
+        "run_after": sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, delay),
+        "attempts": sa.func.greatest(Job.attempts - 1, 0),
+        "priority": _requeue_priority_expr(),
+        "payload": _strip_rerun_payload_expr(),
+        "updated_at": sa.func.now(),
+    }
+    if error is not None:
+        values["last_error"] = error[:2000]
 
     result = cast(
         CursorResult[Any],
@@ -303,25 +634,7 @@ async def fail_job(
             .values(**values)
         ),
     )
-    if (result.rowcount or 0) == 0:
-        logger.warning(
-            "job_lease_lost",
-            extra={"job_id": job_id, "worker_id": worker_id, "attempt": claimed_attempt},
-        )
-        return False, False
-
-    session.add(
-        StageMetric(
-            run_id=run_id,
-            job_type=job_type,
-            feed_id=feed_id,
-            item_id=item_id,
-            status="failed",
-            queue_wait_ms=clamped_wait,
-            duration_ms=clamped_duration,
-        )
-    )
-    return True, dead_lettered
+    return (result.rowcount or 0) > 0
 
 
 async def release_job_on_shutdown(
@@ -332,30 +645,14 @@ async def release_job_on_shutdown(
     claimed_attempt: int,
 ) -> bool:
     """Release an interrupted job back to queued on graceful shutdown under full lease fence."""
-    result = cast(
-        CursorResult[Any],
-        await session.execute(
-            sa.update(Job)
-            .where(
-                Job.id == job_id,
-                Job.status == "running",
-                Job.locked_by == worker_id,
-                Job.attempts == claimed_attempt,
-            )
-            .values(
-                status="queued",
-                locked_by=None,
-                locked_at=None,
-                started_at=None,
-                lease_expires_at=None,
-                heartbeat_at=None,
-                run_after=sa.func.now(),
-                attempts=sa.func.greatest(Job.attempts - 1, 0),
-                updated_at=sa.func.now(),
-            )
-        ),
+    return await release_job_without_attempt(
+        session,
+        job_id=job_id,
+        worker_id=worker_id,
+        claimed_attempt=claimed_attempt,
+        run_after_delay_seconds=0,
+        error=None,
     )
-    return (result.rowcount or 0) > 0
 
 
 async def reap_stale_leases(
@@ -363,18 +660,20 @@ async def reap_stale_leases(
     *,
     on_poll_feed_dead_letter: Callable[[uuid.UUID, str], Awaitable[object]] | None = None,
     on_extract_dead_letter: Callable[[uuid.UUID], Awaitable[None]] | None = None,
+    on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
     requeued = 0
     dead_lettered = 0
     dead_poll_feeds: list[uuid.UUID] = []
     dead_extract_items: list[uuid.UUID] = []
+    dead_enrich_items: list[uuid.UUID] = []
 
     async with session_factory() as session:
         locked = await try_advisory_xact_lock(session, LOCK_REAPER)
         if not locked:
             await session.rollback()
-            return ReapResult(0, 0, (), ())
+            return ReapResult(0, 0, (), (), ())
 
         rows = (
             (
@@ -403,6 +702,8 @@ async def reap_stale_leases(
                         heartbeat_at=None,
                         run_after=sa.func.now()
                         + sa.func.make_interval(0, 0, 0, 0, 0, 0, delay_secs),
+                        priority=_requeue_priority_expr(),
+                        payload=_strip_rerun_payload_expr(),
                         last_error=LEASE_EXPIRED_ERROR,
                         updated_at=sa.func.now(),
                     )
@@ -424,6 +725,8 @@ async def reap_stale_leases(
                     dead_poll_feeds.append(job.feed_id)
                 elif job.job_type == "extract_content" and job.item_id is not None:
                     dead_extract_items.append(job.item_id)
+                elif job.job_type == "enrich_item" and job.item_id is not None:
+                    dead_enrich_items.append(job.item_id)
 
         await session.commit()
 
@@ -434,12 +737,16 @@ async def reap_stale_leases(
     if on_extract_dead_letter is not None:
         for item_id in dead_extract_items:
             await on_extract_dead_letter(item_id)
+    if on_enrich_dead_letter is not None:
+        for item_id in dead_enrich_items:
+            await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)
 
     return ReapResult(
         requeued_count=requeued,
         dead_lettered_count=dead_lettered,
         dead_lettered_poll_feeds=tuple(dead_poll_feeds),
         dead_lettered_extract_items=tuple(dead_extract_items),
+        dead_lettered_enrich_items=tuple(dead_enrich_items),
     )
 
 

@@ -17,6 +17,7 @@ export function ReadingPane({
   onToggleStar,
   onOpenExternal,
   onMutateFeedField,
+  onSelectTag,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
   isArchiveOnly: boolean;
@@ -32,18 +33,22 @@ export function ReadingPane({
     field: FeedMutableField,
     value: string | number | boolean | null,
   ) => void;
+  onSelectTag?: (tag: string) => void;
 }) {
   const [bodyTab, setBodyTab] = useState<"summary" | "excerpt" | "extracted">("summary");
   const [fullItem, setFullItem] = useState<ItemResponse | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
   const [fullError, setFullError] = useState<string | null>(null);
   const [feedMenuOpen, setFeedMenuOpen] = useState(false);
+  const [reEnrichBusy, setReEnrichBusy] = useState(false);
+  const [reEnrichToast, setReEnrichToast] = useState<string | null>(null);
 
   useEffect(() => {
     setBodyTab("summary");
     setFullItem(null);
     setFullError(null);
     setFeedMenuOpen(false);
+    setReEnrichToast(null);
   }, [item?.id]);
 
   if (!item) {
@@ -79,6 +84,26 @@ export function ReadingPane({
       setFullError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingFull(false);
+    }
+  };
+
+  const handleReEnrich = async () => {
+    if (!apiClient || !isOnline) return;
+    setReEnrichBusy(true);
+    setReEnrichToast(null);
+    try {
+      const res = await apiClient.reEnrichItem(item.id);
+      if (res.after_running_job !== null) {
+        setReEnrichToast("Queued to run after current enrichment finishes.");
+      } else if (res.queued) {
+        setReEnrichToast("Re-enrichment queued.");
+      } else {
+        setReEnrichToast("Enrichment is already queued.");
+      }
+    } catch (err) {
+      setReEnrichToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReEnrichBusy(false);
     }
   };
 
@@ -149,6 +174,20 @@ export function ReadingPane({
             className="rounded-md border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
           >
             {item.is_starred ? "★ Starred (s)" : "☆ Star (s)"}
+          </button>
+          <button
+            type="button"
+            data-testid="re-enrich-item-btn"
+            disabled={!isOnline || reEnrichBusy}
+            title={
+              isOnline
+                ? "Queue priority LLM re-enrichment for this item"
+                : "Connect to home LAN to trigger re-enrichment"
+            }
+            onClick={() => void handleReEnrich()}
+            className="rounded-md border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            {reEnrichBusy ? "Queuing…" : "Re-enrich"}
           </button>
 
           {feed && (
@@ -227,9 +266,52 @@ export function ReadingPane({
           )}
         </div>
 
-        {/* Forward-compatible 1d–1f Smart Metadata Card */}
-        {item.enrichment ? (
-          <div className="mt-4 rounded-lg border border-sky-200 bg-sky-50/70 p-4 text-xs dark:border-sky-900 dark:bg-sky-950/30">
+        {reEnrichToast && (
+          <div
+            role="status"
+            data-testid="re-enrich-toast"
+            className="mt-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs text-sky-900 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200"
+          >
+            {reEnrichToast}
+          </div>
+        )}
+
+        {/* 1d–1f Smart Metadata Card (with explicit failed-state rendering, W-15) */}
+        {item.enrichment?.status === "failed" ? (
+          <div
+            data-testid="enrichment-failed-banner"
+            className="mt-4 rounded-lg border border-rose-200 bg-rose-50/80 p-4 text-xs dark:border-rose-900 dark:bg-rose-950/40"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-rose-900 dark:text-rose-200">
+                AI enrichment failed
+              </span>
+              <button
+                type="button"
+                data-testid="enrichment-failed-retry-btn"
+                disabled={!isOnline || reEnrichBusy}
+                title={
+                  isOnline
+                    ? "Retry AI enrichment for this item"
+                    : "Connect to home LAN to trigger re-enrichment"
+                }
+                onClick={() => void handleReEnrich()}
+                className="rounded border border-rose-300 bg-white px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-40 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+              >
+                Re-enrich
+              </button>
+            </div>
+            {item.enrichment.error_summary && (
+              <p className="mt-1.5 text-rose-800 dark:text-rose-300">
+                {item.enrichment.error_summary}
+              </p>
+            )}
+          </div>
+        ) : item.enrichment ? (
+          <div
+            data-testid="enrichment-card"
+            className="mt-4 rounded-lg border border-sky-200 bg-sky-50/70 p-4 text-xs dark:border-sky-900 dark:bg-sky-950/30"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-semibold text-sky-900 dark:text-sky-200">
                 Relevance Tier {item.enrichment.relevance_tier ?? "—"}{" "}
@@ -257,6 +339,21 @@ export function ReadingPane({
                   <li key={i}>{t}</li>
                 ))}
               </ul>
+            )}
+            {item.tags && item.tags.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {item.tags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    data-testid={`reading-tag-pill-${tag}`}
+                    onClick={() => onSelectTag?.(tag)}
+                    className="rounded bg-white/80 px-2 py-0.5 text-[11px] font-medium text-sky-900 hover:bg-sky-200/70 dark:bg-slate-900 dark:text-sky-200 dark:hover:bg-sky-900"
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
             )}
             {item.enrichment.research_context && (
               <p className="mt-2 border-t border-sky-200 pt-2 text-slate-700 dark:border-sky-900 dark:text-slate-300">

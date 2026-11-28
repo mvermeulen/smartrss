@@ -60,6 +60,8 @@ export function ItemList({
   onTierFilterChange,
   depthFilter,
   onDepthFilterChange,
+  tagFilter,
+  onTagFilterChange,
   hasEnrichedItems,
 }: {
   scopeLabel: string;
@@ -80,6 +82,8 @@ export function ItemList({
   onTierFilterChange: (tier: number | null) => void;
   depthFilter: string | null;
   onDepthFilterChange: (depth: string | null) => void;
+  tagFilter: string | null;
+  onTagFilterChange: (tag: string | null) => void;
   hasEnrichedItems: boolean;
 }) {
   const [visibleLimit, setVisibleLimit] = useState(80);
@@ -209,10 +213,30 @@ export function ItemList({
               <option value="news-brief">News Brief</option>
               <option value="opinion">Opinion</option>
               <option value="release-notes">Release Notes</option>
+              <option value="discussion">Discussion</option>
             </select>
           </div>
         )}
       </div>
+
+      {tagFilter && (
+        <div
+          data-testid="active-tag-filter-bar"
+          className="flex items-center justify-between gap-2 border-b border-sky-200 bg-sky-50 px-3 py-1 text-[11px] text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200"
+        >
+          <span>
+            Filtered by tag: <strong className="font-mono">#{tagFilter}</strong>
+          </span>
+          <button
+            type="button"
+            data-testid="clear-tag-filter-btn"
+            onClick={() => onTagFilterChange(null)}
+            className="rounded px-1.5 py-0.5 font-medium hover:bg-sky-200/70 dark:hover:bg-sky-900"
+          >
+            Clear ✕
+          </button>
+        </div>
+      )}
 
       {searchError && (
         <div
@@ -235,7 +259,11 @@ export function ItemList({
           const feedTitle = feed?.title ?? "Unknown feed";
           const isSelected = selectedId === entry.id;
           const isUnread = item.state === "unread";
-          const tier = item.enrichment?.relevance_tier ?? null;
+          const isEnrichFailed = item.enrichment?.status === "failed";
+          const tier =
+            item.enrichment?.status === "completed"
+              ? (item.enrichment.relevance_tier ?? null)
+              : null;
           const tierBadge = tier !== null ? TIER_BADGES[tier] : undefined;
           const dateIso = item.published_at ?? item.fetched_at;
 
@@ -268,6 +296,14 @@ export function ItemList({
                       className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${tierBadge.cls}`}
                     >
                       {tierBadge.label}
+                    </span>
+                  )}
+                  {isEnrichFailed && (
+                    <span
+                      data-testid="item-enrichment-failed-badge"
+                      className="shrink-0 rounded bg-rose-100 px-1 py-0.5 text-[10px] font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200"
+                    >
+                      Failed
                     </span>
                   )}
                   {entry.isArchiveOnly && (
@@ -319,12 +355,22 @@ export function ItemList({
               {item.tags && item.tags.length > 0 && (
                 <div className="mt-1.5 flex flex-wrap gap-1">
                   {item.tags.slice(0, 4).map((tag) => (
-                    <span
+                    <button
                       key={tag}
-                      className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                      type="button"
+                      data-testid={`item-tag-pill-${tag}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTagFilterChange(tagFilter === tag ? null : tag);
+                      }}
+                      className={`rounded px-1.5 py-0.5 text-[10px] ${
+                        tagFilter === tag
+                          ? "bg-sky-600 text-white"
+                          : "bg-slate-100 text-slate-600 hover:bg-sky-100 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-sky-900/50"
+                      }`}
                     >
                       #{tag}
-                    </span>
+                    </button>
                   ))}
                 </div>
               )}

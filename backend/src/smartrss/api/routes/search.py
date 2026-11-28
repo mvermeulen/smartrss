@@ -1,4 +1,4 @@
-"""PostgreSQL full-text archive search endpoint: GET /api/v1/search (§8.2)."""
+"""PostgreSQL full-text archive search endpoint: GET /api/v1/search (§8.2, 1d §7.2)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from smartrss.api.schemas import (
     SnippetFragmentDTO,
 )
 from smartrss.db.models import Device
+from smartrss.llm.schema import DepthType
 from smartrss.search.fts import NegationOnlySearchQueryError, search_items
+from smartrss.sync.schemas import ItemEnrichmentDTO
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
@@ -39,6 +41,9 @@ async def search_endpoint(
     category_id: uuid.UUID | None = Query(default=None),
     state: Literal["unread", "read", "expired"] | None = Query(default=None),
     is_starred: bool | None = Query(default=None),
+    tag: str | None = Query(default=None, max_length=64),
+    depth: DepthType | None = Query(default=None),
+    min_tier: int | None = Query(default=None, ge=1, le=5),
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     sort: Literal["relevance", "newest"] = Query(default="relevance"),
@@ -59,6 +64,9 @@ async def search_endpoint(
             category_id=category_id,
             state=state,
             is_starred=is_starred,
+            tag=tag,
+            depth=depth,
+            min_tier=min_tier,
             date_from=date_from,
             date_to=date_to,
             sort=sort,
@@ -101,8 +109,10 @@ async def search_endpoint(
                     read_state_updated_at=r.read_state_updated_at,
                     starred_updated_at=r.starred_updated_at,
                     ingest_sync_seq=r.ingest_sync_seq,
-                    enrichment=None,
-                    tags=[],
+                    enrichment=(
+                        ItemEnrichmentDTO(**r.enrichment) if r.enrichment is not None else None
+                    ),
+                    tags=list(r.tags),
                     research_sources=[],
                     user_feedback=None,
                     updated_at=r.updated_at,

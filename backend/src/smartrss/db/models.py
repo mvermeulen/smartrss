@@ -315,6 +315,13 @@ class StageMetric(Base):
     prompt_config_id: Mapped[uuid.UUID | None] = mapped_column(
         postgresql.UUID(as_uuid=True), nullable=True
     )
+    user_prompt_config_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("prompt_configs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    interest_profile_version: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    prompt_truncated: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
     status: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     outcome: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     http_status: Mapped[int | None] = mapped_column(sa.SmallInteger(), nullable=True)
@@ -342,6 +349,136 @@ class AppSettings(Base):
     last_retention_cleanup_at: Mapped[datetime | None] = mapped_column(
         sa.DateTime(timezone=True), nullable=True
     )
+    llm_paused: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
+    llm_quiet_hours_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False
+    )
+    llm_quiet_hours_start: Mapped[int] = mapped_column(sa.SmallInteger(), nullable=False, default=9)
+    llm_quiet_hours_end: Mapped[int] = mapped_column(sa.SmallInteger(), nullable=False, default=17)
+    enrichment_schedule_mode: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="continuous"
+    )
+    enrichment_cron_expression: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="0 */2 * * *"
+    )
+    enrichment_window_minutes: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=60)
+    enrichment_timezone: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="UTC")
+    # Worker-owned internal operational columns (never client-synced, W-01-F2)
+    llm_unavailable_since: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    llm_last_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class PromptConfig(Base):
+    __tablename__ = "prompt_configs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    version: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    origin: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    default_revision: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    template_text: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    model_override: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    is_active: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
+    notes: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class InterestProfile(Base):
+    __tablename__ = "interest_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    version: Mapped[int] = mapped_column(sa.Integer(), nullable=False, unique=True)
+    profile_markdown: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    is_active: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ItemEnrichment(Base):
+    __tablename__ = "item_enrichments"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    is_current: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=True)
+    status: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    prompt_config_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("prompt_configs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    user_prompt_config_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("prompt_configs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    interest_profile_version: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    tldr: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    takeaways: Mapped[list[str]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()), nullable=False, default=list
+    )
+    depth_type: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    relevance_tier: Mapped[int | None] = mapped_column(sa.SmallInteger(), nullable=True)
+    relevance_rationale: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    research_context: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    feed_instructions_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    prompt_truncated: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
+    prompt_eval_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    generation_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    parse_retries: Mapped[int] = mapped_column(sa.SmallInteger(), nullable=False, default=0)
+    error_message: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class Tag(Base):
+    __tablename__ = "tags"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    slug: Mapped[str] = mapped_column(sa.Text(), nullable=False, unique=True)
+    display_name: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ItemTag(Base):
+    __tablename__ = "item_tags"
+
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tag_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("tags.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

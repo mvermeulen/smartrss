@@ -9,6 +9,7 @@ description = "SmartRSS self-hosted single-user RSS reader backend"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "alembic>=1.14.0,<2.0",
+    "croniter>=6.0.0,<8.0",
     "defusedxml>=0.7.1,<1.0",
     "fastapi>=0.115.0,<1.0",
     "feedparser>=6.0.11,<7.0",
@@ -67,6 +68,8 @@ plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
 module = [
+    "croniter",
+    "croniter.*",
     "feedparser",
     "feedparser.*",
     "trafilatura",
@@ -81,6 +84,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+addopts = ["-m", "not live_llm"]
 markers = [
     "integration: tests requiring a real PostgreSQL database",
     "boundary: boundary and subprocess isolation tests",

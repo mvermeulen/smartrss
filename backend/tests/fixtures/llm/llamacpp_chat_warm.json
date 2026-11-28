@@ -1,0 +1,36 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"tldr\": \"PostgreSQL 17 introduces a TidStore backed by a radix tree for vacuum dead-tuple tracking, effectively removing the 1GB maintenance_work_mem limit and significantly reducing memory fragmentation on large write-heavy tables.\",\n  \"takeaways\": [\n    \"New TidStore implementation uses a radix tree for tracking dead tuples during vacuum operations.\",\n    \"The 1GB maintenance_work_mem limit for vacuum is removed, allowing better handling of large tables.\",\n    \"Significant reduction in memory fragmentation observed on large write-heavy workloads.\",\n    \"Improvements target performance and stability for heavy database maintenance tasks.\"\n  ],\n  \"tags\": [\n    \"postgresql\",\n    \"database\",\n    \"memory-management\",\n    \"vacuum\",\n    \"system-optimization\"\n  ],\n  \"depth_type\": \"release-notes\",\n  \"relevance_tier\": 5,\n  \"relevance_rationale\": \"This is a landmark update to PostgreSQL 17 directly addressing a critical memory limitation in vacuum operations, aligning perfectly with the high-priority interest in PostgreSQL and system performance.\"\n}"
+      }
+    }
+  ],
+  "created": 1795904993,
+  "model": "/models/ollama/blobs/sha256-3808866c016ab02b4adb26b873f7008a2cdd2c0704a39704050119ab0631db46",
+  "system_fingerprint": "b12764-949f62f56",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 241,
+    "prompt_tokens": 664,
+    "total_tokens": 905,
+    "prompt_tokens_details": {
+      "cached_tokens": 660
+    }
+  },
+  "id": "chatcmpl-azSDeQsztlN4tCcEH0cNw9KXbwwSYprx",
+  "timings": {
+    "cache_n": 660,
+    "prompt_n": 4,
+    "prompt_ms": 49.848,
+    "prompt_per_token_ms": 12.462,
+    "prompt_per_second": 80.24394158241053,
+    "predicted_n": 241,
+    "predicted_ms": 4926.986,
+    "predicted_per_token_ms": 20.529108333333333,
+    "predicted_per_second": 48.71132168835065
+  }
+}

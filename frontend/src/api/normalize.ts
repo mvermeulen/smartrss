@@ -12,14 +12,19 @@ import type {
   DeadLetterListResponse,
   DeviceResponse,
   FeedResponse,
+  InterestProfileResponse,
   ItemResponse,
   PipelineRunResponse,
+  PromptConfigResponse,
+  PromptConfigUpdateResponse,
+  PromptVersionResponse,
   SearchItemDTO,
   SearchResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
 } from "../types/api";
 import type {
+  ItemEnrichmentDTO,
   SyncAppSettingsDTO,
   SyncBootstrapResponse,
   SyncCategoryDTO,
@@ -33,6 +38,39 @@ import type {
   SyncPushResponse,
   SyncPushResult,
 } from "../types/sync";
+
+const utf8Encoder = new TextEncoder();
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(utf8Encoder.encode(text).length / 3.5);
+}
+
+export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_at"> = {
+  default_expiration_days: 30,
+  backfill_cap: 10,
+  default_poll_interval_minutes: 60,
+  llm_paused: false,
+  llm_quiet_hours_enabled: false,
+  llm_quiet_hours_start: 9,
+  llm_quiet_hours_end: 17,
+  enrichment_schedule_mode: "continuous",
+  enrichment_cron_expression: "0 */2 * * *",
+  enrichment_window_minutes: 60,
+  enrichment_timezone: "UTC",
+};
+
+function normalizeItemEnrichment(
+  dto: ItemEnrichmentDTO | null | undefined,
+): ItemEnrichmentDTO | null {
+  if (!dto) return null;
+  return {
+    ...dto,
+    takeaways: dto.takeaways ?? [],
+    error_summary: dto.error_summary ?? null,
+    created_at: toCanonicalIsoOrNull(dto.created_at),
+  };
+}
 
 export function toCanonicalIso(raw: string): string {
   const ms = Date.parse(raw);
@@ -98,6 +136,7 @@ export function normalizeSyncItem(dto: SyncItemDTO): SyncItemDTO {
     read_state_updated_at: toCanonicalIso(dto.read_state_updated_at),
     starred_updated_at: toCanonicalIso(dto.starred_updated_at),
     updated_at: toCanonicalIso(dto.updated_at),
+    enrichment: normalizeItemEnrichment(dto.enrichment),
     tags: dto.tags ?? [],
     research_sources: dto.research_sources ?? [],
     user_feedback: dto.user_feedback
@@ -122,7 +161,20 @@ export function normalizeSyncCluster(dto: SyncClusterDTO): SyncClusterDTO {
 
 export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettingsDTO {
   return {
+    ...DEFAULT_APP_SETTINGS,
     ...dto,
+    llm_paused: dto.llm_paused ?? DEFAULT_APP_SETTINGS.llm_paused,
+    llm_quiet_hours_enabled:
+      dto.llm_quiet_hours_enabled ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_enabled,
+    llm_quiet_hours_start: dto.llm_quiet_hours_start ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_start,
+    llm_quiet_hours_end: dto.llm_quiet_hours_end ?? DEFAULT_APP_SETTINGS.llm_quiet_hours_end,
+    enrichment_schedule_mode:
+      dto.enrichment_schedule_mode ?? DEFAULT_APP_SETTINGS.enrichment_schedule_mode,
+    enrichment_cron_expression:
+      dto.enrichment_cron_expression ?? DEFAULT_APP_SETTINGS.enrichment_cron_expression,
+    enrichment_window_minutes:
+      dto.enrichment_window_minutes ?? DEFAULT_APP_SETTINGS.enrichment_window_minutes,
+    enrichment_timezone: dto.enrichment_timezone ?? DEFAULT_APP_SETTINGS.enrichment_timezone,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -245,6 +297,7 @@ export function normalizeSearchItem(dto: SearchItemDTO): SearchItemDTO {
     read_state_updated_at: toCanonicalIso(dto.read_state_updated_at),
     starred_updated_at: toCanonicalIso(dto.starred_updated_at),
     updated_at: toCanonicalIso(dto.updated_at),
+    enrichment: normalizeItemEnrichment(dto.enrichment),
     tags: dto.tags ?? [],
     research_sources: dto.research_sources ?? [],
   };
@@ -325,6 +378,14 @@ export function normalizeSystemHealth(dto: SystemHealthResponse): SystemHealthRe
     ...dto,
     instance_epoch: dto.instance_epoch.toLowerCase(),
     recent_runs: dto.recent_runs.map(normalizePipelineRun),
+    llm: dto.llm
+      ? {
+          ...dto.llm,
+          checked_at: toCanonicalIso(dto.llm.checked_at),
+          unavailable_since: toCanonicalIsoOrNull(dto.llm.unavailable_since),
+          warnings: dto.llm.warnings ?? [],
+        }
+      : undefined,
   };
 }
 
@@ -336,6 +397,46 @@ export function normalizeSystemMetrics(dto: SystemMetricsResponse): SystemMetric
       ...f,
       feed_id: f.feed_id.toLowerCase(),
     })),
+    readiness_lag: dto.readiness_lag,
+    llm_breakdown: dto.llm_breakdown?.map((row) => ({
+      ...row,
+      prompt_config_id: row.prompt_config_id ? row.prompt_config_id.toLowerCase() : null,
+      user_prompt_config_id: row.user_prompt_config_id
+        ? row.user_prompt_config_id.toLowerCase()
+        : null,
+    })),
+  };
+}
+
+export function normalizeInterestProfile(dto: InterestProfileResponse): InterestProfileResponse {
+  return {
+    ...dto,
+    created_at: toCanonicalIso(dto.created_at),
+  };
+}
+
+export function normalizePromptConfig(dto: PromptConfigResponse): PromptConfigResponse {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    created_at: toCanonicalIso(dto.created_at),
+  };
+}
+
+export function normalizePromptConfigUpdate(
+  dto: PromptConfigUpdateResponse,
+): PromptConfigUpdateResponse {
+  return {
+    ...normalizePromptConfig(dto),
+    warnings: dto.warnings ?? [],
+  };
+}
+
+export function normalizePromptVersion(dto: PromptVersionResponse): PromptVersionResponse {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    created_at: toCanonicalIso(dto.created_at),
   };
 }
 

@@ -63,12 +63,18 @@ export function resetAndSeed(opts?: {
   hostile?: boolean;
   healthFixtures?: boolean;
   includeExpired?: boolean;
+  enrichedFixtures?: boolean;
 }): SeedResult {
   const args = ["reset-and-seed", "--items", String(opts?.items ?? 6)];
   if (opts?.hostile) args.push("--hostile");
   if (opts?.healthFixtures) args.push("--health-fixtures");
   if (opts?.includeExpired) args.push("--include-expired");
+  if (opts?.enrichedFixtures) args.push("--enriched-fixtures");
   return runBackendHelper<SeedResult>(args);
+}
+
+export function bumpInterestProfileInDb(markdown: string): void {
+  runBackendHelper(["bump-interest-profile", "--markdown", markdown]);
 }
 
 export function createPairingCode(name = "Second Device", platform = "ubuntu"): string {

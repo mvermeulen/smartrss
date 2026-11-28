@@ -2,7 +2,7 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c` (`Implemented & Approved`) plus sub-milestone `1d-ops` (`In Implementation Review`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), and Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)).
+> **Current Implementation:** Milestones `1a`–`1c` & `1d-ops` (`Implemented & Approved`) plus Milestone `1d` (`Implemented — In Implementation Review`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), and Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)).
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -97,7 +97,7 @@ docker compose exec -T api smartrss feeds import-opml - < ./feeds.opml
 docker compose exec -T api smartrss feeds export-opml > ./feeds-export.opml
 ```
 
-## Settings CLI (`1a`)
+## Settings CLI (`1a` / `1d`)
 
 Initial `DEFAULT_*` env vars seed `app_settings` only during the first migration; the database is authoritative thereafter:
 ```bash
@@ -105,7 +105,56 @@ docker compose exec api smartrss settings get
 docker compose exec api smartrss settings set backfill_cap 15
 docker compose exec api smartrss settings set default_expiration_days 30
 docker compose exec api smartrss settings set default_poll_interval_minutes 60
+# Milestone 1d LLM pause, daemon-only quiet hours, and cron-window scheduling controls
+docker compose exec api smartrss settings set llm_paused true          # also sends Ollama keep_alive=0 unload
+docker compose exec api smartrss settings set llm_quiet_hours_enabled true
+docker compose exec api smartrss settings set llm_quiet_hours_start 9
+docker compose exec api smartrss settings set llm_quiet_hours_end 17
+docker compose exec api smartrss settings set enrichment_schedule_mode cron_window
+docker compose exec api smartrss settings set enrichment_cron_expression "0 */2 * * *"
+docker compose exec api smartrss settings set enrichment_window_minutes 60
+docker compose exec api smartrss settings set enrichment_timezone America/Denver
 ```
+
+## Local LLM Enrichment Setup (`1d`)
+
+LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and reading work immediately without an LLM running). SmartRSS communicates with a host-native **Ollama** or **llama.cpp** server via the internal `LLMAdapter` over the Docker bridge (`host.docker.internal`) with global LLM concurrency = `1`.
+
+1. **Bind host Ollama / llama.cpp safely (Docker bridge only — never unrestricted `0.0.0.0`)**:
+   - Inspect your Docker bridge gateway IP (typically `172.17.0.1` or your Compose network gateway) and restrict the port with `ufw` to Docker bridge subnets only (e.g., `sudo ufw allow in on docker0 to any port 11434 proto tcp` and `sudo ufw deny 11434/tcp`), or bind `OLLAMA_HOST=<docker-bridge-ip>:11434`.
+   - Set in `.env` and restart `api` + `worker`:
+     ```env
+     LLM_RUNTIME=ollama
+     LLM_BASE_URL=http://host.docker.internal:11434
+     LLM_CHAT_MODEL=qwen3.5:35b-a3b-q8_0-ctx256k
+     LLM_NUM_CTX=8192
+     LLM_DISABLE_THINKING=true
+     LLM_KEEP_ALIVE=5m
+     ```
+   - *(If your host does not have the custom `qwen3.5:35b-a3b-q8_0-ctx256k` Modelfile tag, pull the registry default `ollama pull qwen3.5:35b-a3b` and set `LLM_CHAT_MODEL=qwen3.5:35b-a3b`, or create the custom tag with `FROM qwen3.5:35b-a3b-q8_0` + `PARAMETER num_ctx 262144`.)*
+   - For `llama.cpp` (`llama-server`), set `LLM_RUNTIME=llamacpp` and `LLM_BASE_URL=http://host.docker.internal:8081`. **Start `llama-server` with an explicit `-c` of at least `LLM_NUM_CTX` (e.g., `-c 8192`), `-np 1`, and `-a <LLM_CHAT_MODEL>`** — SmartRSS enrichment runs at concurrency `1`, so extra slots only waste KV memory or shrink per-slot context. In single-model mode, if `-a` is omitted (`llama-server` lists its GGUF path in `/v1/models`), SmartRSS still treats the server as `ok` and emits an actionable warning rather than wedging the circuit breaker (it also warns whenever server per-slot `n_ctx < LLM_NUM_CTX`).
+
+2. **Verify connectivity, run enrichment & backfill pre-upgrade unread items**:
+   ```bash
+   # Verify LLM reachability and model availability (exit 0 when ok, exit 1 otherwise)
+   docker compose exec api smartrss llm health
+
+   # Enqueue all existing unenriched unread items after upgrading from 1c / 1d-ops (idempotent, priority 90)
+   docker compose exec api smartrss llm backfill --state unread
+
+   # Run enrichment stage once (useful for cron/systemd mode or ad-hoc drain)
+   docker compose run --rm worker smartrss worker run-once --stage enrich --json
+   ```
+
+3. **Pause, quiet hours & cron-mode scheduling**:
+   - Setting `llm_paused=true` (via Settings UI or `smartrss settings set llm_paused true`) stops **both** daemon and `run-once` enrichment and triggers a best-effort post-commit Ollama `keep_alive: 0` unload across the configured model and any active prompt `model_override`.
+   - **Quiet hours and `cron_window` apply only to `worker run` (daemon mode)**; `worker run-once` intentionally bypasses both so explicit/scheduled batch runs drain immediately. In `WORKER_MODE=cron`, configure quiet hours directly in your systemd timer `OnCalendar=` or crontab schedule.
+
+4. **Opt-in live LLM smoke & throughput benchmark (`1d-T16`)**:
+   ```bash
+   LLM_BASE_URL=http://127.0.0.1:11434 uv run --directory backend pytest -m live_llm -s
+   ```
+   *(Provisional 2026-11-28 results on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S with `qwen3.5:35b-a3b-q8_0`: **Ollama `0.40.18`** `10/10` valid, `0` parse retries, `48.0 tok/s`, `17.5 min/day` warm / `25.8 min/day` cold-start; **llama.cpp `mev_ryzen495` ROCm `-c 8192 -np 1`** `10/10` valid, `0` parse retries, `49.2 tok/s`, `17.2 min/day` warm — both well under the `< 85 min/day` budget; re-run on the Ryzen AI Max+ 395 target server before treating capacity figures as final.)*
 
 ## Backups & Restore Runbook
 

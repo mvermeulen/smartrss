@@ -88,9 +88,37 @@ async def _clean_db_for_integration(
         async with engine.begin() as conn:
             await conn.execute(
                 sa.text(
-                    "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, items, "
-                    "feeds, categories, sync_changes, pairing_codes, devices "
+                    "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
+                    "item_enrichments, item_tags, tags, items, feeds, categories, "
+                    "sync_changes, pairing_codes, devices "
                     "RESTART IDENTITY CASCADE"
+                )
+            )
+            await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
+            await conn.execute(
+                sa.text(
+                    "UPDATE interest_profiles SET is_active = TRUE, "
+                    "profile_markdown = "
+                    "E'# Interest Profile\\n\\n## High Priority (Tier 4-5)\\n"
+                    "- Substantive engineering deep-dives, architecture writeups, "
+                    "and primary research\\n\\n"
+                    "## Medium Priority (Tier 3)\\n"
+                    "- Useful industry news, release notes, and practical tutorials\\n\\n"
+                    "## Low Priority / Skip (Tier 1-2)\\n"
+                    "- Sponsored posts, listicles, clickbait, and repetitive press releases' "
+                    "WHERE version = 1"
+                )
+            )
+            await conn.execute(
+                sa.text(
+                    "DELETE FROM prompt_configs WHERE NOT ("
+                    "origin = 'default' AND default_revision = '1d-v1')"
+                )
+            )
+            await conn.execute(
+                sa.text(
+                    "UPDATE prompt_configs SET is_active = TRUE, model_override = NULL "
+                    "WHERE origin = 'default' AND default_revision = '1d-v1'"
                 )
             )
             await conn.execute(
@@ -103,6 +131,12 @@ async def _clean_db_for_integration(
                 sa.text(
                     "UPDATE app_settings SET default_expiration_days = 30, backfill_cap = 10, "
                     "default_poll_interval_minutes = 60, last_retention_cleanup_at = NULL, "
+                    "llm_paused = FALSE, llm_quiet_hours_enabled = FALSE, "
+                    "llm_quiet_hours_start = 9, llm_quiet_hours_end = 17, "
+                    "enrichment_schedule_mode = 'continuous', "
+                    "enrichment_cron_expression = '0 */2 * * *', "
+                    "enrichment_window_minutes = 60, enrichment_timezone = 'UTC', "
+                    "llm_unavailable_since = NULL, llm_last_error = NULL, "
                     "updated_at = now() WHERE id = 1"
                 )
             )

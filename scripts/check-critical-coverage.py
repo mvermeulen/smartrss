@@ -28,6 +28,14 @@ CRITICAL_MODULES: tuple[str, ...] = (
     "src/smartrss/search/fts.py",
     # Milestone 1d-ops
     "src/smartrss/feeds/service.py",
+    # Milestone 1d
+    "src/smartrss/llm/adapter.py",
+    "src/smartrss/llm/schema.py",
+    "src/smartrss/llm/prompts.py",
+    "src/smartrss/llm/scheduling.py",
+    "src/smartrss/worker/llm_slot.py",
+    "src/smartrss/worker/stages/enrich_item.py",
+    "src/smartrss/worker/stages/extract_content.py",
 )
 
 MIN_CRITICAL_PCT = 90.0

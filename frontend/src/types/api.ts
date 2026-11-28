@@ -117,6 +117,8 @@ export interface FeedResponse {
   fetch_full_text: boolean;
   research_policy: ResearchPolicy;
   curation_instructions: string;
+  curation_instructions_estimated_tokens?: number;
+  curation_instructions_budget_tokens?: number;
   field_updated_at: Record<string, string>;
   config_version: number;
   created_at: string;
@@ -212,6 +214,26 @@ export interface DeadLetterListResponse {
   offset: number;
 }
 
+export interface LLMHealthResponse {
+  configured: boolean;
+  runtime: "ollama" | "llamacpp";
+  model_name: string;
+  status: "ok" | "unconfigured" | "model_missing" | "unreachable";
+  available_models_count: number;
+  server_n_ctx?: number | null;
+  unavailable_since?: string | null;
+  breaker_open?: boolean;
+  checked_at: string;
+  error?: string | null;
+  warnings?: string[];
+}
+
+export interface LLMUnloadResponse {
+  attempted: boolean;
+  unloaded_models: string[];
+  errors: Record<string, string>;
+}
+
 export interface SystemHealthResponse {
   db: "ok" | "error";
   instance_epoch: string;
@@ -219,6 +241,7 @@ export interface SystemHealthResponse {
   queue_counts: Record<string, Record<string, number>>;
   dead_letter_count: number;
   recent_runs: PipelineRunResponse[];
+  llm?: LLMHealthResponse;
 }
 
 export interface StageMetricRow {
@@ -243,6 +266,32 @@ export interface FeedCostRow {
   failed_jobs: number;
   total_duration_ms: number;
   avg_duration_ms: number;
+  llm_duration_ms?: number;
+  daily_gpu_seconds?: number;
+}
+
+export interface ReadinessLagSummary {
+  count: number;
+  avg_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  max_ms: number;
+}
+
+export interface LLMBreakdownRow {
+  model_name: string;
+  prompt_config_id: string | null;
+  user_prompt_config_id: string | null;
+  calls: number;
+  ok_calls: number;
+  failed_calls: number;
+  truncated_calls: number;
+  avg_prompt_ms: number;
+  avg_gen_ms: number;
+  avg_tokens_per_sec: number | null;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  parse_retry_rate: number;
 }
 
 export type MetricsWindow = "24h" | "7d" | "30d";
@@ -252,12 +301,105 @@ export interface SystemMetricsResponse {
   since: string;
   stages: StageMetricRow[];
   per_feed: FeedCostRow[];
+  readiness_lag?: ReadinessLagSummary;
+  llm_breakdown?: LLMBreakdownRow[];
 }
 
 export interface AppSettingsUpdateRequest {
   default_expiration_days?: number;
   backfill_cap?: number;
   default_poll_interval_minutes?: number;
+  llm_paused?: boolean;
+  llm_quiet_hours_enabled?: boolean;
+  llm_quiet_hours_start?: number;
+  llm_quiet_hours_end?: number;
+  enrichment_schedule_mode?: "continuous" | "cron_window";
+  enrichment_cron_expression?: string;
+  enrichment_window_minutes?: number;
+  enrichment_timezone?: string;
+}
+
+export interface AppSettingsResponse {
+  default_expiration_days: number;
+  backfill_cap: number;
+  default_poll_interval_minutes: number;
+  llm_paused: boolean;
+  llm_quiet_hours_enabled: boolean;
+  llm_quiet_hours_start: number;
+  llm_quiet_hours_end: number;
+  enrichment_schedule_mode: "continuous" | "cron_window";
+  enrichment_cron_expression: string;
+  enrichment_window_minutes: number;
+  enrichment_timezone: string;
+  updated_at: string;
+  llm_unload?: LLMUnloadResponse | null;
+}
+
+export interface InterestProfileResponse {
+  version: number;
+  profile_markdown: string;
+  estimated_tokens: number;
+  budget_tokens: number;
+  created_at: string;
+}
+
+export interface InterestProfileUpdateRequest {
+  expected_version: number;
+  profile_markdown: string;
+}
+
+export interface PromptVersionResponse {
+  id: string;
+  name: string;
+  version: number;
+  origin: string;
+  default_revision: string | null;
+  template_text: string;
+  model_override: string | null;
+  is_active: boolean;
+  notes: string;
+  created_at: string;
+}
+
+export interface PromptConfigResponse {
+  id: string;
+  name: string;
+  version: number;
+  origin: string;
+  default_revision: string | null;
+  template_text: string;
+  model_override: string | null;
+  notes: string;
+  created_at: string;
+  estimated_tokens: number;
+  budget_tokens: number;
+  has_newer_default: boolean;
+  latest_default_version: number | null;
+  latest_default_template_text: string | null;
+}
+
+export interface PromptConfigUpdateRequest {
+  expected_version: number;
+  template_text: string;
+  model_override?: string | null;
+  notes?: string;
+}
+
+export interface PromptConfigUpdateResponse extends PromptConfigResponse {
+  warnings: string[];
+}
+
+export interface ReEnrichItemResponse {
+  item_id: string;
+  queued: boolean;
+  job_id: number | null;
+  after_running_job: number | null;
+}
+
+export interface ReEnrichFeedResponse {
+  feed_id: string;
+  enqueued_count: number;
+  already_active_count: number;
 }
 
 export interface SnippetFragmentDTO {

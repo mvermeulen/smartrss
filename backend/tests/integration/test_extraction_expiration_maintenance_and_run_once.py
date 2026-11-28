@@ -364,7 +364,9 @@ async def test_worker_run_once_overlap_deferred_and_metrics_api(
         assert overlap.status == "skipped_locked"
         assert overlap.exit_code == 0
 
-    # 2. Real run-once drains poll + extract + expire + due retention_cleanup and reports deferred=1
+    # 2. Real run-once drains poll + extract + expire + due retention_cleanup.
+    # Because LLM_BASE_URL is unconfigured in this test, the chained enrich_item job
+    # is cleanly gated/deferred (W-04) alongside the future poll_feed job.
     summary = await run_worker_once(
         db_engine,
         session_factory,
@@ -372,11 +374,12 @@ async def test_worker_run_once_overlap_deferred_and_metrics_api(
         stage="all",
         rate_limiter=DomainRateLimiter(min_interval_seconds=0.0),
     )
-    assert summary.status == "completed"
-    assert summary.exit_code == 0
+    assert summary.status == "partial"
+    assert summary.exit_code == 2
     assert summary.items_polled == 1
     assert summary.items_extracted == 1
-    assert summary.jobs_deferred == 1
+    assert summary.jobs_deferred == 2
+    assert summary.notes is not None and "llm_unconfigured" in summary.notes
 
     # Verify /api/v1/system/health & /api/v1/system/metrics (exact SQL p50/p95)
     r_sys = await client.get("/api/v1/system/health")
