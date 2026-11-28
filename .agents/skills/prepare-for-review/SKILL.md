@@ -32,7 +32,7 @@ Process reference: [`docs/development-process.md` §7](../../../docs/development
    - Design-only hand-off: set the design header to `In Design Review`.
    - Implementation hand-off: set it to `Implemented` (code done) and then `In Implementation Review`.
    - Update the matching row in `docs/README.md` and `docs/design/README.md`. Update the row; never add a duplicate.
-   - `AGENTS.md` "Project Status" stays accurate.
+   - `AGENTS.md` "Project Status" and the root `README.md` "Current Implementation" line stay accurate.
 
 6. **Write the review request** (print it for the owner; don't create a review file):
    ```

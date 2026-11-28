@@ -27,7 +27,7 @@ Don't fix the gaps yourself unless the owner asks; record them as follow-ups. Yo
    - Give the finding one verdict: ✅ resolved / ⚠️ partially resolved / ❌ not resolved / ⏸ deferred (with owner acceptance?).
 4. **Repo-wide drift checks**:
    - Duplicate or stale rows in `docs/README.md` and `docs/design/README.md`.
-   - Status headers that disagree with each other.
+   - Status headers that disagree with each other (including the root `README.md` `Current Implementation` line).
    - Every `CRITICAL_MODULES` entry matches the critical-modules section of each approved design (`1a` §12, `1b` §10.1).
    - New untracked files that should or shouldn't be committed (secrets, caches).
 5. **Record the results**: append `## Verification pass (<date>)` to the review, with:
@@ -35,6 +35,6 @@ Don't fix the gaps yourself unless the owner asks; record them as follow-ups. Yo
    - follow-up items for each ⚠️/❌, using either the next unused ID prefix or `<ID>-F1`, and stating the problem and the expected fix;
    - residual risks that need owner acceptance.
 6. **Set the status**:
-   - **No ⚠️/❌ remain**: set the review header to `Verified (<date>)` and update its `docs/README.md` row. Tell the owner the milestone is ready for their approval decision. If the owner then approves, update all five status locations in one commit ([development-process.md §4.1](../../../docs/development-process.md#41-approval-mechanism-coding-gate)).
+   - **No ⚠️/❌ remain**: set the review header to `Verified (<date>)` and update its `docs/README.md` row. Tell the owner the milestone is ready for their approval decision. If the owner then approves, update all six status locations (including the root `README.md` `Current Implementation` line) in one commit ([development-process.md §4.1](../../../docs/development-process.md#41-approval-mechanism-coding-gate)).
    - **Otherwise**: leave the status at `Addressed — verification found follow-ups`. Hand back to Antigravity (`address-review-findings`).
 7. **Report to the owner**: give the verdict counts, each follow-up in one line, and the `make check` summary. Commit only if the owner asks.
