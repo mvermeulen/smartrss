@@ -65,7 +65,7 @@ from smartrss.worker.llm_slot import (
     run_llm_daemon_loop,
     run_llm_once_slot,
 )
-from smartrss.worker.runner import run_worker_once
+from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.cluster_item import (
     backfill_unclustered_items,
     mark_cluster_item_failed,
@@ -626,6 +626,106 @@ async def test_x01_f1_endpoint_wide_oom_with_shallow_probe_ok_never_poisons_item
         st_final = await s.get(AppSettings, 1)
         assert daemon_embs_after == 4
         assert st_final is not None and st_final.embed_unavailable_since is None
+
+
+async def test_x01_f2_transient_single_item_500_recovers_via_canary_retry(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """X-01-F2: Transient 1-shot item embed 500 -> canary ok -> immediate retry succeeds and
+    semantically clusters the item instead of poisoning it to URL-only."""
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        feed_a = await _create_feed(s, title="X01-F2 Feed A")
+        feed_b = await _create_feed(s, title="X01-F2 Feed B")
+        await s.commit()
+
+    it_a = await _seed_and_enqueue_cluster(
+        session_factory,
+        feed_a.id,
+        guid="x01f2-a",
+        url="https://x01f2.example.com/story-a",
+        title="X01-F2 Story Alpha",
+        fetched_at=now - timedelta(minutes=5),
+    )
+    it_b = await _seed_and_enqueue_cluster(
+        session_factory,
+        feed_b.id,
+        guid="x01f2-b",
+        url="https://x01f2.example.com/story-b",
+        title="X01-F2 Story Beta",
+        fetched_at=now - timedelta(minutes=4),
+    )
+
+    beta_attempts = 0
+    canary_calls = 0
+
+    def _transient_embed(texts: list[str], _m: str | None) -> EmbeddingCallResult:
+        nonlocal beta_attempts, canary_calls
+        vecs: list[list[float]] = []
+        for t in texts:
+            if t == "clustering: ok":
+                canary_calls += 1
+                vecs.append(_make_2d_angle(0.5, 8))
+            elif "X01-F2 Story Beta" in t:
+                beta_attempts += 1
+                if beta_attempts == 1:
+                    raise LLMUnavailableError("transient cold-load 500")
+                vecs.append(_make_2d_angle(1.0, 8))
+            else:
+                vecs.append(_make_2d_angle(1.0, 8))
+        return EmbeddingCallResult("nomic-embed-text:latest", 8, vecs, 10, 4)
+
+    adapter = ScriptedClusterAdapter(embed_fn=_transient_embed)
+
+    # First cluster A normally
+    async with session_factory() as s:
+        job_a = await claim_next_job(s, worker_id="w:x01f2", job_types=["cluster_item"])
+        await s.commit()
+    assert job_a is not None
+    await run_cluster_item(
+        session_factory,
+        adapter,
+        job=job_a,
+        worker_id="w:x01f2",
+        claimed_attempt=job_a.attempts,
+        queue_wait_ms=0,
+        started_monotonic=time.monotonic(),
+        settings=adapter.settings,
+    )
+
+    # Now cluster B under verified-healthy / half-open mode: 1st call fails -> canary ok -> retry ok
+    async with session_factory() as s:
+        job_b = await claim_next_job(s, worker_id="w:x01f2", job_types=["cluster_item"])
+        await s.commit()
+    assert job_b is not None
+    breaker = LLMCircuitBreaker()
+    breaker.enter_half_open()
+    out_b = await run_cluster_item(
+        session_factory,
+        adapter,
+        job=job_b,
+        worker_id="w:x01f2",
+        claimed_attempt=job_b.attempts,
+        queue_wait_ms=0,
+        started_monotonic=time.monotonic(),
+        embed_breaker=breaker,
+        probe_verified_healthy=True,
+        settings=adapter.settings,
+    )
+    assert canary_calls == 1
+    assert beta_attempts == 2
+    assert out_b.embed_succeeded is True
+    assert breaker.is_open is False
+
+    async with session_factory() as s:
+        ra = await s.get(Item, it_a.id)
+        rb = await s.get(Item, it_b.id)
+        emb_b = await s.get(ItemEmbedding, (it_b.id, "nomic-embed-text:latest"))
+        assert ra is not None and rb is not None
+        assert emb_b is not None
+        assert rb.semantic_pending_reason is None
+        assert rb.cluster_id == ra.cluster_id
+        assert rb.cluster_match_reason == "embedding_auto"
 
 
 # ---------------------------------------------------------------------------
@@ -1191,6 +1291,78 @@ async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
             )
         ).scalar_one_or_none()
         assert enr_for_c is None
+
+    # (d) X-03-F2: Also drive a stale chain_enrich=False lease directly through run_worker_daemon
+    #     (exercising _reaper_loop -> _reap_stale_leases_with_handlers)
+    async with session_factory() as s:
+        it_e = make_test_item(
+            feed_a.id,
+            guid="x03-reap-daemon",
+            url="https://x03.example.com/reaped-daemon",
+            title="X03 Reaped Daemon Backfill",
+        )
+        s.add(it_e)
+        await sync_log.record(s, [SyncEvent("item", it_e.id, "upsert")])
+        await s.flush()
+        daemon_reap_job_id = await enqueue_job(
+            s,
+            job_type="cluster_item",
+            dedupe_key=f"item:{it_e.id}",
+            feed_id=feed_a.id,
+            item_id=it_e.id,
+            priority=90,
+            max_attempts=1,
+            payload={"chain_enrich": False, "is_backfill": True},
+        )
+        assert daemon_reap_job_id is not None
+        await s.execute(
+            sa.update(Job)
+            .where(Job.id == daemon_reap_job_id)
+            .values(
+                status="running",
+                attempts=1,
+                locked_by="w:dead-daemon",
+                lease_expires_at=now - timedelta(minutes=10),
+            )
+        )
+        await s.commit()
+
+    stop_daemon = asyncio.Event()
+    daemon_task = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            http_stub,
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=60.0,
+            shutdown_event=stop_daemon,
+            idle_poll_seconds=0.02,
+            llm_adapter=ok_adapter,
+            settings=ok_adapter.settings,
+        )
+    )
+    try:
+        for _ in range(150):
+            async with session_factory() as s:
+                dj = await s.get(Job, daemon_reap_job_id)
+                if dj is not None and dj.status == "failed":
+                    break
+            await asyncio.sleep(0.02)
+    finally:
+        stop_daemon.set()
+        await asyncio.wait_for(daemon_task, timeout=5.0)
+
+    async with session_factory() as s:
+        dj_final = await s.get(Job, daemon_reap_job_id)
+        ref_e = await s.get(Item, it_e.id)
+        assert dj_final is not None and dj_final.status == "failed"
+        assert ref_e is not None and ref_e.cluster_id is not None
+        enr_for_e = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == it_e.id)
+            )
+        ).scalar_one_or_none()
+        assert enr_for_e is None
 
 
 # ---------------------------------------------------------------------------
@@ -1828,6 +2000,7 @@ async def test_x09_recluster_skips_self_borderline_confirm(
             settings=adapter.settings,
         )
 
+    orig_matched_at = now - timedelta(hours=1)
     async with session_factory() as s:
         ra = await s.get(Item, it_a.id)
         rb = await s.get(Item, it_b.id)
@@ -1836,6 +2009,7 @@ async def test_x09_recluster_skips_self_borderline_confirm(
         orig_cid = ra.cluster_id
         # Enqueue re-cluster of A after full-text extraction update
         ra.extracted_text = "Updated full text for Alpha."
+        ra.cluster_matched_at = orig_matched_at
         await sync_log.record(s, [SyncEvent("item", it_a.id, "upsert")])
         await enqueue_job(
             s,
@@ -1868,18 +2042,21 @@ async def test_x09_recluster_skips_self_borderline_confirm(
         cl = await s.get(Cluster, orig_cid)
         ra_after = await s.get(Item, it_a.id)
         assert cl is not None and cl.item_count == 2
-        # X-09-F1: Staying in place below auto_merge_threshold must preserve existing provenance!
+        # X-09-F1 / X-09-F2: Staying in place below auto_merge_threshold preserves provenance + ts!
         assert ra_after is not None
         assert ra_after.cluster_match_reason == "singleton"
         assert ra_after.cluster_match_similarity is None
+        assert ra_after.cluster_matched_at == orig_matched_at
 
-    # X-09-F1 part 2: Re-clustering a user_split item whose cluster gained a high-sim peer
-    # must ALSO preserve cluster_match_reason == "user_split" and similarity == None!
+    # X-09-F1 / X-09-F2 part 2: Re-clustering a user_split item whose cluster gained a high-sim peer
+    # must ALSO preserve cluster_match_reason == "user_split", similarity == None, & matched_at!
+    split_matched_at = now - timedelta(hours=2)
     async with session_factory() as s:
         ra_split = await s.get(Item, it_a.id)
         assert ra_split is not None
         ra_split.cluster_match_reason = "user_split"
         ra_split.cluster_match_similarity = None
+        ra_split.cluster_matched_at = split_matched_at
         ra_split.extracted_text = "Second update to user-split item."
         await sync_log.record(s, [SyncEvent("item", it_a.id, "upsert")])
         await enqueue_job(
@@ -1914,6 +2091,7 @@ async def test_x09_recluster_skips_self_borderline_confirm(
         assert ra_final.cluster_id == orig_cid
         assert ra_final.cluster_match_reason == "user_split"
         assert ra_final.cluster_match_similarity is None
+        assert ra_final.cluster_matched_at == split_matched_at
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1e` at `5e68fe8` (implementation commit; approved design at `078668d`; base `main` = `6901b95`). The implementation diff `078668d..5e68fe8` touches 76 files, +11,695 / −483. Committed branch diff (no process deviation).
 - **Specs checked:** [`1e` design](../design/1e-deduplication-and-clustering.md) (Approved 2026-11-28), [`1e` design review](2026-11-28-1e-design-review.md) (`J-01`–`J-14`, `J-03-F1`, `J-06-F1`, `RR-J1`–`RR-J3`), `data-model.md`, `architecture.md`, ADR 0001/0003/0004/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 2)`
+- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 3)`
 
 ## Review outcome
 
@@ -363,5 +363,72 @@ All 4 verification follow-ups (`X-01-F1`, `X-03-F1`, `X-06-F1`, `X-09-F1`) have 
 
 ### Post-Resolution Verification — Pass 2 (`make check`)
 - **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **292 passed, 2 deselected**, total coverage **92.52%** (all critical-90 gates pass: `domain/clustering.py` 93.68%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 90.98%, `worker/stages/enrich_item.py` 94.39%, `sync/service.py` 93.56%, `llm/adapter.py` 92.62%, `llm/scheduling.py` 95.68%).
+- **Client runner**: **32 passed** (94.87% coverage).
+- **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).
+
+## Verification pass 2 (2026-11-29)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass against fix commit `79b48f0`.
+- **`make check`** (exit `0`): backend **292 passed**, 2 deselected, coverage **92.52%**, all critical-module gates OK (`cluster_item.py` 93.27%, `llm_slot.py` 91.30%); second backend suite 32 passed (94.87%); frontend **73 passed**, critical-90 gate OK. Test count and coverage match the pass-2 resolution notes. The new poison-guard lines (`cluster_item.py:701-738`) do not appear in `Missing`.
+- **Revert method:** as in pass 1. The scripts are in the reviewer scratchpad. The tree was clean after every check.
+- **Original reproduction re-run:** I re-ran the `X-01-F1` reproduction, an endpoint-wide Ollama OOM 500 while the probe reports `ok`, as a temporary test that I then deleted:
+  - **`run-once`:** 5 items, `still_pending = 5`, `item_embeddings = 0`, `embed_unavailable_since` set.
+  - **Daemon:** 4 items, `still_pending = 4`, breaker open, `embed_unavailable_since` set.
+
+  No item was poisoned, so the original failure no longer occurs.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `X-01-F1` | ⚠️ Partially resolved | **The Major is fixed:** the guard now sends a canary input through the real `embed()` path.<ul><li>Making the canary always succeed (`canary_ok = True`, or the canary call replaced with `pass`) fails `test_x01_f1_*`.</li><li>Disabling the guard (`if canary_ok:` → `if False:`) fails `test_x01_poison*`.</li><li>Design §6.2 is synced.</li></ul>**However, the immediate item retry has no test:** if the retry is replaced with an unconditional failure, `test_x01*` still passes (2 passed). See `X-01-F2`. |
+| `X-03-F1` | ⚠️ Partially resolved | The callback is now the shared `handle_reaped_cluster_dead_letter`.<ul><li>Making the helper ignore `chain_enrich` fails `test_x03`.</li><li>Making the `run_worker_once` wiring (`runner.py:467`) pass `payload=None` fails `test_x03`.</li><li>Making the **`run_worker_daemon`** wiring (`runner.py:855-857`) pass `payload=None` leaves the **full suite green** (292 passed). The resolution only claimed `:466`; the daemon half of the original follow-up is still untested. See `X-03-F2`.</li></ul> |
+| `X-06-F1` | ✅ Resolved | I inverted `mark_cluster_item_failed` myself: the item is read without `FOR UPDATE`, the target cluster is locked `FOR UPDATE` **before** the `on_before_lock_clusters` barrier, and the item is locked **after** it. With that inversion, `test_x06` fails. Restored, it passes. |
+| `X-09-F1` | ⚠️ Partially resolved | `cluster_match_reason` / similarity are now preserved.<ul><li>Removing the sub-threshold check fails `test_x09`.</li><li>Removing the `user_split` check fails `test_x09`.</li></ul>**However, `cluster_matched_at` has no test:** disabling the `preserve_provenance` skip in the final write (`cluster_item.py:1125`) still passes `test_x09`. The resolution says `cluster_matched_at` is preserved too, but no test asserts `cluster_matched_at`. See `X-09-F2`. |
+
+**Counts:** 1 ✅, 3 ⚠️, 0 ❌. The code was correct in all three ⚠️ cases; in each, the gap is a fixed path that no test checks.
+
+### Follow-ups
+
+#### `X-01-F2` (Minor) — The item retry in the poison guard is untested
+
+- **Location:** `cluster_item.py:716-720`.
+- **Problem:** The retry is what stops a one-off 500 (for example, a cold model load) from permanently removing an item's semantic clustering. Without it, the item would be poisoned as soon as the canary succeeds. Deleting the retry leaves the suite green.
+- **Expected fix — invariant: an item whose first `embed()` fails transiently and then succeeds is embedded and semantically clustered, never poisoned.** Add a test where the item's first `embed()` raises `LLMUnavailableError`, the canary succeeds, and the retry succeeds. Assert that an `item_embeddings` row exists, `semantic_pending_reason IS NULL`, and `cluster_match_reason` is not URL-only.
+
+#### `X-03-F2` (Nit) — The daemon reaper wiring is still untested
+
+- **Location:** `worker/runner.py:855-857`.
+- **Problem:** The daemon wiring is the same `partial(...)` expression as the `run-once` wiring, so the risk is low. Still, no test calls the callback the daemon registers.
+- **Expected fix:** reap an expired `chain_enrich=False` lease through `run_worker_daemon`, or through the function that builds its reaper callbacks. Alternatively, build both callback sets in one helper, so the existing test covers both.
+
+#### `X-09-F2` (Nit) — Preserving `cluster_matched_at` is untested
+
+- **Location:** `cluster_item.py:1124-1134`.
+- **Expected fix:** in `test_x09`, also assert that `cluster_matched_at` is unchanged after the borderline re-cluster and after the `user_split` re-cluster.
+
+### Drift checks
+
+- **Status locations:** `docs/README.md` has one `1e` implementation-review row. The other five status locations still say "`1e` Implemented — In Implementation Review", so they agree.
+- **Critical modules:** `CRITICAL_MODULES` is unchanged by `79b48f0`.
+- **Files:** no untracked files.
+
+### Residual risks for owner awareness
+
+- **An unstable embed endpoint can still poison an item.** This happens only when the item's call fails, the canary succeeds, and the retry fails, and only while the breaker is half-open or startup health has been verified. If shared calls fail at random with probability `p`, an item is wrongly poisoned with probability about `p²(1−p)` per attempt. That is low, and only an endpoint that keeps failing at random is affected. Accept it, or require two canary successes on either side of the retry.
+- **Owner option:** all three follow-ups are missing tests, not wrong behaviour; the code is correct by reading. The owner can accept them as residual risks instead of a third fix round. `X-01-F2` (Minor) is the only one I'd recommend fixing before approval.
+
+---
+
+## Resolutions — Pass 3 (2026-11-29)
+
+All 3 verification pass-2 follow-ups (`X-01-F2`, `X-03-F2`, `X-09-F2`) have been resolved on `milestone/1e` with proven regression tests.
+
+| ID | Disposition | Fix Summary & Files | Proven Regression Test & Revert Evidence |
+| :--- | :--- | :--- | :--- |
+| **`X-01-F2`** | **Fixed** | Added `test_x01_f2_transient_single_item_500_recovers_via_canary_retry` (`backend/tests/integration/test_1e_review_regressions.py`): Item B's first `embed()` raises `LLMUnavailableError` while `half_open` / `probe_verified_healthy`, canary `"clustering: ok"` succeeds, immediate item retry succeeds, and Item B persists its `ItemEmbedding`, clears `semantic_pending_reason`, and semantically joins Item A's cluster with `cluster_match_reason == "embedding_auto"`. | `test_x01_f2_transient_single_item_500_recovers_via_canary_retry`. **Revert proof**: replacing the item retry (`cluster_item.py:716-720`) with an unconditional `LLMUnavailableError` failed `test_x01_f2_*` in 0.25s. |
+| **`X-03-F2`** | **Fixed** | Factored both reaper invocations in `backend/src/smartrss/worker/runner.py` (`run_worker_once` and `run_worker_daemon._reaper_loop`) into one shared helper `_reap_stale_leases_with_handlers(session_factory)` AND added part (d) to `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload` driving an expired `chain_enrich=False, is_backfill=True` stale lease directly through `run_worker_daemon(...)` (`cluster_id is not None`, zero `enrich_item` jobs). | `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload`. **Revert proofs**: breaking `_reap_stale_leases_with_handlers` to drop `payload` failed `test_x03`; breaking ONLY `run_worker_daemon._reaper_loop` to drop `payload` also failed `test_x03`. |
+| **`X-09-F2`** | **Fixed** | Added explicit `cluster_matched_at` preservation assertions to `test_x09_recluster_skips_self_borderline_confirm` (`backend/tests/integration/test_1e_review_regressions.py`) for both the borderline (`0.84`) re-cluster (`orig_matched_at`) and the high-similarity (`1.0`) `user_split` re-cluster (`split_matched_at`). | `test_x09_recluster_skips_self_borderline_confirm`. **Revert proof**: disabling `(preserve_provenance and final_cluster_id == old_cluster_id)` (`cluster_item.py:1125`) failed `test_x09` on `cluster_matched_at`. |
+
+### Post-Resolution Verification — Pass 3 (`make check`)
+- **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **293 passed, 2 deselected**, total coverage **92.51%** (all critical-90 gates pass: `domain/clustering.py` 93.68%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 90.66%, `worker/stages/enrich_item.py` 94.39%, `sync/service.py` 93.56%, `llm/adapter.py` 92.62%, `llm/scheduling.py` 95.68%).
 - **Client runner**: **32 passed** (94.87% coverage).
 - **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).

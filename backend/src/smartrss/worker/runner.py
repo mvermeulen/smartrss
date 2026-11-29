@@ -25,6 +25,7 @@ from smartrss.jobs.locks import LOCK_RUN_ONCE, advisory_session_lock
 from smartrss.jobs.metrics import create_pipeline_run, finalize_pipeline_run
 from smartrss.jobs.queue import (
     DEFAULT_LEASE_SECONDS,
+    ReapResult,
     claim_next_job,
     complete_job,
     compute_queue_wait_ms,
@@ -418,6 +419,23 @@ async def _count_ready_running_and_deferred(
     return int(ready_or_own_running), int(deferred)
 
 
+async def _reap_stale_leases_with_handlers(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> ReapResult:
+    """Single shared reaper invocation wiring all stage dead-letter callbacks (X-03-F2)."""
+    return await reap_stale_leases(
+        session_factory,
+        on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
+            session_factory, fid, err
+        ),
+        on_extract_dead_letter=lambda iid: mark_extract_content_failed(session_factory, iid),
+        on_cluster_dead_letter=partial(handle_reaped_cluster_dead_letter, session_factory),
+        on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
+            session_factory, iid, error_message=err
+        ),
+    )
+
+
 async def run_worker_once(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -456,19 +474,7 @@ async def run_worker_once(
             started = time.monotonic()
 
             # 1. Always run stale-lease reaper first
-            reap_res = await reap_stale_leases(
-                session_factory,
-                on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
-                    session_factory, fid, err
-                ),
-                on_extract_dead_letter=lambda iid: mark_extract_content_failed(
-                    session_factory, iid
-                ),
-                on_cluster_dead_letter=partial(handle_reaped_cluster_dead_letter, session_factory),
-                on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
-                    session_factory, iid, error_message=err
-                ),
-            )
+            reap_res = await _reap_stale_leases_with_handlers(session_factory)
 
             # 2. Create pipeline_runs row & dispatch due I/O jobs
             async with session_factory() as session:
@@ -844,21 +850,7 @@ async def run_worker_daemon(
     async def _reaper_loop() -> None:
         while not stop.is_set():
             try:
-                await reap_stale_leases(
-                    session_factory,
-                    on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
-                        session_factory, fid, err
-                    ),
-                    on_extract_dead_letter=lambda iid: mark_extract_content_failed(
-                        session_factory, iid
-                    ),
-                    on_cluster_dead_letter=partial(
-                        handle_reaped_cluster_dead_letter, session_factory
-                    ),
-                    on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
-                        session_factory, iid, error_message=err
-                    ),
-                )
+                await _reap_stale_leases_with_handlers(session_factory)
             except Exception:
                 logger.exception("Reaper pass error")
             with contextlib.suppress(TimeoutError):
