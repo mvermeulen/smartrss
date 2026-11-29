@@ -474,6 +474,7 @@ export function App() {
 
     const groupedEntries = buildGroupedEntries({
       items: filtered,
+      allItems: items,
       clustersById,
       feedsById,
       sortKey,

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter
 
 INTERACTIVE_MAX_PRIORITY = 49
+DEGRADED_CLUSTER_MAX_PRIORITY = 80
 
 
 class AppSettingsScheduleLike(Protocol):
@@ -152,7 +153,7 @@ def evaluate_cluster_gate(
     if embed_breaker_open:
         return EnrichmentGateDecision(
             allow_any=True,
-            max_priority=None,
+            max_priority=DEGRADED_CLUSTER_MAX_PRIORITY,
             reason="embed_breaker_open_url_only",
         )
 

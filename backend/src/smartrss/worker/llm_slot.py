@@ -53,6 +53,7 @@ from smartrss.llm.scheduling import (
 )
 from smartrss.worker.stages.cluster_item import (
     SEMANTIC_RECOVERY_BATCH_SIZE,
+    clear_worker_embed_outage,
     enqueue_semantic_recovery_chunk,
     mark_cluster_item_failed,
     record_worker_embed_outage,
@@ -90,6 +91,8 @@ class LLMCircuitBreaker:
     next_probe_mono: float = 0.0
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
+    last_trial_fail_item_id: uuid.UUID | None = None
+    last_trial_fail_count: int = 0
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -109,6 +112,17 @@ class LLMCircuitBreaker:
         self.next_probe_mono = 0.0
         self.last_client_error_sig = None
         self.last_client_error_item_id = None
+        self.last_trial_fail_item_id = None
+        self.last_trial_fail_count = 0
+
+    def record_trial_item_failure(self, item_id: uuid.UUID) -> int:
+        """Track consecutive probe-ok trial failures for the same item (X-01, L8)."""
+        if self.last_trial_fail_item_id == item_id:
+            self.last_trial_fail_count += 1
+        else:
+            self.last_trial_fail_item_id = item_id
+            self.last_trial_fail_count = 1
+        return self.last_trial_fail_count
 
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
@@ -384,6 +398,7 @@ async def execute_cluster_job_with_breaker(
     chat_breaker: LLMCircuitBreaker,
     settings: Settings | None = None,
     counters: LLMCountersLike | None = None,
+    probe_verified_healthy: bool = False,
     heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
 ) -> None:
@@ -418,6 +433,7 @@ async def execute_cluster_job_with_breaker(
             settings=cfg,
             embed_breaker=embed_breaker,
             chat_breaker=chat_breaker,
+            probe_verified_healthy=probe_verified_healthy,
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost and counters is not None:
             counters.items_clustered += 1
@@ -764,6 +780,10 @@ async def run_llm_daemon_loop(
     chat_breaker = breaker or LLMCircuitBreaker()
     slot_embed_breaker = embed_breaker or LLMCircuitBreaker()
 
+    if not cfg.embed_configured:
+        # X-11: Clear any stale worker-owned embed outage marker when embeddings are disabled
+        await clear_worker_embed_outage(session_factory)
+
     while not stop.is_set():
         try:
             now_mono = time.monotonic()
@@ -956,6 +976,10 @@ async def run_llm_once_slot(
     allowed_set = {jt for jt in allowed_job_types if jt in LLM_JOB_TYPES}
     if not allowed_set:
         return LLMSlotOnceResult()
+
+    if not cfg.embed_configured:
+        # X-11: Clear any stale worker-owned embed outage marker when embeddings are disabled
+        await clear_worker_embed_outage(session_factory)
 
     chat_breaker = LLMCircuitBreaker()
     embed_breaker = LLMCircuitBreaker()
@@ -1156,6 +1180,7 @@ async def run_llm_once_slot(
                         chat_breaker=chat_breaker,
                         settings=cfg,
                         counters=counters,
+                        probe_verified_healthy=embed_health_verified,
                         heartbeat_interval=heartbeat_interval_seconds,
                         lease_seconds=lease_seconds,
                     )

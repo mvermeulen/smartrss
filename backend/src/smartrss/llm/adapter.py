@@ -507,14 +507,16 @@ class LLMAdapter:
 
     def _raise_for_http_error(self, status_code: int, body: bytes, *, label: str = "LLM") -> None:
         body_text = self._redact(body.decode("utf-8", errors="replace")[:500])
+        if status_code in (400, 500) and is_context_length_400(body_text):
+            raise LLMContextLengthError(
+                f"{label} context/batch length exceeded (HTTP {status_code}): {body_text}"
+            )
         if status_code in (429, 500, 502, 503, 504):
             raise LLMUnavailableError(f"{label} HTTP {status_code}: {body_text}")
         if status_code == 404:
             raise LLMModelNotFoundError(f"{label} model not found (HTTP 404): {body_text}")
         if status_code in (401, 403):
             raise LLMAuthError(f"{label} authentication failed (HTTP {status_code}): {body_text}")
-        if status_code == 400 and is_context_length_400(body_text):
-            raise LLMContextLengthError(f"{label} context length exceeded (HTTP 400): {body_text}")
         raise LLMClientError(
             f"{label} client error (HTTP {status_code}): {body_text}",
             status_code=status_code,

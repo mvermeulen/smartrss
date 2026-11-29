@@ -1,4 +1,4 @@
-"""Unit, boundary, static-guard, and property tests for Milestone 1e (1e-T01, T02, T03, T15)."""
+"""Unit, boundary, and static-guard tests for Milestone 1e (1e-T01, T02, T03)."""
 
 from __future__ import annotations
 
@@ -12,15 +12,11 @@ from typing import Any
 
 import httpx
 import pytest
-from hypothesis import given
-from hypothesis import settings as hyp_settings
-from hypothesis import strategies as st
 
 from smartrss.config import Settings, redact_secret
 from smartrss.db.models import format_pgvector_literal, parse_pgvector_literal
 from smartrss.domain.clustering import (
     DEFAULT_MODEL_THRESHOLDS,
-    ENRICHED_STATUSES,
     MAX_EMBED_DIMENSIONS,
     ClusterCandidate,
     ClusterMemberInfo,
@@ -781,154 +777,64 @@ async def test_1e_t03_embed_health_matrix_and_unload_errors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1e-T15: Hypothesis property-based state machine over clustering & Q-5 invariants
+# X-01: Recorded llama-server HTTP 500 input-too-large fixture & UTF-8 byte budget
+# (Note: real-PG 1e-T15 property test lives in tests/integration/test_1e_review_regressions.py)
 # ---------------------------------------------------------------------------
 
 
-@hyp_settings(max_examples=40, deadline=None)
-@given(
-    ops=st.lists(
-        st.one_of(
-            st.tuples(
-                st.just("arrive"),
-                st.integers(min_value=0, max_value=4),
-                st.integers(min_value=1, max_value=5),
-            ),
-            st.tuples(st.just("split"), st.integers(min_value=0, max_value=15)),
-            st.tuples(
-                st.just("enrich"),
-                st.integers(min_value=0, max_value=15),
-                st.integers(min_value=1, max_value=5),
-            ),
-        ),
-        min_size=1,
-        max_size=35,
+async def test_x01_llamacpp_too_large_500_fixture_and_utf8_byte_budget() -> None:
+    """X-01: Verbatim llama-server 500 input-too-large maps to Class-2 LLMContextLengthError,
+    UTF-8 byte budget bounds non-ASCII inputs, and open embed_breaker caps priority at 80."""
+    from smartrss.domain.clustering import EMBED_BODY_MAX_BYTES, EMBED_TITLE_MAX_BYTES
+    from smartrss.llm.scheduling import DEGRADED_CLUSTER_MAX_PRIORITY
+    from smartrss.worker.stages.cluster_item import SEMANTIC_RECOVERY_PRIORITY
+
+    raw_500 = (FIXTURES_DIR / "llamacpp_embeddings_input_too_large_500.json").read_bytes()
+    cfg = Settings(
+        LLM_RUNTIME="llamacpp",
+        LLM_BASE_URL="http://127.0.0.1:8081",
+        LLM_EMBED_RUNTIME="llamacpp",
+        LLM_EMBED_BASE_URL="http://127.0.0.1:18092",
+        LLM_EMBED_MODEL="nomic-embed-text:latest",
     )
-)
-def test_1e_t15_property_cluster_exclusions_and_q5_invariants(ops: list[tuple[Any, ...]]) -> None:
-    """Property test verifying representative, item_count, exclusion & Q-5 sync invariants."""
-    t0 = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
-    items: list[dict[str, Any]] = []
-    clusters: dict[uuid.UUID, dict[str, Any]] = {}
-    exclusions: set[tuple[uuid.UUID, uuid.UUID]] = set()
-    synced_clusters: set[uuid.UUID] = set()
 
-    def _recompute(cid: uuid.UUID) -> None:
-        members = [it for it in items if it["cluster_id"] == cid]
-        cl = clusters[cid]
-        prev_synced = cl["item_count"] >= 2 and not cl["deleted"]
-        if not members:
-            cl["item_count"] = 0
-            cl["rep_id"] = None
-            cl["max_tier"] = None
-            cl["deleted"] = True
-            if prev_synced:
-                synced_clusters.discard(cid)
-            return
-        infos = [
-            ClusterMemberInfo(
-                id=m["id"],
-                title=m["title"],
-                fetched_at=m["fetched_at"],
-                extraction_status="ok",
-                enrichment_status=m["enr_status"],
-                relevance_tier=m["tier"],
-            )
-            for m in members
-        ]
-        rep = select_cluster_representative(infos)
-        tiers = [
-            m["tier"]
-            for m in members
-            if m["enr_status"] in ENRICHED_STATUSES and m["tier"] is not None
-        ]
-        cl["item_count"] = len(members)
-        cl["rep_id"] = rep.id
-        cl["max_tier"] = max(tiers) if tiers else None
-        cl["deleted"] = False
-        if len(members) >= 2:
-            synced_clusters.add(cid)
-        elif prev_synced:
-            synced_clusters.discard(cid)
+    def _return_500(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=raw_500, headers={"Content-Type": "application/json"})
 
-    for step_idx, op in enumerate(ops):
-        kind = op[0]
-        if kind == "arrive":
-            topic_key = op[1]
-            tier = op[2]
-            iid = uuid.UUID(int=step_idx + 1)
-            # Find an existing non-excluded active cluster with same topic_key
-            target_cid: uuid.UUID | None = None
-            for cid, cl in clusters.items():
-                if not cl["deleted"] and cl["topic"] == topic_key and (iid, cid) not in exclusions:
-                    target_cid = cid
-                    break
-            if target_cid is None:
-                target_cid = uuid.uuid4()
-                clusters[target_cid] = {
-                    "topic": topic_key,
-                    "item_count": 0,
-                    "rep_id": None,
-                    "max_tier": None,
-                    "deleted": False,
-                }
-            items.append(
-                {
-                    "id": iid,
-                    "title": f"Story {step_idx}",
-                    "fetched_at": t0 + timedelta(minutes=step_idx),
-                    "cluster_id": target_cid,
-                    "enr_status": None,
-                    "tier": None,
-                    "pending_tier": tier,
-                    "has_job": True,
-                }
-            )
-            _recompute(target_cid)
-        elif kind == "split" and items:
-            it = items[op[1] % len(items)]
-            src_cid = it["cluster_id"]
-            if clusters[src_cid]["item_count"] <= 1:
-                continue
-            new_cid = uuid.uuid4()
-            clusters[new_cid] = {
-                "topic": clusters[src_cid]["topic"],
-                "item_count": 0,
-                "rep_id": None,
-                "max_tier": None,
-                "deleted": False,
-            }
-            it["cluster_id"] = new_cid
-            exclusions.add((it["id"], src_cid))
-            _recompute(src_cid)
-            _recompute(new_cid)
-        elif kind == "enrich" and items:
-            it = items[op[1] % len(items)]
-            it["enr_status"] = "completed"
-            it["tier"] = op[2]
-            it["has_job"] = False
-            _recompute(it["cluster_id"])
+    async with LLMAdapter(cfg, embed_transport=httpx.MockTransport(_return_500)) as adapter:
+        with pytest.raises(LLMContextLengthError, match="too large to process"):
+            await adapter.embed(["clustering: oversized input"])
 
-    # Verify all invariants after random sequence
-    for cid, cl in clusters.items():
-        actual_members = [it for it in items if it["cluster_id"] == cid]
-        assert cl["item_count"] == len(actual_members)
-        if not cl["deleted"]:
-            assert cl["item_count"] >= 1
-            assert cl["rep_id"] in {m["id"] for m in actual_members}
-            expected_tiers = [
-                m["tier"]
-                for m in actual_members
-                if m["enr_status"] in ENRICHED_STATUSES and m["tier"] is not None
-            ]
-            assert cl["max_tier"] == (max(expected_tiers) if expected_tiers else None)
-    for it in items:
-        assert (it["id"], it["cluster_id"]) not in exclusions
-        # J-01 invariant: never non-terminal enrichment without an active job
-        assert it["enr_status"] in (None, "completed", "inherited")
-        if it["enr_status"] is None:
-            assert it["has_job"] is True
-    # Q-5 wire invariant: synced clusters always satisfy item_count >= 2
-    for cid in synced_clusters:
-        assert not clusters[cid]["deleted"]
-        assert clusters[cid]["item_count"] >= 2
+    # UTF-8 byte budget caps Japanese 3-byte chars safely without splitting codepoints
+    jp_title = "日本語ニュース見出し" * 50
+    jp_body = (
+        "分散データベースの性能最適化と分散合意アルゴリズムの最新動向について解説します。" * 60
+    )
+    embed_text, _, _ = build_embedding_input(jp_title, jp_body, None, "nomic-embed-text:latest")
+    stripped = embed_text.removeprefix("clustering: ")
+    t_part, b_part = stripped.split("\n\n", 1)
+    assert len(t_part.encode("utf-8")) <= EMBED_TITLE_MAX_BYTES
+    assert len(b_part.encode("utf-8")) <= EMBED_BODY_MAX_BYTES
+    assert "\ufffd" not in embed_text
+
+    # Open embed_breaker caps cluster_item claim priority below SEMANTIC_RECOVERY_PRIORITY (85)
+    class _FakeSched:
+        llm_paused = False
+        llm_quiet_hours_enabled = False
+        llm_quiet_hours_start = 9
+        llm_quiet_hours_end = 17
+        enrichment_schedule_mode = "continuous"
+        enrichment_cron_expression = "0 */2 * * *"
+        enrichment_window_minutes = 60
+        enrichment_timezone = "UTC"
+
+    dec = evaluate_cluster_gate(
+        _FakeSched(),
+        now_utc=datetime(2026, 11, 29, 12, 0, tzinfo=UTC),
+        is_run_once=False,
+        embed_configured=True,
+        embed_breaker_open=True,
+    )
+    assert dec.allow_any is True
+    assert dec.max_priority == DEGRADED_CLUSTER_MAX_PRIORITY
+    assert dec.max_priority is not None and dec.max_priority < SEMANTIC_RECOVERY_PRIORITY

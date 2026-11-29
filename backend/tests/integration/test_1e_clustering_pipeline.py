@@ -1973,8 +1973,12 @@ async def test_1e_edge_paths_reaper_breakers_lazy_invalidation_and_exclusions(
 
     reap_res = await reap_stale_leases(
         session_factory,
-        on_cluster_dead_letter=lambda iid, err: mark_cluster_item_failed(
-            session_factory, iid, error_message=err
+        on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
+            session_factory,
+            iid,
+            error_message=err,
+            chain_enrich=bool((pl or {}).get("chain_enrich", True)),
+            is_backfill=bool((pl or {}).get("is_backfill", False)),
         ),
     )
     assert reap_res.dead_lettered_cluster_items == (it_a.id,)

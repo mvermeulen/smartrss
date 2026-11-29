@@ -738,7 +738,9 @@ async def reap_stale_leases(
     *,
     on_poll_feed_dead_letter: Callable[[uuid.UUID, str], Awaitable[object]] | None = None,
     on_extract_dead_letter: Callable[[uuid.UUID], Awaitable[None]] | None = None,
-    on_cluster_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
+    on_cluster_dead_letter: (
+        Callable[[uuid.UUID, str, dict[str, Any]], Awaitable[None]] | None
+    ) = None,
     on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
@@ -746,7 +748,7 @@ async def reap_stale_leases(
     dead_lettered = 0
     dead_poll_feeds: list[uuid.UUID] = []
     dead_extract_items: list[uuid.UUID] = []
-    dead_cluster_items: list[uuid.UUID] = []
+    dead_cluster_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     dead_enrich_items: list[uuid.UUID] = []
 
     async with session_factory() as session:
@@ -806,7 +808,9 @@ async def reap_stale_leases(
                 elif job.job_type == "extract_content" and job.item_id is not None:
                     dead_extract_items.append(job.item_id)
                 elif job.job_type == "cluster_item" and job.item_id is not None:
-                    dead_cluster_items.append(job.item_id)
+                    dead_cluster_items.append(
+                        (job.item_id, dict(job.payload) if isinstance(job.payload, dict) else {})
+                    )
                 elif job.job_type == "enrich_item" and job.item_id is not None:
                     dead_enrich_items.append(job.item_id)
 
@@ -820,8 +824,8 @@ async def reap_stale_leases(
         for item_id in dead_extract_items:
             await on_extract_dead_letter(item_id)
     if on_cluster_dead_letter is not None:
-        for item_id in dead_cluster_items:
-            await on_cluster_dead_letter(item_id, LEASE_EXPIRED_ERROR)
+        for item_id, payload in dead_cluster_items:
+            await on_cluster_dead_letter(item_id, LEASE_EXPIRED_ERROR, payload)
     if on_enrich_dead_letter is not None:
         for item_id in dead_enrich_items:
             await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)
@@ -832,7 +836,7 @@ async def reap_stale_leases(
         dead_lettered_poll_feeds=tuple(dead_poll_feeds),
         dead_lettered_extract_items=tuple(dead_extract_items),
         dead_lettered_enrich_items=tuple(dead_enrich_items),
-        dead_lettered_cluster_items=tuple(dead_cluster_items),
+        dead_lettered_cluster_items=tuple(iid for iid, _ in dead_cluster_items),
     )
 
 

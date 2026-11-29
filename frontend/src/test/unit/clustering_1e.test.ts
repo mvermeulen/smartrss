@@ -301,14 +301,14 @@ describe("1e-T12: clusterGrouping pure module (grouping, rep selection, sorting,
     expect(byDepth[2]?.id).toBe(standalone.id);
   });
 
-  it("breaks representative and child ties deterministically across text length, fetched_at, and id", () => {
+  it("breaks representative and child ties identically to backend §5.5 (status rank, extraction, fetched_at, id) and computes full-cluster unreadMemberIds (X-07)", () => {
     const cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     const m1 = makeLocalItem({
       id: "00000000-0000-4000-8000-000000000001",
       cluster_id: cid,
       extraction_status: "ok",
-      lead_excerpt: "Same",
-      raw_summary: "Same",
+      lead_excerpt: "Short",
+      raw_summary: "Short",
       published_at: "2026-11-28T10:00:00.000Z",
       fetched_at: "2026-11-28T10:00:00.000Z",
     });
@@ -316,8 +316,8 @@ describe("1e-T12: clusterGrouping pure module (grouping, rep selection, sorting,
       id: "00000000-0000-4000-8000-000000000002",
       cluster_id: cid,
       extraction_status: "ok",
-      lead_excerpt: "Same",
-      raw_summary: "Same",
+      lead_excerpt: "Much longer excerpt that must NOT override §5.5 id tie-break",
+      raw_summary: "Much longer summary",
       published_at: "2026-11-28T10:00:00.000Z",
       fetched_at: "2026-11-28T10:00:00.000Z",
     });
@@ -343,31 +343,80 @@ describe("1e-T12: clusterGrouping pure module (grouping, rep selection, sorting,
     expect(groups[0]?.representative.id).toBe(m3.id);
     expect(groups[0]?.members.map((m) => m.id)).toEqual([m3.id, m1.id, m2.id]);
 
-    // Also tie-break by text length when tier & extraction_status match, and id when fetched_at matches
-    const t1 = makeLocalItem({
-      id: "00000000-0000-4000-8000-000000000010",
-      cluster_id: cid,
-      lead_excerpt: "Short",
-      raw_summary: "Short",
-      fetched_at: "2026-11-28T10:00:00.000Z",
-    });
-    const t2 = makeLocalItem({
+    // X-07: completed beats inherited at equal tier even when inherited has longer text
+    const tCompleted = makeLocalItem({
       id: "00000000-0000-4000-8000-000000000011",
       cluster_id: cid,
-      lead_excerpt: "Much longer excerpt",
+      extraction_status: "fallback_rss",
+      lead_excerpt: "Short",
       raw_summary: "Short",
-      fetched_at: "2026-11-28T10:00:00.000Z",
+      fetched_at: "2026-11-28T11:00:00.000Z",
+      enrichment: {
+        status: "completed",
+        tldr: "Completed",
+        takeaways: [],
+        depth_type: "news-brief",
+        relevance_tier: 4,
+        relevance_rationale: "ok",
+        research_context: null,
+      },
     });
-    const gLen = buildGroupedEntries({
-      items: [t1, t2],
+    const tInherited = makeLocalItem({
+      id: "00000000-0000-4000-8000-000000000010",
+      cluster_id: cid,
+      extraction_status: "ok",
+      lead_excerpt: "Much longer excerpt",
+      raw_summary: "Much longer summary",
+      fetched_at: "2026-11-28T09:00:00.000Z",
+      enrichment: {
+        status: "inherited",
+        tldr: "Inherited",
+        takeaways: [],
+        depth_type: "news-brief",
+        relevance_tier: 4,
+        relevance_rationale: "ok",
+        research_context: null,
+      },
+    });
+    const gStatusRank = buildGroupedEntries({
+      items: [tInherited, tCompleted],
       clustersById: new Map(),
       feedsById: new Map(),
       sortKey: "date",
       sortDir: "asc",
       grouped: true,
     });
-    expect(gLen[0]?.representative.id).toBe(t2.id);
+    expect(gStatusRank[0]?.representative.id).toBe(tCompleted.id);
 
+    // X-07: full-cluster unreadMemberIds includes off-view unread members when allItems is supplied
+    const filteredVisible = [m1];
+    const mRead = makeLocalItem({
+      id: "00000000-0000-4000-8000-000000000004",
+      cluster_id: cid,
+      state: "read",
+    });
+    const gScoped = buildGroupedEntries({
+      items: filteredVisible,
+      allItems: [m1, m2, mRead],
+      clustersById: new Map(),
+      feedsById: new Map(),
+      sortKey: "date",
+      sortDir: "desc",
+      grouped: true,
+    });
+    expect(gScoped[0]?.unreadMemberIds).toEqual([m1.id, m2.id]);
+    const gScopedFlat = buildGroupedEntries({
+      items: [mRead],
+      allItems: [mRead],
+      clustersById: new Map(),
+      feedsById: new Map(),
+      sortKey: "date",
+      sortDir: "desc",
+      grouped: false,
+    });
+    expect(gScopedFlat[0]?.unreadMemberIds).toEqual([]);
+
+    // Text length no longer overrides id ASC when tier, status, extraction, and fetched_at match
     const gIdTie = buildGroupedEntries({
       items: [m2, m1],
       clustersById: new Map(),

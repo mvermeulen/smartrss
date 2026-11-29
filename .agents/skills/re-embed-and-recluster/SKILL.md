@@ -10,8 +10,8 @@ SmartRSS stores embeddings in the versioned `item_embeddings` table keyed by `(i
 ## Prerequisites
 - Ensure the new embedding model is installed on the host runtime:
   - **Ollama**: `ollama pull <new-model>` (for example, `ollama pull nomic-embed-text` or `ollama pull qwen3-embedding:8b-q8_0`)
-  - **llama.cpp**: start `llama-server --embedding --pooling mean -m <model.gguf> --port 8082 -a <new-model>` and set `LLM_EMBED_RUNTIME=llamacpp` and `LLM_EMBED_BASE_URL=http://host.docker.internal:8082` in `.env`.
-- Calibrate or verify thresholds for the target model before cutting over (`nomic-embed-text:latest` uses `(0.81, 0.88)` with `clustering: ` prefix; `qwen3-embedding:8b-q8_0` uses `(0.65, 0.78)` with `qwen3_story_v1`; custom models default to `(0.78, 0.90)` and can be overridden in `app_settings.cluster_model_thresholds`).
+  - **llama.cpp**: start `llama-server --embedding --pooling mean -b 2048 -ub 2048 -m <model.gguf> --port 8082 -a <new-model>` and set `LLM_EMBED_RUNTIME=llamacpp` and `LLM_EMBED_BASE_URL=http://host.docker.internal:8082` in `.env`.
+- Calibrate or verify thresholds for the target model before cutting over (`nomic-embed-text:latest` uses `(0.81, 0.88)` with `clustering: ` prefix; `qwen3-embedding:8b-q8_0` uses `(0.65, 0.78)` with `qwen3_story_v1`; custom models default to `(0.76, 0.86)` and can be overridden in `app_settings.cluster_model_thresholds`).
 
 ## Procedure
 

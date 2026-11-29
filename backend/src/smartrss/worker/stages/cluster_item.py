@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CLUSTER_MAX_ATTEMPTS = 3
 BACKFILL_CHUNK_SIZE = 500
 SEMANTIC_RECOVERY_BATCH_SIZE = 50
+SEMANTIC_RECOVERY_PRIORITY = 85
 
 
 class BreakerLike(Protocol):
@@ -76,6 +77,8 @@ class BreakerLike(Protocol):
     def check_client_error_escalation(
         self, *, signature: tuple[int, str], item_id: uuid.UUID
     ) -> bool: ...
+
+    def record_trial_item_failure(self, item_id: uuid.UUID) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,6 +562,7 @@ async def run_cluster_item(
     settings: Settings | None = None,
     embed_breaker: BreakerLike | None = None,
     chat_breaker: BreakerLike | None = None,
+    probe_verified_healthy: bool = False,
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
 ) -> ClusterItemOutcome:
@@ -672,6 +676,7 @@ async def run_cluster_item(
     match_reason: str = "exact_url" if exact_url_cluster_id is not None else "singleton"
     match_similarity: float | None = 1.0 if exact_url_cluster_id is not None else None
     degraded_semantic = False
+    poison_embed_item = False
     borderline_deferred = False
     embed_succeeded = False
     chat_succeeded = False
@@ -690,11 +695,66 @@ async def run_cluster_item(
             query_dims = reusable_dims
             used_model_name = embed_model
         else:
+            embed_res = None
             try:
                 embed_res = await llm_adapter.embed([embed_text], model=embed_model)
+            except LLMUnavailableError as exc:
+                # X-01: General half-open / verified-healthy poison-item guard (L8).
+                # One item's deterministic 5xx must not keep embed_breaker open forever.
+                if active_embed_breaker.half_open or probe_verified_healthy:
+                    e_health = await llm_adapter.check_embed_health(force=True)
+                    if e_health.status == "ok":
+                        if active_embed_breaker.half_open:
+                            trial_fails = active_embed_breaker.record_trial_item_failure(item_id)
+                            if trial_fails >= 2:
+                                poison_embed_item = True
+                                active_embed_breaker.record_success()
+                                logger.warning(
+                                    "cluster_item_poison_embed_skipped",
+                                    extra={"item_id": str(item_id), "error": str(exc)[:300]},
+                                )
+                            else:
+                                active_embed_breaker.record_outage(
+                                    reason="embed_unavailable", error=str(exc)
+                                )
+                                await record_worker_embed_outage(session_factory, error=str(exc))
+                                degraded_semantic = True
+                        else:
+                            # run-once with verified healthy probe: retry once immediately
+                            try:
+                                embed_res = await llm_adapter.embed([embed_text], model=embed_model)
+                            except LLMUnavailableError as retry_exc:
+                                e_health2 = await llm_adapter.check_embed_health(force=True)
+                                if e_health2.status == "ok":
+                                    poison_embed_item = True
+                                    active_embed_breaker.record_success()
+                                    logger.warning(
+                                        "cluster_item_poison_embed_skipped",
+                                        extra={
+                                            "item_id": str(item_id),
+                                            "error": str(retry_exc)[:300],
+                                        },
+                                    )
+                                else:
+                                    active_embed_breaker.record_outage(
+                                        reason="embed_unavailable", error=str(retry_exc)
+                                    )
+                                    await record_worker_embed_outage(
+                                        session_factory, error=str(retry_exc)
+                                    )
+                                    degraded_semantic = True
+                    else:
+                        active_embed_breaker.record_outage(
+                            reason="embed_unavailable", error=str(exc)
+                        )
+                        await record_worker_embed_outage(session_factory, error=str(exc))
+                        degraded_semantic = True
+                else:
+                    active_embed_breaker.record_outage(reason="embed_unavailable", error=str(exc))
+                    await record_worker_embed_outage(session_factory, error=str(exc))
+                    degraded_semantic = True
             except (
                 LLMUnconfiguredError,
-                LLMUnavailableError,
                 LLMModelNotFoundError,
                 LLMAuthError,
                 LLMConfigOverflowError,
@@ -725,7 +785,8 @@ async def run_cluster_item(
                     degraded_semantic = True
                 else:
                     raise
-            else:
+
+            if embed_res is not None:
                 embed_succeeded = True
                 embed_prompt_tokens = embed_res.prompt_tokens
                 embed_latency_ms = embed_res.latency_ms
@@ -763,7 +824,13 @@ async def run_cluster_item(
             if best_sem is not None:
                 best_cand, eff_sim, rep_item_id = best_sem
                 thresholds = resolve_model_thresholds(embed_model, model_thresholds_overrides)
-                if eff_sim >= thresholds.auto_merge_threshold:
+                if best_cand.cluster_id == item_current_cluster_id:
+                    # X-09: Best candidate is already the item's own cluster; never confirm
+                    # against self under LOCK_LLM_SLOT — keep item in its current cluster.
+                    target_cluster_id = item_current_cluster_id
+                    match_reason = "embedding_auto"
+                    match_similarity = round(eff_sim, 6)
+                elif eff_sim >= thresholds.auto_merge_threshold:
                     target_cluster_id = best_cand.cluster_id
                     match_reason = "embedding_auto"
                     match_similarity = round(eff_sim, 6)
@@ -1129,7 +1196,7 @@ async def run_cluster_item(
             rerun_enqueued = True
 
         # Clear worker-owned outage markers on respective call success (internal columns only)
-        if embed_succeeded:
+        if embed_succeeded or poison_embed_item:
             await execute_synced(
                 session,
                 sa.update(AppSettings)
@@ -1174,21 +1241,114 @@ async def mark_cluster_item_failed(
     chain_enrich: bool = True,
     is_backfill: bool = False,
     run_id: uuid.UUID | None = None,
+    on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Dead-letter hook for cluster_item: clear semantic_pending_reason & chain enrich (J-03-F1)."""
+    """Dead-letter hook for cluster_item: assign cluster, clear pending & chain (X-03)."""
     logger.warning(
         "cluster_item_dead_lettered",
         extra={"item_id": str(item_id), "error": error_message[:300]},
     )
     async with session_factory() as session:
+        # Strict global lock order: items -> clusters -> jobs -> sync_state (C10, X-03)
         locked_item = (
             await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
         ).scalar_one_or_none()
         if locked_item is None:
             return
 
+        db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+        sync_events: list[SyncEvent] = []
+
         # Clear pending reason so a permanently un-embeddable poison item never loops in recovery
         locked_item.semantic_pending_reason = None
+
+        # X-03: Every item leaving cluster_item must belong to a non-deleted cluster so later
+        # cross-feed duplicates can match via exact_url and backfill won't re-select it forever.
+        if locked_item.cluster_id is None:
+            settings_row = await session.get(AppSettings, 1)
+            window_hours = (
+                int(settings_row.cluster_window_hours) if settings_row is not None else 72
+            )
+            exact_target_id: uuid.UUID | None = None
+            if is_dedupable_canonical_url(locked_item.canonical_url):
+                exact_target_id = await _find_exact_url_candidate_cluster(
+                    session,
+                    item_id=item_id,
+                    feed_id=locked_item.feed_id,
+                    canonical_url=locked_item.canonical_url,
+                    item_fetched_at=locked_item.fetched_at,
+                    current_cluster_id=None,
+                    window_hours=window_hours,
+                )
+
+            if on_before_lock_clusters is not None:
+                await on_before_lock_clusters()
+
+            assigned_target: Cluster | None = None
+            if exact_target_id is not None:
+                cand_cluster = (
+                    await session.execute(
+                        sa.select(Cluster).where(Cluster.id == exact_target_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if (
+                    cand_cluster is not None
+                    and cand_cluster.deleted_at is None
+                    and cand_cluster.item_count < MAX_AUTO_CLUSTER_SIZE
+                    and await _is_cluster_exclusion_clear(
+                        session,
+                        item_id=item_id,
+                        current_cluster_id=None,
+                        target_cluster_id=cand_cluster.id,
+                    )
+                ):
+                    assigned_target = cand_cluster
+
+            if assigned_target is not None:
+                locked_item.cluster_id = assigned_target.id
+                locked_item.cluster_match_reason = "exact_url"
+                locked_item.cluster_match_similarity = 1.0
+                locked_item.cluster_matched_at = db_now
+                locked_item.updated_at = db_now
+                sync_events.append(SyncEvent("item", item_id, "upsert"))
+                await session.flush()
+                c_ev = await recompute_cluster_metadata(
+                    session, assigned_target.id, db_now, cluster_row=assigned_target
+                )
+                if c_ev is not None:
+                    sync_events.append(c_ev)
+            else:
+                cur_enr_tier = (
+                    await session.execute(
+                        sa.select(ItemEnrichment.relevance_tier).where(
+                            ItemEnrichment.item_id == item_id,
+                            ItemEnrichment.is_current.is_(True),
+                            ItemEnrichment.status.in_(ENRICHED_STATUSES),
+                        )
+                    )
+                ).scalar_one_or_none()
+                new_cid = uuid.uuid4()
+                session.add(
+                    Cluster(
+                        id=new_cid,
+                        representative_item_id=item_id,
+                        title=locked_item.title,
+                        max_relevance_tier=cur_enr_tier,
+                        first_seen_at=locked_item.fetched_at,
+                        last_seen_at=locked_item.fetched_at,
+                        item_count=1,
+                        updated_at=db_now,
+                    )
+                )
+                await session.flush()
+                locked_item.cluster_id = new_cid
+                locked_item.cluster_match_reason = "singleton"
+                locked_item.cluster_match_similarity = None
+                locked_item.cluster_matched_at = db_now
+                locked_item.updated_at = db_now
+                sync_events.append(SyncEvent("item", item_id, "upsert"))
+        elif on_before_lock_clusters is not None:
+            await on_before_lock_clusters()
 
         cur_feed = await session.get(Feed, locked_item.feed_id)
         if (
@@ -1209,6 +1369,8 @@ async def mark_cluster_item_failed(
                 payload={"is_backfill": is_backfill},
                 bump_existing=not is_backfill,
             )
+        if sync_events:
+            await sync_log.record(session, sync_events)
         await session.commit()
 
 
@@ -1278,7 +1440,7 @@ async def enqueue_semantic_recovery_chunk(
             dedupe_key=f"item:{item_id}",
             feed_id=item_feed_id,
             item_id=item_id,
-            priority=90,
+            priority=SEMANTIC_RECOVERY_PRIORITY,
             max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
             payload={"is_backfill": True, "chain_enrich": False, "source": "semantic_recovery"},
             bump_existing=False,

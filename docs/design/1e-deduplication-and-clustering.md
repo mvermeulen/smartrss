@@ -298,7 +298,7 @@ class EmbeddingTemplate:
 1. Resolve `tmpl = resolve_embedding_template(model_name)`.
 2. Strip HTML from `raw_summary` using existing `domain.fts_text.strip_html_to_plain_text` (`S1`).
 3. Select body source: `extracted_text` if non-empty after whitespace collapse, else plain-text `raw_summary`.
-4. Collapse consecutive whitespace (`" ".join(text.split())`), slice `title` to `300` chars and body to `1,500` chars.
+4. Collapse consecutive whitespace (`" ".join(text.split())`), slice `title` to `300` chars / `300` UTF-8 bytes and body to `1,500` chars / `1,200` UTF-8 bytes (`_truncate_utf8_bytes` ensures non-ASCII / CJK text stays within `512`-token embedding batch limits without splitting codepoints, `X-01`). Also recommend `-b 2048 -ub 2048` on `llama-server --embedding`, and map HTTP `500` `"input (N tokens) is too large to process"` responses to Class-2 `LLMContextLengthError` so oversized inputs never trip `embed_breaker`.
 5. Build `body_text = f"{clean_title}\n\n{clean_body}" if clean_body else clean_title`, and `embed_text = f"{tmpl.prefix}{body_text}"`.
 6. Compute `input_hash = hashlib.sha256(f"{tmpl.input_kind}\0{embed_text}".encode("utf-8")).hexdigest()`.
 7. Return `(embed_text, tmpl.input_kind, input_hash)`. Any change to a model's prefix or `input_kind` automatically invalidates `input_hash` and triggers re-embedding cleanly.
@@ -455,7 +455,7 @@ poll_feed ──► [extract_content if fetch_full_text] ──► cluster_item 
   2. `POST /api/v1/feeds/{id}/re-enrich-unread` (`api/routes/feeds.py:362`, manual feed re-enrich)
   3. `smartrss llm backfill` (`worker/stages/enrich_item.py:629`, LLM enrichment backfill)
   4. `_maybe_requeue_rerun_after_dead_letter` (`worker/llm_slot.py:279`, dead-letter rerun of an already-clustered item)
-- **Dead-letter hook `mark_cluster_item_failed`**: Extended `ReapResult.dead_lettered_cluster_items` + Class-2/Class-3 dead-letter hook logs failure, clears `items.semantic_pending_reason = NULL` (so a permanently un-embeddable poison item never re-enters the steady-state recovery sweep, `J-03-F1`), and still chains `enrich_item` for `active` feed `unread` items so a clustering dead-letter never strands an item unenriched.
+- **Dead-letter hook `mark_cluster_item_failed`**: Extended `ReapResult.dead_lettered_cluster_items` (forwarding each dead-lettered job's `payload` so `chain_enrich`/`is_backfill` flags are honored, `X-03`) + Class-2/Class-3 dead-letter hook runs under strict `items → clusters → jobs → sync_state` lock order: logs failure, assigns an exact-URL candidate cluster (if eligible) or fresh singleton cluster whenever `locked_item.cluster_id IS NULL` (`X-03`, preventing permanent `cluster_id = NULL` and infinite backfill loops), clears `items.semantic_pending_reason = NULL` (so a permanently un-embeddable poison item never re-enters the steady-state recovery sweep, `J-03-F1`), and chains `enrich_item` for `active` feed `unread` items when `chain_enrich=True`.
 
 ### 6.2 Dual-Breaker, Per-Stage-Gate LLM Slot Loop & Steady-State Recovery Sweep (`worker/llm_slot.py`, `J-03`, `J-03-F1`, `J-04`, `Q-2`, `Q-3`)
 Both `cluster_item` and `enrich_item` execute sequentially under the cross-process `LOCK_LLM_SLOT` (`NFR-LLM-01`: strict global GPU concurrency = `1`), with `claim_next_job` ordering:
@@ -486,7 +486,9 @@ Instead of relying on an edge-triggered breaker transition capped at 50 items, s
     ORDER BY fetched_at ASC, id ASC
     LIMIT :limit
     ```
-  - Enqueue each returned item as `cluster_item` (`priority = 90`, `payload = {"is_backfill": True, "chain_enrich": False, "source": "semantic_recovery"}`, `ON CONFLICT DO NOTHING`). As each chunk of 50 finishes, the next cycle automatically enqueues the next chunk of 50 until `COUNT(*) WHERE semantic_pending_reason IS NOT NULL` reaches **`0`** — even after multi-day outages with hundreds of items!
+  - Enqueue each returned item as `cluster_item` (`priority = 85` = `SEMANTIC_RECOVERY_PRIORITY`, `payload = {"is_backfill": True, "chain_enrich": False, "source": "semantic_recovery"}`, `ON CONFLICT DO NOTHING`). As each chunk of 50 finishes, the next cycle automatically enqueues the next chunk of 50 until `COUNT(*) WHERE semantic_pending_reason IS NOT NULL` reaches **`0`** — even after multi-day outages with hundreds of items!
+  - **Poison-item circuit-breaker protection (`X-01`, `L8`)**: While `embed_breaker.is_open`, `evaluate_cluster_gate` caps `cluster_item` claims at `DEGRADED_CLUSTER_MAX_PRIORITY = 80` so normal (`50`) / interactive (`10`) items degrade URL-only and chain `enrich_item` (`Q-2`) without re-degrading queued semantic recovery (`85`) or backfill (`90`) jobs. When `embed_breaker.half_open` (or `run_llm_once_slot` has verified `check_embed_health(force=True) == "ok"`) and the same item fails `embed()` twice consecutively while `check_embed_health(force=True)` remains `"ok"`, `run_cluster_item` attributes the failure to that item (assigns URL-only cluster, clears `semantic_pending_reason = NULL`, closes `embed_breaker`, clears `embed_unavailable_since`) so one permanently failing item never wedges recovery for all other items.
+  - **Disabled-embedding hygiene (`X-11`)**: When `not settings.embed_configured` (`LLM_EMBED_MODEL=""`), both `run_llm_daemon_loop` and `run_llm_once_slot` clear any stale `app_settings.embed_unavailable_since` / `embed_last_error`; `GET /api/v1/system/health` gates `embedding.breaker_open`, `unavailable_since`, `error`, and `semantic_pending_count` on `embed_configured and clustering_enabled`.
 
 #### Explicit Per-Cycle Daemon Loop Algorithm (`J-04`, `J-03-F1`)
 On each iteration of `run_llm_daemon_loop`:
@@ -501,7 +503,7 @@ On each iteration of `run_llm_daemon_loop`:
      - Else: `chat_breaker.record_outage(...)` + `record_worker_llm_outage(...)`.
 2. **Per-stage gate & claim-filter computation (`job_type_max_priorities: dict[str, int | None]`)**:
    - **`cluster_item`**:
-     - Allowed when `not settings.embed_configured` (URL-only mode, zero GPU — always allowed, `max_priority = None`), **OR** when `embed_breaker.is_open` (degraded URL-only mode per `Q-2`/`J-03`, zero GPU — always allowed so new items still URL-dedup and chain `enrich_item`, `max_priority = None`), **OR** when `cluster_gate.allow_any` (`not llm_paused`, and daemon quiet hours / cron windows respected for `priority >= 50`, `max_priority = cluster_gate.max_priority`).
+     - Allowed when `not settings.embed_configured` (URL-only mode, zero GPU — always allowed, `max_priority = None`), **OR** when `embed_breaker.is_open` (degraded URL-only mode per `Q-2`/`J-03`, zero GPU — allowed with `max_priority = 80` = `DEGRADED_CLUSTER_MAX_PRIORITY` so live `10`/`50` items URL-dedup and chain `enrich_item` without re-degrading priority-`85` recovery / `90` backfill jobs, `X-01`), **OR** when `cluster_gate.allow_any` (`not llm_paused`, and daemon quiet hours / cron windows respected for `priority >= 50`, `max_priority = cluster_gate.max_priority`).
    - **`enrich_item`**:
      - Allowed when `enrich_gate.allow_any and not chat_breaker.is_open` (`max_priority = enrich_gate.max_priority`).
    - If neither type is allowed, sleep up to `min(idle_poll_seconds, next_probe_remaining)` and continue.

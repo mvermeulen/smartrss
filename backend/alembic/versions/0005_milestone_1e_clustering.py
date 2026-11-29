@@ -14,7 +14,15 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from smartrss.db.models import PgVector
+
+class _PgVector(sa.types.UserDefinedType):
+    """Self-contained pgvector column type so migration 0005 never imports app models (X-08)."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **_kw: object) -> str:
+        return "vector"
+
 
 # revision identifiers, used by Alembic.
 revision: str = "0005_milestone_1e_clustering"
@@ -110,7 +118,7 @@ def upgrade() -> None:
         sa.Column("dimensions", sa.Integer(), nullable=False),
         sa.Column("input_kind", sa.Text(), nullable=False),
         sa.Column("input_hash", sa.Text(), nullable=False),
-        sa.Column("embedding", PgVector(), nullable=False),
+        sa.Column("embedding", _PgVector(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),

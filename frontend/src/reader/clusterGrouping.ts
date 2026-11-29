@@ -52,23 +52,36 @@ export interface GroupedListEntry {
   newestEffectiveDate: string;
 }
 
+function enrichmentStatusRank(item: LocalItemRecord): number {
+  const status = item.enrichment?.status;
+  if (status === "completed") return 2;
+  if (status === "inherited") return 1;
+  return 0;
+}
+
+/**
+ * Deterministic representative comparator aligned verbatim with backend 1e §5.5
+ * `select_cluster_representative`:
+ *   relevance_tier DESC -> enrichment status (completed > inherited > other) DESC
+ *   -> extraction_status === "ok" DESC -> fetched_at ASC -> id ASC.
+ */
 function compareRepresentativePriority(a: LocalItemRecord, b: LocalItemRecord): number {
   const ta = getEffectiveRelevanceTier(a) ?? -1;
   const tb = getEffectiveRelevanceTier(b) ?? -1;
   if (ta !== tb) return tb - ta;
 
+  const ra = enrichmentStatusRank(a);
+  const rb = enrichmentStatusRank(b);
+  if (ra !== rb) return rb - ra;
+
   const aOk = a.extraction_status === "ok" ? 1 : 0;
   const bOk = b.extraction_status === "ok" ? 1 : 0;
   if (aOk !== bOk) return bOk - aOk;
 
-  const aLen = (a.lead_excerpt?.length ?? 0) + (a.raw_summary?.length ?? 0);
-  const bLen = (b.lead_excerpt?.length ?? 0) + (b.raw_summary?.length ?? 0);
-  if (aLen !== bLen) return bLen - aLen;
-
   if (a.fetched_at !== b.fetched_at) {
     return a.fetched_at < b.fetched_at ? -1 : 1;
   }
-  return a.id.localeCompare(b.id);
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 function compareChildOrder(a: LocalItemRecord, b: LocalItemRecord): number {
@@ -87,6 +100,7 @@ function buildEntryForMembers(
   members: LocalItemRecord[],
   clusterId: string | null,
   cluster: SyncClusterDTO | null,
+  allClusterUnreadIds?: readonly string[],
 ): GroupedListEntry {
   let rep = firstMember;
   if (members.length > 1) {
@@ -106,7 +120,7 @@ function buildEntryForMembers(
 
   let maxTier: number | null = null;
   let newestDate = rep.effective_date;
-  const unreadMemberIds: string[] = [];
+  const visibleUnreadIds: string[] = [];
 
   for (const m of orderedMembers) {
     const tier = getEffectiveRelevanceTier(m);
@@ -117,9 +131,12 @@ function buildEntryForMembers(
       newestDate = m.effective_date;
     }
     if (m.state === "unread") {
-      unreadMemberIds.push(m.id);
+      visibleUnreadIds.push(m.id);
     }
   }
+
+  const unreadMemberIds =
+    allClusterUnreadIds !== undefined ? [...allClusterUnreadIds] : visibleUnreadIds;
 
   return {
     id: rep.id,
@@ -140,6 +157,8 @@ function buildEntryForMembers(
 
 export interface BuildGroupedEntriesParams {
   items: readonly LocalItemRecord[];
+  /** Optional unfiltered local items used to compute full-cluster unread IDs (X-07). */
+  allItems?: readonly LocalItemRecord[];
   clustersById: ReadonlyMap<string, SyncClusterDTO>;
   feedsById: ReadonlyMap<string, SyncFeedDTO>;
   sortKey: SortKey;
@@ -149,6 +168,7 @@ export interface BuildGroupedEntriesParams {
 
 export function buildGroupedEntries({
   items,
+  allItems,
   clustersById,
   feedsById,
   sortKey,
@@ -156,11 +176,29 @@ export function buildGroupedEntries({
   grouped,
 }: BuildGroupedEntriesParams): GroupedListEntry[] {
   const groups: GroupedListEntry[] = [];
+  let unreadByCluster: Map<string, string[]> | undefined;
+  if (allItems) {
+    unreadByCluster = new Map<string, string[]>();
+    for (const item of allItems) {
+      if (item.cluster_id && item.state === "unread") {
+        const list = unreadByCluster.get(item.cluster_id);
+        if (list) {
+          list.push(item.id);
+        } else {
+          unreadByCluster.set(item.cluster_id, [item.id]);
+        }
+      }
+    }
+  }
 
   if (!grouped) {
     for (const item of items) {
       const cluster = item.cluster_id ? (clustersById.get(item.cluster_id) ?? null) : null;
-      groups.push(buildEntryForMembers(item, [item], item.cluster_id, cluster));
+      const allUnread =
+        item.cluster_id && unreadByCluster
+          ? (unreadByCluster.get(item.cluster_id) ?? [])
+          : undefined;
+      groups.push(buildEntryForMembers(item, [item], item.cluster_id, cluster, allUnread));
     }
   } else {
     const byCluster = new Map<string, LocalItemRecord[]>();
@@ -187,7 +225,8 @@ export function buildGroupedEntries({
       const first = bucket[0];
       if (!first) continue;
       const cluster = clustersById.get(cid) ?? null;
-      groups.push(buildEntryForMembers(first, bucket, cid, cluster));
+      const allUnread = unreadByCluster ? (unreadByCluster.get(cid) ?? []) : undefined;
+      groups.push(buildEntryForMembers(first, bucket, cid, cluster, allUnread));
     }
   }
 

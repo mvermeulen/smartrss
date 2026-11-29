@@ -463,8 +463,12 @@ async def run_worker_once(
                 on_extract_dead_letter=lambda iid: mark_extract_content_failed(
                     session_factory, iid
                 ),
-                on_cluster_dead_letter=lambda iid, err: mark_cluster_item_failed(
-                    session_factory, iid, error_message=err
+                on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
+                    session_factory,
+                    iid,
+                    error_message=err,
+                    chain_enrich=bool(pl.get("chain_enrich", True)),
+                    is_backfill=bool(pl.get("is_backfill", False)),
                 ),
                 on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
                     session_factory, iid, error_message=err
@@ -853,8 +857,12 @@ async def run_worker_daemon(
                     on_extract_dead_letter=lambda iid: mark_extract_content_failed(
                         session_factory, iid
                     ),
-                    on_cluster_dead_letter=lambda iid, err: mark_cluster_item_failed(
-                        session_factory, iid, error_message=err
+                    on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
+                        session_factory,
+                        iid,
+                        error_message=err,
+                        chain_enrich=bool(pl.get("chain_enrich", True)),
+                        is_backfill=bool(pl.get("is_backfill", False)),
                     ),
                     on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
                         session_factory, iid, error_message=err

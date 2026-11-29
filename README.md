@@ -162,7 +162,7 @@ SmartRSS deduplicates cross-feed URL reposts and groups overlapping story covera
 
 1. **Embedding runtime configuration (`.env`)**:
    - **Ollama (recommended single-server setup)**: Pull `ollama pull nomic-embed-text` on the host. Leave `LLM_EMBED_RUNTIME` and `LLM_EMBED_BASE_URL` blank to reuse `LLM_RUNTIME` / `LLM_BASE_URL`; `LLM_EMBED_MODEL` defaults to `nomic-embed-text:latest` (set `LLM_EMBED_MODEL=` empty to run exact-URL dedup only).
-   - **`llama.cpp` (`llama-server`)**: Because a single `llama-server` process cannot serve chat and `--embedding` simultaneously, start a lightweight second server (`llama-server --embedding --pooling mean -m <embed.gguf> --port 8082 -a nomic-embed-text:latest`) and set:
+   - **`llama.cpp` (`llama-server`)**: Because a single `llama-server` process cannot serve chat and `--embedding` simultaneously, start a lightweight second server (`llama-server --embedding --pooling mean -b 2048 -ub 2048 -m <embed.gguf> --port 8082 -a nomic-embed-text:latest`) and set:
      ```env
      LLM_EMBED_RUNTIME=llamacpp
      LLM_EMBED_BASE_URL=http://host.docker.internal:8082

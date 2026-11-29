@@ -508,6 +508,7 @@ async def run_enrich_item(
     started_monotonic: float,
     settings: Settings | None = None,
     context_holder: list[EnrichContextMetadata] | None = None,
+    on_before_lazy_inherit: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
 ) -> EnrichItemOutcome:
@@ -643,6 +644,8 @@ async def run_enrich_item(
     if inherit_candidate is not None:
         primary_id, primary_completed = inherit_candidate
         if primary_completed:
+            if on_before_lazy_inherit is not None:
+                await on_before_lazy_inherit()
             inherited_outcome = await _try_lazy_inherit_enrichment(
                 session_factory,
                 job=job,

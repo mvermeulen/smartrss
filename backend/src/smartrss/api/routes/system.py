@@ -95,9 +95,11 @@ async def system_health(
         if dim_row is not None:
             embed_dimensions = int(dim_row)
 
-    # Pass-2 note: exclude pending reasons for unconfigured runtimes from actionable pending count
+    # Pass-2 note + X-11: exclude pending reasons and stale outage markers when embeddings disabled
+    clustering_enabled = bool(settings_row.clustering_enabled) if settings_row is not None else True
+    embed_active = embed_is_configured and clustering_enabled
     counted_reasons: list[str] = []
-    if embed_is_configured:
+    if embed_active:
         counted_reasons.append("embed_outage")
         if llm_adapter.configured:
             counted_reasons.append("chat_outage")
@@ -120,9 +122,13 @@ async def system_health(
     unavailable_since = settings_row.llm_unavailable_since if settings_row is not None else None
     worker_err = settings_row.llm_last_error if settings_row is not None else None
     embed_unavailable_since = (
-        settings_row.embed_unavailable_since if settings_row is not None else None
+        settings_row.embed_unavailable_since
+        if (embed_active and settings_row is not None)
+        else None
     )
-    embed_worker_err = settings_row.embed_last_error if settings_row is not None else None
+    embed_worker_err = (
+        settings_row.embed_last_error if (embed_active and settings_row is not None) else None
+    )
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
     await session.rollback()
 
@@ -130,7 +136,7 @@ async def system_health(
     embed_probe = await llm_adapter.check_embed_health(force=False)
     breaker_open = unavailable_since is not None
     combined_error = llm_probe.error or worker_err
-    embed_breaker_open = embed_unavailable_since is not None
+    embed_breaker_open = embed_active and embed_unavailable_since is not None
     embed_combined_error = embed_probe.error or embed_worker_err
 
     return SystemHealthResponse(

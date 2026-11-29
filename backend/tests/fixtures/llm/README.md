@@ -17,7 +17,7 @@
   - `llamacpp_chat_cold.json` — `POST /v1/chat/completions` (`cache_n=0`, `prompt_n=664`, `prompt_ms=735.143`, `predicted_n=233`)
   - `llamacpp_chat_warm.json` — `POST /v1/chat/completions` (`cache_n=660`, `prompt_n=4`, `prompt_ms=49.848`, `usage.prompt_tokens=664`, confirming `W-07-F1`)
 
-## Embedding Contract Fixtures (`1e-T04`, `T8`)
+## Embedding Contract Fixtures (`1e-T03`, `T8`)
 
 - **Ollama (`0.40.18`, `nomic-embed-text:latest`, recorded verbatim on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S)**:
   - `ollama_embed_batch.json` — `POST /api/embed` (2-item batch with `nomic_clustering_v1` `"clustering: "` prefix, `truncate: true`, `keep_alive: "5m"`, 768-dim)
@@ -31,3 +31,4 @@
       --host 127.0.0.1 --port 18091 -c 2048 -np 1
     ```
   - `llamacpp_embeddings_batch.json` — `POST /v1/embeddings` (2-item batch, OpenAI-compatible `data[].index` + `usage.prompt_tokens`, 768-dim)
+  - `llamacpp_embeddings_input_too_large_500.json` — `POST /v1/embeddings` HTTP `500` returned by default-batch (`512`) `llama-server` on an oversized Japanese input (`"input (1815 tokens) is too large to process. increase the physical batch size (current batch size: 512)"`, `X-01`)

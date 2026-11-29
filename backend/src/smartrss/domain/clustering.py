@@ -20,7 +20,9 @@ MAX_AUTO_CLUSTER_SIZE = 50
 MAX_INHERIT_DEFERRALS = 10
 
 EMBED_TITLE_MAX_CHARS = 300
+EMBED_TITLE_MAX_BYTES = 300
 EMBED_BODY_MAX_CHARS = 1500
+EMBED_BODY_MAX_BYTES = 1200
 
 MIN_COMMENTARY_CHARS = 280
 COMMENTARY_CONTAINMENT_THRESHOLD = 0.65
@@ -131,22 +133,34 @@ def _collapse_whitespace(text: str | None) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate text so its UTF-8 encoding never exceeds max_bytes without splitting codepoints."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
+
+
 def build_embedding_input(
     title: str,
     extracted_text: str | None,
     raw_summary: str | None,
     model_name: str,
 ) -> tuple[str, str, str]:
-    """Build deterministic (embed_text, input_kind, input_hash) for an item (1e §5.1)."""
+    """Build deterministic (embed_text, input_kind, input_hash) for an item (1e §5.1, X-01)."""
     tmpl = resolve_embedding_template(model_name)
-    clean_title = _collapse_whitespace(title)[:EMBED_TITLE_MAX_CHARS].strip()
+    clean_title = _truncate_utf8_bytes(
+        _collapse_whitespace(title)[:EMBED_TITLE_MAX_CHARS].strip(),
+        EMBED_TITLE_MAX_BYTES,
+    )
 
     clean_extracted = _collapse_whitespace(extracted_text)
     if clean_extracted:
-        clean_body = clean_extracted[:EMBED_BODY_MAX_CHARS].strip()
+        raw_body = clean_extracted[:EMBED_BODY_MAX_CHARS].strip()
     else:
         plain_summary = strip_html_to_plain_text(raw_summary)
-        clean_body = _collapse_whitespace(plain_summary)[:EMBED_BODY_MAX_CHARS].strip()
+        raw_body = _collapse_whitespace(plain_summary)[:EMBED_BODY_MAX_CHARS].strip()
+    clean_body = _truncate_utf8_bytes(raw_body, EMBED_BODY_MAX_BYTES)
 
     if clean_title and clean_body:
         body_text = f"{clean_title}\n\n{clean_body}"

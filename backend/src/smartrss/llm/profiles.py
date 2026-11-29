@@ -11,7 +11,9 @@ LLMRuntimeName = Literal["ollama", "llamacpp"]
 _ID_OR_NUM_RE = re.compile(r"[0-9a-fA-F]{8,}|\d+")
 _CONTEXT_LENGTH_RE = re.compile(
     r"(?:context\s*(?:length|size|window)|exceeds?\s+(?:the\s+)?(?:available\s+)?context|"
-    r"too\s+many\s+tokens|maximum\s+context|n_ctx|prompt\s+is\s+too\s+long)",
+    r"too\s+many\s+tokens|maximum\s+context|n_ctx|prompt\s+is\s+too\s+long|"
+    r"input\s*\(\d+\s*tokens?\)\s+is\s+too\s+large\s+to\s+process|"
+    r"too\s+large\s+to\s+process.*batch\s+size)",
     re.IGNORECASE,
 )
 
