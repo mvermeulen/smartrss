@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1e` at `5e68fe8` (implementation commit; approved design at `078668d`; base `main` = `6901b95`). The implementation diff `078668d..5e68fe8` touches 76 files, +11,695 / −483. Committed branch diff (no process deviation).
 - **Specs checked:** [`1e` design](../design/1e-deduplication-and-clustering.md) (Approved 2026-11-28), [`1e` design review](2026-11-28-1e-design-review.md) (`J-01`–`J-14`, `J-03-F1`, `J-06-F1`, `RR-J1`–`RR-J3`), `data-model.md`, `architecture.md`, ADR 0001/0003/0004/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 5)`
+- **Status:** `Verified (2026-11-29)` — `1e` **Implementation Approved** by project owner 2026-11-29: `X-01`–`X-11` and all follow-ups (`X-01-F1`, `X-01-F2`, `X-03-F1`–`X-03-F4`, `X-06-F1`, `X-09-F1`, `X-09-F2`) resolved over 5 verification passes; the owner rejected the mid-reap residual risk, and it is fixed (`X-03-F4`)
 
 ## Review outcome
 
@@ -542,3 +542,51 @@ All 3 verification pass-2 follow-ups (`X-01-F2`, `X-03-F2`, `X-09-F2`) have been
 - **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **295 passed, 2 deselected**, total coverage **92.52%** (all critical-90 gates pass: `jobs/queue.py` 93.33%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 91.30%).
 - **Client runner**: **32 passed** (94.87% coverage).
 - **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).
+
+## Verification pass 5 (2026-11-29)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass against fix commit `f7f4ee6`.
+- **`make check`** (exit `0`): backend **295 passed**, 2 deselected, coverage **92.54%**, all critical-module gates OK (`jobs/queue.py` 93.33%: the sweep lines `826-872` are not in `Missing`); second backend suite 32 passed (94.87%); frontend **73 passed**, critical-90 gate OK. These match the pass-5 resolution notes.
+- **Revert method:** as before, one path at a time; the tree was restored, and clean, after every check.
+
+| Path of the `X-03-F4` fix | Revert | Result |
+| :--- | :--- | :--- |
+| Graceful shutdown waits for an in-flight reaper pass (`runner.py:946-952`) | Replaced with `reaper_task.cancel()` | **Fails** `test_x03_f4_graceful_shutdown_waits_for_inflight_reaper_callback` |
+| Repair sweep for orphaned `failed` `cluster_item` jobs (`queue.py:826-872`) | Loop over `[]` instead of `orphan_rows` | **Fails** `test_x03_f4_crash_mid_reap_repairs_on_run_once_and_daemon_restart` (full suite: 1 failed, 294 passed) |
+| The sweep passes the job's saved payload | Payload replaced with `{}` | **Fails** `test_x03_f4_crash_*`: `enrich_item` was created for a `chain_enrich=False` job |
+| The sweep skips items with a `queued`/`running` `cluster_item` job | `j2.status IN (...)` → `FALSE` | Full suite green (see the Nit note below) |
+| The sweep skips items already handled in this pass | Exclusion replaced with `TRUE` | Full suite green. Expected: by then those items already have a cluster, so `i.cluster_id IS NULL` excludes them anyway. The exclusion only saves work. |
+
+- **Reading the code:**
+  - No code path sets `items.cluster_id` back to `NULL`. So an item reaches the sweep only when a dead-letter callback was lost.
+  - `mark_cluster_item_failed` always leaves the item in a cluster: an exact-URL cluster or a new singleton. So the sweep converges, and an orphan is repaired at most once.
+  - The sweep also covers the dead-letter paths in `llm_slot.py:459`/`:496`, which commit `failed` before their hook too.
+  - Design §6.1 is synced.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `X-03-F4` | ✅ Resolved | The invariant the owner required holds, and each of its paths is proven by a revert (table above): every item whose `cluster_item` job ends `failed` gets a cluster, after a graceful stop and after a crash, on both `run-once` and daemon restart, and `chain_enrich=False` is honoured. |
+
+**Counts:** 1 ✅, 0 ⚠️, 0 ❌.
+
+### Final disposition of all findings
+
+| Findings | Verdict |
+| :--- | :--- |
+| `X-01`–`X-11` | ✅ (verification pass 1, plus the follow-ups below) |
+| `X-01-F1`, `X-01-F2` | ✅ (passes 2–3) |
+| `X-03-F1`, `X-03-F2`, `X-03-F3`, `X-03-F4` | ✅ (passes 2–5; the owner rejected the mid-reap residual risk, and it is now fixed) |
+| `X-06-F1` | ✅ (pass 2) |
+| `X-09-F1`, `X-09-F2` | ✅ (passes 2–3) |
+
+### Non-blocking notes for the owner (no new follow-up IDs)
+
+- **Nit, untested guard:** nothing tests the sweep's "no active `cluster_item` job" guard. Without it, an orphan that already has a new `cluster_item` job queued would get a singleton or URL cluster right away; the queued job would then re-cluster it normally. That means one extra sync event and, at worst, a redundant `enrich_item` re-run, but the invariant still holds. If you want it closed, it needs one test (an orphan plus a queued job: assert the sweep leaves it alone).
+- **Robustness, found by code reading:** in `run_worker_once`, the reaper (and so the sweep) runs as step 1 with no `try`. If the hook raised for one orphan, that `run-once` would stop before doing any other work, and it would happen again on every cron run if the error were deterministic. I found no input that makes the hook fail deterministically: the hook only writes `NOT NULL` columns from `NOT NULL` sources. A transient error such as a deadlock only costs one run. Isolating each orphan's call (log and continue) would remove this.
+- **Sibling callbacks** (`poll_feed`, `extract`, `enrich`) still run after the reap commit and have no repair sweep. They come from earlier milestones and were noted in pass 4.
+
+### Drift checks
+
+- **Status locations:** `docs/README.md` has one `1e` implementation-review row. The milestone status (design header, `docs/design/README.md`, the `docs/README.md` Component Designs row, `AGENTS.md`, the root `README.md`) still says "`1e` Implemented — In Implementation Review". That is correct until the owner decides on approval.
+- **Critical modules:** `jobs/queue.py` is still gated at 90% and passes.
+- **Files:** no untracked files.
