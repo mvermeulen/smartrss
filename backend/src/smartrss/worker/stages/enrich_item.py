@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from smartrss.config import Settings, get_settings
 from smartrss.db.models import (
     AppSettings,
+    Cluster,
     Feed,
     InterestProfile,
     Item,
@@ -27,9 +28,16 @@ from smartrss.db.models import (
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+from smartrss.domain.clustering import (
+    ENRICHED_STATUSES,
+    MAX_INHERIT_DEFERRALS,
+    has_distinct_commentary,
+    is_dedupable_canonical_url,
+)
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
     complete_job_with_payload,
+    defer_job_for_inheritance,
     enqueue_job,
     release_job_without_attempt,
 )
@@ -41,6 +49,7 @@ from smartrss.llm.prompts import (
 )
 from smartrss.llm.schema import NormalizedTag
 from smartrss.search.fts import rebuild_item_search_vector
+from smartrss.worker.stages.cluster_item import recompute_cluster_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +84,12 @@ class EnrichContextMetadata:
 class EnrichItemOutcome:
     """Result of executing a single enrich_item job atomically."""
 
-    metric_status: str  # "ok" | "skipped" | "released"
+    metric_status: str  # "ok" | "skipped" | "released" | "deferred"
     completed_atomically: bool = True
     lease_lost: bool = False
     llm_latency_ms: int = 0
     rerun_enqueued: bool = False
+    inherited: bool = False
     release_reason: str | None = None
     context: EnrichContextMetadata = EnrichContextMetadata()
 
@@ -156,6 +166,337 @@ async def _upsert_tags_and_replace_item_tags(
     return slugs
 
 
+async def _copy_item_tags_from_primary(
+    session: AsyncSession,
+    *,
+    source_item_id: uuid.UUID,
+    target_item_id: uuid.UUID,
+) -> list[str]:
+    """Replace target_item_id's item_tags with a copy of source_item_id's tags."""
+    await execute_synced(
+        session,
+        sa.delete(ItemTag).where(ItemTag.item_id == target_item_id),
+        lambda _res: [SyncEvent("item", target_item_id, "upsert")],
+    )
+    rows = (
+        await session.execute(
+            sa.select(Tag.id, Tag.slug)
+            .join(ItemTag, ItemTag.tag_id == Tag.id)
+            .where(ItemTag.item_id == source_item_id)
+            .order_by(Tag.slug.asc())
+        )
+    ).all()
+    slugs: list[str] = []
+    for tag_id, slug in rows:
+        session.add(ItemTag(item_id=target_item_id, tag_id=tag_id))
+        slugs.append(slug)
+    return slugs
+
+
+async def _find_inheritance_primary(
+    session: AsyncSession,
+    *,
+    item_row: Item,
+) -> tuple[uuid.UUID, bool] | None:
+    """Find best exact-URL peer in the same cluster eligible for lazy inheritance (§5.3, J-01).
+
+    Returns (primary_item_id, primary_has_completed_enrichment) or None.
+    """
+    if item_row.cluster_id is None or not is_dedupable_canonical_url(item_row.canonical_url):
+        return None
+
+    rows = (
+        await session.execute(
+            sa.select(
+                Item,
+                ItemEnrichment.status.label("enr_status"),
+                ItemEnrichment.inherited_from_item_id.label("inherited_from"),
+            )
+            .outerjoin(
+                ItemEnrichment,
+                sa.and_(
+                    ItemEnrichment.item_id == Item.id,
+                    ItemEnrichment.is_current.is_(True),
+                ),
+            )
+            .where(
+                Item.cluster_id == item_row.cluster_id,
+                Item.id != item_row.id,
+                Item.feed_id != item_row.feed_id,
+                Item.canonical_url == item_row.canonical_url,
+            )
+            .order_by(
+                sa.case((ItemEnrichment.status == "completed", 1), else_=0).desc(),
+                sa.case((ItemEnrichment.inherited_from_item_id.is_(None), 1), else_=0).desc(),
+                Item.fetched_at.asc(),
+                Item.id.asc(),
+            )
+        )
+    ).all()
+
+    for peer_item, enr_status, inherited_from in rows:
+        if has_distinct_commentary(
+            item_raw_summary=item_row.raw_summary,
+            item_content_hash=item_row.content_hash,
+            primary_raw_summary=peer_item.raw_summary,
+            primary_extracted_text=peer_item.extracted_text,
+            primary_content_hash=peer_item.content_hash,
+        ):
+            continue
+
+        # Ensure inheritance depth never exceeds 1 by resolving root primary in same cluster
+        if inherited_from is not None and inherited_from != item_row.id:
+            root_row = (
+                await session.execute(
+                    sa.select(Item, ItemEnrichment.status.label("enr_status"))
+                    .outerjoin(
+                        ItemEnrichment,
+                        sa.and_(
+                            ItemEnrichment.item_id == Item.id,
+                            ItemEnrichment.is_current.is_(True),
+                        ),
+                    )
+                    .where(Item.id == inherited_from, Item.cluster_id == item_row.cluster_id)
+                )
+            ).one_or_none()
+            if root_row is not None:
+                root_item, root_status = root_row
+                if root_status == "completed" or (root_item.fetched_at, root_item.id) < (
+                    item_row.fetched_at,
+                    item_row.id,
+                ):
+                    return root_item.id, root_status == "completed"
+                continue
+
+        # Prevent mutual deferral cycles: only defer for a strictly earlier (fetched_at, id) peer
+        if enr_status == "completed" or (peer_item.fetched_at, peer_item.id) < (
+            item_row.fetched_at,
+            item_row.id,
+        ):
+            return peer_item.id, enr_status == "completed"
+
+    return None
+
+
+async def _try_lazy_inherit_enrichment(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    job: Job,
+    item_id: uuid.UUID,
+    primary_id: uuid.UUID,
+    worker_id: str,
+    claimed_attempt: int,
+    queue_wait_ms: int,
+    started_monotonic: float,
+    is_backfill: bool,
+    cfg: Settings,
+    on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
+    on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
+) -> EnrichItemOutcome | None:
+    """Attempt atomic lazy inheritance from primary_id. Returns None to fall back to LLM."""
+    duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+    async with session_factory() as session:
+        # Step A1: Lock both items in strict id ASC order (C10)
+        pair_ids = sorted({item_id, primary_id})
+        locked_items = (
+            (
+                await session.execute(
+                    sa.select(Item)
+                    .where(Item.id.in_(pair_ids))
+                    .order_by(Item.id.asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_id = {it.id: it for it in locked_items}
+        locked_b = by_id.get(item_id)
+        locked_a = by_id.get(primary_id)
+
+        # Re-verify under lock before taking cluster/job locks (J-01 #5)
+        if (
+            locked_b is None
+            or locked_a is None
+            or locked_b.cluster_id is None
+            or locked_a.cluster_id != locked_b.cluster_id
+        ):
+            await session.rollback()
+            return None
+
+        primary_enr = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == primary_id,
+                    ItemEnrichment.is_current.is_(True),
+                    ItemEnrichment.status == "completed",
+                )
+            )
+        ).scalar_one_or_none()
+        if primary_enr is None:
+            await session.rollback()
+            return None
+
+        db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+
+        if on_before_lock_clusters is not None:
+            await on_before_lock_clusters()
+
+        # Step A2: Lock cluster BEFORE jobs (C10, J-10)
+        locked_cluster = (
+            await session.execute(
+                sa.select(Cluster).where(Cluster.id == locked_b.cluster_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        readiness_lag_ms: int | None = None
+        if job.priority >= 50 and not is_backfill:
+            prior_enriched = (
+                await session.execute(
+                    sa.select(ItemEnrichment.id)
+                    .where(
+                        ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.status.in_(ENRICHED_STATUSES),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if prior_enriched is None:
+                readiness_lag_ms = max(
+                    0, int((db_now - locked_b.fetched_at).total_seconds() * 1000)
+                )
+
+        if on_before_lock_jobs is not None:
+            await on_before_lock_jobs()
+
+        # Step B: Lease-fenced complete_job_with_payload
+        completed, completed_payload = await complete_job_with_payload(
+            session,
+            job_id=job.id,
+            job_type=job.job_type,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            queue_wait_ms=queue_wait_ms,
+            duration_ms=duration_ms,
+            metric_status="ok",
+            feed_id=job.feed_id,
+            item_id=item_id,
+            run_id=job.run_id,
+            model_name=primary_enr.model_name,
+            prompt_config_id=primary_enr.prompt_config_id,
+            user_prompt_config_id=primary_enr.user_prompt_config_id,
+            interest_profile_version=primary_enr.interest_profile_version,
+            prompt_truncated=primary_enr.prompt_truncated,
+            readiness_lag_ms=readiness_lag_ms,
+        )
+        if not completed:
+            await session.rollback()
+            return EnrichItemOutcome(
+                metric_status="ok",
+                completed_atomically=True,
+                lease_lost=True,
+                llm_latency_ms=0,
+                inherited=True,
+            )
+
+        # Step C: Persist inherited enrichment, copy tags, rebuild FTS, recompute cluster, sync_log
+        await execute_synced(
+            session,
+            sa.update(ItemEnrichment)
+            .where(ItemEnrichment.item_id == item_id, ItemEnrichment.is_current.is_(True))
+            .values(is_current=False),
+            lambda _res: [SyncEvent("item", item_id, "upsert")],
+        )
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=item_id,
+                is_current=True,
+                status="inherited",
+                inherited_from_item_id=primary_id,
+                prompt_config_id=primary_enr.prompt_config_id,
+                user_prompt_config_id=primary_enr.user_prompt_config_id,
+                interest_profile_version=primary_enr.interest_profile_version,
+                model_name=primary_enr.model_name,
+                tldr=primary_enr.tldr,
+                takeaways=list(primary_enr.takeaways) if primary_enr.takeaways else [],
+                depth_type=primary_enr.depth_type,
+                relevance_tier=primary_enr.relevance_tier,
+                relevance_rationale=primary_enr.relevance_rationale,
+                research_context=primary_enr.research_context,
+                feed_instructions_hash=primary_enr.feed_instructions_hash,
+                prompt_truncated=primary_enr.prompt_truncated,
+                prompt_eval_ms=0,
+                generation_ms=0,
+                latency_ms=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                parse_retries=0,
+                error_message=None,
+            )
+        )
+        copied_slugs = await _copy_item_tags_from_primary(
+            session, source_item_id=primary_id, target_item_id=item_id
+        )
+        await rebuild_item_search_vector(
+            session,
+            item_id=item_id,
+            title=locked_b.title,
+            author=locked_b.author,
+            raw_summary=locked_b.raw_summary,
+            extracted_text=locked_b.extracted_text,
+            tldr=primary_enr.tldr,
+            takeaways=list(primary_enr.takeaways) if primary_enr.takeaways else (),
+            tags=copied_slugs,
+            fts_language=cfg.fts_language,
+        )
+
+        sync_events: list[SyncEvent] = [SyncEvent("item", item_id, "upsert")]
+        if locked_cluster is not None:
+            await session.flush()
+            c_ev = await recompute_cluster_metadata(
+                session, locked_cluster.id, db_now, cluster_row=locked_cluster
+            )
+            if c_ev is not None:
+                sync_events.append(c_ev)
+
+        rerun_enqueued = False
+        if bool((completed_payload or {}).get("rerun_requested")):
+            raw_rerun_prio = (completed_payload or {}).get("rerun_priority")
+            rerun_prio = min(int(raw_rerun_prio), 50) if isinstance(raw_rerun_prio, int) else 10
+            await enqueue_job(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{item_id}",
+                feed_id=locked_b.feed_id,
+                item_id=item_id,
+                run_id=job.run_id,
+                priority=rerun_prio,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": False},
+                bump_existing=True,
+            )
+            rerun_enqueued = True
+
+        await sync_log.record(session, sync_events)
+        await session.commit()
+
+    return EnrichItemOutcome(
+        metric_status="ok",
+        completed_atomically=True,
+        llm_latency_ms=0,
+        rerun_enqueued=rerun_enqueued,
+        inherited=True,
+        context=EnrichContextMetadata(
+            model_name=primary_enr.model_name,
+            prompt_config_id=primary_enr.prompt_config_id,
+            user_prompt_config_id=primary_enr.user_prompt_config_id,
+            interest_profile_version=primary_enr.interest_profile_version,
+            prompt_truncated=primary_enr.prompt_truncated,
+        ),
+    )
+
+
 async def run_enrich_item(
     session_factory: async_sessionmaker[AsyncSession],
     llm_adapter: LLMAdapter,
@@ -167,16 +508,20 @@ async def run_enrich_item(
     started_monotonic: float,
     settings: Settings | None = None,
     context_holder: list[EnrichContextMetadata] | None = None,
+    on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
 ) -> EnrichItemOutcome:
-    """Execute one enrich_item job with short read, lock-free LLM I/O, and atomic write tx.
+    """Execute one enrich_item job with lazy inheritance, lock-free LLM I/O, and atomic write tx.
 
-    Mandatory cross-stage lock order: items (FOR UPDATE) -> jobs -> sync_state (W-03, C10).
+    Mandatory cross-stage lock order: items (id ASC) -> clusters (id ASC) -> jobs -> app_settings
+    -> sync_state (C10, W-03, J-10).
     """
     cfg = settings or get_settings()
     assert job.item_id is not None
     item_id = job.item_id
-    is_backfill = bool((job.payload or {}).get("is_backfill", False))
+    payload = job.payload or {}
+    is_backfill = bool(payload.get("is_backfill", False))
+    inherit_deferrals = int(payload.get("inherit_deferrals", 0) or 0)
 
     # Step 2: Short read transaction BEFORE LLM I/O (C1)
     async with session_factory() as session:
@@ -187,6 +532,45 @@ async def run_enrich_item(
         ).one_or_none()
         sys_prompt, usr_prompt = await _load_active_prompts(session)
         profile = await _load_active_interest_profile(session)
+
+        item_has_completed = False
+        inherit_candidate: tuple[uuid.UUID, bool] | None = None
+        primary_has_active_job = False
+        if item_feed is not None:
+            cur_item_row, cur_feed_row = item_feed
+            cur_status = (
+                await session.execute(
+                    sa.select(ItemEnrichment.status).where(
+                        ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            item_has_completed = cur_status == "completed"
+
+            # Lazy exact-URL inheritance check (J-01, §5.3)
+            if (
+                job.priority != 10
+                and not item_has_completed
+                and cur_feed_row.status == "active"
+                and cur_item_row.state == "unread"
+                and cur_item_row.cluster_id is not None
+            ):
+                inherit_candidate = await _find_inheritance_primary(session, item_row=cur_item_row)
+                if inherit_candidate is not None and not inherit_candidate[1]:
+                    primary_id = inherit_candidate[0]
+                    active_id = (
+                        await session.execute(
+                            sa.select(Job.id)
+                            .where(
+                                Job.job_type == "enrich_item",
+                                Job.dedupe_key == f"item:{primary_id}",
+                                Job.status.in_(("queued", "running")),
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    primary_has_active_job = active_id is not None
 
     if item_feed is None:
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
@@ -255,6 +639,42 @@ async def run_enrich_item(
             lease_lost=not completed,
         )
 
+    # Execute lazy exact-URL inheritance Cases 1 & 2 before any LLM I/O (J-01, §5.3)
+    if inherit_candidate is not None:
+        primary_id, primary_completed = inherit_candidate
+        if primary_completed:
+            inherited_outcome = await _try_lazy_inherit_enrichment(
+                session_factory,
+                job=job,
+                item_id=item_id,
+                primary_id=primary_id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                started_monotonic=started_monotonic,
+                is_backfill=is_backfill,
+                cfg=cfg,
+                on_before_lock_clusters=on_before_lock_clusters,
+                on_before_lock_jobs=on_before_lock_jobs,
+            )
+            if inherited_outcome is not None:
+                return inherited_outcome
+        elif primary_has_active_job and inherit_deferrals < MAX_INHERIT_DEFERRALS:
+            async with session_factory() as session:
+                deferred_ok = await defer_job_for_inheritance(
+                    session,
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    claimed_attempt=claimed_attempt,
+                    delay_seconds=60,
+                )
+                await session.commit()
+            return EnrichItemOutcome(
+                metric_status="deferred",
+                completed_atomically=True,
+                lease_lost=not deferred_ok,
+            )
+
     profile_version = profile.version if profile is not None else None
     profile_md = profile.profile_markdown if profile is not None else ""
     step2_fingerprint = EnrichInputFingerprint(
@@ -309,28 +729,68 @@ async def run_enrich_item(
     output = call_result.output
     duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
 
-    # Step 4: Single atomic lease-fenced write transaction (items -> jobs -> sync_state; W-03)
+    # Step 4: Atomic lease-fenced write tx (items -> clusters -> jobs -> app_settings -> sync_state)
     rerun_enqueued = False
     async with session_factory() as session:
-        # Step A: Lock Item FIRST (W-03 / C10)
-        locked_item = (
-            await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
-        ).scalar_one_or_none()
+        # Discover existing inherited peers referencing item_id to lock all items in id ASC order
+        inherited_peer_ids = list(
+            (
+                await session.execute(
+                    sa.select(ItemEnrichment.item_id).where(
+                        ItemEnrichment.inherited_from_item_id == item_id,
+                        ItemEnrichment.is_current.is_(True),
+                        ItemEnrichment.status == "inherited",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        all_lock_item_ids = sorted({item_id, *inherited_peer_ids})
+
+        # Step A1: Lock Items FIRST in strict id ASC order (C10, W-03)
+        locked_item_rows = (
+            (
+                await session.execute(
+                    sa.select(Item)
+                    .where(Item.id.in_(all_lock_item_ids))
+                    .order_by(Item.id.asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        locked_items_by_id = {it.id: it for it in locked_item_rows}
+        locked_item = locked_items_by_id.get(item_id)
 
         db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+
+        if on_before_lock_clusters is not None:
+            await on_before_lock_clusters()
+
+        # Step A2: Lock Cluster BEFORE jobs (C10, J-10)
+        locked_cluster: Cluster | None = None
+        if locked_item is not None and locked_item.cluster_id is not None:
+            locked_cluster = (
+                await session.execute(
+                    sa.select(Cluster).where(Cluster.id == locked_item.cluster_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+
         readiness_lag_ms: int | None = None
         if locked_item is not None and job.priority >= 50 and not is_backfill:
-            prior_completed = (
+            prior_enriched = (
                 await session.execute(
                     sa.select(ItemEnrichment.id)
                     .where(
                         ItemEnrichment.item_id == item_id,
-                        ItemEnrichment.status == "completed",
+                        ItemEnrichment.status.in_(ENRICHED_STATUSES),
                     )
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if prior_completed is None:
+            if prior_enriched is None:
                 readiness_lag_ms = max(
                     0, int((db_now - locked_item.fetched_at).total_seconds() * 1000)
                 )
@@ -381,7 +841,7 @@ async def run_enrich_item(
                 context=ctx_meta,
             )
 
-        # Step C: Persist enrichment, tags, FTS, stale-input rerun check, clear outage & sync_log
+        # Step C: Persist enrichment, tags, FTS, refresh inherited peers, recompute cluster & sync
         await execute_synced(
             session,
             sa.update(ItemEnrichment)
@@ -433,6 +893,92 @@ async def run_enrich_item(
             fts_language=cfg.fts_language,
         )
 
+        sync_events: list[SyncEvent] = [SyncEvent("item", item_id, "upsert")]
+
+        # Refresh already-inherited peers still in the same cluster (1e §5.3)
+        if locked_item.cluster_id is not None and inherited_peer_ids:
+            for peer_id in sorted(set(inherited_peer_ids)):
+                if peer_id == item_id:
+                    continue
+                peer_item = locked_items_by_id.get(peer_id)
+                if peer_item is None or peer_item.cluster_id != locked_item.cluster_id:
+                    continue
+                still_inherited = (
+                    await session.execute(
+                        sa.select(ItemEnrichment.id).where(
+                            ItemEnrichment.item_id == peer_id,
+                            ItemEnrichment.is_current.is_(True),
+                            ItemEnrichment.status == "inherited",
+                            ItemEnrichment.inherited_from_item_id == item_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if still_inherited is None:
+                    continue
+
+                def _peer_evt(_res: object, _pid: uuid.UUID = peer_id) -> list[SyncEvent]:
+                    return [SyncEvent("item", _pid, "upsert")]
+
+                await execute_synced(
+                    session,
+                    sa.update(ItemEnrichment)
+                    .where(ItemEnrichment.item_id == peer_id, ItemEnrichment.is_current.is_(True))
+                    .values(is_current=False),
+                    _peer_evt,
+                )
+                session.add(
+                    ItemEnrichment(
+                        id=uuid.uuid4(),
+                        item_id=peer_id,
+                        is_current=True,
+                        status="inherited",
+                        inherited_from_item_id=item_id,
+                        prompt_config_id=sys_prompt.id,
+                        user_prompt_config_id=usr_prompt.id,
+                        interest_profile_version=profile_version,
+                        model_name=metrics.model_name,
+                        tldr=output.tldr,
+                        takeaways=list(output.takeaways),
+                        depth_type=output.depth_type,
+                        relevance_tier=output.relevance_tier,
+                        relevance_rationale=output.relevance_rationale,
+                        research_context=None,
+                        feed_instructions_hash=built.feed_instructions_hash,
+                        prompt_truncated=built.prompt_truncated,
+                        prompt_eval_ms=0,
+                        generation_ms=0,
+                        latency_ms=0,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        parse_retries=0,
+                        error_message=None,
+                    )
+                )
+                peer_slugs = await _upsert_tags_and_replace_item_tags(
+                    session, item_id=peer_id, tag_pairs=call_result.tags
+                )
+                await rebuild_item_search_vector(
+                    session,
+                    item_id=peer_id,
+                    title=peer_item.title,
+                    author=peer_item.author,
+                    raw_summary=peer_item.raw_summary,
+                    extracted_text=peer_item.extracted_text,
+                    tldr=output.tldr,
+                    takeaways=output.takeaways,
+                    tags=peer_slugs,
+                    fts_language=cfg.fts_language,
+                )
+                sync_events.append(SyncEvent("item", peer_id, "upsert"))
+
+        if locked_cluster is not None:
+            await session.flush()
+            cluster_ev = await recompute_cluster_metadata(
+                session, locked_cluster.id, db_now, cluster_row=locked_cluster
+            )
+            if cluster_ev is not None:
+                sync_events.append(cluster_ev)
+
         # Re-check input fingerprint & completed_payload.rerun_requested (W-02, C1)
         cur_feed = await session.get(Feed, locked_item.feed_id)
         cur_sys, cur_usr = await _load_active_prompts(session)
@@ -483,8 +1029,8 @@ async def run_enrich_item(
             lambda _res: [],
         )
 
-        # sync_state locked LAST (items -> jobs -> app_settings -> sync_state; W-03)
-        await sync_log.record(session, [SyncEvent("item", item_id, "upsert")])
+        # sync_state locked LAST (items -> clusters -> jobs -> app_settings -> sync_state; C10)
+        await sync_log.record(session, sync_events)
         await session.commit()
 
     return EnrichItemOutcome(
@@ -524,7 +1070,7 @@ async def mark_enrich_item_failed(
             )
         ).scalar_one_or_none()
 
-        preserve_completed = current_row is not None and current_row.status == "completed"
+        preserve_completed = current_row is not None and current_row.status in ENRICHED_STATUSES
         if not preserve_completed and current_row is not None:
             await execute_synced(
                 session,

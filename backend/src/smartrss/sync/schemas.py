@@ -58,6 +58,7 @@ class ItemEnrichmentDTO(BaseModel):
     """Current enrichment projection embedded on SyncItemDTO / SearchItemDTO (1d §7.1, W-15)."""
 
     status: str
+    inherited_from_item_id: uuid.UUID | None = None
     tldr: str | None = None
     takeaways: list[str] = Field(default_factory=list)
     depth_type: str | None = None
@@ -67,6 +68,19 @@ class ItemEnrichmentDTO(BaseModel):
     model_name: str | None = None
     error_summary: str | None = None
     created_at: datetime
+
+
+class SyncClusterDTO(BaseModel):
+    """Synced multi-item story cluster DTO (Q-5: item_count >= 2 & deleted_at IS NULL)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    representative_item_id: uuid.UUID | None
+    title: str
+    max_relevance_tier: int | None
+    item_count: int
+    last_seen_at: datetime
 
 
 class SyncInterestProfileDTO(BaseModel):
@@ -124,6 +138,11 @@ class SyncAppSettingsDTO(BaseModel):
     enrichment_cron_expression: str = "0 */2 * * *"
     enrichment_window_minutes: int = 60
     enrichment_timezone: str = "UTC"
+    clustering_enabled: bool = True
+    cluster_window_hours: int = 72
+    cluster_max_span_hours: int = 168
+    cluster_borderline_llm_enabled: bool = True
+    cluster_model_thresholds: dict[str, dict[str, float]] = Field(default_factory=dict)
     updated_at: datetime
 
 
@@ -133,7 +152,7 @@ class SyncBootstrapResponse(BaseModel):
     watermark: int | None
     categories: list[SyncCategoryDTO] | None
     feeds: list[SyncFeedDTO] | None
-    clusters: list[Any] | None
+    clusters: list[SyncClusterDTO] | None
     interest_profile: SyncInterestProfileDTO | None
     app_settings: SyncAppSettingsDTO | None
     items: list[SyncItemDTO]
@@ -142,7 +161,13 @@ class SyncBootstrapResponse(BaseModel):
 
 
 SyncChangeData = (
-    SyncCategoryDTO | SyncFeedDTO | SyncItemDTO | SyncInterestProfileDTO | SyncAppSettingsDTO | None
+    SyncCategoryDTO
+    | SyncFeedDTO
+    | SyncClusterDTO
+    | SyncItemDTO
+    | SyncInterestProfileDTO
+    | SyncAppSettingsDTO
+    | None
 )
 
 
@@ -249,13 +274,18 @@ class FeedSetFieldMutation(_BaseMutation):
     value: Any
 
 
+class SplitClusterMutation(_BaseMutation):
+    type: Literal["split_cluster"]
+    item_id: uuid.UUID
+    source_cluster_id: uuid.UUID
+
+
 class ReservedFutureMutation(_BaseMutation):
     """Reserved future milestone mutation types rejected gracefully per §6.4."""
 
     model_config = ConfigDict(extra="allow")
 
     type: Literal[
-        "split_cluster",
         "item_feedback",
         "feed_instruction_add",
         "feed_instruction_archive",
@@ -267,6 +297,7 @@ SyncMutationInput = Annotated[
     | ItemSetStarredMutation
     | ItemMarkBulkReadMutation
     | FeedSetFieldMutation
+    | SplitClusterMutation
     | ReservedFutureMutation,
     Field(discriminator="type"),
 ]
@@ -298,6 +329,7 @@ class SyncPushItemSnapshot(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    cluster_id: uuid.UUID | None = None
     state: str
     is_starred: bool
     read_at: datetime | None

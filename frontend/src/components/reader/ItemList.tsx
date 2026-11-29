@@ -1,5 +1,11 @@
 import { useState } from "react";
 import type { LocalItemRecord } from "../../db/schema";
+import {
+  getEffectiveDepthType,
+  getEffectiveRelevanceTier,
+  isItemEnriched,
+  type GroupedListEntry,
+} from "../../reader/clusterGrouping";
 import type { SearchItemDTO, SnippetFragmentDTO } from "../../types/api";
 import type { SyncFeedDTO } from "../../types/sync";
 import type { SortDir, SortKey } from "../../types/ui";
@@ -10,6 +16,7 @@ export interface DisplayListEntry {
   item: LocalItemRecord | SearchItemDTO;
   isArchiveOnly: boolean;
   snippet?: SnippetFragmentDTO[][];
+  clusterGroup?: GroupedListEntry;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -51,6 +58,11 @@ export function ItemList({
   sortKey,
   sortDir,
   onToggleSort,
+  groupClusters,
+  onToggleGroupClusters,
+  expandedClusterIds,
+  onToggleClusterExpanded,
+  onMarkClusterRead,
   isSearchMode,
   searchError,
   searchLoading,
@@ -73,6 +85,11 @@ export function ItemList({
   sortKey: SortKey;
   sortDir: SortDir;
   onToggleSort: (key: SortKey) => void;
+  groupClusters: boolean;
+  onToggleGroupClusters: () => void;
+  expandedClusterIds: ReadonlySet<string>;
+  onToggleClusterExpanded: (clusterId: string) => void;
+  onMarkClusterRead: (itemIds: string[], title: string) => void;
   isSearchMode: boolean;
   searchError: string | null;
   searchLoading: boolean;
@@ -108,58 +125,85 @@ export function ItemList({
           <p className="text-[11px] text-slate-500">
             {searchLoading
               ? "Searching…"
-              : `${entries.length} item${entries.length === 1 ? "" : "s"}`}
+              : `${entries.length} ${groupClusters && !isSearchMode ? "stor" : "item"}${
+                  groupClusters && !isSearchMode
+                    ? entries.length === 1
+                      ? "y"
+                      : "ies"
+                    : entries.length === 1
+                      ? ""
+                      : "s"
+                }`}
           </p>
         </div>
 
         {!isSearchMode && (
-          <div className="relative">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              data-testid="bulk-mark-read-menu-btn"
-              disabled={!canBulkRead}
-              onClick={() => setBulkMenuOpen((v) => !v)}
-              className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              data-testid="toggle-group-clusters-btn"
+              onClick={onToggleGroupClusters}
+              title={
+                groupClusters
+                  ? "Switch to flat ungrouped article list"
+                  : "Group duplicate/same-story articles into clusters"
+              }
+              className={`rounded-md border px-2 py-1 text-xs font-medium ${
+                groupClusters
+                  ? "border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"
+                  : "border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              }`}
             >
-              Mark Read ▾
+              {groupClusters ? "Grouped" : "Flat"}
             </button>
-            {bulkMenuOpen && (
-              <div className="absolute right-0 z-20 mt-1 w-48 rounded-md border border-slate-200 bg-white py-1 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
-                <button
-                  type="button"
-                  data-testid="bulk-read-all-btn"
-                  onClick={() => {
-                    setBulkMenuOpen(false);
-                    onTriggerBulkRead(undefined);
-                  }}
-                  className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Mark all in view read
-                </button>
-                <button
-                  type="button"
-                  data-testid="bulk-read-24h-btn"
-                  onClick={() => {
-                    setBulkMenuOpen(false);
-                    onTriggerBulkRead(24);
-                  }}
-                  className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Older than 24 hours
-                </button>
-                <button
-                  type="button"
-                  data-testid="bulk-read-7d-btn"
-                  onClick={() => {
-                    setBulkMenuOpen(false);
-                    onTriggerBulkRead(24 * 7);
-                  }}
-                  className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Older than 7 days
-                </button>
-              </div>
-            )}
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="bulk-mark-read-menu-btn"
+                disabled={!canBulkRead}
+                onClick={() => setBulkMenuOpen((v) => !v)}
+                className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                Mark Read ▾
+              </button>
+              {bulkMenuOpen && (
+                <div className="absolute right-0 z-20 mt-1 w-48 rounded-md border border-slate-200 bg-white py-1 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
+                  <button
+                    type="button"
+                    data-testid="bulk-read-all-btn"
+                    onClick={() => {
+                      setBulkMenuOpen(false);
+                      onTriggerBulkRead(undefined);
+                    }}
+                    className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Mark all in view read
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bulk-read-24h-btn"
+                    onClick={() => {
+                      setBulkMenuOpen(false);
+                      onTriggerBulkRead(24);
+                    }}
+                    className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Older than 24 hours
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bulk-read-7d-btn"
+                    onClick={() => {
+                      setBulkMenuOpen(false);
+                      onTriggerBulkRead(24 * 7);
+                    }}
+                    className="block w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Older than 7 days
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -255,126 +299,257 @@ export function ItemList({
 
         {visibleEntries.map((entry) => {
           const item = entry.item;
+          const group = entry.clusterGroup;
+          const isMultiCluster = Boolean(group && group.members.length >= 2 && group.clusterId);
+          const clusterId = group?.clusterId ?? null;
+          const isExpanded = Boolean(
+            isMultiCluster && clusterId && expandedClusterIds.has(clusterId),
+          );
+
           const feed = feedsById.get(item.feed_id);
           const feedTitle = feed?.title ?? "Unknown feed";
           const isSelected = selectedId === entry.id;
           const isUnread = item.state === "unread";
           const isEnrichFailed = item.enrichment?.status === "failed";
-          const tier =
-            item.enrichment?.status === "completed"
-              ? (item.enrichment.relevance_tier ?? null)
-              : null;
+          const tier = isMultiCluster
+            ? (group?.maxRelevanceTier ?? null)
+            : getEffectiveRelevanceTier(item);
           const tierBadge = tier !== null ? TIER_BADGES[tier] : undefined;
-          const dateIso = item.published_at ?? item.fetched_at;
+          const depth = getEffectiveDepthType(item);
+          const dateIso =
+            isMultiCluster && group
+              ? group.newestEffectiveDate
+              : (item.published_at ?? item.fetched_at);
+          const summaryText =
+            isItemEnriched(item) && item.enrichment?.tldr
+              ? item.enrichment.tldr
+              : item.lead_excerpt;
 
           return (
-            <article
+            <div
               key={entry.id}
-              data-testid={`item-row-${entry.id}`}
-              data-item-state={item.state}
-              data-item-starred={String(item.is_starred)}
-              onClick={() => onSelect(entry)}
-              className={`cursor-pointer px-3 py-2.5 transition-colors ${
-                isSelected
-                  ? "bg-sky-50 dark:bg-sky-950/50"
-                  : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
-              }`}
+              data-testid={isMultiCluster ? `cluster-group-${clusterId}` : undefined}
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  {isUnread && (
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full bg-sky-500"
-                      aria-label="Unread"
-                    />
-                  )}
-                  <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    {feedTitle}
-                  </span>
-                  {tierBadge && (
-                    <span
-                      className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${tierBadge.cls}`}
-                    >
-                      {tierBadge.label}
-                    </span>
-                  )}
-                  {isEnrichFailed && (
-                    <span
-                      data-testid="item-enrichment-failed-badge"
-                      className="shrink-0 rounded bg-rose-100 px-1 py-0.5 text-[10px] font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200"
-                    >
-                      Failed
-                    </span>
-                  )}
-                  {entry.isArchiveOnly && (
-                    <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                      Archive
-                    </span>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="text-[11px] text-slate-400">{formatRelativeTime(dateIso)}</span>
-                  <button
-                    type="button"
-                    aria-label={item.is_starred ? "Unstar item" : "Star item"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleStar(entry);
-                    }}
-                    className={`text-sm leading-none ${
-                      item.is_starred
-                        ? "text-amber-500"
-                        : "text-slate-300 hover:text-amber-400 dark:text-slate-600"
-                    }`}
-                  >
-                    {item.is_starred ? "★" : "☆"}
-                  </button>
-                </div>
-              </div>
-
-              <h3
-                className={`mt-1 text-sm leading-snug ${
-                  isUnread
-                    ? "font-semibold text-slate-900 dark:text-slate-100"
-                    : "font-normal text-slate-600 dark:text-slate-400"
+              <article
+                data-testid={`item-row-${entry.id}`}
+                data-item-state={item.state}
+                data-item-starred={String(item.is_starred)}
+                onClick={() => onSelect(entry)}
+                className={`cursor-pointer px-3 py-2.5 transition-colors ${
+                  isSelected
+                    ? "bg-sky-50 dark:bg-sky-950/50"
+                    : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
                 }`}
               >
-                {item.title}
-              </h3>
-
-              {entry.snippet && entry.snippet.length > 0 ? (
-                <SnippetText fragments={entry.snippet} />
-              ) : (
-                item.lead_excerpt && (
-                  <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
-                    {item.lead_excerpt}
-                  </p>
-                )
-              )}
-
-              {item.tags && item.tags.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {item.tags.slice(0, 4).map((tag) => (
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {isUnread && (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-sky-500"
+                        aria-label="Unread"
+                      />
+                    )}
+                    <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {feedTitle}
+                    </span>
+                    {tierBadge && (
+                      <span
+                        className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${tierBadge.cls}`}
+                      >
+                        {tierBadge.label}
+                      </span>
+                    )}
+                    {depth && (
+                      <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        {depth}
+                      </span>
+                    )}
+                    {isEnrichFailed && (
+                      <span
+                        data-testid="item-enrichment-failed-badge"
+                        className="shrink-0 rounded bg-rose-100 px-1 py-0.5 text-[10px] font-semibold text-rose-800 dark:bg-rose-900/50 dark:text-rose-200"
+                      >
+                        Failed
+                      </span>
+                    )}
+                    {entry.isArchiveOnly && (
+                      <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                        Archive
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="text-[11px] text-slate-400">
+                      {formatRelativeTime(dateIso)}
+                    </span>
                     <button
-                      key={tag}
                       type="button"
-                      data-testid={`item-tag-pill-${tag}`}
+                      aria-label={item.is_starred ? "Unstar item" : "Star item"}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onTagFilterChange(tagFilter === tag ? null : tag);
+                        onToggleStar(entry);
                       }}
-                      className={`rounded px-1.5 py-0.5 text-[10px] ${
-                        tagFilter === tag
-                          ? "bg-sky-600 text-white"
-                          : "bg-slate-100 text-slate-600 hover:bg-sky-100 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-sky-900/50"
+                      className={`text-sm leading-none ${
+                        item.is_starred
+                          ? "text-amber-500"
+                          : "text-slate-300 hover:text-amber-400 dark:text-slate-600"
                       }`}
                     >
-                      #{tag}
+                      {item.is_starred ? "★" : "☆"}
                     </button>
-                  ))}
+                  </div>
                 </div>
-              )}
-            </article>
+
+                <h3
+                  className={`mt-1 text-sm leading-snug ${
+                    isUnread
+                      ? "font-semibold text-slate-900 dark:text-slate-100"
+                      : "font-normal text-slate-600 dark:text-slate-400"
+                  }`}
+                >
+                  {item.title}
+                </h3>
+
+                {entry.snippet && entry.snippet.length > 0 ? (
+                  <SnippetText fragments={entry.snippet} />
+                ) : (
+                  summaryText && (
+                    <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
+                      {summaryText}
+                    </p>
+                  )
+                )}
+
+                {isMultiCluster && group && clusterId && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="cluster-expand-btn"
+                      aria-expanded={isExpanded}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleClusterExpanded(clusterId);
+                      }}
+                      className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-900 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200 dark:hover:bg-sky-900"
+                    >
+                      {group.memberCount} sources {isExpanded ? "▾" : "▸"}
+                    </button>
+                    {group.unreadMemberIds.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="mark-cluster-read-btn"
+                        title="Mark all unread articles in this story cluster read (Shift+M)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onMarkClusterRead(
+                            group.unreadMemberIds,
+                            group.cluster?.title ?? item.title,
+                          );
+                        }}
+                        className="rounded border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-900"
+                      >
+                        ✓ Cluster
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {item.tags && item.tags.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {item.tags.slice(0, 4).map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        data-testid={`item-tag-pill-${tag}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTagFilterChange(tagFilter === tag ? null : tag);
+                        }}
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          tagFilter === tag
+                            ? "bg-sky-600 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-sky-100 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-sky-900/50"
+                        }`}
+                      >
+                        #{tag}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </article>
+
+              {isExpanded &&
+                group &&
+                group.members.slice(1).map((child) => {
+                  const childEntry: DisplayListEntry = {
+                    id: child.id,
+                    item: child,
+                    isArchiveOnly: false,
+                    clusterGroup: group,
+                  };
+                  const childFeed = feedsById.get(child.feed_id)?.title ?? "Unknown feed";
+                  const childSelected = selectedId === child.id;
+                  const childUnread = child.state === "unread";
+                  return (
+                    <article
+                      key={child.id}
+                      data-testid={`item-row-${child.id}`}
+                      data-cluster-child="true"
+                      data-item-state={child.state}
+                      data-item-starred={String(child.is_starred)}
+                      onClick={() => onSelect(childEntry)}
+                      className={`cursor-pointer border-t border-slate-100 py-2 pl-7 pr-3 transition-colors dark:border-slate-800/70 ${
+                        childSelected
+                          ? "bg-sky-50 dark:bg-sky-950/50"
+                          : "bg-slate-50/70 hover:bg-slate-100/80 dark:bg-slate-900/60 dark:hover:bg-slate-800/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {childUnread && (
+                            <span
+                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500"
+                              aria-label="Unread"
+                            />
+                          )}
+                          <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            {childFeed}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="text-[10px] text-slate-400">
+                            {formatRelativeTime(child.effective_date)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={child.is_starred ? "Unstar item" : "Star item"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleStar(childEntry);
+                            }}
+                            className={`text-xs leading-none ${
+                              child.is_starred
+                                ? "text-amber-500"
+                                : "text-slate-300 hover:text-amber-400 dark:text-slate-600"
+                            }`}
+                          >
+                            {child.is_starred ? "★" : "☆"}
+                          </button>
+                        </div>
+                      </div>
+                      <h4
+                        className={`mt-0.5 text-xs leading-snug ${
+                          childUnread
+                            ? "font-semibold text-slate-900 dark:text-slate-100"
+                            : "font-normal text-slate-600 dark:text-slate-400"
+                        }`}
+                      >
+                        {child.title}
+                      </h4>
+                    </article>
+                  );
+                })}
+            </div>
           );
         })}
 

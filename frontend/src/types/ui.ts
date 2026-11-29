@@ -23,6 +23,7 @@ export interface UiPrefs {
   default_sort: SortKey;
   density: "compact" | "comfortable";
   auto_mark_read_on_select: boolean;
+  groupClusters: boolean;
 }
 
 export interface ReaderScope {

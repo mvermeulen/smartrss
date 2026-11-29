@@ -348,8 +348,14 @@ docker compose up -d --wait db api
 echo "[setup] Running database migrations..."
 docker compose exec -T api smartrss db migrate
 
+echo "[setup] Enqueuing idempotent story-clustering backfill for unclustered working-set items..."
+docker compose exec -T api smartrss cluster backfill --scope working-set
+
 echo "[setup] Enqueuing idempotent LLM enrichment backfill for any unenriched unread items..."
 docker compose exec -T api smartrss llm backfill --state unread
+
+echo "[setup] Checking local LLM & embedding runtime readiness (non-fatal)..."
+docker compose exec -T api smartrss llm health || true
 
 echo "[setup] Starting remaining services..."
 docker compose up -d --wait

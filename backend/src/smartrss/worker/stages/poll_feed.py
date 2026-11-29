@@ -25,10 +25,11 @@ from smartrss.domain.backoff import (
     compute_error_backoff,
     compute_next_poll_delay,
 )
+from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.expiration import clamp_published_at
 from smartrss.domain.url_canon import canonicalize_url, compute_text_hash, derive_fallback_guid
 from smartrss.jobs.queue import (
-    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    DEFAULT_CLUSTER_MAX_ATTEMPTS,
     enqueue_job,
     enqueue_or_mark_rerun,
 )
@@ -818,12 +819,12 @@ async def _poll_after_precheck(
             cur_enr = upd_enr_map.get(existing_item.id)
             cur_tldr = (
                 cur_enr["tldr"]
-                if cur_enr is not None and cur_enr["status"] == "completed"
+                if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
                 else None
             )
             cur_takeaways = (
                 tuple(cur_enr["takeaways"])
-                if cur_enr is not None and cur_enr["status"] == "completed"
+                if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
                 else ()
             )
             fts_entries.append(
@@ -850,17 +851,19 @@ async def _poll_after_precheck(
                     priority=50,
                     payload={"is_backfill": False},
                 )
-            elif feed_row.status == "active":
+            elif (feed_row.status == "active" and existing_item.state == "unread") or (
+                feed_row.status == "muted" and existing_item.state == "read"
+            ):
                 await enqueue_or_mark_rerun(
                     session,
-                    job_type="enrich_item",
+                    job_type="cluster_item",
                     dedupe_key=f"item:{existing_item.id}",
                     feed_id=feed_id,
                     item_id=existing_item.id,
                     run_id=run_id,
                     priority=50,
-                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                    payload={"is_backfill": False},
+                    max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
+                    payload={"is_backfill": False, "chain_enrich": True},
                     bump_existing=True,
                 )
 
@@ -976,21 +979,20 @@ async def _poll_after_precheck(
                         priority=prio,
                         payload={"is_backfill": is_backfill_poll},
                     )
-                elif (
-                    not feed_row.fetch_full_text
-                    and feed_row.status == "active"
-                    and row_data["state"] == "unread"
+                elif not feed_row.fetch_full_text and (
+                    (feed_row.status == "active" and row_data["state"] == "unread")
+                    or (feed_row.status == "muted" and row_data["state"] == "read")
                 ):
                     await enqueue_or_mark_rerun(
                         session,
-                        job_type="enrich_item",
+                        job_type="cluster_item",
                         dedupe_key=f"item:{iid}",
                         feed_id=feed_id,
                         item_id=iid,
                         run_id=run_id,
                         priority=90 if is_backfill_poll else 50,
-                        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                        payload={"is_backfill": is_backfill_poll},
+                        max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
+                        payload={"is_backfill": is_backfill_poll, "chain_enrich": True},
                         bump_existing=not is_backfill_poll,
                     )
 

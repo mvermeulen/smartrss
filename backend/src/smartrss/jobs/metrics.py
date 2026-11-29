@@ -82,6 +82,7 @@ async def finalize_pipeline_run(
     feeds_not_modified: int = 0,
     items_polled: int = 0,
     items_extracted: int = 0,
+    items_clustered: int = 0,
     items_enriched: int = 0,
     jobs_failed: int = 0,
     total_llm_ms: int = 0,
@@ -99,6 +100,7 @@ async def finalize_pipeline_run(
     run.feeds_not_modified = feeds_not_modified
     run.items_polled = items_polled
     run.items_extracted = items_extracted
+    run.items_clustered = items_clustered
     run.items_enriched = items_enriched
     run.jobs_failed = jobs_failed
     run.total_llm_ms = total_llm_ms

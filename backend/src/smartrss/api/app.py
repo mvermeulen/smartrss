@@ -13,6 +13,7 @@ from smartrss import __version__
 from smartrss.api.routes import (
     auth,
     categories,
+    clusters,
     feeds,
     health,
     interest_profile,
@@ -105,6 +106,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(categories.router)
+    app.include_router(clusters.router)
     app.include_router(feeds.router)
     app.include_router(items.router)
     app.include_router(settings_routes.router)

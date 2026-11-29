@@ -91,7 +91,7 @@ async def search_endpoint(
                 item=SearchItemDTO(
                     id=r.id,
                     feed_id=r.feed_id,
-                    cluster_id=None,
+                    cluster_id=r.cluster_id,
                     raw_url=r.raw_url,
                     canonical_url=r.canonical_url,
                     title=r.title,

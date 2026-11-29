@@ -11,6 +11,7 @@
 
 import MiniSearch from "minisearch";
 import type { LocalItemRecord } from "../db/schema";
+import { isItemEnriched } from "../reader/clusterGrouping";
 import type {
   SearchItemDTO,
   SearchResponse,
@@ -47,14 +48,14 @@ export interface LocalSearchFilters {
 }
 
 function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
-  const isCompleted = item.enrichment?.status === "completed";
+  const enriched = isItemEnriched(item);
   return {
     id: item.id,
     title: item.title,
     tags_text: (item.tags ?? []).join(" "),
-    tldr: isCompleted ? (item.enrichment?.tldr ?? "") : "",
+    tldr: enriched ? (item.enrichment?.tldr ?? "") : "",
     author: item.author ?? "",
-    takeaways_text: isCompleted ? (item.enrichment?.takeaways ?? []).join(" ") : "",
+    takeaways_text: enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
     lead_excerpt: item.lead_excerpt ?? "",
   };
 }
@@ -183,7 +184,7 @@ function itemMatchesFacets(item: LocalItemRecord, filters: LocalSearchFilters): 
       return false;
     }
   }
-  const hasValidEnrichment = item.enrichment?.status === "completed";
+  const hasValidEnrichment = isItemEnriched(item);
   if (filters.depth && filters.depth.trim()) {
     if (!hasValidEnrichment || item.enrichment?.depth_type !== filters.depth) {
       return false;

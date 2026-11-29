@@ -19,6 +19,8 @@ from alembic.config import Config as AlembicConfig
 from smartrss.db.engine import build_engine, build_sessionmaker
 from smartrss.db.models import (
     Category,
+    Cluster,
+    ClusterExclusion,
     Device,
     Feed,
     InterestProfile,
@@ -69,8 +71,9 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 await conn.execute(
                     sa.text(
                         "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                        "item_enrichments, item_tags, tags, items, feeds, categories, "
-                        "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
+                        "item_embeddings, cluster_exclusions, item_enrichments, item_tags, tags, "
+                        "items, clusters, feeds, categories, sync_changes, pairing_codes, devices "
+                        "RESTART IDENTITY CASCADE"
                     )
                 )
                 await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
@@ -105,6 +108,10 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                         "enrichment_cron_expression = '0 */2 * * *', "
                         "enrichment_window_minutes = 60, enrichment_timezone = 'UTC', "
                         "llm_unavailable_since = NULL, llm_last_error = NULL, "
+                        "clustering_enabled = TRUE, cluster_window_hours = 72, "
+                        "cluster_max_span_hours = 168, cluster_borderline_llm_enabled = TRUE, "
+                        "cluster_model_thresholds = '{}'::jsonb, "
+                        "embed_unavailable_since = NULL, embed_last_error = NULL, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -114,6 +121,7 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
             "category_ids": {},
             "feed_ids": {},
             "item_ids": [],
+            "cluster_ids": [],
             "dead_letter_job_ids": [],
         }
 
@@ -346,6 +354,87 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 )
 
+            if getattr(args, "cluster_fixtures", False) and len(items_to_add) >= 5:
+                c1_id = uuid.uuid4()
+                c2_id = uuid.uuid4()
+                c1 = Cluster(
+                    id=c1_id,
+                    representative_item_id=items_to_add[0].id,
+                    title=items_to_add[0].title,
+                    max_relevance_tier=5,
+                    item_count=3,
+                    first_seen_at=items_to_add[2].fetched_at,
+                    last_seen_at=items_to_add[0].fetched_at,
+                    updated_at=now,
+                )
+                c2 = Cluster(
+                    id=c2_id,
+                    representative_item_id=items_to_add[3].id,
+                    title=items_to_add[3].title,
+                    max_relevance_tier=4,
+                    item_count=2,
+                    first_seen_at=items_to_add[4].fetched_at,
+                    last_seen_at=items_to_add[3].fetched_at,
+                    updated_at=now,
+                )
+                session.add_all([c1, c2])
+                await session.flush()
+
+                for idx in (0, 1, 2):
+                    items_to_add[idx].cluster_id = c1_id
+                    items_to_add[idx].cluster_match_reason = (
+                        "singleton" if idx == 0 else "exact_url" if idx == 1 else "embedding_auto"
+                    )
+                for idx in (3, 4):
+                    items_to_add[idx].cluster_id = c2_id
+                    items_to_add[idx].cluster_match_reason = (
+                        "singleton" if idx == 3 else "embedding_auto"
+                    )
+                await session.flush()
+
+                session.add_all(
+                    [
+                        ItemEnrichment(
+                            item_id=items_to_add[0].id,
+                            model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                            status="completed",
+                            tldr="Primary story summary on distributed storage.",
+                            takeaways=["Shared takeaway one", "Shared takeaway two"],
+                            depth_type="deep-dive",
+                            relevance_tier=5,
+                            relevance_rationale="High-signal systems story.",
+                            is_current=True,
+                        ),
+                        ItemEnrichment(
+                            item_id=items_to_add[1].id,
+                            model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                            status="inherited",
+                            inherited_from_item_id=items_to_add[0].id,
+                            tldr="Primary story summary on distributed storage.",
+                            takeaways=["Shared takeaway one", "Shared takeaway two"],
+                            depth_type="deep-dive",
+                            relevance_tier=5,
+                            relevance_rationale="High-signal systems story.",
+                            is_current=True,
+                        ),
+                        ItemEnrichment(
+                            item_id=items_to_add[3].id,
+                            model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                            status="completed",
+                            tldr="Second clustered story for offline split testing.",
+                            takeaways=["Split test takeaway"],
+                            depth_type="news-brief",
+                            relevance_tier=4,
+                            relevance_rationale="Relevant cluster.",
+                            is_current=True,
+                        ),
+                    ]
+                )
+                await session.flush()
+                events.append(SyncEvent("cluster", c1_id, "upsert"))
+                events.append(SyncEvent("cluster", c2_id, "upsert"))
+                out["cluster_ids"] = [str(c1_id), str(c2_id)]
+
             for item in items_to_add:
                 events.append(SyncEvent("item", item.id, "upsert"))
 
@@ -527,6 +616,14 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
     try:
         async with factory() as session:
             items = (await session.execute(sa.select(Item))).scalars().all()
+            clusters = (await session.execute(sa.select(Cluster))).scalars().all()
+            exclusion_count = int(
+                (
+                    await session.execute(
+                        sa.select(sa.func.count()).select_from(ClusterExclusion)
+                    )
+                ).scalar_one()
+            )
             feeds = (await session.execute(sa.select(Feed))).scalars().all()
             jobs = (await session.execute(sa.select(Job))).scalars().all()
             devices = (await session.execute(sa.select(Device))).scalars().all()
@@ -537,8 +634,23 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
             )
             return {
                 "sync_mutation_count": sync_mutation_count,
+                "cluster_exclusion_count": exclusion_count,
+                "clusters": {
+                    str(c.id): {
+                        "item_count": c.item_count,
+                        "representative_item_id": (
+                            str(c.representative_item_id) if c.representative_item_id else None
+                        ),
+                    }
+                    for c in clusters
+                },
                 "items": {
-                    str(i.id): {"state": i.state, "is_starred": i.is_starred, "title": i.title}
+                    str(i.id): {
+                        "state": i.state,
+                        "is_starred": i.is_starred,
+                        "title": i.title,
+                        "cluster_id": str(i.cluster_id) if i.cluster_id else None,
+                    }
                     for i in items
                 },
                 "feeds": {
@@ -603,6 +715,7 @@ def main() -> int:
     p_seed.add_argument("--health-fixtures", action="store_true")
     p_seed.add_argument("--include-expired", action="store_true")
     p_seed.add_argument("--enriched-fixtures", action="store_true")
+    p_seed.add_argument("--cluster-fixtures", action="store_true")
 
     p_pair = sub.add_parser("pair-code")
     p_pair.add_argument("--name", default="Second Device")

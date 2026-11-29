@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -15,10 +16,11 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from smartrss.config import Settings, get_settings
-from smartrss.db.models import AppSettings, Job, PromptConfig
+from smartrss.db.models import AppSettings, Item, Job, PromptConfig
 from smartrss.db.sync_log import execute_synced
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.jobs.queue import (
+    DEFAULT_CLUSTER_MAX_ATTEMPTS,
     DEFAULT_ENRICH_MAX_ATTEMPTS,
     DEFAULT_LLM_LEASE_SECONDS,
     claim_next_job,
@@ -30,6 +32,7 @@ from smartrss.jobs.queue import (
     release_job_without_attempt,
 )
 from smartrss.llm.adapter import (
+    EmbeddingInvalidError,
     EnrichmentParseError,
     LLMAdapter,
     LLMAuthError,
@@ -43,7 +46,18 @@ from smartrss.llm.adapter import (
     LLMUnconfiguredError,
 )
 from smartrss.llm.prompts import resolve_effective_model
-from smartrss.llm.scheduling import EnrichmentGateDecision, evaluate_enrichment_gate
+from smartrss.llm.scheduling import (
+    EnrichmentGateDecision,
+    evaluate_cluster_gate,
+    evaluate_enrichment_gate,
+)
+from smartrss.worker.stages.cluster_item import (
+    SEMANTIC_RECOVERY_BATCH_SIZE,
+    enqueue_semantic_recovery_chunk,
+    mark_cluster_item_failed,
+    record_worker_embed_outage,
+    run_cluster_item,
+)
 from smartrss.worker.stages.enrich_item import (
     EnrichContextMetadata,
     mark_enrich_item_failed,
@@ -52,12 +66,13 @@ from smartrss.worker.stages.enrich_item import (
 
 logger = logging.getLogger(__name__)
 
-LLM_JOB_TYPES: tuple[str, ...] = ("enrich_item",)
+LLM_JOB_TYPES: tuple[str, ...] = ("cluster_item", "enrich_item")
 BREAKER_BACKOFF_SECONDS: tuple[int, ...] = (30, 60, 120, 240, 480, 600)
 LLM_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 
 class LLMCountersLike(Protocol):
+    items_clustered: int
     items_enriched: int
     total_llm_ms: int
     jobs_failed: int
@@ -128,10 +143,11 @@ class LLMCircuitBreaker:
 
 @dataclass(frozen=True, slots=True)
 class LLMSlotOnceResult:
-    """Outcome of the single LLM slot in worker run-once (W-04)."""
+    """Outcome of the single LLM slot in worker run-once (W-04, 1e §6.2)."""
 
     gate_reason: str | None = None
     timed_out: bool = False
+    gated_job_types: tuple[str, ...] = ()
 
 
 async def record_worker_llm_outage(
@@ -262,6 +278,65 @@ async def _llm_heartbeat_loop(
             logger.exception("LLM heartbeat renewal failed; will retry", extra={"job_id": job_id})
 
 
+async def load_slot_gates(
+    session: AsyncSession,
+    *,
+    is_run_once: bool,
+    llm_configured: bool,
+    embed_configured: bool,
+    embed_breaker_open: bool,
+) -> tuple[EnrichmentGateDecision, EnrichmentGateDecision]:
+    """Load AppSettings, DB clock, and prompt readiness, returning (cluster_gate, enrich_gate)."""
+    settings_row = await session.get(AppSettings, 1)
+    if settings_row is None:
+        missing = EnrichmentGateDecision(allow_any=False, reason="settings_missing")
+        return missing, missing
+    db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+    cluster_gate = evaluate_cluster_gate(
+        settings_row,
+        now_utc=db_now,
+        is_run_once=is_run_once,
+        embed_configured=embed_configured,
+        embed_breaker_open=embed_breaker_open,
+    )
+    enrich_gate = await load_enrichment_gate(
+        session,
+        is_run_once=is_run_once,
+        llm_configured=llm_configured,
+    )
+    return cluster_gate, enrich_gate
+
+
+def _compute_eligible_recovery_reasons(
+    *,
+    embed_configured: bool,
+    llm_configured: bool,
+    embed_breaker: LLMCircuitBreaker,
+    chat_breaker: LLMCircuitBreaker,
+    cluster_gate: EnrichmentGateDecision,
+    enrich_gate: EnrichmentGateDecision,
+) -> list[str]:
+    """Compute which semantic_pending_reason values are eligible for steady-state recovery."""
+    embed_ok = (
+        embed_configured
+        and not embed_breaker.is_open
+        and cluster_gate.allow_any
+        and (cluster_gate.max_priority is None or cluster_gate.max_priority >= 90)
+    )
+    if not embed_ok:
+        return []
+    reasons = ["embed_outage"]
+    chat_ok = (
+        llm_configured
+        and not chat_breaker.is_open
+        and enrich_gate.allow_any
+        and (enrich_gate.max_priority is None or enrich_gate.max_priority >= 90)
+    )
+    if chat_ok:
+        reasons.append("chat_outage")
+    return reasons
+
+
 async def _maybe_requeue_rerun_after_dead_letter(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -273,20 +348,163 @@ async def _maybe_requeue_rerun_after_dead_letter(
         return
     raw_prio = failed_payload.get("rerun_priority")
     prio = min(int(raw_prio), 50) if isinstance(raw_prio, int) else 10
+    is_cluster = job.job_type == "cluster_item"
     async with session_factory() as session:
         await enqueue_job(
             session,
-            job_type="enrich_item",
+            job_type=job.job_type,
             dedupe_key=f"item:{job.item_id}",
             feed_id=job.feed_id,
             item_id=job.item_id,
             run_id=job.run_id,
             priority=prio,
-            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-            payload={"is_backfill": False},
+            max_attempts=(
+                DEFAULT_CLUSTER_MAX_ATTEMPTS if is_cluster else DEFAULT_ENRICH_MAX_ATTEMPTS
+            ),
+            payload=(
+                {
+                    "is_backfill": False,
+                    "chain_enrich": bool(failed_payload.get("chain_enrich", True)),
+                }
+                if is_cluster
+                else {"is_backfill": False}
+            ),
             bump_existing=True,
         )
         await session.commit()
+
+
+async def execute_cluster_job_with_breaker(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_adapter: LLMAdapter,
+    *,
+    job: Job,
+    worker_id: str,
+    embed_breaker: LLMCircuitBreaker,
+    chat_breaker: LLMCircuitBreaker,
+    settings: Settings | None = None,
+    counters: LLMCountersLike | None = None,
+    heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
+    lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+) -> None:
+    """Execute a claimed cluster_item job under dual breakers (1e §6.2, §6.3)."""
+    cfg = settings or get_settings()
+    claimed_attempt = job.attempts
+    queue_wait_ms = compute_queue_wait_ms(job)
+    started_monotonic = time.monotonic()
+    payload = job.payload or {}
+    is_backfill = bool(payload.get("is_backfill", False))
+    chain_enrich = bool(payload.get("chain_enrich", True))
+
+    hb_task = asyncio.create_task(
+        _llm_heartbeat_loop(
+            session_factory,
+            job_id=job.id,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            interval_seconds=heartbeat_interval,
+            lease_seconds=lease_seconds,
+        )
+    )
+    try:
+        outcome = await run_cluster_item(
+            session_factory,
+            llm_adapter,
+            job=job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            queue_wait_ms=queue_wait_ms,
+            started_monotonic=started_monotonic,
+            settings=cfg,
+            embed_breaker=embed_breaker,
+            chat_breaker=chat_breaker,
+        )
+        if outcome.metric_status == "ok" and not outcome.lease_lost and counters is not None:
+            counters.items_clustered += 1
+            counters.total_llm_ms += outcome.embed_latency_ms
+    except asyncio.CancelledError:
+        raise
+    except (
+        EmbeddingInvalidError,
+        LLMResponseTooLargeError,
+        LLMContextLengthError,
+        LLMClientError,
+    ) as exc:
+        # Class 2: Item-deterministic embedding error -> fast dead-letter & chain enrich
+        duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        if counters is not None:
+            counters.jobs_failed += 1
+        async with session_factory() as session:
+            fenced_ok, dead_lettered, failed_payload = await fail_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type=job.job_type,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                max_attempts=job.max_attempts,
+                error=str(exc),
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                permanent=True,
+                feed_id=job.feed_id,
+                item_id=job.item_id,
+                run_id=job.run_id,
+                model_name=cfg.llm_embed_model.strip() or None,
+            )
+            await session.commit()
+        if fenced_ok and dead_lettered and job.item_id is not None:
+            await mark_cluster_item_failed(
+                session_factory,
+                job.item_id,
+                error_message=str(exc),
+                chain_enrich=chain_enrich,
+                is_backfill=is_backfill,
+                run_id=job.run_id,
+            )
+            await _maybe_requeue_rerun_after_dead_letter(
+                session_factory, job=job, failed_payload=failed_payload
+            )
+    except Exception as exc:
+        # Class 3: Unexpected -> normal retry with max_attempts=3
+        logger.exception("Unexpected error in cluster_item job %s", job.id)
+        duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        if counters is not None:
+            counters.jobs_failed += 1
+        err_str = f"{type(exc).__name__}: {exc}"
+        async with session_factory() as session:
+            fenced_ok, dead_lettered, failed_payload = await fail_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type=job.job_type,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                max_attempts=job.max_attempts,
+                error=err_str,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                permanent=False,
+                feed_id=job.feed_id,
+                item_id=job.item_id,
+                run_id=job.run_id,
+                model_name=cfg.llm_embed_model.strip() or None,
+            )
+            await session.commit()
+        if fenced_ok and dead_lettered and job.item_id is not None:
+            await mark_cluster_item_failed(
+                session_factory,
+                job.item_id,
+                error_message=err_str,
+                chain_enrich=chain_enrich,
+                is_backfill=is_backfill,
+                run_id=job.run_id,
+            )
+            await _maybe_requeue_rerun_after_dead_letter(
+                session_factory, job=job, failed_payload=failed_payload
+            )
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await hb_task
 
 
 async def execute_enrich_job_with_breaker(
@@ -335,8 +553,9 @@ async def execute_enrich_job_with_breaker(
             context_holder=ctx_holder,
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost:
-            breaker.record_success()
-            await clear_worker_llm_outage(session_factory)
+            if not outcome.inherited:
+                breaker.record_success()
+                await clear_worker_llm_outage(session_factory)
             if counters is not None:
                 counters.items_enriched += 1
                 counters.total_llm_ms += outcome.llm_latency_ms
@@ -535,48 +754,76 @@ async def run_llm_daemon_loop(
     settings: Settings | None = None,
     in_flight: dict[str, tuple[int, int]] | None = None,
     breaker: LLMCircuitBreaker | None = None,
+    embed_breaker: LLMCircuitBreaker | None = None,
     idle_poll_seconds: float = 1.0,
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
 ) -> None:
-    """Dedicated single-concurrency daemon loop for enrich_item with LOCK_LLM_SLOT & breaker."""
+    """Dedicated single-concurrency daemon loop for cluster_item + enrich_item (1e §6.2)."""
     cfg = settings or get_settings()
-    slot_breaker = breaker or LLMCircuitBreaker()
+    chat_breaker = breaker or LLMCircuitBreaker()
+    slot_embed_breaker = embed_breaker or LLMCircuitBreaker()
 
     while not stop.is_set():
         try:
-            # 1. If circuit breaker is open, wait until backoff expires and probe effective models
-            if slot_breaker.is_open:
-                remaining = slot_breaker.next_probe_mono - time.monotonic()
-                if remaining > 0:
-                    wait_s = min(remaining, idle_poll_seconds)
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop.wait(), timeout=wait_s)
-                    continue
+            now_mono = time.monotonic()
+
+            # 1. Independent breaker probes (embed & chat never block each other, J-04)
+            if slot_embed_breaker.is_open and now_mono >= slot_embed_breaker.next_probe_mono:
+                e_health = await llm_adapter.check_embed_health(force=True)
+                if e_health.status == "ok":
+                    slot_embed_breaker.enter_half_open()
+                else:
+                    err_msg = e_health.error or f"Embed health status={e_health.status}"
+                    slot_embed_breaker.record_outage(reason=e_health.status, error=err_msg)
+                    await record_worker_embed_outage(session_factory, error=err_msg)
+
+            if chat_breaker.is_open and now_mono >= chat_breaker.next_probe_mono:
                 async with session_factory() as session:
                     effective_model = await load_effective_model(session, cfg)
-                health = await llm_adapter.check_llm_health(force=True, model=effective_model)
-                if health.status == "ok":
-                    # H-01: Half-open trial — keep escalation state & outage timestamp until a
-                    # real enrichment succeeds so a chat-only 400/500 never cycles or dead-letters.
-                    slot_breaker.enter_half_open()
+                c_health = await llm_adapter.check_llm_health(force=True, model=effective_model)
+                if c_health.status == "ok":
+                    chat_breaker.enter_half_open()
                 else:
-                    err_msg = health.error or f"LLM health status={health.status}"
-                    slot_breaker.record_outage(reason=health.status, error=err_msg)
+                    err_msg = c_health.error or f"LLM health status={c_health.status}"
+                    chat_breaker.record_outage(reason=c_health.status, error=err_msg)
                     await record_worker_llm_outage(session_factory, error=err_msg)
-                    continue
 
-            # 2. Evaluate pure scheduling gate before claiming
+            # 2. Per-stage gate & claim-filter computation (job_type_max_priorities, J-04)
             async with session_factory() as session:
-                gate = await load_enrichment_gate(
+                cluster_gate, enrich_gate = await load_slot_gates(
                     session,
                     is_run_once=False,
                     llm_configured=llm_adapter.configured,
+                    embed_configured=cfg.embed_configured,
+                    embed_breaker_open=slot_embed_breaker.is_open,
                 )
-            if not gate.allow_any:
+
+            job_type_max_priorities: dict[str, int | None] = {}
+            if cluster_gate.allow_any:
+                job_type_max_priorities["cluster_item"] = cluster_gate.max_priority
+            if enrich_gate.allow_any and not chat_breaker.is_open:
+                job_type_max_priorities["enrich_item"] = enrich_gate.max_priority
+
+            if not job_type_max_priorities:
+                wait_s = idle_poll_seconds
+                now_after = time.monotonic()
+                for b in (slot_embed_breaker, chat_breaker):
+                    if b.is_open:
+                        rem = max(0.05, b.next_probe_mono - now_after)
+                        wait_s = min(wait_s, rem)
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                    await asyncio.wait_for(stop.wait(), timeout=wait_s)
                 continue
+
+            eligible_recovery = _compute_eligible_recovery_reasons(
+                embed_configured=cfg.embed_configured,
+                llm_configured=llm_adapter.configured,
+                embed_breaker=slot_embed_breaker,
+                chat_breaker=chat_breaker,
+                cluster_gate=cluster_gate,
+                enrich_gate=enrich_gate,
+            )
 
             # 3. Acquire cross-process LOCK_LLM_SLOT per claim+execute cycle (L5, W-17)
             async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
@@ -589,10 +836,28 @@ async def run_llm_daemon_loop(
                     job = await claim_next_job(
                         session,
                         worker_id=worker_id,
-                        job_types=LLM_JOB_TYPES,
+                        job_types=tuple(job_type_max_priorities.keys()),
                         lease_seconds=lease_seconds,
-                        max_priority=gate.max_priority,
+                        job_type_max_priorities=job_type_max_priorities,
                     )
+                    enqueued_recovery = 0
+                    if job is None and eligible_recovery:
+                        is_trial = slot_embed_breaker.half_open or (
+                            chat_breaker.half_open and "chat_outage" in eligible_recovery
+                        )
+                        enqueued_recovery = await enqueue_semantic_recovery_chunk(
+                            session,
+                            eligible_reasons=eligible_recovery,
+                            limit=1 if is_trial else SEMANTIC_RECOVERY_BATCH_SIZE,
+                        )
+                        if enqueued_recovery > 0:
+                            job = await claim_next_job(
+                                session,
+                                worker_id=worker_id,
+                                job_types=tuple(job_type_max_priorities.keys()),
+                                lease_seconds=lease_seconds,
+                                job_type_max_priorities=job_type_max_priorities,
+                            )
                     await session.commit()
 
                 if job is None:
@@ -603,16 +868,29 @@ async def run_llm_daemon_loop(
                 if in_flight is not None:
                     in_flight[worker_id] = (job.id, job.attempts)
                 try:
-                    await execute_enrich_job_with_breaker(
-                        session_factory,
-                        llm_adapter,
-                        job=job,
-                        worker_id=worker_id,
-                        breaker=slot_breaker,
-                        settings=cfg,
-                        heartbeat_interval=heartbeat_interval_seconds,
-                        lease_seconds=lease_seconds,
-                    )
+                    if job.job_type == "cluster_item":
+                        await execute_cluster_job_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            embed_breaker=slot_embed_breaker,
+                            chat_breaker=chat_breaker,
+                            settings=cfg,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                    else:
+                        await execute_enrich_job_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            breaker=chat_breaker,
+                            settings=cfg,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
                 except asyncio.CancelledError:
                     async with session_factory() as session:
                         await release_job_on_shutdown(
@@ -634,6 +912,29 @@ async def run_llm_daemon_loop(
                 await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
 
 
+async def _has_pending_semantic_reasons(
+    session: AsyncSession,
+    *,
+    reasons: Sequence[str],
+    feed_id: uuid.UUID | None = None,
+) -> set[str]:
+    if not reasons:
+        return set()
+    conds: list[object] = [Item.semantic_pending_reason.in_(list(reasons))]
+    if feed_id is not None:
+        conds.append(Item.feed_id == feed_id)
+    rows = (
+        (
+            await session.execute(
+                sa.select(Item.semantic_pending_reason).distinct().where(*conds)  # type: ignore[arg-type]
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {str(r) for r in rows if r is not None}
+
+
 async def run_llm_once_slot(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -643,69 +944,200 @@ async def run_llm_once_slot(
     deadline: float,
     work_changed: asyncio.Event,
     io_done: asyncio.Event,
+    allowed_job_types: Sequence[str] = LLM_JOB_TYPES,
     feed_id: uuid.UUID | None = None,
     settings: Settings | None = None,
     counters: LLMCountersLike | None = None,
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
 ) -> LLMSlotOnceResult:
-    """Single concurrency-1 LLM drain slot for worker run-once with gated exit (W-04, Q-6)."""
+    """Single concurrency-1 LLM drain slot for worker run-once with dual breakers (1e §6.2)."""
     cfg = settings or get_settings()
-    breaker = LLMCircuitBreaker()
+    allowed_set = {jt for jt in allowed_job_types if jt in LLM_JOB_TYPES}
+    if not allowed_set:
+        return LLMSlotOnceResult()
 
-    # Evaluate gate immediately before locking
-    async with session_factory() as session:
-        gate = await load_enrichment_gate(
-            session,
-            is_run_once=True,
+    chat_breaker = LLMCircuitBreaker()
+    embed_breaker = LLMCircuitBreaker()
+    enrich_enabled = "enrich_item" in allowed_set
+    cluster_enabled = "cluster_item" in allowed_set
+    gate_reasons: list[str] = []
+    gated_types: set[str] = set()
+    embed_health_verified = False
+    chat_health_verified = False
+
+    def _record_gate(jtype: str, reason: str | None) -> None:
+        gated_types.add(jtype)
+        if reason and reason not in gate_reasons:
+            gate_reasons.append(reason)
+
+    async def _evaluate_active_filters() -> tuple[
+        dict[str, int | None], EnrichmentGateDecision, EnrichmentGateDecision
+    ]:
+        nonlocal enrich_enabled
+        async with session_factory() as session:
+            c_gate, e_gate = await load_slot_gates(
+                session,
+                is_run_once=True,
+                llm_configured=llm_adapter.configured,
+                embed_configured=cfg.embed_configured,
+                embed_breaker_open=embed_breaker.is_open,
+            )
+        filters: dict[str, int | None] = {}
+        if cluster_enabled:
+            if c_gate.allow_any:
+                filters["cluster_item"] = c_gate.max_priority
+            else:
+                _record_gate("cluster_item", c_gate.reason)
+        if enrich_enabled:
+            if e_gate.allow_any and not chat_breaker.is_open:
+                filters["enrich_item"] = e_gate.max_priority
+            else:
+                enrich_enabled = False
+                _record_gate(
+                    "enrich_item",
+                    chat_breaker.reason if chat_breaker.is_open else e_gate.reason,
+                )
+        return filters, c_gate, e_gate
+
+    async def _maybe_enqueue_cron_recovery(
+        c_gate: EnrichmentGateDecision,
+        e_gate: EnrichmentGateDecision,
+    ) -> int:
+        nonlocal embed_health_verified, chat_health_verified, enrich_enabled
+        if not cluster_enabled or not cfg.embed_configured or embed_breaker.is_open:
+            return 0
+        eligible = _compute_eligible_recovery_reasons(
+            embed_configured=cfg.embed_configured,
             llm_configured=llm_adapter.configured,
+            embed_breaker=embed_breaker,
+            chat_breaker=chat_breaker,
+            cluster_gate=c_gate,
+            enrich_gate=e_gate,
         )
-    if not gate.allow_any:
-        return LLMSlotOnceResult(gate_reason=gate.reason)
+        if not eligible:
+            return 0
+
+        async with session_factory() as session:
+            present = await _has_pending_semantic_reasons(
+                session, reasons=eligible, feed_id=feed_id
+            )
+        if not present:
+            return 0
+
+        # Probe once before first recovery chunk in this run-once process (J-03-F1)
+        if not embed_health_verified:
+            e_health = await llm_adapter.check_embed_health(force=True)
+            if e_health.status == "ok":
+                embed_health_verified = True
+            else:
+                err_msg = e_health.error or f"Embed health status={e_health.status}"
+                embed_breaker.record_outage(reason=e_health.status, error=err_msg)
+                await record_worker_embed_outage(session_factory, error=err_msg)
+                return 0
+
+        if "chat_outage" in present and not chat_health_verified:
+            async with session_factory() as session:
+                eff_chat_model = await load_effective_model(session, cfg)
+            c_health = await llm_adapter.check_llm_health(force=True, model=eff_chat_model)
+            if c_health.status == "ok":
+                chat_health_verified = True
+            else:
+                err_msg = c_health.error or f"LLM health status={c_health.status}"
+                chat_breaker.record_outage(reason=c_health.status, error=err_msg)
+                await record_worker_llm_outage(session_factory, error=err_msg)
+                enrich_enabled = False
+                _record_gate("enrich_item", c_health.status)
+
+        final_reasons = _compute_eligible_recovery_reasons(
+            embed_configured=cfg.embed_configured,
+            llm_configured=llm_adapter.configured,
+            embed_breaker=embed_breaker,
+            chat_breaker=chat_breaker,
+            cluster_gate=c_gate,
+            enrich_gate=e_gate,
+        )
+        if not final_reasons:
+            return 0
+
+        async with session_factory() as session:
+            count = await enqueue_semantic_recovery_chunk(
+                session,
+                eligible_reasons=final_reasons,
+                limit=SEMANTIC_RECOVERY_BATCH_SIZE,
+                feed_id=feed_id,
+            )
+            await session.commit()
+        return count
+
+    # Evaluate gates immediately before acquiring LOCK_LLM_SLOT
+    init_filters, _, _ = await _evaluate_active_filters()
+    if not init_filters:
+        return LLMSlotOnceResult(
+            gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+            gated_job_types=tuple(sorted(gated_types)),
+        )
 
     async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
         if not locked:
-            return LLMSlotOnceResult(gate_reason="llm_slot_busy")
+            return LLMSlotOnceResult(
+                gate_reason="llm_slot_busy",
+                gated_job_types=tuple(sorted(allowed_set)),
+            )
 
         while True:
             if time.monotonic() >= deadline:
-                return LLMSlotOnceResult(timed_out=True)
-
-            async with session_factory() as session:
-                gate = await load_enrichment_gate(
-                    session,
-                    is_run_once=True,
-                    llm_configured=llm_adapter.configured,
+                return LLMSlotOnceResult(
+                    gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                    timed_out=True,
+                    gated_job_types=tuple(sorted(gated_types)),
                 )
-            if not gate.allow_any:
-                return LLMSlotOnceResult(gate_reason=gate.reason)
+
+            filters, c_gate, e_gate = await _evaluate_active_filters()
+            if not filters:
+                return LLMSlotOnceResult(
+                    gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                    gated_job_types=tuple(sorted(gated_types)),
+                )
 
             async with session_factory() as session:
                 job = await claim_next_job(
                     session,
                     worker_id=worker_id,
-                    job_types=LLM_JOB_TYPES,
+                    job_types=tuple(filters.keys()),
                     lease_seconds=lease_seconds,
                     feed_id=feed_id,
-                    max_priority=gate.max_priority,
+                    job_type_max_priorities=filters,
                 )
                 await session.commit()
 
             if job is None:
+                # Sweep next steady-state semantic recovery chunk when queue is clear (J-03-F1)
+                if "cluster_item" in filters:
+                    swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
+                    if swept > 0:
+                        continue
+
                 if io_done.is_set():
-                    # Re-check once after I/O finishes in case extract_content just enqueued
                     async with session_factory() as session:
                         job = await claim_next_job(
                             session,
                             worker_id=worker_id,
-                            job_types=LLM_JOB_TYPES,
+                            job_types=tuple(filters.keys()),
                             lease_seconds=lease_seconds,
                             feed_id=feed_id,
-                            max_priority=gate.max_priority,
+                            job_type_max_priorities=filters,
                         )
                         await session.commit()
                     if job is None:
-                        return LLMSlotOnceResult()
+                        if "cluster_item" in filters:
+                            swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
+                            if swept > 0:
+                                continue
+                        return LLMSlotOnceResult(
+                            gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                            gated_job_types=tuple(sorted(gated_types)),
+                        )
                 else:
                     work_changed.clear()
                     wait_budget = min(0.5, max(0.05, deadline - time.monotonic()))
@@ -714,17 +1146,41 @@ async def run_llm_once_slot(
                     continue
 
             try:
-                outage_reason = await execute_enrich_job_with_breaker(
-                    session_factory,
-                    llm_adapter,
-                    job=job,
-                    worker_id=worker_id,
-                    breaker=breaker,
-                    settings=cfg,
-                    counters=counters,
-                    heartbeat_interval=heartbeat_interval_seconds,
-                    lease_seconds=lease_seconds,
-                )
+                if job.job_type == "cluster_item":
+                    await execute_cluster_job_with_breaker(
+                        session_factory,
+                        llm_adapter,
+                        job=job,
+                        worker_id=worker_id,
+                        embed_breaker=embed_breaker,
+                        chat_breaker=chat_breaker,
+                        settings=cfg,
+                        counters=counters,
+                        heartbeat_interval=heartbeat_interval_seconds,
+                        lease_seconds=lease_seconds,
+                    )
+                    if not embed_breaker.is_open and cfg.embed_configured:
+                        embed_health_verified = True
+                    if chat_breaker.is_open and enrich_enabled:
+                        enrich_enabled = False
+                        _record_gate("enrich_item", chat_breaker.reason)
+                else:
+                    outage_reason = await execute_enrich_job_with_breaker(
+                        session_factory,
+                        llm_adapter,
+                        job=job,
+                        worker_id=worker_id,
+                        breaker=chat_breaker,
+                        settings=cfg,
+                        counters=counters,
+                        heartbeat_interval=heartbeat_interval_seconds,
+                        lease_seconds=lease_seconds,
+                    )
+                    if outage_reason is not None:
+                        enrich_enabled = False
+                        _record_gate("enrich_item", outage_reason)
+                    else:
+                        chat_health_verified = True
             except asyncio.CancelledError:
                 async with session_factory() as session:
                     await release_job_on_shutdown(
@@ -735,7 +1191,3 @@ async def run_llm_once_slot(
                     )
                     await session.commit()
                 raise
-
-            if outage_reason is not None:
-                # Breaker opened during run-once -> exit LLM slot immediately as deferred (W-04)
-                return LLMSlotOnceResult(gate_reason=outage_reason)

@@ -509,6 +509,7 @@ describe("1c-T03 reconciliation, Dexie indexes, timestamp normalization & evicti
       default_sort: "date",
       density: "compact",
       auto_mark_read_on_select: true,
+      groupClusters: true,
     });
     expect((await getUiPrefs(db)).theme).toBe("dark");
 

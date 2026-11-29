@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, SessionTransaction
 from smartrss.db.models import (
     AppSettings,
     Category,
+    Cluster,
     Feed,
     InterestProfile,
     Item,
@@ -64,6 +65,7 @@ FEED_SYNCED_COLUMNS: frozenset[str] = frozenset(
 ITEM_SYNCED_COLUMNS: frozenset[str] = frozenset(
     {
         "feed_id",
+        "cluster_id",
         "guid",
         "raw_url",
         "canonical_url",
@@ -100,6 +102,22 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "enrichment_cron_expression",
         "enrichment_window_minutes",
         "enrichment_timezone",
+        "clustering_enabled",
+        "cluster_window_hours",
+        "cluster_max_span_hours",
+        "cluster_borderline_llm_enabled",
+        "cluster_model_thresholds",
+    }
+)
+
+CLUSTER_SYNCED_COLUMNS: frozenset[str] = frozenset(
+    {
+        "representative_item_id",
+        "title",
+        "max_relevance_tier",
+        "last_seen_at",
+        "item_count",
+        "deleted_at",
     }
 )
 
@@ -109,6 +127,7 @@ SYNCED_TABLES: frozenset[str] = frozenset(
     {
         "categories",
         "feeds",
+        "clusters",
         "items",
         "app_settings",
         "interest_profiles",
@@ -233,6 +252,22 @@ async def execute_synced(
 def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | None:
     if isinstance(obj, Category):
         return ("category", obj.id)
+    if isinstance(obj, Cluster):
+        is_synced = obj.item_count >= 2 and obj.deleted_at is None
+        if is_new:
+            return ("cluster", obj.id) if is_synced else None
+        state = inspect(obj)
+        count_hist = state.attrs["item_count"].history
+        del_hist = state.attrs["deleted_at"].history
+        prev_count = count_hist.deleted[0] if count_hist.deleted else obj.item_count
+        prev_del = del_hist.deleted[0] if del_hist.deleted else obj.deleted_at
+        was_synced = (prev_count is not None and int(prev_count) >= 2) and prev_del is None
+        if not (was_synced or is_synced):
+            return None
+        for col in CLUSTER_SYNCED_COLUMNS:
+            if state.attrs[col].history.has_changes():
+                return ("cluster", obj.id)
+        return None
     if isinstance(obj, Item):
         if is_new:
             return ("item", obj.id)

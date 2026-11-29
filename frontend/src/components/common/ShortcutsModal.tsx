@@ -2,6 +2,7 @@ const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ["j / ↓", "Select next item"],
   ["k / ↑", "Select previous item"],
   ["m", "Toggle selected item read / unread"],
+  ["Shift + M", "Mark all unread items in selected story cluster read"],
   ["s", "Toggle selected item starred"],
   ["o / Enter", "Open external article URL in new tab & mark read"],
   ["/", "Focus global search bar"],

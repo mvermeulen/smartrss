@@ -89,8 +89,8 @@ async def _clean_db_for_integration(
             await conn.execute(
                 sa.text(
                     "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                    "item_enrichments, item_tags, tags, items, feeds, categories, "
-                    "sync_changes, pairing_codes, devices "
+                    "item_embeddings, cluster_exclusions, item_enrichments, item_tags, tags, "
+                    "items, clusters, feeds, categories, sync_changes, pairing_codes, devices "
                     "RESTART IDENTITY CASCADE"
                 )
             )
@@ -137,6 +137,10 @@ async def _clean_db_for_integration(
                     "enrichment_cron_expression = '0 */2 * * *', "
                     "enrichment_window_minutes = 60, enrichment_timezone = 'UTC', "
                     "llm_unavailable_since = NULL, llm_last_error = NULL, "
+                    "clustering_enabled = TRUE, cluster_window_hours = 72, "
+                    "cluster_max_span_hours = 168, cluster_borderline_llm_enabled = TRUE, "
+                    "cluster_model_thresholds = '{}'::jsonb, "
+                    "embed_unavailable_since = NULL, embed_last_error = NULL, "
                     "updated_at = now() WHERE id = 1"
                 )
             )

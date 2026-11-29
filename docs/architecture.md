@@ -95,13 +95,13 @@ The worker executes six idempotent stages, recording per-stage `queue_wait_ms` a
 
 ### 4.1 Ingestion → Pre-Enrichment Clustering → Mini-Research → Enrichment
 1. **Scheduler** dispatches `poll_feed` when `next_fetch_at <= now()`.
-2. **`poll_feed`** ingests new entries (applying backfill cap on initial poll), commits `items` + `sync_changes` (so items appear immediately in clients as `pending` enrichment), and enqueues `extract_content`.
-3. **`extract_content`** extracts clean article text in an isolated subprocess, updates `search_vector`, and enqueues `cluster_item`.
-4. **`cluster_item`** matches exact `canonical_url` duplicates or computes the canonical `title + lead_excerpt` embedding and assigns/creates a cluster.
-   - If the item is an **exact canonical-URL duplicate** of an already-enriched item in the cluster, it links to the cluster and optionally skips redundant LLM synthesis (marking enrichment `inherited` / referencing primary context) unless distinct commentary exists.
-   - Otherwise, enqueues `mini_research` (if triggered by feed policy/heuristics) or directly `enrich_item`.
+2. **`poll_feed`** ingests new entries (applying backfill cap on initial poll), commits `items` + `sync_changes` (so items appear immediately in clients as `pending` enrichment), and enqueues `extract_content` when `feed.fetch_full_text = true` — or directly enqueues `cluster_item` when `feed.fetch_full_text = false` (`1e` `J-02`, ensuring all feeds pass through deduplication and clustering).
+3. **`extract_content`** extracts clean article text in an isolated subprocess, updates `search_vector` (preserving existing `completed`/`inherited` enrichment terms), and enqueues `cluster_item`.
+4. **`cluster_item`** matches exact cross-feed `canonical_url` duplicates or computes the per-model templated embedding (`title + lead_excerpt`) and assigns/creates a cluster (degrading cleanly to URL-only + `semantic_pending_reason = 'embed_outage'` during embedding outages per `Q-2`), never writing `item_enrichments`, and chains `mini_research` (Phase `1f`) or `enrich_item` for eligible unread items.
 5. **`mini_research`** fetches & extracts primary source(s) in the isolated subprocess, persists `research_sources`, and enqueues `enrich_item`.
-6. **`enrich_item`** runs `LLMAdapter` under the concurrency-1 slot, validates structured JSON, persists `item_enrichments` + LLM `item_tags`, updates `search_vector` and cluster representative/tier, and records an `item` upsert in `sync_changes`.
+6. **`enrich_item`** runs under the concurrency-1 LLM slot (`LOCK_LLM_SLOT`):
+   - **Lazy pre-LLM exact-URL inheritance (`1e` `J-01`)**: Before invoking the chat LLM, checks whether an exact-URL cross-feed primary `A` in the same cluster has `status = 'completed'` (without distinct linkblog commentary); if so, copies `A`'s enrichment as `status = 'inherited'` (`inherited_from_item_id = A.id`, 0 LLM calls). If an earlier primary `A` has an active `enrich_item` job in flight, defers cleanly (`inherit_deferrals` cap) until `A` completes or leaves the cluster, falling back to normal LLM enrichment on any primary split/skip/failure.
+   - Otherwise, runs `LLMAdapter`, validates structured JSON, persists `item_enrichments` + LLM `item_tags`, refreshes any already-`inherited` cluster peers, updates `search_vector` and cluster representative/tier, and records `item` (+ multi-item `cluster`) upserts in `sync_changes`.
 
 ### 4.2 Detached Reading, Reconnect Sync & Restore Recovery
 1. On home Wi-Fi, client checks `/api/v1/health`, flushes any pending outbox via `POST /api/v1/sync/push` (processing per-mutation `applied`/`superseded`/`rejected` responses), and pulls `GET /api/v1/sync/pull?since_seq=<cursor>`.

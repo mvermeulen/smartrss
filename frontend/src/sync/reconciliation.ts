@@ -85,6 +85,12 @@ export function applyOutboxToItem(
         current.read_state_updated_at = m.client_timestamp;
         current.unexpired_at = null;
       }
+    } else if (
+      m.type === "split_cluster" &&
+      m.item_id === current.id &&
+      current.cluster_id === m.source_cluster_id
+    ) {
+      current.cluster_id = null;
     }
   }
 
@@ -107,6 +113,7 @@ export function applyOutboxToSearchItem(
   const overlaid = applyOutboxToItem(syntheticBase, outboxRows);
   return {
     ...searchItem,
+    cluster_id: overlaid.cluster_id,
     state: overlaid.state,
     is_starred: overlaid.is_starred,
     read_at: overlaid.read_at,
@@ -167,6 +174,7 @@ export function mergeItemSnapshotIntoBase(
 ): LocalItemBaseRecord {
   return {
     ...base,
+    ...(snap.cluster_id !== undefined ? { cluster_id: snap.cluster_id } : {}),
     state: snap.state,
     is_starred: snap.is_starred,
     read_at: snap.read_at,
@@ -199,7 +207,11 @@ export function collectProtectedItemIds(outboxRows: readonly OutboxRow[]): Set<s
   const ids = new Set<string>();
   for (const row of outboxRows) {
     const m = row.payload;
-    if (m.type === "item_set_state" || m.type === "item_set_starred") {
+    if (
+      m.type === "item_set_state" ||
+      m.type === "item_set_starred" ||
+      m.type === "split_cluster"
+    ) {
       ids.add(m.item_id);
     } else if (m.type === "item_mark_bulk_read") {
       if (m.item_ids) {
@@ -279,26 +291,60 @@ export async function evictStaleLocalItems(
   assertLockInTx?: () => Promise<void>,
 ): Promise<string[]> {
   const evictedIds: string[] = [];
-  await db.transaction("rw", [db.client_meta, db.items_base, db.items, db.outbox], async () => {
-    if (assertLockInTx) {
-      await assertLockInTx();
-    }
-    const allOutbox = await db.outbox.toArray();
-    const protectedIds = collectProtectedItemIds(allOutbox);
-    const displayItems = await db.items.toArray();
-    for (const item of displayItems) {
-      if (protectedIds.has(item.id)) {
-        continue;
+  await db.transaction(
+    "rw",
+    [db.client_meta, db.items_base, db.items, db.clusters, db.outbox],
+    async () => {
+      if (assertLockInTx) {
+        await assertLockInTx();
       }
-      if (isItemOutOfWindow(item, nowMs)) {
-        evictedIds.push(item.id);
+      const allOutbox = await db.outbox.toArray();
+      const protectedIds = collectProtectedItemIds(allOutbox);
+      const displayItems = await db.items.toArray();
+      const evictedSet = new Set<string>();
+      for (const item of displayItems) {
+        if (protectedIds.has(item.id)) {
+          continue;
+        }
+        if (isItemOutOfWindow(item, nowMs)) {
+          evictedIds.push(item.id);
+          evictedSet.add(item.id);
+        }
       }
-    }
-    if (evictedIds.length > 0) {
-      await db.items.bulkDelete(evictedIds);
-      await db.items_base.bulkDelete(evictedIds);
-    }
-  });
+      if (evictedIds.length > 0) {
+        await db.items.bulkDelete(evictedIds);
+        await db.items_base.bulkDelete(evictedIds);
+
+        // Evict orphan clusters referenced by zero remaining items/items_base and zero pending split_cluster rows (1e §8.1)
+        const allClusters = await db.clusters.toArray();
+        if (allClusters.length > 0) {
+          const referencedClusters = new Set<string>();
+          for (const item of displayItems) {
+            if (!evictedSet.has(item.id) && item.cluster_id) {
+              referencedClusters.add(item.cluster_id);
+            }
+          }
+          const remainingBase = await db.items_base.toArray();
+          for (const base of remainingBase) {
+            if (base.cluster_id) {
+              referencedClusters.add(base.cluster_id);
+            }
+          }
+          for (const row of allOutbox) {
+            if (row.payload.type === "split_cluster") {
+              referencedClusters.add(row.payload.source_cluster_id);
+            }
+          }
+          const orphanClusterIds = allClusters
+            .map((c) => c.id)
+            .filter((cid) => !referencedClusters.has(cid));
+          if (orphanClusterIds.length > 0) {
+            await db.clusters.bulkDelete(orphanClusterIds);
+          }
+        }
+      }
+    },
+  );
   return evictedIds;
 }
 
@@ -318,6 +364,10 @@ export function humanizeRejectionReason(reason: string | null): string {
       return "Duplicate mutation ID conflicted with an earlier device request.";
     case "unsupported_mutation_type":
       return "Server version does not support this mutation type yet.";
+    case "cluster_changed":
+      return "Article already moved to a different story cluster on the server.";
+    case "already_singleton":
+      return "Article is already in its own standalone story.";
     default:
       return reason ? `Server rejected change (${reason}).` : "Server rejected change.";
   }

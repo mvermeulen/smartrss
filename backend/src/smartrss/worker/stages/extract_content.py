@@ -16,9 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from smartrss.config import get_settings
 from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, Tag
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.url_canon import compute_text_hash
 from smartrss.extract.client import extract_html_isolated
-from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
+from smartrss.jobs.queue import DEFAULT_CLUSTER_MAX_ATTEMPTS, enqueue_or_mark_rerun
 from smartrss.search.fts import rebuild_item_search_vector
 from smartrss.security.safe_http import (
     DomainRateLimiter,
@@ -119,7 +120,7 @@ async def _set_extraction_status(
                 sa.select(ItemEnrichment.tldr, ItemEnrichment.takeaways).where(
                     ItemEnrichment.item_id == item_id,
                     ItemEnrichment.is_current.is_(True),
-                    ItemEnrichment.status == "completed",
+                    ItemEnrichment.status.in_(ENRICHED_STATUSES),
                 )
             )
         ).one_or_none()
@@ -151,18 +152,21 @@ async def _set_extraction_status(
     if callable(on_before_enqueue_enrich):
         await on_before_enqueue_enrich()
 
-    # Chain extract_content -> enrich_item for active feeds & unread items (FR-FEED-05, Q-2, W-02)
-    if item_feed is not None and item_feed.state == "unread" and item_feed.feed_status == "active":
+    # Chain extract_content -> cluster_item -> enrich_item for active/unread & muted/read (J-02)
+    if item_feed is not None and (
+        (item_feed.feed_status == "active" and item_feed.state == "unread")
+        or (item_feed.feed_status == "muted" and item_feed.state == "read")
+    ):
         await enqueue_or_mark_rerun(
             session,
-            job_type="enrich_item",
+            job_type="cluster_item",
             dedupe_key=f"item:{item_id}",
             feed_id=item_feed.feed_id,
             item_id=item_id,
             run_id=run_id,
             priority=90 if is_backfill else 50,
-            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-            payload={"is_backfill": is_backfill},
+            max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
+            payload={"is_backfill": is_backfill, "chain_enrich": True},
             bump_existing=not is_backfill,
         )
 

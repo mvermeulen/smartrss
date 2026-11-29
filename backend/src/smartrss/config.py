@@ -84,6 +84,18 @@ class Settings(BaseSettings):
         default=30, alias="LLM_HEALTH_CACHE_SECONDS", ge=5, le=300
     )
 
+    # Milestone 1e: Operator-configured embedding endpoint (env-only, NFR-SEC-04)
+    llm_embed_model: str = Field(default="nomic-embed-text:latest", alias="LLM_EMBED_MODEL")
+    llm_embed_runtime: Literal["", "ollama", "llamacpp"] = Field(
+        default="", alias="LLM_EMBED_RUNTIME"
+    )
+    llm_embed_base_url: str = Field(default="", alias="LLM_EMBED_BASE_URL")
+    llm_embed_api_key: str = Field(default="", alias="LLM_EMBED_API_KEY")
+    llm_embed_timeout_seconds: int = Field(
+        default=30, alias="LLM_EMBED_TIMEOUT_SECONDS", ge=5, le=120
+    )
+    llm_embed_batch_size: int = Field(default=16, alias="LLM_EMBED_BATCH_SIZE", ge=1, le=64)
+
     synclog_strict_guard: bool = Field(default=False, alias="SYNCLOG_STRICT_GUARD")
     fts_language: str = Field(default="english", alias="FTS_LANGUAGE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -109,7 +121,7 @@ class Settings(BaseSettings):
             raise ValueError("Wildcards are forbidden in ALLOWED_HOSTS")
         return value
 
-    @field_validator("llm_base_url")
+    @field_validator("llm_base_url", "llm_embed_base_url")
     @classmethod
     def _validate_llm_base_url(cls, value: str) -> str:
         cleaned = value.strip()
@@ -117,13 +129,13 @@ class Settings(BaseSettings):
             return ""
         parsed = urlsplit(cleaned)
         if parsed.scheme.lower() not in ("http", "https"):
-            raise ValueError("LLM_BASE_URL must use http:// or https:// scheme")
+            raise ValueError("LLM base URL must use http:// or https:// scheme")
         if not parsed.hostname:
-            raise ValueError("LLM_BASE_URL must include a non-empty host")
+            raise ValueError("LLM base URL must include a non-empty host")
         if parsed.username is not None or parsed.password is not None:
-            raise ValueError("LLM_BASE_URL must not embed credentials")
+            raise ValueError("LLM base URL must not embed credentials")
         if parsed.query or parsed.fragment:
-            raise ValueError("LLM_BASE_URL must not contain a query string or fragment")
+            raise ValueError("LLM base URL must not contain a query string or fragment")
         return cleaned.rstrip("/")
 
     @field_validator("llm_chat_model")
@@ -132,6 +144,14 @@ class Settings(BaseSettings):
         cleaned = value.strip()
         if not cleaned or len(cleaned) > 200:
             raise ValueError("LLM_CHAT_MODEL must be 1..200 non-whitespace characters")
+        return cleaned
+
+    @field_validator("llm_embed_model")
+    @classmethod
+    def _validate_llm_embed_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) > 200:
+            raise ValueError("LLM_EMBED_MODEL must be <= 200 characters")
         return cleaned
 
     @field_validator("llm_keep_alive")
@@ -160,6 +180,26 @@ class Settings(BaseSettings):
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_base_url)
+
+    @property
+    def effective_embed_runtime(self) -> Literal["ollama", "llamacpp"]:
+        if self.llm_embed_runtime:
+            return self.llm_embed_runtime
+        return self.llm_runtime
+
+    @property
+    def effective_embed_base_url(self) -> str:
+        return self.llm_embed_base_url or self.llm_base_url
+
+    @property
+    def effective_embed_api_key(self) -> str:
+        if self.llm_embed_base_url:
+            return self.llm_embed_api_key
+        return self.llm_embed_api_key or self.llm_api_key
+
+    @property
+    def embed_configured(self) -> bool:
+        return bool(self.effective_embed_base_url and self.llm_embed_model)
 
 
 @lru_cache(maxsize=1)

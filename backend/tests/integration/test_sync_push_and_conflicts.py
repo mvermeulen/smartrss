@@ -245,7 +245,7 @@ async def test_1b_t05_push_idempotency_payload_hash_concurrent_retry_and_expired
                 {
                     "client_mutation_id": mid_reserved,
                     "client_timestamp": t_mut,
-                    "type": "split_cluster",
+                    "type": "item_feedback",
                     "item_id": str(item_1),
                 },
                 {

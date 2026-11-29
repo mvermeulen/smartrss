@@ -42,6 +42,9 @@ from smartrss.jobs.queue import (
     release_job_without_attempt,
 )
 from smartrss.llm.adapter import (
+    BorderlineConfirmResult,
+    EmbeddingCallResult,
+    EmbedHealthStatus,
     EnrichmentCallResult,
     EnrichmentParseError,
     LLMAdapter,
@@ -189,10 +192,57 @@ class FakeLLMAdapter(LLMAdapter):
     ) -> LLMHealthStatus:
         return self._health
 
+    async def check_embed_health(
+        self, *, force: bool = False, model: str | None = None
+    ) -> EmbedHealthStatus:
+        eff_model = (model if model is not None else self._settings.llm_embed_model).strip()
+        return EmbedHealthStatus(
+            configured=bool(eff_model and self._settings.effective_embed_base_url),
+            enabled=bool(eff_model),
+            runtime="ollama",
+            model_name=eff_model,
+            status="ok" if self._health.configured and eff_model else "unconfigured",
+            checked_at=self._health.checked_at,
+        )
+
+    async def embed(self, texts: Any, *, model: str | None = None) -> EmbeddingCallResult:
+        eff_model = (model if model is not None else self._settings.llm_embed_model).strip()
+        vectors = [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+        return EmbeddingCallResult(
+            model_name=eff_model or "nomic-embed-text:latest",
+            dimensions=4,
+            vectors=vectors,
+            prompt_tokens=16,
+            latency_ms=5,
+        )
+
+    async def confirm_same_story(
+        self,
+        *,
+        title_a: str,
+        excerpt_a: str,
+        title_b: str,
+        excerpt_b: str,
+        model: str | None = None,
+        nonce: str | None = None,
+    ) -> BorderlineConfirmResult:
+        return BorderlineConfirmResult(
+            same_story=False,
+            reason="fake_adapter_default",
+            model_name=model or self._settings.llm_chat_model,
+            latency_ms=5,
+        )
+
     async def unload_models(self, model_names: Any) -> LLMUnloadResult:
         names = list(model_names)
         self.unload_calls.append(names)
         return LLMUnloadResult(attempted=True, unloaded_models=names)
+
+    async def unload_embed_model(self, model: str | None = None) -> LLMUnloadResult:
+        eff_model = (model if model is not None else self._settings.llm_embed_model).strip()
+        if not eff_model:
+            return LLMUnloadResult(attempted=False)
+        return LLMUnloadResult(attempted=True, unloaded_models=[eff_model])
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +269,7 @@ async def test_1d_t06_migration_0004_seed_upgrade_and_pre0004_sync(
         alembic_command.upgrade(cfg, "0003_user_test_metrics_canon")
 
         # Upgrade 0003 -> 0004: verify 2 sync_changes emitted (W-13)
-        alembic_command.upgrade(cfg, "head")
+        alembic_command.upgrade(cfg, "0004_milestone_1d_llm_enrich")
         sync_eng = sa.create_engine(scratch_url)
         try:
             with sync_eng.connect() as conn:
@@ -567,22 +617,42 @@ async def test_1d_t08_end_to_end_extract_to_enrich_and_eligibility(
         await s.commit()
         item1_id, item2_id = items[0].id, items[1].id
 
+    from smartrss.worker.stages.cluster_item import run_cluster_item
+
     adapter = FakeLLMAdapter()
+    # 1e: extract_content chains cluster_item, which then chains enrich_item for active unread items
     for _ in range(2):
         async with session_factory() as s:
-            job = await claim_next_job(s, worker_id="w1", job_types=["enrich_item"])
+            c_job = await claim_next_job(s, worker_id="w1", job_types=["cluster_item"])
             await s.commit()
-        assert job is not None
-        res = await run_enrich_item(
+        assert c_job is not None
+        await run_cluster_item(
             session_factory,
             adapter,
-            job=job,
+            job=c_job,
             worker_id="w1",
-            claimed_attempt=job.attempts,
+            claimed_attempt=c_job.attempts,
             queue_wait_ms=0,
             started_monotonic=time.monotonic(),
+            settings=adapter.settings,
         )
-        assert res.completed_atomically is True
+
+    async with session_factory() as s:
+        job = await claim_next_job(s, worker_id="w1", job_types=["enrich_item"])
+        await s.commit()
+    assert job is not None
+    res = await run_enrich_item(
+        session_factory,
+        adapter,
+        job=job,
+        worker_id="w1",
+        claimed_attempt=job.attempts,
+        queue_wait_ms=0,
+        started_monotonic=time.monotonic(),
+    )
+    assert res.completed_atomically is True
+    async with session_factory() as s:
+        assert await claim_next_job(s, worker_id="w1", job_types=["enrich_item"]) is None
 
     async with session_factory() as s:
         enr1 = (

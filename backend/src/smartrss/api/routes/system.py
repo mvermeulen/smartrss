@@ -12,12 +12,21 @@ from smartrss.api.deps import get_current_device, get_db_session, get_engine, ge
 from smartrss.api.schemas import (
     DeadLetterJobResponse,
     DeadLetterListResponse,
+    EmbeddingHealthResponse,
     LLMHealthResponse,
     PipelineRunResponse,
     SystemHealthResponse,
 )
 from smartrss.db.engine import check_db_health
-from smartrss.db.models import AppSettings, Device, Job, PipelineRun, SyncState
+from smartrss.db.models import (
+    AppSettings,
+    Device,
+    Item,
+    ItemEmbedding,
+    Job,
+    PipelineRun,
+    SyncState,
+)
 from smartrss.jobs.metrics import query_metrics_summary
 from smartrss.jobs.queue import (
     ActiveJobCollisionError,
@@ -64,19 +73,65 @@ async def system_health(
         .scalars()
         .all()
     )
-    effective_model = await load_effective_model(session, getattr(llm_adapter, "settings", None))
+    adapter_settings = getattr(llm_adapter, "settings", None)
+    effective_model = await load_effective_model(session, adapter_settings)
+    embed_model_name = (
+        adapter_settings.llm_embed_model.strip() if adapter_settings is not None else ""
+    )
+    embed_is_configured = (
+        bool(adapter_settings.embed_configured) if adapter_settings is not None else False
+    )
 
-    # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM probe (H-05, C6)
+    embed_dimensions: int | None = None
+    if embed_model_name:
+        dim_row = (
+            await session.execute(
+                sa.select(ItemEmbedding.dimensions)
+                .where(ItemEmbedding.model_name == embed_model_name)
+                .order_by(ItemEmbedding.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if dim_row is not None:
+            embed_dimensions = int(dim_row)
+
+    # Pass-2 note: exclude pending reasons for unconfigured runtimes from actionable pending count
+    counted_reasons: list[str] = []
+    if embed_is_configured:
+        counted_reasons.append("embed_outage")
+        if llm_adapter.configured:
+            counted_reasons.append("chat_outage")
+    if counted_reasons:
+        semantic_pending_count = int(
+            (
+                await session.execute(
+                    sa.select(sa.func.count())
+                    .select_from(Item)
+                    .where(Item.semantic_pending_reason.in_(counted_reasons))
+                )
+            ).scalar_one()
+        )
+    else:
+        semantic_pending_count = 0
+
+    # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM probes (H-05, C6)
     instance_epoch = sync_state.instance_epoch
     current_seq = sync_state.current_seq
     unavailable_since = settings_row.llm_unavailable_since if settings_row is not None else None
     worker_err = settings_row.llm_last_error if settings_row is not None else None
+    embed_unavailable_since = (
+        settings_row.embed_unavailable_since if settings_row is not None else None
+    )
+    embed_worker_err = settings_row.embed_last_error if settings_row is not None else None
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
     await session.rollback()
 
     llm_probe = await llm_adapter.check_llm_health(force=False, model=effective_model)
+    embed_probe = await llm_adapter.check_embed_health(force=False)
     breaker_open = unavailable_since is not None
     combined_error = llm_probe.error or worker_err
+    embed_breaker_open = embed_unavailable_since is not None
+    embed_combined_error = embed_probe.error or embed_worker_err
 
     return SystemHealthResponse(
         db="ok" if db_ok else "error",
@@ -97,6 +152,20 @@ async def system_health(
             checked_at=llm_probe.checked_at,
             error=combined_error,
             warnings=llm_probe.warnings,
+        ),
+        embedding=EmbeddingHealthResponse(
+            configured=embed_probe.configured,
+            enabled=embed_probe.enabled,
+            runtime=embed_probe.runtime,
+            model_name=embed_probe.model_name,
+            status=embed_probe.status,
+            dimensions=embed_dimensions,
+            semantic_pending_count=semantic_pending_count,
+            unavailable_since=embed_unavailable_since,
+            breaker_open=embed_breaker_open,
+            checked_at=embed_probe.checked_at,
+            error=embed_combined_error,
+            warnings=embed_probe.warnings,
         ),
     )
 
