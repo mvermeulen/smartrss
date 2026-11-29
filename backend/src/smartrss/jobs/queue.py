@@ -824,8 +824,52 @@ async def reap_stale_leases(
         for item_id in dead_extract_items:
             await on_extract_dead_letter(item_id)
     if on_cluster_dead_letter is not None:
+        handled_cluster_items: set[uuid.UUID] = set()
         for item_id, payload in dead_cluster_items:
             await on_cluster_dead_letter(item_id, LEASE_EXPIRED_ERROR, payload)
+            handled_cluster_items.add(item_id)
+
+        # X-03-F4: Idempotent repair sweep for any previously failed cluster_item whose post-commit
+        # dead-letter callback was lost to a crash, SIGKILL, or shutdown timeout. Runs lock-free
+        # against jobs so each callback preserves strict items -> clusters -> jobs -> sync_state.
+        async with session_factory() as repair_session:
+            orphan_rows = (
+                await repair_session.execute(
+                    sa.text(
+                        """
+                        SELECT DISTINCT ON (j.item_id)
+                               j.item_id,
+                               j.last_error,
+                               j.payload
+                        FROM jobs j
+                        JOIN items i ON i.id = j.item_id
+                        WHERE j.job_type = 'cluster_item'
+                          AND j.status = 'failed'
+                          AND i.cluster_id IS NULL
+                          AND NOT (j.item_id = ANY(CAST(:handled_ids AS uuid[])))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM jobs j2
+                              WHERE j2.job_type = 'cluster_item'
+                                AND j2.item_id = j.item_id
+                                AND j2.status IN ('queued', 'running')
+                          )
+                        ORDER BY j.item_id, j.id DESC
+                        """
+                    ),
+                    {"handled_ids": list(handled_cluster_items)},
+                )
+            ).all()
+        for orphan_item_id, orphan_err, orphan_payload in orphan_rows:
+            orphan_uid = (
+                orphan_item_id
+                if isinstance(orphan_item_id, uuid.UUID)
+                else uuid.UUID(str(orphan_item_id))
+            )
+            await on_cluster_dead_letter(
+                orphan_uid,
+                str(orphan_err) if orphan_err else LEASE_EXPIRED_ERROR,
+                dict(orphan_payload) if isinstance(orphan_payload, dict) else {},
+            )
     if on_enrich_dead_letter is not None:
         for item_id in dead_enrich_items:
             await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)

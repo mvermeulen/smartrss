@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1e` at `5e68fe8` (implementation commit; approved design at `078668d`; base `main` = `6901b95`). The implementation diff `078668d..5e68fe8` touches 76 files, +11,695 / −483. Committed branch diff (no process deviation).
 - **Specs checked:** [`1e` design](../design/1e-deduplication-and-clustering.md) (Approved 2026-11-28), [`1e` design review](2026-11-28-1e-design-review.md) (`J-01`–`J-14`, `J-03-F1`, `J-06-F1`, `RR-J1`–`RR-J3`), `data-model.md`, `architecture.md`, ADR 0001/0003/0004/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 4)`
+- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 5)`
 
 ## Review outcome
 
@@ -491,5 +491,54 @@ All 3 verification pass-2 follow-ups (`X-01-F2`, `X-03-F2`, `X-09-F2`) have been
 
 ### Post-Resolution Verification — Pass 4 (`make check`)
 - **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **293 passed, 2 deselected**, total coverage **92.53%** (all critical-90 gates pass: `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 91.30%).
+- **Client runner**: **32 passed** (94.87% coverage).
+- **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).
+
+## Verification pass 4 (2026-11-29)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass against fix commit `9948d2c`.
+- **`make check`** (exit `0`): backend **293 passed**, 2 deselected, coverage **92.51%**, all critical-module gates OK; second backend suite 32 passed (94.87%); frontend **73 passed**, critical-90 gate OK. These match the pass-4 resolution notes.
+- **Owner decision (2026-11-29):** the owner **rejects** the pass-3 residual risk: a daemon stopped mid-reap leaves an item with no cluster. It must be fixed in production, not accepted.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `X-03-F3` | ✅ Resolved (test) | Part (d) now waits for `cluster_id IS NOT NULL` before stopping the daemon.<ul><li>With `await asyncio.sleep(0.2)` injected at the start of `handle_reaped_cluster_dead_letter`, `test_x03` passed **3 of 3** runs.</li><li>Bypassing the shared helper in the daemon `_reaper_loop` (`runner.py:853`) still **fails** `test_x03`, so the test can fail.</li></ul> |
+| Rejected residual risk (shutdown mid-reap) | ⚠️ Partially resolved | **Graceful stop works:** `run_worker_daemon` now waits up to `min(shutdown_grace_seconds, 5.0)` for an in-flight reaper pass (`runner.py:946-952`). I tested it with a temporary test, deleted afterwards. A wrapped `handle_reaped_cluster_dead_letter` signals that it has started and then sleeps 0.5 s. `stop` is set while that callback is still running.<ul><li>With the fix, the item gets a cluster.</li><li>With the fix reverted to `reaper_task.cancel()`, `cluster_id` stays `None`, and the test fails.</li></ul>**However:**<ul><li>**No test in the repo covers this production change.** With it reverted, the full suite stays green (293 passed).</li><li>**A crash still loses the item.** A second temporary test let the reaper commit `failed`, then skipped the callback, as if the process had been killed (`SIGKILL`, OOM kill, power loss). It then ran a full `run_worker_once` restart. The job was `failed`, `cluster_id = None`, `semantic_pending_reason = None`, and nothing recovers the item automatically; only a manual `backfill-clusters` does. A callback that takes longer than the 5 s shutdown bound, for example one blocked on a row lock, reaches the same state.</li></ul>See `X-03-F4`. |
+
+**Counts:** 1 ✅, 1 ⚠️, 0 ❌.
+
+### Follow-ups
+
+#### `X-03-F4` (Minor; the owner rejected the residual risk, so it must be fixed) — A `cluster_item` job dead-lettered by the reaper can leave its item with no cluster permanently
+
+- **Location:** `jobs/queue.py:754-831` (the `failed` transition is committed at `:817`; the callbacks run at `:822-831`, after that commit), and `worker/runner.py:946-952`.
+- **Problem:** The dead-letter callback runs in a separate transaction *after* the job is committed as `failed`. A process that dies or is cancelled between the two steps leaves the item with `cluster_id IS NULL`. Nothing retries the callback: the job is already `failed`, and the next reaper pass only looks at `running` jobs. Pass 4 covers a graceful stop that finishes within 5 s, but has no test. Crashes, and callbacks that outlast the shutdown bound, still reach the state that `X-03` set out to remove.
+- **Expected fix — invariant: every item whose `cluster_item` job ends `failed` belongs to a non-deleted cluster, even if the process dies or is cancelled at any point after the reap commit.** Either of these works:
+  - **(a) Make it atomic:** do the work of `mark_cluster_item_failed` in the same transaction that sets the job `failed`. Keep the lock order `items → clusters → jobs → sync_state`.
+  - **(b) Add an idempotent repair sweep:** on daemon start, on every reaper pass and in `run_worker_once`, re-run `handle_reaped_cluster_dead_letter` (with the job's payload) for every `failed` `cluster_item` job whose item still has `cluster_id IS NULL`.
+
+  Keep the graceful-shutdown wait either way.
+- **Regression tests:**
+  1. **Graceful shutdown:** stop the daemon while a delayed `handle_reaped_cluster_dead_letter` is still running, and assert the item gets a cluster. This must fail with `reaper_task.cancel()` restored.
+  2. **Crash:** commit the reap with the callback skipped or raising, then restart through `run_worker_once` and through `run_worker_daemon`. Assert the item gets a cluster and that no `enrich_item` job is created for a `chain_enrich=False` payload. This must fail without the fix.
+- **Note on sibling callbacks:** `on_poll_feed_dead_letter`, `on_extract_dead_letter` and `on_enrich_dead_letter` run after the same commit, so they share this ordering. They come from earlier milestones and are not `1e` findings. The owner may want the same check applied to them, for example whether an item whose extraction dead-letter callback is lost stays `extraction_status = 'pending'`.
+
+### Drift checks
+
+- **Status locations:** `docs/README.md` has one `1e` implementation-review row. The other five status locations still say "`1e` Implemented — In Implementation Review", so they agree.
+- **Files:** no untracked files. Both temporary tests were deleted, and the tree was restored, and clean, after every revert.
+
+---
+
+## Resolutions — Pass 5 (2026-11-29)
+
+`X-03-F4` (crash-safe repair + graceful-shutdown coverage for dead-lettered `cluster_item` jobs) has been resolved on `milestone/1e`.
+
+| ID | Disposition | Fix Summary & Files | Proven Regression Tests & Revert Evidence |
+| :--- | :--- | :--- | :--- |
+| **`X-03-F4`** | **Fixed** | **(1) Idempotent crash-repair sweep (`backend/src/smartrss/jobs/queue.py:826-872`)**: Inside `reap_stale_leases` (whenever `on_cluster_dead_letter` is provided — i.e., `run_worker_once`, `run_worker_daemon` startup, and every daemon reaper tick), after handling freshly reaped items, runs a lock-free `SELECT DISTINCT ON (j.item_id)` query for any `failed` `cluster_item` job whose item still has `cluster_id IS NULL` and no active (`queued`/`running`) `cluster_item` job, and invokes `on_cluster_dead_letter` with that job's saved `payload` (preserving strict `items → clusters → jobs → sync_state` lock order and `chain_enrich=False`). **(2) Graceful daemon shutdown wait (`backend/src/smartrss/worker/runner.py:944-953`)**: Kept the `min(shutdown_grace_seconds, 5.0)` wait for in-flight reaper passes before cancelling `reaper_task`, now directly tested. **(3) Design sync**: Updated `docs/design/1e-deduplication-and-clustering.md` §6.1. | **(1)** `test_x03_f4_graceful_shutdown_waits_for_inflight_reaper_callback` (`tests/integration/test_1e_review_regressions.py`): stops daemon while a 300 ms delayed `handle_reaped_cluster_dead_letter` is in flight; asserts `cluster_id is not None` and zero `enrich_item` jobs. **Revert proof**: reverting `runner.py:946-952` to `reaper_task.cancel()` failed this test in 0.30s. **(2)** `test_x03_f4_crash_mid_reap_repairs_on_run_once_and_daemon_restart`: simulates a hard crash immediately after `reap_stale_leases` commits `status='failed'` (`cluster_id=NULL`), then restarts via `run_worker_once` and via `run_worker_daemon`; both repair `cluster_id is not None` with zero `enrich_item` jobs (`chain_enrich=False`). **Revert proof**: disabling the repair sweep in `jobs/queue.py` failed this test in 0.30s. Zero missing lines in `jobs/queue.py:826-872` (`jobs/queue.py` 93.33%). |
+
+### Post-Resolution Verification — Pass 5 (`make check`)
+- **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **295 passed, 2 deselected**, total coverage **92.52%** (all critical-90 gates pass: `jobs/queue.py` 93.33%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 91.30%).
 - **Client runner**: **32 passed** (94.87% coverage).
 - **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).

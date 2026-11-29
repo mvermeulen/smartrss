@@ -41,7 +41,7 @@ from smartrss.domain.clustering import (
     select_cluster_representative,
 )
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
-from smartrss.jobs.queue import claim_next_job, enqueue_job
+from smartrss.jobs.queue import claim_next_job, enqueue_job, reap_stale_leases
 from smartrss.llm.adapter import (
     BorderlineConfirmResult,
     EmbeddingCallResult,
@@ -68,6 +68,7 @@ from smartrss.worker.llm_slot import (
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.cluster_item import (
     backfill_unclustered_items,
+    handle_reaped_cluster_dead_letter,
     mark_cluster_item_failed,
     re_embed_items,
     run_cluster_item,
@@ -1369,6 +1370,226 @@ async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
             )
         ).scalar_one_or_none()
         assert enr_for_e is None
+
+
+async def test_x03_f4_graceful_shutdown_waits_for_inflight_reaper_callback(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X-03-F4 (1): Stopping run_worker_daemon while a delayed dead-letter callback is in flight
+    lets the reaper pass finish cleanly so the item gets its cluster and honors chain_enrich."""
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        feed = await _create_feed(s, title="X03-F4 Shutdown Feed")
+        it = make_test_item(
+            feed.id,
+            guid="x03f4-shutdown",
+            url="https://x03f4.example.com/graceful-stop",
+            title="X03-F4 Graceful Stop Item",
+        )
+        s.add(it)
+        await sync_log.record(s, [SyncEvent("item", it.id, "upsert")])
+        await s.flush()
+        reap_job_id = await enqueue_job(
+            s,
+            job_type="cluster_item",
+            dedupe_key=f"item:{it.id}",
+            feed_id=feed.id,
+            item_id=it.id,
+            priority=90,
+            max_attempts=1,
+            payload={"chain_enrich": False, "is_backfill": True},
+        )
+        assert reap_job_id is not None
+        await s.execute(
+            sa.update(Job)
+            .where(Job.id == reap_job_id)
+            .values(
+                status="running",
+                attempts=1,
+                locked_by="w:dead-shutdown",
+                lease_expires_at=now - timedelta(minutes=10),
+            )
+        )
+        await s.commit()
+
+    callback_started = asyncio.Event()
+
+    async def _delayed_callback(
+        sf: async_sessionmaker[AsyncSession],
+        item_id: uuid.UUID,
+        error_message: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        callback_started.set()
+        await asyncio.sleep(0.3)
+        await handle_reaped_cluster_dead_letter(sf, item_id, error_message, payload)
+
+    monkeypatch.setattr(
+        "smartrss.worker.runner.handle_reaped_cluster_dead_letter", _delayed_callback
+    )
+    ok_adapter = ScriptedClusterAdapter()
+    http_stub = StubSafeHttpClient(
+        lambda url, _h: FetchResult(200, url, None, {}, b"", "text/plain")
+    )
+    stop_daemon = asyncio.Event()
+    daemon_task = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            http_stub,
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=60.0,
+            shutdown_event=stop_daemon,
+            shutdown_grace_seconds=5.0,
+            idle_poll_seconds=0.02,
+            llm_adapter=ok_adapter,
+            settings=ok_adapter.settings,
+        )
+    )
+    try:
+        await asyncio.wait_for(callback_started.wait(), timeout=3.0)
+        # Immediately request graceful shutdown while the 300ms callback is still mid-flight!
+        stop_daemon.set()
+        await asyncio.wait_for(daemon_task, timeout=5.0)
+    finally:
+        stop_daemon.set()
+        if not daemon_task.done():
+            daemon_task.cancel()
+            await asyncio.gather(daemon_task, return_exceptions=True)
+
+    async with session_factory() as s:
+        ref = await s.get(Item, it.id)
+        assert ref is not None and ref.cluster_id is not None
+        enr_job = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == it.id)
+            )
+        ).scalar_one_or_none()
+        assert enr_job is None
+
+
+async def test_x03_f4_crash_mid_reap_repairs_on_run_once_and_daemon_restart(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """X-03-F4 (2): Hard crash after reap commits status='failed' (skipping the callback) leaves
+    cluster_id=NULL; restarting via run_worker_once OR run_worker_daemon repairs it idempotently
+    and honors payload chain_enrich=False."""
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        feed = await _create_feed(s, title="X03-F4 Crash Feed")
+        await s.commit()
+
+    async def _seed_and_crash_reap(guid: str, url: str, title: str) -> tuple[Item, int]:
+        async with session_factory() as s:
+            it = make_test_item(feed.id, guid=guid, url=url, title=title)
+            s.add(it)
+            await sync_log.record(s, [SyncEvent("item", it.id, "upsert")])
+            await s.flush()
+            jid = await enqueue_job(
+                s,
+                job_type="cluster_item",
+                dedupe_key=f"item:{it.id}",
+                feed_id=feed.id,
+                item_id=it.id,
+                priority=90,
+                max_attempts=1,
+                payload={"chain_enrich": False, "is_backfill": True},
+            )
+            assert jid is not None
+            await s.execute(
+                sa.update(Job)
+                .where(Job.id == jid)
+                .values(
+                    status="running",
+                    attempts=1,
+                    locked_by="w:killed-mid-reap",
+                    lease_expires_at=now - timedelta(minutes=10),
+                )
+            )
+            await s.commit()
+
+        async def _crash_callback(_iid: uuid.UUID, _err: str, _pl: dict[str, Any]) -> None:
+            raise RuntimeError("simulated SIGKILL immediately after reap commit")
+
+        with pytest.raises(RuntimeError, match="simulated SIGKILL"):
+            await reap_stale_leases(session_factory, on_cluster_dead_letter=_crash_callback)
+
+        async with session_factory() as s:
+            job_row = await s.get(Job, jid)
+            item_row = await s.get(Item, it.id)
+            assert job_row is not None and job_row.status == "failed"
+            assert item_row is not None and item_row.cluster_id is None
+        return it, jid
+
+    ok_adapter = ScriptedClusterAdapter()
+    http_stub = StubSafeHttpClient(
+        lambda url, _h: FetchResult(200, url, None, {}, b"", "text/plain")
+    )
+
+    # (a) Crash -> restart via run_worker_once
+    it_once, _ = await _seed_and_crash_reap(
+        "x03f4-crash-once", "https://x03f4.example.com/crash-once", "X03-F4 Crash Once"
+    )
+    run_res = await run_worker_once(
+        db_engine,
+        session_factory,
+        http_stub,
+        stage="cluster",
+        llm_adapter=ok_adapter,
+        settings=ok_adapter.settings,
+    )
+    assert run_res.status == "completed"
+    async with session_factory() as s:
+        ref_once = await s.get(Item, it_once.id)
+        assert ref_once is not None and ref_once.cluster_id is not None
+        enr_once = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == it_once.id)
+            )
+        ).scalar_one_or_none()
+        assert enr_once is None
+
+    # (b) Crash -> restart via run_worker_daemon
+    it_daemon, _ = await _seed_and_crash_reap(
+        "x03f4-crash-daemon", "https://x03f4.example.com/crash-daemon", "X03-F4 Crash Daemon"
+    )
+    stop_daemon = asyncio.Event()
+    daemon_task = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            http_stub,
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=60.0,
+            shutdown_event=stop_daemon,
+            idle_poll_seconds=0.02,
+            llm_adapter=ok_adapter,
+            settings=ok_adapter.settings,
+        )
+    )
+    try:
+        for _ in range(150):
+            async with session_factory() as s:
+                ref_d = await s.get(Item, it_daemon.id)
+                if ref_d is not None and ref_d.cluster_id is not None:
+                    break
+            await asyncio.sleep(0.02)
+    finally:
+        stop_daemon.set()
+        await asyncio.wait_for(daemon_task, timeout=5.0)
+
+    async with session_factory() as s:
+        ref_daemon = await s.get(Item, it_daemon.id)
+        assert ref_daemon is not None and ref_daemon.cluster_id is not None
+        enr_daemon = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == it_daemon.id)
+            )
+        ).scalar_one_or_none()
+        assert enr_daemon is None
 
 
 # ---------------------------------------------------------------------------
