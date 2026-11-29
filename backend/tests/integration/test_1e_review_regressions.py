@@ -1342,10 +1342,16 @@ async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
         )
     )
     try:
-        for _ in range(150):
+        for _ in range(250):
             async with session_factory() as s:
                 dj = await s.get(Job, daemon_reap_job_id)
-                if dj is not None and dj.status == "failed":
+                ref_e_poll = await s.get(Item, it_e.id)
+                if (
+                    dj is not None
+                    and dj.status == "failed"
+                    and ref_e_poll is not None
+                    and ref_e_poll.cluster_id is not None
+                ):
                     break
             await asyncio.sleep(0.02)
     finally:

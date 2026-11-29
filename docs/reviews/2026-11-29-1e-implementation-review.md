@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1e` at `5e68fe8` (implementation commit; approved design at `078668d`; base `main` = `6901b95`). The implementation diff `078668d..5e68fe8` touches 76 files, +11,695 / −483. Committed branch diff (no process deviation).
 - **Specs checked:** [`1e` design](../design/1e-deduplication-and-clustering.md) (Approved 2026-11-28), [`1e` design review](2026-11-28-1e-design-review.md) (`J-01`–`J-14`, `J-03-F1`, `J-06-F1`, `RR-J1`–`RR-J3`), `data-model.md`, `architecture.md`, ADR 0001/0003/0004/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 3)`
+- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 4)`
 
 ## Review outcome
 
@@ -430,5 +430,66 @@ All 3 verification pass-2 follow-ups (`X-01-F2`, `X-03-F2`, `X-09-F2`) have been
 
 ### Post-Resolution Verification — Pass 3 (`make check`)
 - **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **293 passed, 2 deselected**, total coverage **92.51%** (all critical-90 gates pass: `domain/clustering.py` 93.68%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 90.66%, `worker/stages/enrich_item.py` 94.39%, `sync/service.py` 93.56%, `llm/adapter.py` 92.62%, `llm/scheduling.py` 95.68%).
+- **Client runner**: **32 passed** (94.87% coverage).
+- **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).
+
+## Verification pass 3 (2026-11-29)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass against fix commit `ef5e8f8`.
+- **`make check`** (exit **`2`**): backend **1 failed**, 292 passed, 2 deselected (coverage 92.55%). The failure is `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload`, at the new part (d) (`test_1e_review_regressions.py:1359`): `ref_e.cluster_id is None`. No other pytest process was running. Because pytest failed, `make` stopped before the critical-coverage step and its `rm -f coverage.json`. I deleted the leftover `backend/coverage.json`. The resolution notes record a green run with 293 passed.
+- **The failure is timing-dependent; I proved this:**
+  - Run on its own, `test_x03` passed 10 of 10 times.
+  - With a 50 ms `asyncio.sleep` added at the start of `handle_reaped_cluster_dead_letter` (no change in behaviour), it **failed on every run**, with the same assertion.
+- **Cause:**
+  1. `reap_stale_leases` commits `status='failed'` (`jobs/queue.py:817`) *before* it calls `on_cluster_dead_letter` (`:828`).
+  2. Part (d) polls only until it sees `dj.status == "failed"`, then sets `stop_daemon`.
+  3. On shutdown, `run_worker_daemon` calls `reaper_task.cancel()`, which can cancel the callback while it is still running.
+  4. The test then asserts on state the callback had not yet written.
+- **Revert checks:** I disabled each fixed path in turn and ran its test. It **failed** each time:
+  - `X-01-F2`: replacing the item retry (`cluster_item.py:719`) with an unconditional `LLMUnavailableError` fails `test_x01_f2_*`.
+  - `X-03-F2`: dropping the payload in the shared `_reap_stale_leases_with_handlers` (`runner.py:432`) fails `test_x03`. Bypassing the helper **only** in the daemon `_reaper_loop` (`runner.py:853` → bare `reap_stale_leases`) also fails `test_x03`.
+  - `X-09-F2`: disabling the `preserve_provenance` skip (`cluster_item.py:1125`) fails `test_x09`, on `cluster_matched_at`.
+
+  The tree was restored, and clean, after every check.
+- **Sibling paths:** `reap_stale_leases(` now has a single call site (`runner.py:426`), so both worker modes share one set of callbacks.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `X-01-F2` | ✅ Resolved | `test_x01_f2_transient_single_item_500_recovers_via_canary_retry` fails when the retry is removed. |
+| `X-03-F2` | ⚠️ Partially resolved | The shared helper is correct, and both reverts fail `test_x03`. **However, the new daemon part (d) is flaky and turned `make check` red.** See `X-03-F3`. |
+| `X-09-F2` | ✅ Resolved | `test_x09` asserts `cluster_matched_at` in both scenarios, and fails when the skip is removed. |
+
+**Counts:** 2 ✅, 1 ⚠️, 0 ❌.
+
+### Follow-ups
+
+#### `X-03-F3` (Minor; it blocks the green `make check` gate) — Part (d) of the `X-03` test stops the daemon before the reaper callback has run
+
+- **Location:** `tests/integration/test_1e_review_regressions.py:1338-1359`.
+- **Problem:** The loop waits for the job's `failed` status. That status is committed *before* the dead-letter callback runs, and daemon shutdown cancels the reaper task. So the test passes or fails depending on scheduling, and under full-suite load it failed. The production code is correct.
+- **Expected fix — invariant: the test stops the daemon only after the state it asserts on has been written.** Poll until `Item.cluster_id IS NOT NULL` (and the job is `failed`), with a timeout, and only then set `stop_daemon`. To prove it, run the test with a delay injected into `handle_reaped_cluster_dead_letter` (for example 0.2 s): it must still pass. Then run `make check` to green.
+
+### Drift checks
+
+- **Status locations:** `docs/README.md` has one `1e` implementation-review row. The other five status locations still say "`1e` Implemented — In Implementation Review", so they agree.
+- **Critical modules:** unchanged.
+- **Files:** no untracked files remain.
+
+### Residual risks for owner awareness
+
+- **A daemon stopped mid-reap can leave an item with no cluster.** This is in production code and was not introduced by this fix round. The reaper commits the job as `failed`, then runs the dead-letter callback. If the daemon is stopped (`SIGTERM`, then `reaper_task.cancel()`) between those two steps, the item stays with `cluster_id IS NULL` and no job left to fix it. The window is narrow, and `backfill-clusters` recovers such items, because it selects `cluster_id IS NULL`. Accept it, or let the reaper finish its current pass before shutdown, for example by shielding it with a short grace period.
+
+---
+
+## Resolutions — Pass 4 (2026-11-29)
+
+`X-03-F3` (plus the mid-reap daemon shutdown residual risk) has been resolved on `milestone/1e`.
+
+| ID | Disposition | Fix Summary & Files | Proven Regression Test & Delay/Revert Evidence |
+| :--- | :--- | :--- | :--- |
+| **`X-03-F3`** | **Fixed** | **(1)** Updated `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload` part (d) (`backend/tests/integration/test_1e_review_regressions.py:1344-1360`) to poll until **both** `dj.status == "failed"` **and** `ref_e_poll.cluster_id is not None` before setting `stop_daemon`. **(2)** Also closed the production mid-reap shutdown window in `run_worker_daemon` (`backend/src/smartrss/worker/runner.py:944-953`) by waiting up to `min(shutdown_grace_seconds, 5.0)` for `reaper_task` to finish its active pass cleanly on `stop.wait()` before cancelling. | `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload`. **Delay proof**: injecting `await asyncio.sleep(0.2)` at the start of `handle_reaped_cluster_dead_letter` passed `test_x03` **3/3** runs (0.80–0.91s each). **Revert proof**: bypassing `_reap_stale_leases_with_handlers` in `run_worker_daemon._reaper_loop` still fails `test_x03`. |
+
+### Post-Resolution Verification — Pass 4 (`make check`)
+- **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **293 passed, 2 deselected**, total coverage **92.53%** (all critical-90 gates pass: `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 91.30%).
 - **Client runner**: **32 passed** (94.87% coverage).
 - **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).

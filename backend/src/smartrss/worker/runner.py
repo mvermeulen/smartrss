@@ -943,7 +943,13 @@ async def run_worker_daemon(
 
         logger.info("Worker daemon shutting down (grace=%ss)", shutdown_grace_seconds)
         sched_task.cancel()
-        reaper_task.cancel()
+        # Allow any in-flight reaper pass (including post-commit dead-letter callbacks) to finish
+        # cleanly on stop.wait() before cancelling (X-03-F3).
+        _reap_done, reap_pending = await asyncio.wait(
+            {reaper_task}, timeout=min(shutdown_grace_seconds, 5.0)
+        )
+        if reap_pending:
+            reaper_task.cancel()
         await asyncio.gather(sched_task, reaper_task, return_exceptions=True)
 
         worker_group: list[asyncio.Task[object]] = [*io_tasks, llm_task]
