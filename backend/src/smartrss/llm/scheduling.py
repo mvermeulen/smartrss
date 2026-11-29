@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter
 
 INTERACTIVE_MAX_PRIORITY = 49
+DEGRADED_CLUSTER_MAX_PRIORITY = 80
 
 
 class AppSettingsScheduleLike(Protocol):
@@ -96,6 +97,69 @@ def evaluate_enrichment_gate(
         return EnrichmentGateDecision(allow_any=False, reason="llm_paused")
 
     # Owner decision Q-6: quiet hours and cron windows are daemon-only; run-once bypasses both
+    if is_run_once:
+        return EnrichmentGateDecision(allow_any=True, max_priority=None, reason=None)
+
+    try:
+        tz = ZoneInfo(settings_row.enrichment_timezone)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("UTC")
+    local_now = now_utc.astimezone(tz)
+
+    if settings_row.llm_quiet_hours_enabled and is_in_quiet_hours(
+        local_now.hour,
+        settings_row.llm_quiet_hours_start,
+        settings_row.llm_quiet_hours_end,
+    ):
+        return EnrichmentGateDecision(
+            allow_any=True,
+            max_priority=INTERACTIVE_MAX_PRIORITY,
+            reason="quiet_hours",
+        )
+
+    if settings_row.enrichment_schedule_mode == "cron_window":
+        try:
+            in_window = is_in_cron_window(
+                settings_row.enrichment_cron_expression,
+                settings_row.enrichment_window_minutes,
+                local_now,
+            )
+        except Exception:
+            in_window = False
+        if not in_window:
+            return EnrichmentGateDecision(
+                allow_any=True,
+                max_priority=INTERACTIVE_MAX_PRIORITY,
+                reason="outside_cron_window",
+            )
+
+    return EnrichmentGateDecision(allow_any=True, max_priority=None, reason=None)
+
+
+def evaluate_cluster_gate(
+    settings_row: AppSettingsScheduleLike,
+    *,
+    now_utc: datetime,
+    is_run_once: bool,
+    embed_configured: bool,
+    embed_breaker_open: bool = False,
+) -> EnrichmentGateDecision:
+    """Pure, deterministic scheduling gate for claiming cluster_item jobs (1e §6.2, Q-2, J-03)."""
+    # URL-only clustering (unconfigured or degraded during embed outage) uses zero GPU -> always on
+    if not embed_configured:
+        return EnrichmentGateDecision(
+            allow_any=True, max_priority=None, reason="url_only_unconfigured"
+        )
+    if embed_breaker_open:
+        return EnrichmentGateDecision(
+            allow_any=True,
+            max_priority=DEGRADED_CLUSTER_MAX_PRIORITY,
+            reason="embed_breaker_open_url_only",
+        )
+
+    if settings_row.llm_paused:
+        return EnrichmentGateDecision(allow_any=False, reason="llm_paused")
+
     if is_run_once:
         return EnrichmentGateDecision(allow_any=True, max_priority=None, reason=None)
 

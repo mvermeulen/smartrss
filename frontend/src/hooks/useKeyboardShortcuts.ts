@@ -4,6 +4,7 @@ export interface KeyboardShortcutHandlers {
   onNext: () => void;
   onPrev: () => void;
   onToggleRead: () => void;
+  onMarkClusterRead: () => void;
   onToggleStar: () => void;
   onOpenExternal: () => void;
   onFocusSearch: () => void;
@@ -55,6 +56,12 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers, enabled
         case "m":
           e.preventDefault();
           handlers.onToggleRead();
+          break;
+        case "M":
+          if (e.shiftKey) {
+            e.preventDefault();
+            handlers.onMarkClusterRead();
+          }
           break;
         case "s":
           e.preventDefault();

@@ -3,13 +3,22 @@ import type { SmartRSSApiClient } from "../../api/client";
 import type { LocalItemRecord } from "../../db/schema";
 import { safeExternalHref } from "../../security/urlSafety";
 import type { ItemResponse, SearchItemDTO } from "../../types/api";
-import type { FeedMutableField, FeedStatus, SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
+import type {
+  FeedMutableField,
+  FeedStatus,
+  SyncCategoryDTO,
+  SyncClusterDTO,
+  SyncFeedDTO,
+} from "../../types/sync";
 import { SafeHtml } from "./SafeHtml";
 
 export function ReadingPane({
   item,
   isArchiveOnly,
   feed,
+  feedsById,
+  cluster,
+  clusterMembers,
   categories,
   isOnline,
   apiClient,
@@ -18,10 +27,16 @@ export function ReadingPane({
   onOpenExternal,
   onMutateFeedField,
   onSelectTag,
+  onSelectItemId,
+  onMarkClusterRead,
+  onSplitFromCluster,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
   isArchiveOnly: boolean;
   feed: SyncFeedDTO | undefined;
+  feedsById?: ReadonlyMap<string, SyncFeedDTO>;
+  cluster?: SyncClusterDTO | null;
+  clusterMembers?: readonly LocalItemRecord[];
   categories: readonly SyncCategoryDTO[];
   isOnline: boolean;
   apiClient: SmartRSSApiClient | null;
@@ -34,6 +49,9 @@ export function ReadingPane({
     value: string | number | boolean | null,
   ) => void;
   onSelectTag?: (tag: string) => void;
+  onSelectItemId?: (itemId: string) => void;
+  onMarkClusterRead?: (itemIds: string[], title: string) => void;
+  onSplitFromCluster?: (itemId: string, sourceClusterId: string, title: string) => void;
 }) {
   const [bodyTab, setBodyTab] = useState<"summary" | "excerpt" | "extracted">("summary");
   const [fullItem, setFullItem] = useState<ItemResponse | null>(null);
@@ -276,6 +294,95 @@ export function ReadingPane({
           </div>
         )}
 
+        {/* 1e Story Cluster Sibling Panel (1e §8.3, online + offline Split & Mark Cluster Read) */}
+        {(() => {
+          const members = clusterMembers ?? [];
+          const showClusterPanel =
+            Boolean(item.cluster_id) &&
+            (members.length >= 2 || (cluster != null && cluster.item_count >= 2));
+          const clusterId = item.cluster_id;
+          if (!showClusterPanel || !clusterId) {
+            return null;
+          }
+          const unreadIds = members.filter((m) => m.state === "unread").map((m) => m.id);
+          const totalCount = Math.max(members.length, cluster?.item_count ?? members.length);
+          const clusterTitle = cluster?.title ?? item.title;
+          return (
+            <div
+              data-testid="reading-cluster-panel"
+              className="mt-4 rounded-lg border border-indigo-200 bg-indigo-50/60 p-3.5 text-xs dark:border-indigo-900 dark:bg-indigo-950/30"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-indigo-950 dark:text-indigo-200">
+                  Story Cluster • {totalCount} sources
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {unreadIds.length > 0 && onMarkClusterRead && (
+                    <button
+                      type="button"
+                      data-testid="reading-mark-cluster-read-btn"
+                      onClick={() => onMarkClusterRead(unreadIds, clusterTitle)}
+                      className="rounded border border-emerald-300 bg-white px-2 py-0.5 font-medium text-emerald-900 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-emerald-950"
+                    >
+                      Mark Cluster Read (Shift+M)
+                    </button>
+                  )}
+                  {onSplitFromCluster && (
+                    <button
+                      type="button"
+                      data-testid="split-cluster-btn"
+                      onClick={() => onSplitFromCluster(item.id, clusterId, item.title)}
+                      className="rounded border border-indigo-300 bg-white px-2 py-0.5 font-medium text-indigo-900 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-200 dark:hover:bg-indigo-900/50"
+                    >
+                      Split from Cluster
+                    </button>
+                  )}
+                </div>
+              </div>
+              {members.length > 0 && (
+                <ul className="mt-2 space-y-1">
+                  {members.map((member) => {
+                    const isCurrent = member.id === item.id;
+                    const memberFeed = feedsById?.get(member.feed_id)?.title ?? "Source";
+                    return (
+                      <li key={member.id}>
+                        <button
+                          type="button"
+                          data-testid={`cluster-sibling-${member.id}`}
+                          onClick={() => onSelectItemId?.(member.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left ${
+                            isCurrent
+                              ? "bg-indigo-100 font-semibold text-indigo-950 dark:bg-indigo-900/60 dark:text-indigo-100"
+                              : "hover:bg-white/80 dark:hover:bg-slate-900/60"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            {member.state === "unread" && (
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500"
+                                aria-label="Unread"
+                              />
+                            )}
+                            <span className="shrink-0 font-medium text-slate-500 dark:text-slate-400">
+                              [{memberFeed}]
+                            </span>
+                            <span className="truncate">{member.title}</span>
+                          </span>
+                          {isCurrent && (
+                            <span className="shrink-0 text-[10px] uppercase text-indigo-700 dark:text-indigo-300">
+                              Viewing
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          );
+        })()}
+
         {/* 1d–1f Smart Metadata Card (with explicit failed-state rendering, W-15) */}
         {item.enrichment?.status === "failed" ? (
           <div
@@ -317,11 +424,21 @@ export function ReadingPane({
                 Relevance Tier {item.enrichment.relevance_tier ?? "—"}{" "}
                 {item.enrichment.depth_type ? `• ${item.enrichment.depth_type}` : ""}
               </span>
-              {item.enrichment.model_name && (
-                <span className="font-mono text-[11px] text-slate-500">
-                  {item.enrichment.model_name}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5">
+                {item.enrichment.status === "inherited" && (
+                  <span
+                    data-testid="enrichment-inherited-badge"
+                    className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-900 dark:bg-indigo-900/50 dark:text-indigo-200"
+                  >
+                    Inherited from primary
+                  </span>
+                )}
+                {item.enrichment.model_name && (
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {item.enrichment.model_name}
+                  </span>
+                )}
+              </div>
             </div>
             {item.enrichment.relevance_rationale && (
               <p className="mt-1 text-slate-700 dark:text-slate-300">

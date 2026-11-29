@@ -1,6 +1,7 @@
 /** Exact TypeScript mirrors of backend Milestone 1a/1b REST & System API schemas. */
 
 import type {
+  ClusterModelThresholdEntry,
   ExtractionStatus,
   FeedHealthState,
   FeedStatus,
@@ -8,6 +9,8 @@ import type {
   ItemState,
   ResearchPolicy,
   ResearchSourceDTO,
+  SyncClusterDTO,
+  SyncItemDTO,
   UserFeedbackDTO,
 } from "./sync";
 
@@ -234,6 +237,21 @@ export interface LLMUnloadResponse {
   errors: Record<string, string>;
 }
 
+export interface EmbeddingHealthResponse {
+  configured: boolean;
+  enabled: boolean;
+  runtime: "ollama" | "llamacpp";
+  model_name: string;
+  status: "ok" | "disabled" | "unconfigured" | "model_missing" | "unreachable";
+  dimensions?: number | null;
+  semantic_pending_count: number;
+  unavailable_since?: string | null;
+  breaker_open?: boolean;
+  checked_at: string;
+  error?: string | null;
+  warnings?: string[];
+}
+
 export interface SystemHealthResponse {
   db: "ok" | "error";
   instance_epoch: string;
@@ -242,6 +260,18 @@ export interface SystemHealthResponse {
   dead_letter_count: number;
   recent_runs: PipelineRunResponse[];
   llm?: LLMHealthResponse;
+  embedding?: EmbeddingHealthResponse;
+}
+
+export interface ClusterMemberDTO extends SyncItemDTO {
+  cluster_match_reason?: string | null;
+  cluster_match_similarity?: number | null;
+  cluster_matched_at?: string | null;
+}
+
+export interface ClusterDetailResponse {
+  cluster: SyncClusterDTO;
+  items: ClusterMemberDTO[];
 }
 
 export interface StageMetricRow {
@@ -317,6 +347,11 @@ export interface AppSettingsUpdateRequest {
   enrichment_cron_expression?: string;
   enrichment_window_minutes?: number;
   enrichment_timezone?: string;
+  clustering_enabled?: boolean;
+  cluster_window_hours?: number;
+  cluster_max_span_hours?: number;
+  cluster_borderline_llm_enabled?: boolean;
+  cluster_model_thresholds?: Record<string, ClusterModelThresholdEntry>;
 }
 
 export interface AppSettingsResponse {
@@ -331,6 +366,11 @@ export interface AppSettingsResponse {
   enrichment_cron_expression: string;
   enrichment_window_minutes: number;
   enrichment_timezone: string;
+  clustering_enabled: boolean;
+  cluster_window_hours: number;
+  cluster_max_span_hours: number;
+  cluster_borderline_llm_enabled: boolean;
+  cluster_model_thresholds: Record<string, ClusterModelThresholdEntry>;
   updated_at: string;
   llm_unload?: LLMUnloadResponse | null;
 }

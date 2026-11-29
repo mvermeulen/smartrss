@@ -36,6 +36,9 @@ CRITICAL_MODULES: tuple[str, ...] = (
     "src/smartrss/worker/llm_slot.py",
     "src/smartrss/worker/stages/enrich_item.py",
     "src/smartrss/worker/stages/extract_content.py",
+    # Milestone 1e
+    "src/smartrss/domain/clustering.py",
+    "src/smartrss/worker/stages/cluster_item.py",
 )
 
 MIN_CRITICAL_PCT = 90.0

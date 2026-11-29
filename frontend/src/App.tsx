@@ -21,6 +21,13 @@ import {
 } from "./db/schema";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useStoragePersistence } from "./hooks/useStoragePersistence";
+import {
+  buildGroupedEntries,
+  flattenVisibleItemIds,
+  getEffectiveDepthType,
+  getEffectiveRelevanceTier,
+  isItemEnriched,
+} from "./reader/clusterGrouping";
 import { LocalSearchIndex } from "./search/localSearch";
 import { NegationOnlyQueryError } from "./search/queryParser";
 import { safeExternalHref } from "./security/urlSafety";
@@ -32,6 +39,8 @@ import {
   enqueueFeedField,
   enqueueItemStarred,
   enqueueItemState,
+  enqueueMarkClusterRead,
+  enqueueSplitCluster,
   manualQuarantineOutboxRow,
   retryFailedMutation,
 } from "./sync/outbox";
@@ -40,6 +49,7 @@ import type { SearchResultDTO } from "./types/api";
 import type {
   FeedMutableField,
   SyncAppSettingsDTO,
+  SyncClusterDTO,
   SyncFeedDTO,
   SyncInterestProfileDTO,
   SyncPushItemSnapshot,
@@ -91,6 +101,7 @@ export function App() {
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [repairModalOpen, setRepairModalOpen] = useState(false);
+  const [expandedClusterIds, setExpandedClusterIds] = useState<Set<string>>(() => new Set());
   const [bulkConfirm, setBulkConfirm] = useState<{
     olderThanHours?: number;
     label: string;
@@ -121,6 +132,7 @@ export function App() {
 
   const rawCategories = useLiveQuery(() => db.categories.orderBy("sort_order").toArray(), [db]);
   const rawFeeds = useLiveQuery(() => db.feeds.orderBy("title").toArray(), [db]);
+  const rawClusters = useLiveQuery(() => db.clusters.toArray(), [db]);
   const rawItems = useLiveQuery(() => db.items.toArray(), [db]);
   const rawOutboxRows = useLiveQuery(() => db.outbox.orderBy("local_seq").toArray(), [db]);
   const rawFailedRows = useLiveQuery(() => db.failed_mutations.toArray(), [db]);
@@ -132,6 +144,7 @@ export function App() {
 
   const categories = useMemo(() => rawCategories ?? [], [rawCategories]);
   const feeds = useMemo(() => rawFeeds ?? [], [rawFeeds]);
+  const clusters = useMemo(() => rawClusters ?? [], [rawClusters]);
   const items = useMemo(() => rawItems ?? [], [rawItems]);
   const outboxRows = useMemo(() => rawOutboxRows ?? [], [rawOutboxRows]);
   const failedRows = useMemo(() => rawFailedRows ?? [], [rawFailedRows]);
@@ -237,6 +250,12 @@ export function App() {
     return m;
   }, [feeds]);
 
+  const clustersById = useMemo(() => {
+    const m = new Map<string, SyncClusterDTO>();
+    for (const c of clusters) m.set(c.id, c);
+    return m;
+  }, [clusters]);
+
   const feedCategoryMap = useMemo(() => {
     const m = new Map<string, string | null>();
     for (const f of feeds) m.set(f.id, f.category_id);
@@ -262,7 +281,7 @@ export function App() {
     let all = 0;
     let enriched = false;
     for (const item of items) {
-      if (item.enrichment?.status === "completed") enriched = true;
+      if (isItemEnriched(item)) enriched = true;
       if (item.is_starred) starred += 1;
       const isUnsub = unsubscribedFeedIds.has(item.feed_id);
       if (!isUnsub) {
@@ -437,14 +456,11 @@ export function App() {
         if (item.feed_id !== scope.feedId) return false;
       }
 
-      const isCompletedEnrichment = item.enrichment?.status === "completed";
-      if (
-        tierFilter !== null &&
-        (isCompletedEnrichment ? (item.enrichment?.relevance_tier ?? 0) : 0) < tierFilter
-      ) {
+      const effTier = getEffectiveRelevanceTier(item);
+      if (tierFilter !== null && (effTier ?? 0) < tierFilter) {
         return false;
       }
-      if (depthFilter && (!isCompletedEnrichment || item.enrichment?.depth_type !== depthFilter)) {
+      if (depthFilter && getEffectiveDepthType(item) !== depthFilter) {
         return false;
       }
       if (
@@ -456,40 +472,25 @@ export function App() {
       return true;
     });
 
-    const dirMult = sortDir === "desc" ? -1 : 1;
-    filtered.sort((a, b) => {
-      if (sortKey === "relevance") {
-        const ta = a.enrichment?.status === "completed" ? (a.enrichment.relevance_tier ?? -1) : -1;
-        const tb = b.enrichment?.status === "completed" ? (b.enrichment.relevance_tier ?? -1) : -1;
-        if (ta !== tb) return (ta - tb) * dirMult;
-        if (a.effective_date !== b.effective_date) {
-          return a.effective_date < b.effective_date ? 1 : -1;
-        }
-      } else if (sortKey === "date") {
-        if (a.effective_date !== b.effective_date) {
-          return (a.effective_date < b.effective_date ? -1 : 1) * dirMult;
-        }
-      } else if (sortKey === "feed") {
-        const fa = (feedsById.get(a.feed_id)?.title ?? "").toLowerCase();
-        const fb = (feedsById.get(b.feed_id)?.title ?? "").toLowerCase();
-        if (fa !== fb) return fa.localeCompare(fb) * dirMult;
-      } else if (sortKey === "depth") {
-        const da =
-          a.enrichment?.status === "completed" ? (a.enrichment.depth_type ?? "zzz") : "zzz";
-        const dbStr =
-          b.enrichment?.status === "completed" ? (b.enrichment.depth_type ?? "zzz") : "zzz";
-        if (da !== dbStr) return da.localeCompare(dbStr) * dirMult;
-      }
-      return b.id.localeCompare(a.id);
+    const groupedEntries = buildGroupedEntries({
+      items: filtered,
+      allItems: items,
+      clustersById,
+      feedsById,
+      sortKey,
+      sortDir,
+      grouped: uiPrefs.groupClusters,
     });
 
-    return filtered.map((item) => ({
-      id: item.id,
-      item,
+    return groupedEntries.map((group) => ({
+      id: group.id,
+      item: group.representative,
       isArchiveOnly: false,
+      clusterGroup: group,
     }));
   }, [
     archiveResults,
+    clustersById,
     depthFilter,
     feedCategoryMap,
     feedsById,
@@ -503,8 +504,19 @@ export function App() {
     sortKey,
     tagFilter,
     tierFilter,
+    uiPrefs.groupClusters,
     unsubscribedFeedIds,
   ]);
+
+  const visibleNavItemIds = useMemo(() => {
+    if (isSearchActive || isExpiredArchiveView) {
+      return listEntries.map((e) => e.id);
+    }
+    const groups = listEntries
+      .map((e) => e.clusterGroup)
+      .filter((g): g is NonNullable<typeof g> => g !== undefined);
+    return flattenVisibleItemIds(groups, expandedClusterIds);
+  }, [expandedClusterIds, isExpiredArchiveView, isSearchActive, listEntries]);
 
   const selectedEntry = useMemo<DisplayListEntry | null>(() => {
     if (!selectedId) return null;
@@ -516,6 +528,30 @@ export function App() {
     }
     return null;
   }, [itemsById, listEntries, selectedId]);
+
+  const { selectedCluster, selectedClusterMembers } = useMemo(() => {
+    const cid = selectedEntry?.item.cluster_id ?? null;
+    if (!cid) {
+      return { selectedCluster: null, selectedClusterMembers: [] as (typeof items)[number][] };
+    }
+    const cluster = clustersById.get(cid) ?? null;
+    const localMembers = items.filter((it) => it.cluster_id === cid);
+    if (localMembers.length === 0) {
+      return { selectedCluster: cluster, selectedClusterMembers: [] as (typeof items)[number][] };
+    }
+    const grouped = buildGroupedEntries({
+      items: localMembers,
+      clustersById,
+      feedsById,
+      sortKey: "relevance",
+      sortDir: "desc",
+      grouped: true,
+    });
+    return {
+      selectedCluster: cluster,
+      selectedClusterMembers: grouped[0]?.members ?? localMembers,
+    };
+  }, [clustersById, feedsById, items, selectedEntry?.item.cluster_id]);
 
   // Mutations (all go through persistent outbox -> immediate optimistic update + debounced push)
   const toggleItemRead = useCallback(
@@ -561,6 +597,41 @@ export function App() {
     },
     [db],
   );
+
+  const handleMarkClusterRead = useCallback(
+    async (itemIds: string[], title: string) => {
+      if (itemIds.length === 0) return;
+      await enqueueMarkClusterRead(db, itemIds, title);
+      const updated = await db.items.bulkGet(itemIds);
+      for (const row of updated) {
+        if (row) searchIndexRef.current?.upsert(row);
+      }
+      engineRef.current?.notifyOutboxEnqueued();
+    },
+    [db],
+  );
+
+  const handleSplitFromCluster = useCallback(
+    async (itemId: string, sourceClusterId: string, title: string) => {
+      await enqueueSplitCluster(db, itemId, sourceClusterId, title);
+      const updated = await db.items.get(itemId);
+      if (updated) searchIndexRef.current?.upsert(updated);
+      engineRef.current?.notifyOutboxEnqueued();
+    },
+    [db],
+  );
+
+  const toggleClusterExpanded = useCallback((clusterId: string) => {
+    setExpandedClusterIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(clusterId)) {
+        next.delete(clusterId);
+      } else {
+        next.add(clusterId);
+      }
+      return next;
+    });
+  }, []);
 
   const executeConfirmedBulkRead = useCallback(async () => {
     if (!bulkConfirm) return;
@@ -617,24 +688,36 @@ export function App() {
     }
   }, [categories, feedsById, isSearchActive, scope, searchQuery]);
 
-  // Keyboard shortcuts (FR-UI-01)
+  // Keyboard shortcuts (FR-UI-01, 1e §8.3)
   useKeyboardShortcuts(
     useMemo(
       () => ({
         onNext: () => {
-          if (activeView !== "reader" || listEntries.length === 0) return;
-          const idx = listEntries.findIndex((e) => e.id === selectedId);
-          const next = listEntries[Math.min(listEntries.length - 1, idx + 1)];
-          if (next) setSelectedId(next.id);
+          if (activeView !== "reader" || visibleNavItemIds.length === 0) return;
+          const idx = selectedId ? visibleNavItemIds.indexOf(selectedId) : -1;
+          const nextId = visibleNavItemIds[Math.min(visibleNavItemIds.length - 1, idx + 1)];
+          if (nextId) setSelectedId(nextId);
         },
         onPrev: () => {
-          if (activeView !== "reader" || listEntries.length === 0) return;
-          const idx = listEntries.findIndex((e) => e.id === selectedId);
-          const prev = listEntries[Math.max(0, idx <= 0 ? 0 : idx - 1)];
-          if (prev) setSelectedId(prev.id);
+          if (activeView !== "reader" || visibleNavItemIds.length === 0) return;
+          const idx = selectedId ? visibleNavItemIds.indexOf(selectedId) : -1;
+          const prevId = visibleNavItemIds[Math.max(0, idx <= 0 ? 0 : idx - 1)];
+          if (prevId) setSelectedId(prevId);
         },
         onToggleRead: () => {
           if (activeView === "reader") void toggleItemRead(selectedEntry);
+        },
+        onMarkClusterRead: () => {
+          if (activeView !== "reader" || !selectedEntry) return;
+          const unreadIds = selectedClusterMembers
+            .filter((m) => m.state === "unread")
+            .map((m) => m.id);
+          if (unreadIds.length > 0) {
+            void handleMarkClusterRead(
+              unreadIds,
+              selectedCluster?.title ?? selectedEntry.item.title,
+            );
+          }
         },
         onToggleStar: () => {
           if (activeView === "reader") void toggleItemStar(selectedEntry);
@@ -663,14 +746,17 @@ export function App() {
       }),
       [
         activeView,
-        listEntries,
+        handleMarkClusterRead,
         openSelectedExternal,
         scopeLabel,
+        selectedCluster?.title,
+        selectedClusterMembers,
         selectedEntry,
         selectedId,
         syncMeta.sync_cursor,
         toggleItemRead,
         toggleItemStar,
+        visibleNavItemIds,
       ],
     ),
     Boolean(authMeta) && !repairModalOpen,
@@ -785,6 +871,13 @@ export function App() {
                 setSortDir(key === "feed" || key === "depth" ? "asc" : "desc");
               }
             }}
+            groupClusters={uiPrefs.groupClusters}
+            onToggleGroupClusters={() =>
+              void setUiPrefs(db, { ...uiPrefs, groupClusters: !uiPrefs.groupClusters })
+            }
+            expandedClusterIds={expandedClusterIds}
+            onToggleClusterExpanded={toggleClusterExpanded}
+            onMarkClusterRead={(ids, title) => void handleMarkClusterRead(ids, title)}
             isSearchMode={isSearchActive || isExpiredArchiveView}
             searchError={searchError}
             searchLoading={searchLoading}
@@ -810,6 +903,9 @@ export function App() {
             item={selectedEntry?.item ?? null}
             isArchiveOnly={selectedEntry?.isArchiveOnly ?? false}
             feed={selectedEntry ? feedsById.get(selectedEntry.item.feed_id) : undefined}
+            feedsById={feedsById}
+            cluster={selectedCluster}
+            clusterMembers={selectedClusterMembers}
             categories={categories}
             isOnline={isOnline}
             apiClient={apiClient}
@@ -822,6 +918,11 @@ export function App() {
             }}
             onMutateFeedField={(f, field, val) => void mutateFeedField(f, field, val)}
             onSelectTag={handleTagFilterChange}
+            onSelectItemId={setSelectedId}
+            onMarkClusterRead={(ids, title) => void handleMarkClusterRead(ids, title)}
+            onSplitFromCluster={(itemId, cid, title) =>
+              void handleSplitFromCluster(itemId, cid, title)
+            }
           />
         </div>
       )}

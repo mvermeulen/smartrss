@@ -50,6 +50,7 @@ export interface SyncFeedDTO {
 
 export interface ItemEnrichmentDTO {
   status: "pending" | "completed" | "inherited" | "failed";
+  inherited_from_item_id?: string | null;
   tldr: string | null;
   takeaways: string[];
   depth_type: DepthType | null;
@@ -119,6 +120,11 @@ export interface SyncInterestProfileDTO {
   profile_markdown: string;
 }
 
+export interface ClusterModelThresholdEntry {
+  auto_merge_threshold: number;
+  borderline_threshold: number;
+}
+
 export interface SyncAppSettingsDTO {
   default_expiration_days: number;
   backfill_cap: number;
@@ -131,6 +137,11 @@ export interface SyncAppSettingsDTO {
   enrichment_cron_expression?: string;
   enrichment_window_minutes?: number;
   enrichment_timezone?: string;
+  clustering_enabled?: boolean;
+  cluster_window_hours?: number;
+  cluster_max_span_hours?: number;
+  cluster_borderline_llm_enabled?: boolean;
+  cluster_model_thresholds?: Record<string, ClusterModelThresholdEntry>;
   updated_at: string;
 }
 
@@ -224,8 +235,18 @@ export interface FeedSetFieldMutation extends BaseMutation {
   value: string | number | boolean | null;
 }
 
+export interface SplitClusterMutation extends BaseMutation {
+  type: "split_cluster";
+  item_id: string;
+  source_cluster_id: string;
+}
+
 export type SyncMutationInput =
-  ItemSetStateMutation | ItemSetStarredMutation | ItemMarkBulkReadMutation | FeedSetFieldMutation;
+  | ItemSetStateMutation
+  | ItemSetStarredMutation
+  | ItemMarkBulkReadMutation
+  | FeedSetFieldMutation
+  | SplitClusterMutation;
 
 export interface SyncPushRequest {
   mutations: SyncMutationInput[];
@@ -233,6 +254,7 @@ export interface SyncPushRequest {
 
 export interface SyncPushItemSnapshot {
   id: string;
+  cluster_id?: string | null;
   state: ItemState;
   is_starred: boolean;
   read_at: string | null;

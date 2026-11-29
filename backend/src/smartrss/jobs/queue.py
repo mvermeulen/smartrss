@@ -25,6 +25,7 @@ DEFAULT_LEASE_SECONDS = 120
 DEFAULT_LLM_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_ENRICH_MAX_ATTEMPTS = 3
+DEFAULT_CLUSTER_MAX_ATTEMPTS = 3
 LEASE_EXPIRED_ERROR = "lease expired (worker crash/timeout)"
 
 
@@ -43,6 +44,7 @@ class ReapResult:
     dead_lettered_poll_feeds: tuple[uuid.UUID, ...]
     dead_lettered_extract_items: tuple[uuid.UUID, ...]
     dead_lettered_enrich_items: tuple[uuid.UUID, ...] = ()
+    dead_lettered_cluster_items: tuple[uuid.UUID, ...] = ()
 
 
 def _requeue_priority_expr() -> Any:
@@ -213,10 +215,19 @@ async def claim_next_job(
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     feed_id: uuid.UUID | None = None,
     max_priority: int | None = None,
+    job_type_max_priorities: dict[str, int | None] | None = None,
 ) -> Job | None:
     """Atomically claim the next ready job using FOR UPDATE SKIP LOCKED."""
-    if not job_types:
-        return None
+    if job_type_max_priorities is not None:
+        if not job_type_max_priorities:
+            return None
+        filter_types = list(job_type_max_priorities.keys())
+        filter_priorities: list[int | None] = [job_type_max_priorities[jt] for jt in filter_types]
+    else:
+        if not job_types:
+            return None
+        filter_types = list(job_types)
+        filter_priorities = [max_priority for _ in filter_types]
 
     sql = sa.text(
         """
@@ -224,10 +235,17 @@ async def claim_next_job(
             SELECT id FROM jobs
             WHERE status = 'queued'
               AND run_after <= now()
-              AND job_type = ANY(:job_types)
+              AND EXISTS (
+                  SELECT 1
+                  FROM unnest(:filter_types, :filter_priorities) AS f(jt, mp)
+                  WHERE jobs.job_type = f.jt
+                    AND (f.mp IS NULL OR jobs.priority <= f.mp)
+              )
               AND (CAST(:feed_id AS uuid) IS NULL OR feed_id = CAST(:feed_id AS uuid))
-              AND (CAST(:max_priority AS int) IS NULL OR priority <= CAST(:max_priority AS int))
-            ORDER BY priority ASC, run_after ASC, id ASC
+            ORDER BY priority ASC,
+                     CASE WHEN job_type = 'cluster_item' THEN 0 ELSE 1 END ASC,
+                     run_after ASC,
+                     id ASC
             FOR UPDATE SKIP LOCKED
             LIMIT 1
         )
@@ -244,13 +262,16 @@ async def claim_next_job(
         WHERE j.id = next_job.id
         RETURNING j.id
         """
+    ).bindparams(
+        sa.bindparam("filter_types", type_=sa.ARRAY(sa.Text())),
+        sa.bindparam("filter_priorities", type_=sa.ARRAY(sa.Integer())),
     )
     params: dict[str, Any] = {
-        "job_types": list(job_types),
+        "filter_types": filter_types,
+        "filter_priorities": filter_priorities,
         "worker_id": worker_id,
         "lease_seconds": lease_seconds,
         "feed_id": feed_id,
-        "max_priority": max_priority,
     }
 
     result = await session.execute(sql, params)
@@ -655,11 +676,71 @@ async def release_job_on_shutdown(
     )
 
 
+async def defer_job_for_inheritance(
+    session: AsyncSession,
+    *,
+    job_id: int,
+    worker_id: str,
+    claimed_attempt: int,
+    delay_seconds: int = 60,
+) -> bool:
+    """Defer an enrich_item job waiting for its exact-URL primary without consuming an attempt.
+
+    Increments payload.inherit_deferrals and applies W-02-F1 priority carry-over & rerun-flag strip
+    so an intervening manual priority-10 /re-enrich promotes the item to fresh enrichment on wakeup.
+    """
+    delay = max(1, int(delay_seconds))
+    sql = sa.text(
+        """
+        UPDATE jobs
+        SET status = 'queued',
+            locked_by = NULL,
+            locked_at = NULL,
+            started_at = NULL,
+            lease_expires_at = NULL,
+            heartbeat_at = NULL,
+            run_after = now() + make_interval(secs => :delay_seconds),
+            attempts = GREATEST(attempts - 1, 0),
+            priority = LEAST(
+                priority,
+                COALESCE(CAST(payload->>'rerun_priority' AS int), priority)
+            ),
+            payload = (
+                COALESCE(payload, CAST('{}' AS jsonb)) - 'rerun_requested' - 'rerun_priority'
+            ) || jsonb_build_object(
+                    'inherit_deferrals',
+                    COALESCE(CAST(payload->>'inherit_deferrals' AS int), 0) + 1
+                ),
+            updated_at = now()
+        WHERE id = :job_id
+          AND status = 'running'
+          AND locked_by = :worker_id
+          AND attempts = :claimed_attempt
+        """
+    )
+    result = cast(
+        CursorResult[Any],
+        await session.execute(
+            sql,
+            {
+                "job_id": job_id,
+                "worker_id": worker_id,
+                "claimed_attempt": claimed_attempt,
+                "delay_seconds": delay,
+            },
+        ),
+    )
+    return (result.rowcount or 0) > 0
+
+
 async def reap_stale_leases(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     on_poll_feed_dead_letter: Callable[[uuid.UUID, str], Awaitable[object]] | None = None,
     on_extract_dead_letter: Callable[[uuid.UUID], Awaitable[None]] | None = None,
+    on_cluster_dead_letter: (
+        Callable[[uuid.UUID, str, dict[str, Any]], Awaitable[None]] | None
+    ) = None,
     on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
@@ -667,13 +748,14 @@ async def reap_stale_leases(
     dead_lettered = 0
     dead_poll_feeds: list[uuid.UUID] = []
     dead_extract_items: list[uuid.UUID] = []
+    dead_cluster_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     dead_enrich_items: list[uuid.UUID] = []
 
     async with session_factory() as session:
         locked = await try_advisory_xact_lock(session, LOCK_REAPER)
         if not locked:
             await session.rollback()
-            return ReapResult(0, 0, (), (), ())
+            return ReapResult(0, 0, (), (), (), ())
 
         rows = (
             (
@@ -725,6 +807,10 @@ async def reap_stale_leases(
                     dead_poll_feeds.append(job.feed_id)
                 elif job.job_type == "extract_content" and job.item_id is not None:
                     dead_extract_items.append(job.item_id)
+                elif job.job_type == "cluster_item" and job.item_id is not None:
+                    dead_cluster_items.append(
+                        (job.item_id, dict(job.payload) if isinstance(job.payload, dict) else {})
+                    )
                 elif job.job_type == "enrich_item" and job.item_id is not None:
                     dead_enrich_items.append(job.item_id)
 
@@ -737,6 +823,53 @@ async def reap_stale_leases(
     if on_extract_dead_letter is not None:
         for item_id in dead_extract_items:
             await on_extract_dead_letter(item_id)
+    if on_cluster_dead_letter is not None:
+        handled_cluster_items: set[uuid.UUID] = set()
+        for item_id, payload in dead_cluster_items:
+            await on_cluster_dead_letter(item_id, LEASE_EXPIRED_ERROR, payload)
+            handled_cluster_items.add(item_id)
+
+        # X-03-F4: Idempotent repair sweep for any previously failed cluster_item whose post-commit
+        # dead-letter callback was lost to a crash, SIGKILL, or shutdown timeout. Runs lock-free
+        # against jobs so each callback preserves strict items -> clusters -> jobs -> sync_state.
+        async with session_factory() as repair_session:
+            orphan_rows = (
+                await repair_session.execute(
+                    sa.text(
+                        """
+                        SELECT DISTINCT ON (j.item_id)
+                               j.item_id,
+                               j.last_error,
+                               j.payload
+                        FROM jobs j
+                        JOIN items i ON i.id = j.item_id
+                        WHERE j.job_type = 'cluster_item'
+                          AND j.status = 'failed'
+                          AND i.cluster_id IS NULL
+                          AND NOT (j.item_id = ANY(CAST(:handled_ids AS uuid[])))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM jobs j2
+                              WHERE j2.job_type = 'cluster_item'
+                                AND j2.item_id = j.item_id
+                                AND j2.status IN ('queued', 'running')
+                          )
+                        ORDER BY j.item_id, j.id DESC
+                        """
+                    ),
+                    {"handled_ids": list(handled_cluster_items)},
+                )
+            ).all()
+        for orphan_item_id, orphan_err, orphan_payload in orphan_rows:
+            orphan_uid = (
+                orphan_item_id
+                if isinstance(orphan_item_id, uuid.UUID)
+                else uuid.UUID(str(orphan_item_id))
+            )
+            await on_cluster_dead_letter(
+                orphan_uid,
+                str(orphan_err) if orphan_err else LEASE_EXPIRED_ERROR,
+                dict(orphan_payload) if isinstance(orphan_payload, dict) else {},
+            )
     if on_enrich_dead_letter is not None:
         for item_id in dead_enrich_items:
             await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)
@@ -747,6 +880,7 @@ async def reap_stale_leases(
         dead_lettered_poll_feeds=tuple(dead_poll_feeds),
         dead_lettered_extract_items=tuple(dead_extract_items),
         dead_lettered_enrich_items=tuple(dead_enrich_items),
+        dead_lettered_cluster_items=tuple(iid for iid, _ in dead_cluster_items),
     )
 
 

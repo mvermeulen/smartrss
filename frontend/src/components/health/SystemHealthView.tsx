@@ -194,9 +194,9 @@ export function SystemHealthView({
           </div>
         </div>
 
-        {/* 1d LLM Runtime & End-to-End Readiness Lag Cards */}
-        {(health?.llm || metrics?.readiness_lag) && (
-          <div className="grid gap-3 md:grid-cols-2 text-xs">
+        {/* 1d/1e LLM Runtime, Embedding Runtime & End-to-End Readiness Lag Cards */}
+        {(health?.llm || health?.embedding || metrics?.readiness_lag) && (
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3 text-xs">
             {health?.llm && (
               <div
                 data-testid="llm-health-card"
@@ -247,6 +247,63 @@ export function SystemHealthView({
                 {health.llm.error && (
                   <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
                     {health.llm.error}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {health?.embedding && (
+              <div
+                data-testid="embedding-health-card"
+                className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-slate-500">Embedding Runtime</div>
+                  <span
+                    data-testid="embedding-health-badge"
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                      health.embedding.status === "ok"
+                        ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                        : health.embedding.status === "disabled" ||
+                            health.embedding.status === "unconfigured"
+                          ? "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : health.embedding.status === "model_missing"
+                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                            : "bg-rose-100 text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                    }`}
+                  >
+                    {health.embedding.status}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold">
+                  {health.embedding.runtime} • {health.embedding.model_name || "—"}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Dimensions: {health.embedding.dimensions ?? "—"} •{" "}
+                  <span data-testid="embedding-pending-count">
+                    Semantic pending: {health.embedding.semantic_pending_count}
+                  </span>
+                </div>
+                {health.embedding.unavailable_since && (
+                  <div
+                    data-testid="embedding-unavailable-since"
+                    className="mt-1.5 font-medium text-rose-700 dark:text-rose-300"
+                  >
+                    Embedding runtime unreachable since{" "}
+                    {new Date(health.embedding.unavailable_since).toLocaleString()}
+                  </div>
+                )}
+                {health.embedding.status === "model_missing" && health.embedding.model_name && (
+                  <div
+                    data-testid="embedding-pull-hint"
+                    className="mt-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-1 font-mono text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                  >
+                    Run on host: ollama pull {health.embedding.model_name}
+                  </div>
+                )}
+                {health.embedding.error && (
+                  <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                    {health.embedding.error}
                   </div>
                 )}
               </div>
@@ -502,7 +559,7 @@ export function SystemHealthView({
                     <th className="py-1.5 pr-3">Started</th>
                     <th className="py-1.5 pr-3">Duration (ms)</th>
                     <th className="py-1.5 pr-3">Feeds (304)</th>
-                    <th className="py-1.5 pr-3">Ingested / Extracted / Enriched</th>
+                    <th className="py-1.5 pr-3">Ingested / Extracted / Clustered / Enriched</th>
                     <th className="py-1.5">Failed</th>
                   </tr>
                 </thead>
@@ -526,7 +583,8 @@ export function SystemHealthView({
                           {(run.feeds_not_modified ?? 0) > 0 ? ` (${run.feeds_not_modified})` : ""}
                         </td>
                         <td className="py-1.5 pr-3">
-                          {run.items_polled} / {run.items_extracted} / {run.items_enriched}
+                          {run.items_polled} / {run.items_extracted} / {run.items_clustered} /{" "}
+                          {run.items_enriched}
                         </td>
                         <td className="py-1.5">{run.jobs_failed}</td>
                       </tr>

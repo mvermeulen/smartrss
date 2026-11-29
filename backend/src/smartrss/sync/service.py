@@ -6,16 +6,19 @@ import asyncio
 import random
 import uuid
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.db.models import (
     AppSettings,
     Category,
+    Cluster,
+    ClusterExclusion,
     Feed,
     InterestProfile,
     Item,
@@ -27,6 +30,7 @@ from smartrss.db.models import (
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.sync_merge import (
     FEED_STATUS_RANK,
     MAX_RAW_SUMMARY_CHARS,
@@ -52,10 +56,12 @@ from smartrss.sync.schemas import (
     ItemSetStarredMutation,
     ItemSetStateMutation,
     ReservedFutureMutation,
+    SplitClusterMutation,
     SyncAppSettingsDTO,
     SyncBootstrapResponse,
     SyncCategoryDTO,
     SyncChangeData,
+    SyncClusterDTO,
     SyncFeedDTO,
     SyncInterestProfileDTO,
     SyncItemDTO,
@@ -68,6 +74,7 @@ from smartrss.sync.schemas import (
     SyncPushResponse,
     SyncPushResult,
 )
+from smartrss.worker.stages.cluster_item import recompute_cluster_metadata
 
 HYDRATION_CHUNK_SIZE = 500
 LOCK_CHUNK_SIZE = 2000
@@ -85,6 +92,7 @@ def _item_hydration_columns() -> tuple[Any, ...]:
     return (
         Item.id,
         Item.feed_id,
+        Item.cluster_id,
         Item.raw_url,
         Item.canonical_url,
         Item.title,
@@ -123,7 +131,7 @@ def _row_to_sync_item_dto(
     return SyncItemDTO(
         id=row.id,
         feed_id=row.feed_id,
-        cluster_id=None,
+        cluster_id=row.cluster_id,
         raw_url=row.raw_url,
         canonical_url=row.canonical_url,
         title=row.title,
@@ -178,6 +186,7 @@ async def _hydrate_items_enrichments_and_tags(
         for enr in enr_rows:
             enr_map[enr.item_id] = ItemEnrichmentDTO(
                 status=enr.status,
+                inherited_from_item_id=enr.inherited_from_item_id,
                 tldr=enr.tldr,
                 takeaways=list(enr.takeaways or []),
                 depth_type=enr.depth_type,
@@ -299,6 +308,25 @@ async def sync_bootstrap(
         .all()
     )
     feed_rows = (await session.execute(sa.select(Feed).order_by(Feed.id.asc()))).scalars().all()
+    cluster_rows = (
+        (
+            await session.execute(
+                sa.select(Cluster)
+                .where(
+                    Cluster.deleted_at.is_(None),
+                    Cluster.item_count >= 2,
+                    sa.exists(
+                        sa.select(sa.literal(1))
+                        .select_from(Item)
+                        .where(Item.cluster_id == Cluster.id, working_set_filter)
+                    ),
+                )
+                .order_by(Cluster.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
     settings_row = (
         await session.execute(sa.select(AppSettings).where(AppSettings.id == 1))
     ).scalar_one()
@@ -315,7 +343,7 @@ async def sync_bootstrap(
         watermark=sync_state.current_seq,
         categories=[SyncCategoryDTO.model_validate(c) for c in cat_rows],
         feeds=[_feed_to_sync_dto(f) for f in feed_rows],
-        clusters=[],
+        clusters=[SyncClusterDTO.model_validate(c) for c in cluster_rows],
         interest_profile=profile_dto,
         app_settings=SyncAppSettingsDTO.model_validate(settings_row),
         items=item_dtos,
@@ -424,6 +452,17 @@ async def sync_pull(
         for f in feed_rows:
             feeds_map[f.id] = _feed_to_sync_dto(f)
 
+    clusters_map: dict[uuid.UUID, SyncClusterDTO] = {}
+    for start in range(0, len(upsert_ids.get("cluster", [])), HYDRATION_CHUNK_SIZE):
+        chunk = upsert_ids["cluster"][start : start + HYDRATION_CHUNK_SIZE]
+        cluster_rows = (
+            (await session.execute(sa.select(Cluster).where(Cluster.id.in_(chunk)))).scalars().all()
+        )
+        for cl in cluster_rows:
+            # Q-5: Only active multi-item clusters (item_count >= 2) are synced; others tombstone
+            if cl.deleted_at is None and cl.item_count >= 2:
+                clusters_map[cl.id] = SyncClusterDTO.model_validate(cl)
+
     items_map: dict[uuid.UUID, SyncItemDTO] = {}
     pull_item_ids = upsert_ids.get("item", [])
     if pull_item_ids:
@@ -469,6 +508,8 @@ async def sync_pull(
                 data = categories_map.get(eid)
             elif etype == "feed":
                 data = feeds_map.get(eid)
+            elif etype == "cluster":
+                data = clusters_map.get(eid)
             elif etype == "item":
                 data = items_map.get(eid)
             elif etype == "app_settings":
@@ -507,6 +548,9 @@ def _mutation_payload_sha256(mutation: SyncMutationInput) -> str:
     payload["client_timestamp"] = normalize_utc(mutation.client_timestamp).isoformat()
     if isinstance(mutation, ItemMarkBulkReadMutation) and mutation.older_than_ts is not None:
         payload["older_than_ts"] = normalize_utc(mutation.older_than_ts).isoformat()
+    elif isinstance(mutation, SplitClusterMutation):
+        payload["item_id"] = str(mutation.item_id)
+        payload["source_cluster_id"] = str(mutation.source_cluster_id)
     elif (
         isinstance(mutation, FeedSetFieldMutation)
         and mutation.field == "category_id"
@@ -525,7 +569,7 @@ def _mutation_payload_sha256(mutation: SyncMutationInput) -> str:
 
 
 def _mutation_entity_meta(mutation: SyncMutationInput) -> tuple[str, uuid.UUID | None]:
-    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation)):
+    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation, SplitClusterMutation)):
         return "item", mutation.item_id
     if isinstance(mutation, FeedSetFieldMutation):
         return "feed", mutation.feed_id
@@ -535,7 +579,7 @@ def _mutation_entity_meta(mutation: SyncMutationInput) -> tuple[str, uuid.UUID |
         if mutation.scope == "category":
             return "bulk", mutation.category_id
         return "bulk", None
-    return "cluster" if mutation.type == "split_cluster" else "bulk", None
+    return "bulk", None
 
 
 def _validate_feed_field_value(
@@ -688,17 +732,21 @@ async def _execute_push_once(
         seen_ids_for_plan.add(mid)
         to_execute_indices.add(idx)
 
-    # Step 3: Collect target IDs and acquire row locks in strict §5.1 hierarchy:
-    # categories (id ASC) -> feeds (id ASC) -> items (id ASC) -> jobs -> sync_state
+    # Step 3: Collect targets and lock in strict 7-level hierarchy (1e §3.5):
+    # categories -> feeds -> items -> clusters -> jobs -> app_settings -> sync_state
     cat_ids_to_check: set[uuid.UUID] = set()
     feed_ids_to_lock: set[uuid.UUID] = set()
     explicit_item_ids: set[uuid.UUID] = set()
+    cluster_ids_to_lock: set[uuid.UUID] = set()
     scoped_bulk_indices: list[int] = []
 
     for idx in to_execute_indices:
         m = mutations[idx]
         if isinstance(m, (ItemSetStateMutation, ItemSetStarredMutation)):
             explicit_item_ids.add(m.item_id)
+        elif isinstance(m, SplitClusterMutation):
+            explicit_item_ids.add(m.item_id)
+            cluster_ids_to_lock.add(m.source_cluster_id)
         elif isinstance(m, FeedSetFieldMutation):
             feed_ids_to_lock.add(m.feed_id)
             if m.field == "category_id" and m.value is not None:
@@ -804,6 +852,27 @@ async def _execute_push_once(
             for it in item_rows:
                 items_by_id[it.id] = it
 
+    # 3d. Clusters (id ASC FOR UPDATE) AFTER items, BEFORE jobs & sync_state (C10, 1e §3.5)
+    clusters_by_id: dict[uuid.UUID, Cluster] = {}
+    if cluster_ids_to_lock:
+        sorted_clusters = sorted(cluster_ids_to_lock)
+        for start in range(0, len(sorted_clusters), HYDRATION_CHUNK_SIZE):
+            chunk = sorted_clusters[start : start + HYDRATION_CHUNK_SIZE]
+            c_rows = (
+                (
+                    await session.execute(
+                        sa.select(Cluster)
+                        .where(Cluster.id.in_(chunk))
+                        .order_by(Cluster.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for c in c_rows:
+                clusters_by_id[c.id] = c
+
     # Step 4: Process mutations sequentially in request array order
     seen_in_batch: dict[uuid.UUID, tuple[str, SyncPushResult]] = {}
     results: list[SyncPushResult] = []
@@ -897,12 +966,26 @@ async def _execute_push_once(
                     snap, new_state=mutation.state, effective_ts=effective_ts
                 )
                 if merge_out == "applied":
+                    was_outside_working_set = item.state == "expired" or (
+                        item.state == "read"
+                        and (item.read_at is None or item.read_at < server_now - timedelta(days=14))
+                    )
                     item.state = next_snap.state
                     item.read_at = next_snap.read_at
                     item.unexpired_at = next_snap.unexpired_at
                     item.read_state_updated_at = next_snap.read_state_updated_at
                     item.updated_at = server_now
                     staged_events.append(SyncEvent("item", item.id, "upsert"))
+                    if (
+                        was_outside_working_set
+                        and next_snap.state == "unread"
+                        and item.cluster_id is not None
+                    ):
+                        cl = clusters_by_id.get(item.cluster_id) or await session.get(
+                            Cluster, item.cluster_id
+                        )
+                        if cl is not None and cl.deleted_at is None and cl.item_count >= 2:
+                            staged_events.append(SyncEvent("cluster", cl.id, "upsert"))
                     outcome = "applied"
                     reason = None
                     cur_type, cur_entity = None, None
@@ -929,11 +1012,18 @@ async def _execute_push_once(
                     star_snap, new_starred=mutation.is_starred, effective_ts=effective_ts
                 )
                 if merge_out == "applied":
+                    was_unstarred = not item.is_starred
                     item.is_starred = next_star.is_starred
                     item.starred_at = next_star.starred_at
                     item.starred_updated_at = next_star.starred_updated_at
                     item.updated_at = server_now
                     staged_events.append(SyncEvent("item", item.id, "upsert"))
+                    if was_unstarred and next_star.is_starred and item.cluster_id is not None:
+                        cl = clusters_by_id.get(item.cluster_id) or await session.get(
+                            Cluster, item.cluster_id
+                        )
+                        if cl is not None and cl.deleted_at is None and cl.item_count >= 2:
+                            staged_events.append(SyncEvent("cluster", cl.id, "upsert"))
                     outcome = "applied"
                     reason = None
                     cur_type, cur_entity = None, None
@@ -942,6 +1032,87 @@ async def _execute_push_once(
                     reason = None
                     cur_type = "item"
                     cur_entity = SyncPushItemSnapshot.model_validate(item)
+        elif isinstance(mutation, SplitClusterMutation):
+            eff_to_store = effective_ts
+            affected_count = None
+            item = items_by_id.get(mutation.item_id)
+            if item is None:
+                outcome = "rejected"
+                reason = "entity_not_found"
+                cur_type, cur_entity = None, None
+            elif item.cluster_id != mutation.source_cluster_id:
+                outcome = "superseded"
+                reason = "cluster_changed"
+                cur_type = "item"
+                cur_entity = SyncPushItemSnapshot.model_validate(item)
+            else:
+                src_cluster = clusters_by_id.get(mutation.source_cluster_id)
+                if (
+                    src_cluster is None
+                    or src_cluster.deleted_at is not None
+                    or src_cluster.item_count <= 1
+                ):
+                    outcome = "superseded"
+                    reason = "already_singleton"
+                    cur_type = "item"
+                    cur_entity = SyncPushItemSnapshot.model_validate(item)
+                else:
+                    cur_tier = (
+                        await session.execute(
+                            sa.select(ItemEnrichment.relevance_tier).where(
+                                ItemEnrichment.item_id == item.id,
+                                ItemEnrichment.is_current.is_(True),
+                                ItemEnrichment.status.in_(ENRICHED_STATUSES),
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    new_cluster = Cluster(
+                        id=uuid.uuid4(),
+                        representative_item_id=item.id,
+                        title=item.title,
+                        max_relevance_tier=cur_tier,
+                        first_seen_at=item.fetched_at,
+                        last_seen_at=item.fetched_at,
+                        item_count=1,
+                        updated_at=server_now,
+                    )
+                    session.add(new_cluster)
+                    await session.flush()
+
+                    item.cluster_id = new_cluster.id
+                    item.cluster_match_reason = "user_split"
+                    item.cluster_match_similarity = None
+                    item.cluster_matched_at = server_now
+                    item.semantic_pending_reason = None
+                    item.updated_at = server_now
+                    await session.flush()
+
+                    await session.execute(
+                        postgresql.insert(ClusterExclusion)
+                        .values(
+                            item_id=item.id,
+                            excluded_cluster_id=mutation.source_cluster_id,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=[
+                                ClusterExclusion.item_id,
+                                ClusterExclusion.excluded_cluster_id,
+                            ]
+                        )
+                    )
+
+                    src_event = await recompute_cluster_metadata(
+                        session,
+                        mutation.source_cluster_id,
+                        server_now,
+                        cluster_row=src_cluster,
+                    )
+                    staged_events.append(SyncEvent("item", item.id, "upsert"))
+                    if src_event is not None:
+                        staged_events.append(src_event)
+                    outcome = "applied"
+                    reason = None
+                    cur_type, cur_entity = None, None
         elif isinstance(mutation, FeedSetFieldMutation):
             eff_to_store = effective_ts
             affected_count = None
@@ -1077,7 +1248,7 @@ def _snapshot_for_target(
     items_by_id: dict[uuid.UUID, Item],
     feeds_by_id: dict[uuid.UUID, Feed],
 ) -> tuple[Literal["item", "feed"] | None, SyncPushItemSnapshot | SyncPushFeedSnapshot | None]:
-    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation)):
+    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation, SplitClusterMutation)):
         item = items_by_id.get(mutation.item_id)
         if item is not None:
             return "item", SyncPushItemSnapshot.model_validate(item)

@@ -1,0 +1,733 @@
+{
+  "schema_version": 1,
+  "description": "60 hand-written original RSS article pairs for Milestone 1e embedding template and threshold calibration (20 same_story, 20 same_topic_diff, 20 unrelated).",
+  "license_and_origin": "Original synthetic hand-written text created for SmartRSS tests (zero third-party scraped content).",
+  "counts": {
+    "total": 60,
+    "same_story": 20,
+    "same_topic_diff": 20,
+    "unrelated": 20
+  },
+  "pairs": [
+    {
+      "id": "pair_01",
+      "label": "same_story",
+      "article_a": {
+        "title": "PostgreSQL 17.2 Released With Security Fixes and Query Planner Patches",
+        "body": "The PostgreSQL Global Development Group has released PostgreSQL 17.2 along with updates for versions 16 through 12, addressing two security vulnerabilities in PL/Perl and fixing several regression bugs in logical replication and incremental backups."
+      },
+      "article_b": {
+        "title": "Postgres 17.2 Lands: Patches PL/Perl CVEs and Logical Replication Bugs",
+        "body": "A new point release for PostgreSQL 17 is now available. Version 17.2 fixes two security flaws in server extensions, resolves a crash affecting incremental backup restoration, and repairs logical replication slot synchronization issues."
+      }
+    },
+    {
+      "id": "pair_02",
+      "label": "same_story",
+      "article_a": {
+        "title": "Federal Reserve Cuts Benchmark Interest Rate by 25 Basis Points",
+        "body": "The Federal Open Market Committee voted 11-1 on Wednesday to lower its target federal funds rate by a quarter percentage point to a range of 4.25% to 4.50%, citing cooling inflation and a stabilizing labor market while signaling fewer cuts next year."
+      },
+      "article_b": {
+        "title": "Fed Lowers Rates a Quarter Point to 4.25%-4.50%, Signals Slower Pace in 2026",
+        "body": "Central bank policymakers reduced short-term borrowing costs by 25 bps after their two-day meeting. Chair Jerome Powell noted inflation progress has moderated, and updated dot-plot projections point to only two reductions over the coming year."
+      }
+    },
+    {
+      "id": "pair_03",
+      "label": "same_story",
+      "article_a": {
+        "title": "DeepSeek Publishes R2 Technical Report Detailing 671B Sparse MoE Architecture",
+        "body": "Researchers at DeepSeek released a 42-page paper on arXiv describing DeepSeek-R2, a 671-billion-parameter Mixture-of-Experts model activating 37B parameters per token using Multi-head Latent Attention and reinforcement learning without supervised fine-tuning."
+      },
+      "article_b": {
+        "title": "Paper Breakdown: Inside DeepSeek-R2's Pure-RL MoE Training Recipe",
+        "body": "DeepSeek's new arXiv technical report reveals how the team trained a 671B MoE reasoning model with 37B active parameters. By combining MLA KV-cache compression with large-scale GRPO reinforcement learning, the model achieves strong math and coding scores."
+      }
+    },
+    {
+      "id": "pair_04",
+      "label": "same_story",
+      "article_a": {
+        "title": "Linux Kernel 6.13 Ships With Lazy Preemption and Initial AMD Strix Halo GPU Support",
+        "body": "Linus Torvalds announced the release of Linux 6.13 on Sunday. Key highlights include the new PREEMPT_LAZY scheduling model, expanded Rust bindings for device drivers, AMDGPU enablement for Ryzen AI Max Strix Halo APUs, and ext4 atomic writes."
+      },
+      "article_b": {
+        "title": "What's New in Linux 6.13: PREEMPT_LAZY, Strix Halo Graphics, and More Rust",
+        "body": "Linux 6.13 is officially out after seven release candidates. The kernel introduces lazy preemption for lower latency, adds graphics driver support for AMD's upcoming Strix Halo processors, and merges new Rust abstractions for PCI and platform devices."
+      }
+    },
+    {
+      "id": "pair_05",
+      "label": "same_story",
+      "article_a": {
+        "title": "Magnitude 6.8 Earthquake Strikes Off Coast of Northern Chile, No Tsunami Warning",
+        "body": "A strong magnitude 6.8 earthquake hit 70 kilometers west of Coquimbo in northern Chile early Thursday morning at a depth of 32 kilometers, according to the USGS. Local emergency officials reported no tsunami threat and minor power outages."
+      },
+      "article_b": {
+        "title": "6.8 Quake Rattles Coquimbo Region in Chile; Authorities Rule Out Tsunami",
+        "body": "Shaking was felt across northern Chile after an offshore 6.8-magnitude tremor struck near Coquimbo at a shallow depth of 32 km. Emergency agency SENAPRED confirmed coastal areas face no tsunami danger, though utility crews are restoring scattered outages."
+      }
+    },
+    {
+      "id": "pair_06",
+      "label": "same_story",
+      "article_a": {
+        "title": "Cloudflare Outage Takes Down 19% of Global Web Traffic for 45 Minutes",
+        "body": "Cloudflare suffered a major control-plane outage Tuesday morning after a malformed BGP route update propagated to edge routers worldwide, returning HTTP 502 errors across roughly 19% of proxied sites before engineers rolled back the configuration."
+      },
+      "article_b": {
+        "title": "Postmortem: Bad BGP Update Behind Cloudflare's 45-Minute Global 502 Spike",
+        "body": "A flawed network routing deployment knocked nearly a fifth of Cloudflare-proxied websites offline for three-quarters of an hour on Tuesday. In a detailed incident report, Cloudflare blamed an automated BGP prefix push that overwhelmed edge proxies."
+      }
+    },
+    {
+      "id": "pair_07",
+      "label": "same_story",
+      "article_a": {
+        "title": "Rust 1.85 Stabilizes Edition 2024 and Async Closures",
+        "body": "The Rust team released Rust 1.85.0 today, officially stabilizing the Rust 2024 edition along with async closures, improved lifetime capture rules with use<..>, and a faster Cargo resolver that considers MSRV when selecting dependencies."
+      },
+      "article_b": {
+        "title": "Rust 2024 Edition Arrives in Rust 1.85 Along With Async Closures",
+        "body": "Rust 1.85 marks the launch of the 2024 edition. Developers gain first-class async closures, MSRV-aware Cargo dependency resolution, and updated prelude traits, making asynchronous code significantly easier to compose."
+      }
+    },
+    {
+      "id": "pair_08",
+      "label": "same_story",
+      "article_a": {
+        "title": "NASA's Europa Clipper Completes Mars Gravity Assist Flyby",
+        "body": "NASA confirmed that the Europa Clipper spacecraft passed within 884 kilometers of Mars on Saturday, using the planet's gravity to bend its trajectory toward Jupiter while testing its thermal imaging camera and radar antennas."
+      },
+      "article_b": {
+        "title": "Europa Clipper Swings Past Mars at 884 km on Its Way to Jupiter",
+        "body": "The Europa Clipper probe executed a successful Mars gravity-assist maneuver this weekend, calibrating its ice-penetrating radar and infrared spectrometer during closest approach as it slingshots toward the Jovian system."
+      }
+    },
+    {
+      "id": "pair_09",
+      "label": "same_story",
+      "article_a": {
+        "title": "SQLite 3.49 Adds Improved Query Planner for Right Joins and Reduced Wasm Size",
+        "body": "SQLite version 3.49.0 has been published with query optimizer improvements for RIGHT JOIN and multi-index scans, better error diagnostics for JSONB functions, and a 15% reduction in compiled WebAssembly bundle size."
+      },
+      "article_b": {
+        "title": "SQLite 3.49 Release Notes: Faster RIGHT JOINs and Smaller WebAssembly Builds",
+        "body": "The latest SQLite release, 3.49.0, brings notable planner optimizations for right outer joins, refined JSONB diagnostics, and streamlined build scripts that shrink the official Wasm binary footprint by 15 percent."
+      }
+    },
+    {
+      "id": "pair_10",
+      "label": "same_story",
+      "article_a": {
+        "title": "European Commission Fines Apple 500 Million Euros Under Digital Markets Act",
+        "body": "EU antitrust regulators hit Apple with a 500 million euro penalty on Wednesday for breaching anti-steering provisions of the Digital Markets Act, giving the company 60 days to let App Store developers link freely to external payment offers."
+      },
+      "article_b": {
+        "title": "EU Slaps Apple With €500M DMA Penalty Over App Store Anti-Steering Rules",
+        "body": "Brussels announced its first major Digital Markets Act fine against Apple, ordering the iPhone maker to pay €500 million and lift technical restrictions that prevent app developers from informing customers about cheaper subscriptions outside the App Store."
+      }
+    },
+    {
+      "id": "pair_11",
+      "label": "same_story",
+      "article_a": {
+        "title": "Python 3.14 Beta 1 Introduces Template Strings (PEP 750) and Tail-Call Interpreter",
+        "body": "The Python core developers shipped Python 3.14.0b1, entering feature freeze with PEP 750 t-strings for safe structured interpolation, an optional tail-call bytecode interpreter delivering 10-15% speedups on Clang, and deferred annotation evaluation."
+      },
+      "article_b": {
+        "title": "Inside Python 3.14 Beta: T-Strings, Deferred Annotations, and a Faster Interpreter",
+        "body": "With Python 3.14 reaching beta 1, the feature set is locked. Highlights include PEP 750 template strings designed to prevent SQL and HTML injection, PEP 649 lazy annotations, and a new tail-calling interpreter dispatch loop."
+      }
+    },
+    {
+      "id": "pair_12",
+      "label": "same_story",
+      "article_a": {
+        "title": "TSMC Begins Risk Production on 2nm N2 Process Node in Hsinchu Fab",
+        "body": "Taiwan Semiconductor Manufacturing Co. confirmed that risk production for its 2-nanometer N2 gate-all-around nanosheet node has begun at its Baoshan facility in Hsinchu, reporting defect densities ahead of schedule for volume ramp in late 2025."
+      },
+      "article_b": {
+        "title": "TSMC's 2nm Nanosheet Node Enters Risk Production Ahead of Volume Ramp",
+        "body": "At its quarterly earnings call, TSMC said its first gate-all-around N2 chips are now running in risk production in Hsinchu. Yield curves are tracking ahead of N3 at the same stage, with mobile and HPC customers taped out."
+      }
+    },
+    {
+      "id": "pair_13",
+      "label": "same_story",
+      "article_a": {
+        "title": "Critical Remote Code Execution Flaw Found in OpenSSH RegreSSHion Follow-Up (CVE-2025-26465)",
+        "body": "Qualys Threat Research Unit disclosed CVE-2025-26465 in OpenSSH's client when VerifyHostKeyDNS is enabled, enabling a machine-in-the-middle attacker to impersonate servers during memory exhaustion conditions. OpenSSH 9.9p2 patches the issue."
+      },
+      "article_b": {
+        "title": "Patch Now: OpenSSH 9.9p2 Fixes MitM Vulnerability CVE-2025-26465",
+        "body": "OpenSSH maintainers released version 9.9p2 to fix a logic flaw discovered by Qualys that allows man-in-the-middle attacks against SSH clients configured with VerifyHostKeyDNS=yes. A companion denial-of-service bug in pre-auth ping handling was also patched."
+      }
+    },
+    {
+      "id": "pair_14",
+      "label": "same_story",
+      "article_a": {
+        "title": "Waymo Expands Driverless Robotaxi Service to Austin via Uber App",
+        "body": "Waymo and Uber launched commercial autonomous rides across a 37-square-mile zone in Austin, Texas on Tuesday, allowing Uber riders to be matched with all-electric Jaguar I-PACE robotaxis at standard UberX fares."
+      },
+      "article_b": {
+        "title": "Autonomous Waymo Rides Go Live on Uber Across 37 Square Miles of Austin",
+        "body": "Riders in Austin can now hail driverless Waymo vehicles exclusively through the Uber app. The commercial rollout covers downtown and surrounding neighborhoods with a fleet of Jaguar I-PACE EVs priced identically to human-driven UberX trips."
+      }
+    },
+    {
+      "id": "pair_15",
+      "label": "same_story",
+      "article_a": {
+        "title": "Anthropic Releases Claude 3.7 Sonnet With Hybrid Extended Thinking Mode",
+        "body": "Anthropic debuted Claude 3.7 Sonnet, calling it the first hybrid reasoning model that lets API callers toggle between instant responses and step-by-step extended thinking with a configurable token budget, alongside a terminal agent called Claude Code."
+      },
+      "article_b": {
+        "title": "Claude 3.7 Sonnet Launches With Tunable Reasoning Budgets and Claude Code CLI",
+        "body": "Anthropic's latest flagship model, Claude 3.7 Sonnet, unifies fast chat and extended chain-of-thought reasoning in a single model where developers can cap thinking tokens. The company also released a research preview of its agentic coding CLI, Claude Code."
+      }
+    },
+    {
+      "id": "pair_16",
+      "label": "same_story",
+      "article_a": {
+        "title": "Framework Unveils Modular Desktop Mini-PC Powered by AMD Ryzen AI Max+ 395",
+        "body": "Framework Computer announced the Framework Desktop, a compact 4.5-liter Mini-ITX workstation built around AMD's Ryzen AI Max+ 395 APU with up to 128 GB of LPDDR5X unified memory aimed at local AI inference and quiet desktop workloads."
+      },
+      "article_b": {
+        "title": "Hands-On: Framework's New 4.5L Desktop Packs Strix Halo and 128 GB Unified RAM",
+        "body": "Known for repairable laptops, Framework is entering the desktop market with a tiny 4.5-liter system powered by AMD's Ryzen AI Max+ 395 chip and 128 GB of soldered high-bandwidth unified memory, targeting local LLM enthusiasts and developers."
+      }
+    },
+    {
+      "id": "pair_17",
+      "label": "same_story",
+      "article_a": {
+        "title": "GitHub Announces Mandatory 2FA Enforcement for All npm Package Publishers",
+        "body": "GitHub and npm will require hardware security keys or TOTP two-factor authentication for every maintainer publishing packages to the npm registry starting next quarter, retiring legacy classic automation tokens in favor of OIDC trusted publishing."
+      },
+      "article_b": {
+        "title": "npm to Require 2FA and OIDC Trusted Publishing for All Package Maintainers",
+        "body": "To curb supply-chain compromises, npm is phasing out long-lived classic tokens and enforcing mandatory two-factor authentication across all publishing accounts, directing CI pipelines to migrate to short-lived OIDC trusted publisher workflows."
+      }
+    },
+    {
+      "id": "pair_18",
+      "label": "same_story",
+      "article_a": {
+        "title": "Blender 4.4 Brings Vulkan Backend Preview and Slotted Actions Animation System",
+        "body": "The Blender Foundation released Blender 4.4, introducing Slotted Actions so multiple objects can share a single animation data-block cleanly, an experimental Vulkan viewport backend, and improved Cycles denoising on AMD and NVIDIA GPUs."
+      },
+      "article_b": {
+        "title": "Blender 4.4 Is Out: Slotted Actions, Experimental Vulkan Viewport, Better Denoising",
+        "body": "Version 4.4 of open-source 3D suite Blender has arrived with a major animation overhaul called Slotted Actions, early support for the Vulkan graphics API in the viewport, and upgraded Cycles OpenImageDenoise performance."
+      }
+    },
+    {
+      "id": "pair_19",
+      "label": "same_story",
+      "article_a": {
+        "title": "Researchers Demonstrate Room-Temperature Optical Quantum Memory Lasting 20 Milliseconds",
+        "body": "A physics team at ETH Zurich published findings in Nature showing a warm atomic-vapor optical memory that stores entangled photonic qubits for 20 milliseconds without cryogenic cooling, a tenfold jump over prior room-temperature devices."
+      },
+      "article_b": {
+        "title": "ETH Zurich Physicists Extend Warm Quantum Memory Coherence to 20ms in Nature Study",
+        "body": "Reporting in Nature, scientists in Zurich achieved 20-millisecond storage of quantum light states inside a rubidium vapor cell at room temperature, eliminating liquid-helium refrigerators and bringing practical quantum repeaters closer."
+      }
+    },
+    {
+      "id": "pair_20",
+      "label": "same_story",
+      "article_a": {
+        "title": "Firefox 136 Rolls Out Vertical Tabs Sidebar and Hardware HEVC Decoding on Linux",
+        "body": "Mozilla shipped Firefox 136 with built-in vertical tabs, a refreshed collapsible sidebar for bookmarks and AI chatbots, HTTPS-First mode enabled by default, and VA-API hardware-accelerated HEVC video playback on Linux."
+      },
+      "article_b": {
+        "title": "Mozilla Releases Firefox 136 With Native Vertical Tabs and Linux HEVC Video Support",
+        "body": "Firefox 136 is now available for download. The release introduces an opt-in vertical tab bar, a unified sidebar launcher, stricter HTTPS-First upgrades, and hardware-decoded H.265/HEVC video playback for AMD and Intel Linux desktops."
+      }
+    },
+    {
+      "id": "pair_21",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Federal Reserve Cuts Benchmark Interest Rate by 25 Basis Points",
+        "body": "The Federal Open Market Committee voted 11-1 on Wednesday to lower its target federal funds rate by a quarter percentage point to a range of 4.25% to 4.50%, citing cooling inflation and a stabilizing labor market."
+      },
+      "article_b": {
+        "title": "European Central Bank Holds Deposit Rate Steady Amid Eurozone Wage Pressure",
+        "body": "The ECB Governing Council in Frankfurt kept its key deposit facility rate unchanged at 3.00% on Thursday, with President Christine Lagarde warning that sticky services inflation in Germany and France warrants patience before easing further."
+      }
+    },
+    {
+      "id": "pair_22",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "PostgreSQL 17.2 Released With Security Fixes and Query Planner Patches",
+        "body": "The PostgreSQL Global Development Group has released PostgreSQL 17.2 along with updates for versions 16 through 12, addressing two security vulnerabilities in PL/Perl and fixing several regression bugs in logical replication."
+      },
+      "article_b": {
+        "title": "Benchmarking pgvector 0.8 Iterative HNSW Scans on 10 Million Embeddings",
+        "body": "We tested pgvector 0.8's new relaxed_order iterative index scan feature against filtered metadata queries in PostgreSQL 16. Recall jumped from 61% to 98% on selective predicates while keeping p95 latency under 18 milliseconds."
+      }
+    },
+    {
+      "id": "pair_23",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "DeepSeek Publishes R2 Technical Report Detailing 671B Sparse MoE Architecture",
+        "body": "Researchers at DeepSeek released a 42-page paper on arXiv describing DeepSeek-R2, a 671-billion-parameter Mixture-of-Experts model activating 37B parameters per token using Multi-head Latent Attention and reinforcement learning."
+      },
+      "article_b": {
+        "title": "Qwen Team Open-Sources Qwen3-30B-A3B MoE Model Under Apache 2.0",
+        "body": "Alibaba's Qwen group released Qwen3-30B-A3B, a lightweight 30-billion-parameter MoE model with 3 billion active parameters per token that runs at over 60 tokens per second on consumer unified-memory laptops."
+      }
+    },
+    {
+      "id": "pair_24",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Linux Kernel 6.13 Ships With Lazy Preemption and Initial AMD Strix Halo GPU Support",
+        "body": "Linus Torvalds announced the release of Linux 6.13 on Sunday, bringing PREEMPT_LAZY scheduling, expanded Rust driver bindings, and AMDGPU support for AMD Strix Halo APUs."
+      },
+      "article_b": {
+        "title": "Debian 13 Trixie Enters Soft Freeze Ahead of Summer Release",
+        "body": "The Debian Release Team announced that Debian 13 codenamed Trixie has entered soft freeze, halting new package uploads and focusing maintainers on resolving release-critical bugs across amd64, arm64, and riscv64 ports."
+      }
+    },
+    {
+      "id": "pair_25",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Cloudflare Outage Takes Down 19% of Global Web Traffic for 45 Minutes",
+        "body": "Cloudflare suffered a major control-plane outage Tuesday morning after a malformed BGP route update propagated to edge routers worldwide, returning HTTP 502 errors across roughly 19% of proxied sites."
+      },
+      "article_b": {
+        "title": "AWS us-east-1 Experiences 2-Hour Lambda Cold-Start Spike Due to Subnet Exhaustion",
+        "body": "Amazon Web Services reported elevated invocation latency for AWS Lambda and API Gateway in Northern Virginia on Friday after an internal VPC elastic network interface allocator ran low on available IP addresses."
+      }
+    },
+    {
+      "id": "pair_26",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Rust 1.85 Stabilizes Edition 2024 and Async Closures",
+        "body": "The Rust team released Rust 1.85.0 today, officially stabilizing the Rust 2024 edition along with async closures and an MSRV-aware Cargo dependency resolver."
+      },
+      "article_b": {
+        "title": "Why We Rewrote Our Distributed Log Compactor From Go to Rust",
+        "body": "An engineering deep dive into migrating a 40,000-line storage compaction daemon from Go to Rust to eliminate garbage-collection tail-latency spikes above 200ms during peak write throughput."
+      }
+    },
+    {
+      "id": "pair_27",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "NASA's Europa Clipper Completes Mars Gravity Assist Flyby",
+        "body": "NASA confirmed that the Europa Clipper spacecraft passed within 884 kilometers of Mars on Saturday, using the planet's gravity to bend its trajectory toward Jupiter."
+      },
+      "article_b": {
+        "title": "SpaceX Catches Starship Super Heavy Booster on Fifth Integrated Flight Test",
+        "body": "SpaceX successfully guided its 232-foot Super Heavy rocket booster back to the Starbase launch tower in South Texas, catching the vehicle mid-air with the mechanical Mechazilla chopsticks arms."
+      }
+    },
+    {
+      "id": "pair_28",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "SQLite 3.49 Adds Improved Query Planner for Right Joins and Reduced Wasm Size",
+        "body": "SQLite version 3.49.0 has been published with query optimizer improvements for RIGHT JOIN and multi-index scans, plus a 15% reduction in compiled WebAssembly bundle size."
+      },
+      "article_b": {
+        "title": "DuckDB 1.2 Launches With Faster Parquet Compression and Variant Type Support",
+        "body": "DuckDB Labs released DuckDB 1.2 featuring new ALP floating-point compression for Parquet exports, improved out-of-core hash joins for 100GB datasets on laptops, and an initial semi-structured VARIANT column type."
+      }
+    },
+    {
+      "id": "pair_29",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "European Commission Fines Apple 500 Million Euros Under Digital Markets Act",
+        "body": "EU antitrust regulators hit Apple with a 500 million euro penalty on Wednesday for breaching anti-steering provisions of the Digital Markets Act on the App Store."
+      },
+      "article_b": {
+        "title": "Apple Unveils M4 Ultra Mac Studio With 512 GB Unified Memory and Thunderbolt 5",
+        "body": "Apple refreshed its Mac Studio workstation lineup today with the M4 Ultra chip featuring a 32-core CPU, 80-core GPU, up to 512 GB of unified memory, and front-facing Thunderbolt 5 ports."
+      }
+    },
+    {
+      "id": "pair_30",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Python 3.14 Beta 1 Introduces Template Strings (PEP 750) and Tail-Call Interpreter",
+        "body": "The Python core developers shipped Python 3.14.0b1 with PEP 750 t-strings, deferred annotations, and an optional tail-call bytecode interpreter."
+      },
+      "article_b": {
+        "title": "Astral Releases uv 0.6 With Built-In Python Workspace Publishing and Build Backend",
+        "body": "Astral has shipped uv 0.6, adding a native Rust-implemented PEP 517 build backend for pure-Python packages and faster cross-platform lockfile resolution for monorepo workspaces."
+      }
+    },
+    {
+      "id": "pair_31",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "TSMC Begins Risk Production on 2nm N2 Process Node in Hsinchu Fab",
+        "body": "Taiwan Semiconductor Manufacturing Co. confirmed that risk production for its 2-nanometer N2 gate-all-around nanosheet node has begun at its Baoshan facility in Hsinchu."
+      },
+      "article_b": {
+        "title": "Intel Delays Ohio Semiconductor Megafab Opening to 2030 Amid Foundry Restructuring",
+        "body": "Intel announced it is pushing back completion of its two planned chip fabrication plants outside Columbus, Ohio until 2030 as the company reins in capital expenditures and focuses on 18A yield ramp in Oregon and Arizona."
+      }
+    },
+    {
+      "id": "pair_32",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Critical Remote Code Execution Flaw Found in OpenSSH (CVE-2025-26465)",
+        "body": "Qualys disclosed CVE-2025-26465 in OpenSSH's client when VerifyHostKeyDNS is enabled, patched in OpenSSH 9.9p2."
+      },
+      "article_b": {
+        "title": "Nginx 1.28 Patches HTTP/3 QUIC Memory Disclosure Bug (CVE-2025-23419)",
+        "body": "The Nginx team released version 1.28.0 fixing a TLS session resumption bug and a QUIC packet parsing flaw that could allow remote attackers to leak small heap fragments from worker processes."
+      }
+    },
+    {
+      "id": "pair_33",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Waymo Expands Driverless Robotaxi Service to Austin via Uber App",
+        "body": "Waymo and Uber launched commercial autonomous rides across a 37-square-mile zone in Austin, Texas on Tuesday using Jaguar I-PACE robotaxis."
+      },
+      "article_b": {
+        "title": "Rivian Cuts Battery Pack Cost 18% With New Structural LFP Architecture for R2 SUV",
+        "body": "Rivian detailed its Gen-2 electrical architecture and lithium-iron-phosphate structural battery pack ahead of R2 production in Normal, Illinois, trimming wiring harness length by 1.6 miles per vehicle."
+      }
+    },
+    {
+      "id": "pair_34",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Anthropic Releases Claude 3.7 Sonnet With Hybrid Extended Thinking Mode",
+        "body": "Anthropic debuted Claude 3.7 Sonnet with tunable reasoning token budgets alongside a research preview of its Claude Code terminal agent."
+      },
+      "article_b": {
+        "title": "OpenAI Introduces Deep Research Agent Powered by o3 for Multi-Step Web Synthesis",
+        "body": "OpenAI rolled out Deep Research to ChatGPT Pro subscribers, an agentic workflow built on an upcoming o3 reasoning model that spends 5 to 30 minutes browsing web sources and PDFs to produce cited analyst reports."
+      }
+    },
+    {
+      "id": "pair_35",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Framework Unveils Modular Desktop Mini-PC Powered by AMD Ryzen AI Max+ 395",
+        "body": "Framework Computer announced a compact 4.5-liter Mini-ITX workstation built around AMD's Ryzen AI Max+ 395 APU with up to 128 GB of LPDDR5X unified memory."
+      },
+      "article_b": {
+        "title": "AMD Launches Radeon RX 9070 XT Based on RDNA 4 Architecture at $599",
+        "body": "AMD formally introduced its discrete Radeon RX 9070 XT desktop graphics card built on 4nm RDNA 4 silicon, featuring 16 GB GDDR6 memory, upgraded ray-tracing accelerators, and FSR 4 machine-learning upscaling."
+      }
+    },
+    {
+      "id": "pair_36",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "GitHub Announces Mandatory 2FA Enforcement for All npm Package Publishers",
+        "body": "GitHub and npm will require hardware security keys or TOTP 2FA for every maintainer publishing packages to the npm registry starting next quarter."
+      },
+      "article_b": {
+        "title": "PyPI Adopts Project Archival Status and Digital Attestations via Sigstore",
+        "body": "The Python Package Index introduced PEP 740 digital attestations backed by Sigstore transparency logs, enabling pip and uv users to cryptographically verify that wheel artifacts were built from a repository's tagged release."
+      }
+    },
+    {
+      "id": "pair_37",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Blender 4.4 Brings Vulkan Backend Preview and Slotted Actions Animation System",
+        "body": "The Blender Foundation released Blender 4.4 with Slotted Actions, an experimental Vulkan viewport backend, and improved Cycles denoising."
+      },
+      "article_b": {
+        "title": "Godot 4.4 Ships With Jolt Physics Integration and Embedded Game Window",
+        "body": "The Godot Engine community released Godot 4.4, integrating the high-performance Jolt 3D physics engine directly into the editor alongside an interactive embedded game viewport and Ubershader compilation to eliminate stutter."
+      }
+    },
+    {
+      "id": "pair_38",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Magnitude 6.8 Earthquake Strikes Off Coast of Northern Chile, No Tsunami Warning",
+        "body": "A strong magnitude 6.8 earthquake hit 70 kilometers west of Coquimbo in northern Chile early Thursday morning at a depth of 32 kilometers, according to the USGS."
+      },
+      "article_b": {
+        "title": "Mount Etna Eruption Sends Ash Plume 6 Kilometers High, Halting Catania Flights",
+        "body": "Sicily's Mount Etna erupted overnight with intense lava fountains from its Voragine crater, forcing aviation authorities to temporarily close airspace around Catania Fontanarossa Airport until ashfall cleared."
+      }
+    },
+    {
+      "id": "pair_39",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Firefox 136 Rolls Out Vertical Tabs Sidebar and Hardware HEVC Decoding on Linux",
+        "body": "Mozilla shipped Firefox 136 with built-in vertical tabs, HTTPS-First mode by default, and VA-API HEVC decoding on Linux."
+      },
+      "article_b": {
+        "title": "Chrome 134 Adds Customizable Select Elements and Bounce Tracking Mitigations",
+        "body": "Google released Chrome 134 to the stable channel with CSS appearance: base-select styling for native HTML dropdowns, stricter third-party bounce tracking storage deletion, and WebGPU subgroup operations."
+      }
+    },
+    {
+      "id": "pair_40",
+      "label": "same_topic_diff",
+      "article_a": {
+        "title": "Researchers Demonstrate Room-Temperature Optical Quantum Memory Lasting 20 Milliseconds",
+        "body": "A physics team at ETH Zurich published findings in Nature showing a warm atomic-vapor optical memory storing entangled photonic qubits for 20 milliseconds."
+      },
+      "article_b": {
+        "title": "Google Quantum AI Publishes Willow Chip Below-Threshold Surface Code Error Correction",
+        "body": "Google researchers demonstrated in Nature that scaling a superconducting surface code from distance-3 to distance-7 on their 105-qubit Willow processor cuts logical error rates in half at each step."
+      }
+    },
+    {
+      "id": "pair_41",
+      "label": "unrelated",
+      "article_a": {
+        "title": "PostgreSQL 17.2 Released With Security Fixes and Query Planner Patches",
+        "body": "The PostgreSQL Global Development Group released PostgreSQL 17.2 addressing PL/Perl CVEs and logical replication fixes."
+      },
+      "article_b": {
+        "title": "Sourdough Hydration Ratios: How 78% Water Changes Open Crumb Structure",
+        "body": "A home-baking guide comparing 68%, 75%, and 82% hydration country loaves across stretch-and-fold timings, Dutch oven steam retention, and fermentation temperature."
+      }
+    },
+    {
+      "id": "pair_42",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Federal Reserve Cuts Benchmark Interest Rate by 25 Basis Points",
+        "body": "The FOMC lowered its target federal funds rate to 4.25%-4.50% citing cooling inflation."
+      },
+      "article_b": {
+        "title": "Migratory Monarch Butterfly Populations Rebound 35% in Mexican Wintering Forests",
+        "body": "Conservation biologists surveying oyamel fir forests in Michoacan reported a 35% increase in hectares occupied by overwintering eastern monarch butterflies following favorable spring milkweed rainfall."
+      }
+    },
+    {
+      "id": "pair_43",
+      "label": "unrelated",
+      "article_a": {
+        "title": "DeepSeek Publishes R2 Technical Report Detailing 671B Sparse MoE Architecture",
+        "body": "Researchers released an arXiv paper describing DeepSeek-R2's 671B MoE architecture with Multi-head Latent Attention."
+      },
+      "article_b": {
+        "title": "Tour de France 2026 Route Returns to Alpe d'Huez With Five Mountain Finishes",
+        "body": "Race organizers unveiled the 2026 Tour de France parcours starting in Barcelona, featuring two individual time trials and a decisive summit finish atop the 21 hairpin bends of Alpe d'Huez."
+      }
+    },
+    {
+      "id": "pair_44",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Linux Kernel 6.13 Ships With Lazy Preemption and Initial AMD Strix Halo GPU Support",
+        "body": "Linus Torvalds released Linux 6.13 with PREEMPT_LAZY and Strix Halo AMDGPU support."
+      },
+      "article_b": {
+        "title": "Archaeologists Uncover 2,000-Year-Old Roman Bathhouse Beneath Pompeii Bakery",
+        "body": "Excavators working in Regio IX at Pompeii revealed a remarkably preserved private thermal bath complex with mosaic floors, plunge pool, and intact lead plumbing connected to a wealthy merchant's banquet hall."
+      }
+    },
+    {
+      "id": "pair_45",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Cloudflare Outage Takes Down 19% of Global Web Traffic for 45 Minutes",
+        "body": "A malformed BGP route update propagated to Cloudflare edge routers causing HTTP 502 errors."
+      },
+      "article_b": {
+        "title": "How Japanese Timber Joinery Resists Earthquakes Without Metal Nails",
+        "body": "Traditional kanawa-tsugi interlocking wood joints absorb seismic shear energy through friction and controlled flexing, allowing centuries-old temple pagodas to survive major tremors intact."
+      }
+    },
+    {
+      "id": "pair_46",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Rust 1.85 Stabilizes Edition 2024 and Async Closures",
+        "body": "Rust 1.85.0 ships with Edition 2024, async closures, and MSRV-aware Cargo resolution."
+      },
+      "article_b": {
+        "title": "Global Coffee Prices Hit 40-Year High After Severe Drought in Brazil's Minas Gerais",
+        "body": "Arabica futures surged past $3.40 per pound as prolonged dry weather and irregular flowering across Brazil's primary coffee belt tightened global export inventories."
+      }
+    },
+    {
+      "id": "pair_47",
+      "label": "unrelated",
+      "article_a": {
+        "title": "NASA's Europa Clipper Completes Mars Gravity Assist Flyby",
+        "body": "Europa Clipper passed 884 km from Mars to calibrate its radar and swing toward Jupiter."
+      },
+      "article_b": {
+        "title": "Guide to Pruning Heritage Apple Trees in Late Winter for Better Fruit Yield",
+        "body": "Removing crossing water sprouts and opening the central canopy while trees are dormant improves sunlight penetration, reduces fungal scab, and encourages fruiting spurs."
+      }
+    },
+    {
+      "id": "pair_48",
+      "label": "unrelated",
+      "article_a": {
+        "title": "SQLite 3.49 Adds Improved Query Planner for Right Joins and Reduced Wasm Size",
+        "body": "SQLite 3.49.0 optimizes RIGHT JOIN execution and shrinks its official WebAssembly build by 15%."
+      },
+      "article_b": {
+        "title": "New High-Speed Rail Tunnel Connects Zurich and Milan 25 Minutes Faster",
+        "body": "Following completion of the Ceneri Base Tunnel signaling upgrades, SBB and Trenitalia launched hourly EuroCity express departures trimming travel time across the Alps."
+      }
+    },
+    {
+      "id": "pair_49",
+      "label": "unrelated",
+      "article_a": {
+        "title": "European Commission Fines Apple 500 Million Euros Under Digital Markets Act",
+        "body": "EU antitrust regulators fined Apple 500 million euros over App Store anti-steering rules."
+      },
+      "article_b": {
+        "title": "Why Blue Whales Sing at Lower Frequencies Today Than in the 1960s",
+        "body": "Ocean acousticians analyzing six decades of hydrophone recordings found blue whale vocalizations have steadily dropped in pitch by nearly 30%, possibly linked to recovering population density and shifting ambient ship noise."
+      }
+    },
+    {
+      "id": "pair_50",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Python 3.14 Beta 1 Introduces Template Strings (PEP 750) and Tail-Call Interpreter",
+        "body": "Python 3.14.0b1 locks in PEP 750 t-strings and a faster tail-call interpreter."
+      },
+      "article_b": {
+        "title": "Restoring a 1967 Mechanical Seiko Diver Watch From Rust to COSC Accuracy",
+        "body": "A watchmaker walks through ultrasonic cleaning, replacing a fatigued mainspring, reluming aged hands, and regulating the 6217 movement across five positions on a timegrapher."
+      }
+    },
+    {
+      "id": "pair_51",
+      "label": "unrelated",
+      "article_a": {
+        "title": "TSMC Begins Risk Production on 2nm N2 Process Node in Hsinchu Fab",
+        "body": "TSMC started risk production on its gate-all-around 2nm N2 process in Hsinchu."
+      },
+      "article_b": {
+        "title": "Clinical Trial Shows Twice-Yearly Lenacapavir Injection Prevents 99% of HIV Infections",
+        "body": "Results published in the New England Journal of Medicine from a multi-country Phase 3 study showed a twice-annual capsid inhibitor injection dramatically outperformed daily oral PrEP adherence."
+      }
+    },
+    {
+      "id": "pair_52",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Critical Remote Code Execution Flaw Found in OpenSSH (CVE-2025-26465)",
+        "body": "OpenSSH 9.9p2 patches a VerifyHostKeyDNS man-in-the-middle vulnerability disclosed by Qualys."
+      },
+      "article_b": {
+        "title": "How Amsterdam Redesigned 400 Kilometers of Canalside Streets for Cargo Bikes",
+        "body": "Urban planners replaced riverside parking lanes with permeable brick paving, wide protected cycle tracks, and zero-emission canal barges for last-mile restaurant deliveries."
+      }
+    },
+    {
+      "id": "pair_53",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Waymo Expands Driverless Robotaxi Service to Austin via Uber App",
+        "body": "Waymo and Uber launched commercial autonomous rides across 37 square miles of Austin."
+      },
+      "article_b": {
+        "title": "Rare Stradivarius Cello Sells for $14 Million at London Auction to Conservatory Trust",
+        "body": "A 1712 Antonio Stradivari violoncello once played by principal soloists in Vienna was acquired by a philanthropic foundation that will loan the instrument to emerging young cellists."
+      }
+    },
+    {
+      "id": "pair_54",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Anthropic Releases Claude 3.7 Sonnet With Hybrid Extended Thinking Mode",
+        "body": "Anthropic debuted Claude 3.7 Sonnet with tunable reasoning budgets and Claude Code."
+      },
+      "article_b": {
+        "title": "Geothermal District Heating Heats 90% of Reykjavik Homes for Under $40 a Month",
+        "body": "Iceland's municipal hot-water utility pumps 80-degree Celsius geothermal water from volcanic boreholes through insulated pipes beneath city sidewalks, melting winter snow while slashing household heating bills."
+      }
+    },
+    {
+      "id": "pair_55",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Framework Unveils Modular Desktop Mini-PC Powered by AMD Ryzen AI Max+ 395",
+        "body": "Framework announced a 4.5-liter desktop workstation with Ryzen AI Max+ 395 and 128 GB unified RAM."
+      },
+      "article_b": {
+        "title": "How Coral Reefs Use Acoustic Soundscapes to Guide Larvae Back to Healthy Habitats",
+        "body": "Marine ecologists playing underwater recordings of snapping shrimp and reef fish over degraded coral patches tripled the settlement rate of juvenile coral larvae compared to silent control sites."
+      }
+    },
+    {
+      "id": "pair_56",
+      "label": "unrelated",
+      "article_a": {
+        "title": "GitHub Announces Mandatory 2FA Enforcement for All npm Package Publishers",
+        "body": "npm will mandate 2FA and OIDC trusted publishing for all package maintainers."
+      },
+      "article_b": {
+        "title": "The Surprising Chemistry Behind Cast-Iron Skillet Seasoning Polymerization",
+        "body": "Heating thin layers of unsaturated vegetable oils past their smoke point drives free-radical crosslinking into a hard hydrophobic carbon matrix bonded to the iron's microscopic surface pores."
+      }
+    },
+    {
+      "id": "pair_57",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Blender 4.4 Brings Vulkan Backend Preview and Slotted Actions Animation System",
+        "body": "Blender 4.4 introduces Slotted Actions and an experimental Vulkan viewport."
+      },
+      "article_b": {
+        "title": "Antarctic Ice Core Drilling Reaches 1.2-Million-Year-Old Ice at Little Dome C",
+        "body": "The Beyond EPICA international team extracted a continuous 2,800-meter ice core down to bedrock in East Antarctica, trapping ancient air bubbles that will illuminate why Earth's glacial cycles shifted from 41,000 to 100,000 years."
+      }
+    },
+    {
+      "id": "pair_58",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Magnitude 6.8 Earthquake Strikes Off Coast of Northern Chile, No Tsunami Warning",
+        "body": "A 6.8 earthquake struck offshore near Coquimbo, Chile with no tsunami warning."
+      },
+      "article_b": {
+        "title": "Comparing Ceramic vs. Steel Conical Burr Grinders for Light-Roast Pour-Over Coffee",
+        "body": "Particle-size distribution measurements show machined steel burrs produce fewer bitter fines than ceramic burrs, increasing extraction clarity in V60 brews."
+      }
+    },
+    {
+      "id": "pair_59",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Firefox 136 Rolls Out Vertical Tabs Sidebar and Hardware HEVC Decoding on Linux",
+        "body": "Firefox 136 introduces native vertical tabs and Linux VA-API HEVC video playback."
+      },
+      "article_b": {
+        "title": "Record Offshore Wind Capacity Supplies 41% of UK Electricity Across Winter Quarter",
+        "body": "New Dogger Bank turbines and strengthened North Sea interconnectors pushed British wind generation to an all-time quarterly high, displacing natural gas peaker plants during windy cold snaps."
+      }
+    },
+    {
+      "id": "pair_60",
+      "label": "unrelated",
+      "article_a": {
+        "title": "Researchers Demonstrate Room-Temperature Optical Quantum Memory Lasting 20 Milliseconds",
+        "body": "ETH Zurich physicists demonstrated a 20ms warm rubidium-vapor quantum memory in Nature."
+      },
+      "article_b": {
+        "title": "Why Baseball Pitchers Are Throwing More Sweepers Than Traditional Curveballs",
+        "body": "High-speed seam-shifted wake tracking cameras revealed how lateral spin axis tilt produces 18 inches of horizontal break, driving a league-wide surge in sweeper usage."
+      }
+    }
+  ]
+}

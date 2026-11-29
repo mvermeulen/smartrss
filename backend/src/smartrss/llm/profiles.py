@@ -11,7 +11,9 @@ LLMRuntimeName = Literal["ollama", "llamacpp"]
 _ID_OR_NUM_RE = re.compile(r"[0-9a-fA-F]{8,}|\d+")
 _CONTEXT_LENGTH_RE = re.compile(
     r"(?:context\s*(?:length|size|window)|exceeds?\s+(?:the\s+)?(?:available\s+)?context|"
-    r"too\s+many\s+tokens|maximum\s+context|n_ctx|prompt\s+is\s+too\s+long)",
+    r"too\s+many\s+tokens|maximum\s+context|n_ctx|prompt\s+is\s+too\s+long|"
+    r"input\s*\(\d+\s*tokens?\)\s+is\s+too\s+large\s+to\s+process|"
+    r"too\s+large\s+to\s+process.*batch\s+size)",
     re.IGNORECASE,
 )
 
@@ -22,30 +24,36 @@ class RuntimeProfile:
 
     name: LLMRuntimeName
     chat_path: str
+    embed_path: str
     health_path: str
     models_path: str
     props_path: str | None
     structured_output_mode: Literal["ollama_json_schema", "openai_json_schema"]
+    embed_response_format: Literal["ollama_embed", "openai_embeddings"]
     supports_keep_alive: bool
 
 
 OLLAMA_PROFILE = RuntimeProfile(
     name="ollama",
     chat_path="/api/chat",
+    embed_path="/api/embed",
     health_path="/api/tags",
     models_path="/api/tags",
     props_path=None,
     structured_output_mode="ollama_json_schema",
+    embed_response_format="ollama_embed",
     supports_keep_alive=True,
 )
 
 LLAMACPP_PROFILE = RuntimeProfile(
     name="llamacpp",
     chat_path="/v1/chat/completions",
+    embed_path="/v1/embeddings",
     health_path="/health",
     models_path="/v1/models",
     props_path="/props",
     structured_output_mode="openai_json_schema",
+    embed_response_format="openai_embeddings",
     supports_keep_alive=False,
 )
 

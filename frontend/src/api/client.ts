@@ -15,6 +15,7 @@ import type {
   CategoryResponse,
   CategoryUpdateRequest,
   ClientRuntimeConfig,
+  ClusterDetailResponse,
   CreatePairingCodeRequest,
   CreatePairingCodeResponse,
   DeadLetterJobResponse,
@@ -53,6 +54,7 @@ import type {
 import {
   normalizeBootstrapResponse,
   normalizeCategoryResponse,
+  normalizeClusterDetail,
   normalizeDeadLetterJob,
   normalizeDeadLetterList,
   normalizeDeviceResponse,
@@ -380,6 +382,14 @@ export class SmartRSSApiClient {
       `/api/v1/items/${encodeURIComponent(itemId)}`,
     );
     return normalizeItemResponse(res);
+  }
+
+  async getCluster(clusterId: string): Promise<ClusterDetailResponse> {
+    const res = await this.requestJson<ClusterDetailResponse>(
+      "GET",
+      `/api/v1/clusters/${encodeURIComponent(clusterId)}`,
+    );
+    return normalizeClusterDetail(res);
   }
 
   // --- Categories ---

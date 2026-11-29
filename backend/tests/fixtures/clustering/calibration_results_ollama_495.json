@@ -1,0 +1,1389 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-28T23:45:10Z",
+  "corpus_file": "calibration_pairs.json",
+  "runtime": "ollama",
+  "ollama_version": "0.40.18",
+  "host_hardware": "AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S (Strix Halo, Linux) — provisional pending re-run on target Ryzen AI Max+ 395",
+  "os_platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "runs": [
+    {
+      "model_name": "nomic-embed-text:latest",
+      "dimensions": 768,
+      "input_kind": "nomic_clustering_v1",
+      "prefix": "clustering: ",
+      "warm_single_item_latency_ms": {
+        "samples": 10,
+        "avg": 10.8,
+        "p50": 9.17,
+        "max": 24.94
+      },
+      "summary": {
+        "same_story": {
+          "count": 20,
+          "min": 0.8905,
+          "p10": 0.8995,
+          "p50": 0.9402,
+          "p90": 0.9557,
+          "max": 0.9638
+        },
+        "same_topic_diff": {
+          "count": 20,
+          "min": 0.6524,
+          "p10": 0.684,
+          "p50": 0.7542,
+          "p90": 0.8141,
+          "max": 0.8241
+        },
+        "unrelated": {
+          "count": 20,
+          "min": 0.4959,
+          "p10": 0.5224,
+          "p50": 0.556,
+          "p90": 0.6076,
+          "max": 0.6103
+        }
+      },
+      "per_pair": [
+        {
+          "id": "pair_01",
+          "label": "same_story",
+          "cosine_similarity": 0.933637
+        },
+        {
+          "id": "pair_02",
+          "label": "same_story",
+          "cosine_similarity": 0.890459
+        },
+        {
+          "id": "pair_03",
+          "label": "same_story",
+          "cosine_similarity": 0.91201
+        },
+        {
+          "id": "pair_04",
+          "label": "same_story",
+          "cosine_similarity": 0.94002
+        },
+        {
+          "id": "pair_05",
+          "label": "same_story",
+          "cosine_similarity": 0.954536
+        },
+        {
+          "id": "pair_06",
+          "label": "same_story",
+          "cosine_similarity": 0.93076
+        },
+        {
+          "id": "pair_07",
+          "label": "same_story",
+          "cosine_similarity": 0.946745
+        },
+        {
+          "id": "pair_08",
+          "label": "same_story",
+          "cosine_similarity": 0.951378
+        },
+        {
+          "id": "pair_09",
+          "label": "same_story",
+          "cosine_similarity": 0.955516
+        },
+        {
+          "id": "pair_10",
+          "label": "same_story",
+          "cosine_similarity": 0.935281
+        },
+        {
+          "id": "pair_11",
+          "label": "same_story",
+          "cosine_similarity": 0.9333
+        },
+        {
+          "id": "pair_12",
+          "label": "same_story",
+          "cosine_similarity": 0.948202
+        },
+        {
+          "id": "pair_13",
+          "label": "same_story",
+          "cosine_similarity": 0.892362
+        },
+        {
+          "id": "pair_14",
+          "label": "same_story",
+          "cosine_similarity": 0.95513
+        },
+        {
+          "id": "pair_15",
+          "label": "same_story",
+          "cosine_similarity": 0.955478
+        },
+        {
+          "id": "pair_16",
+          "label": "same_story",
+          "cosine_similarity": 0.900243
+        },
+        {
+          "id": "pair_17",
+          "label": "same_story",
+          "cosine_similarity": 0.922692
+        },
+        {
+          "id": "pair_18",
+          "label": "same_story",
+          "cosine_similarity": 0.963804
+        },
+        {
+          "id": "pair_19",
+          "label": "same_story",
+          "cosine_similarity": 0.940383
+        },
+        {
+          "id": "pair_20",
+          "label": "same_story",
+          "cosine_similarity": 0.957754
+        },
+        {
+          "id": "pair_21",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.750165
+        },
+        {
+          "id": "pair_22",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.815978
+        },
+        {
+          "id": "pair_23",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.813845
+        },
+        {
+          "id": "pair_24",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.754866
+        },
+        {
+          "id": "pair_25",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.787641
+        },
+        {
+          "id": "pair_26",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.76288
+        },
+        {
+          "id": "pair_27",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.784301
+        },
+        {
+          "id": "pair_28",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.731465
+        },
+        {
+          "id": "pair_29",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.652443
+        },
+        {
+          "id": "pair_30",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.764447
+        },
+        {
+          "id": "pair_31",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.730538
+        },
+        {
+          "id": "pair_32",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.79373
+        },
+        {
+          "id": "pair_33",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.684227
+        },
+        {
+          "id": "pair_34",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.751453
+        },
+        {
+          "id": "pair_35",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.824147
+        },
+        {
+          "id": "pair_36",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.730509
+        },
+        {
+          "id": "pair_37",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.765024
+        },
+        {
+          "id": "pair_38",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.681492
+        },
+        {
+          "id": "pair_39",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.753596
+        },
+        {
+          "id": "pair_40",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.747972
+        },
+        {
+          "id": "pair_41",
+          "label": "unrelated",
+          "cosine_similarity": 0.607549
+        },
+        {
+          "id": "pair_42",
+          "label": "unrelated",
+          "cosine_similarity": 0.549046
+        },
+        {
+          "id": "pair_43",
+          "label": "unrelated",
+          "cosine_similarity": 0.610341
+        },
+        {
+          "id": "pair_44",
+          "label": "unrelated",
+          "cosine_similarity": 0.530631
+        },
+        {
+          "id": "pair_45",
+          "label": "unrelated",
+          "cosine_similarity": 0.556797
+        },
+        {
+          "id": "pair_46",
+          "label": "unrelated",
+          "cosine_similarity": 0.608331
+        },
+        {
+          "id": "pair_47",
+          "label": "unrelated",
+          "cosine_similarity": 0.554605
+        },
+        {
+          "id": "pair_48",
+          "label": "unrelated",
+          "cosine_similarity": 0.541959
+        },
+        {
+          "id": "pair_49",
+          "label": "unrelated",
+          "cosine_similarity": 0.495929
+        },
+        {
+          "id": "pair_50",
+          "label": "unrelated",
+          "cosine_similarity": 0.57681
+        },
+        {
+          "id": "pair_51",
+          "label": "unrelated",
+          "cosine_similarity": 0.587291
+        },
+        {
+          "id": "pair_52",
+          "label": "unrelated",
+          "cosine_similarity": 0.555235
+        },
+        {
+          "id": "pair_53",
+          "label": "unrelated",
+          "cosine_similarity": 0.566713
+        },
+        {
+          "id": "pair_54",
+          "label": "unrelated",
+          "cosine_similarity": 0.544519
+        },
+        {
+          "id": "pair_55",
+          "label": "unrelated",
+          "cosine_similarity": 0.5211
+        },
+        {
+          "id": "pair_56",
+          "label": "unrelated",
+          "cosine_similarity": 0.554931
+        },
+        {
+          "id": "pair_57",
+          "label": "unrelated",
+          "cosine_similarity": 0.563287
+        },
+        {
+          "id": "pair_58",
+          "label": "unrelated",
+          "cosine_similarity": 0.522565
+        },
+        {
+          "id": "pair_59",
+          "label": "unrelated",
+          "cosine_similarity": 0.576231
+        },
+        {
+          "id": "pair_60",
+          "label": "unrelated",
+          "cosine_similarity": 0.597307
+        }
+      ],
+      "calibrated_thresholds": {
+        "borderline_threshold": 0.81,
+        "auto_merge_threshold": 0.88,
+        "same_story_auto": 20,
+        "same_story_borderline": 0,
+        "same_story_missed": 0,
+        "negative_auto_fp": 0,
+        "negative_borderline_llm": 3
+      }
+    },
+    {
+      "model_name": "nomic-embed-text:latest",
+      "dimensions": 768,
+      "input_kind": "plain_v1",
+      "prefix": "",
+      "warm_single_item_latency_ms": {
+        "samples": 10,
+        "avg": 8.68,
+        "p50": 8.73,
+        "max": 9.34
+      },
+      "summary": {
+        "same_story": {
+          "count": 20,
+          "min": 0.8146,
+          "p10": 0.833,
+          "p50": 0.9146,
+          "p90": 0.9308,
+          "max": 0.9393
+        },
+        "same_topic_diff": {
+          "count": 20,
+          "min": 0.5232,
+          "p10": 0.5748,
+          "p50": 0.6414,
+          "p90": 0.7009,
+          "max": 0.7345
+        },
+        "unrelated": {
+          "count": 20,
+          "min": 0.3669,
+          "p10": 0.3854,
+          "p50": 0.4269,
+          "p90": 0.4805,
+          "max": 0.5234
+        }
+      },
+      "per_pair": [
+        {
+          "id": "pair_01",
+          "label": "same_story",
+          "cosine_similarity": 0.911294
+        },
+        {
+          "id": "pair_02",
+          "label": "same_story",
+          "cosine_similarity": 0.814602
+        },
+        {
+          "id": "pair_03",
+          "label": "same_story",
+          "cosine_similarity": 0.857372
+        },
+        {
+          "id": "pair_04",
+          "label": "same_story",
+          "cosine_similarity": 0.920134
+        },
+        {
+          "id": "pair_05",
+          "label": "same_story",
+          "cosine_similarity": 0.918064
+        },
+        {
+          "id": "pair_06",
+          "label": "same_story",
+          "cosine_similarity": 0.875378
+        },
+        {
+          "id": "pair_07",
+          "label": "same_story",
+          "cosine_similarity": 0.911376
+        },
+        {
+          "id": "pair_08",
+          "label": "same_story",
+          "cosine_similarity": 0.917914
+        },
+        {
+          "id": "pair_09",
+          "label": "same_story",
+          "cosine_similarity": 0.926433
+        },
+        {
+          "id": "pair_10",
+          "label": "same_story",
+          "cosine_similarity": 0.903853
+        },
+        {
+          "id": "pair_11",
+          "label": "same_story",
+          "cosine_similarity": 0.898104
+        },
+        {
+          "id": "pair_12",
+          "label": "same_story",
+          "cosine_similarity": 0.919713
+        },
+        {
+          "id": "pair_13",
+          "label": "same_story",
+          "cosine_similarity": 0.828247
+        },
+        {
+          "id": "pair_14",
+          "label": "same_story",
+          "cosine_similarity": 0.930235
+        },
+        {
+          "id": "pair_15",
+          "label": "same_story",
+          "cosine_similarity": 0.922701
+        },
+        {
+          "id": "pair_16",
+          "label": "same_story",
+          "cosine_similarity": 0.833543
+        },
+        {
+          "id": "pair_17",
+          "label": "same_story",
+          "cosine_similarity": 0.89427
+        },
+        {
+          "id": "pair_18",
+          "label": "same_story",
+          "cosine_similarity": 0.935414
+        },
+        {
+          "id": "pair_19",
+          "label": "same_story",
+          "cosine_similarity": 0.918419
+        },
+        {
+          "id": "pair_20",
+          "label": "same_story",
+          "cosine_similarity": 0.939348
+        },
+        {
+          "id": "pair_21",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.648555
+        },
+        {
+          "id": "pair_22",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.698553
+        },
+        {
+          "id": "pair_23",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.722114
+        },
+        {
+          "id": "pair_24",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.64778
+        },
+        {
+          "id": "pair_25",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.675327
+        },
+        {
+          "id": "pair_26",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.610176
+        },
+        {
+          "id": "pair_27",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.685241
+        },
+        {
+          "id": "pair_28",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.598385
+        },
+        {
+          "id": "pair_29",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.52319
+        },
+        {
+          "id": "pair_30",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.640683
+        },
+        {
+          "id": "pair_31",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.615426
+        },
+        {
+          "id": "pair_32",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.684356
+        },
+        {
+          "id": "pair_33",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.542672
+        },
+        {
+          "id": "pair_34",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.635137
+        },
+        {
+          "id": "pair_35",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.734483
+        },
+        {
+          "id": "pair_36",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.617669
+        },
+        {
+          "id": "pair_37",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.670821
+        },
+        {
+          "id": "pair_38",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.578402
+        },
+        {
+          "id": "pair_39",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.629754
+        },
+        {
+          "id": "pair_40",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.642051
+        },
+        {
+          "id": "pair_41",
+          "label": "unrelated",
+          "cosine_similarity": 0.479412
+        },
+        {
+          "id": "pair_42",
+          "label": "unrelated",
+          "cosine_similarity": 0.458742
+        },
+        {
+          "id": "pair_43",
+          "label": "unrelated",
+          "cosine_similarity": 0.490296
+        },
+        {
+          "id": "pair_44",
+          "label": "unrelated",
+          "cosine_similarity": 0.367567
+        },
+        {
+          "id": "pair_45",
+          "label": "unrelated",
+          "cosine_similarity": 0.421789
+        },
+        {
+          "id": "pair_46",
+          "label": "unrelated",
+          "cosine_similarity": 0.47071
+        },
+        {
+          "id": "pair_47",
+          "label": "unrelated",
+          "cosine_similarity": 0.432173
+        },
+        {
+          "id": "pair_48",
+          "label": "unrelated",
+          "cosine_similarity": 0.42033
+        },
+        {
+          "id": "pair_49",
+          "label": "unrelated",
+          "cosine_similarity": 0.366924
+        },
+        {
+          "id": "pair_50",
+          "label": "unrelated",
+          "cosine_similarity": 0.429538
+        },
+        {
+          "id": "pair_51",
+          "label": "unrelated",
+          "cosine_similarity": 0.475639
+        },
+        {
+          "id": "pair_52",
+          "label": "unrelated",
+          "cosine_similarity": 0.418208
+        },
+        {
+          "id": "pair_53",
+          "label": "unrelated",
+          "cosine_similarity": 0.424282
+        },
+        {
+          "id": "pair_54",
+          "label": "unrelated",
+          "cosine_similarity": 0.391095
+        },
+        {
+          "id": "pair_55",
+          "label": "unrelated",
+          "cosine_similarity": 0.416939
+        },
+        {
+          "id": "pair_56",
+          "label": "unrelated",
+          "cosine_similarity": 0.387366
+        },
+        {
+          "id": "pair_57",
+          "label": "unrelated",
+          "cosine_similarity": 0.436955
+        },
+        {
+          "id": "pair_58",
+          "label": "unrelated",
+          "cosine_similarity": 0.396823
+        },
+        {
+          "id": "pair_59",
+          "label": "unrelated",
+          "cosine_similarity": 0.463441
+        },
+        {
+          "id": "pair_60",
+          "label": "unrelated",
+          "cosine_similarity": 0.523371
+        }
+      ]
+    },
+    {
+      "model_name": "qwen3-embedding:8b-q8_0",
+      "dimensions": 4096,
+      "input_kind": "qwen3_story_v1",
+      "prefix": "Instruct: Identify news articles covering the same underlying event, release, or paper\nQuery: ",
+      "warm_single_item_latency_ms": {
+        "samples": 10,
+        "avg": 90.86,
+        "p50": 93.16,
+        "max": 93.69
+      },
+      "summary": {
+        "same_story": {
+          "count": 20,
+          "min": 0.7583,
+          "p10": 0.8042,
+          "p50": 0.873,
+          "p90": 0.9042,
+          "max": 0.9339
+        },
+        "same_topic_diff": {
+          "count": 20,
+          "min": 0.2331,
+          "p10": 0.3328,
+          "p50": 0.4198,
+          "p90": 0.5297,
+          "max": 0.5415
+        },
+        "unrelated": {
+          "count": 20,
+          "min": 0.1079,
+          "p10": 0.1374,
+          "p50": 0.1681,
+          "p90": 0.2392,
+          "max": 0.2754
+        }
+      },
+      "per_pair": [
+        {
+          "id": "pair_01",
+          "label": "same_story",
+          "cosine_similarity": 0.885537
+        },
+        {
+          "id": "pair_02",
+          "label": "same_story",
+          "cosine_similarity": 0.758313
+        },
+        {
+          "id": "pair_03",
+          "label": "same_story",
+          "cosine_similarity": 0.804219
+        },
+        {
+          "id": "pair_04",
+          "label": "same_story",
+          "cosine_similarity": 0.903535
+        },
+        {
+          "id": "pair_05",
+          "label": "same_story",
+          "cosine_similarity": 0.8557
+        },
+        {
+          "id": "pair_06",
+          "label": "same_story",
+          "cosine_similarity": 0.85186
+        },
+        {
+          "id": "pair_07",
+          "label": "same_story",
+          "cosine_similarity": 0.890357
+        },
+        {
+          "id": "pair_08",
+          "label": "same_story",
+          "cosine_similarity": 0.87498
+        },
+        {
+          "id": "pair_09",
+          "label": "same_story",
+          "cosine_similarity": 0.933912
+        },
+        {
+          "id": "pair_10",
+          "label": "same_story",
+          "cosine_similarity": 0.846254
+        },
+        {
+          "id": "pair_11",
+          "label": "same_story",
+          "cosine_similarity": 0.847097
+        },
+        {
+          "id": "pair_12",
+          "label": "same_story",
+          "cosine_similarity": 0.884861
+        },
+        {
+          "id": "pair_13",
+          "label": "same_story",
+          "cosine_similarity": 0.803726
+        },
+        {
+          "id": "pair_14",
+          "label": "same_story",
+          "cosine_similarity": 0.909779
+        },
+        {
+          "id": "pair_15",
+          "label": "same_story",
+          "cosine_similarity": 0.836728
+        },
+        {
+          "id": "pair_16",
+          "label": "same_story",
+          "cosine_similarity": 0.847758
+        },
+        {
+          "id": "pair_17",
+          "label": "same_story",
+          "cosine_similarity": 0.873254
+        },
+        {
+          "id": "pair_18",
+          "label": "same_story",
+          "cosine_similarity": 0.878939
+        },
+        {
+          "id": "pair_19",
+          "label": "same_story",
+          "cosine_similarity": 0.872667
+        },
+        {
+          "id": "pair_20",
+          "label": "same_story",
+          "cosine_similarity": 0.900951
+        },
+        {
+          "id": "pair_21",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.393816
+        },
+        {
+          "id": "pair_22",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.391663
+        },
+        {
+          "id": "pair_23",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.496525
+        },
+        {
+          "id": "pair_24",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.453435
+        },
+        {
+          "id": "pair_25",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.47197
+        },
+        {
+          "id": "pair_26",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.391948
+        },
+        {
+          "id": "pair_27",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.365417
+        },
+        {
+          "id": "pair_28",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.445759
+        },
+        {
+          "id": "pair_29",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.335908
+        },
+        {
+          "id": "pair_30",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.351518
+        },
+        {
+          "id": "pair_31",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.375555
+        },
+        {
+          "id": "pair_32",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.535775
+        },
+        {
+          "id": "pair_33",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.233087
+        },
+        {
+          "id": "pair_34",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.529068
+        },
+        {
+          "id": "pair_35",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.51014
+        },
+        {
+          "id": "pair_36",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.469358
+        },
+        {
+          "id": "pair_37",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.54153
+        },
+        {
+          "id": "pair_38",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.304577
+        },
+        {
+          "id": "pair_39",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.501435
+        },
+        {
+          "id": "pair_40",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.388731
+        },
+        {
+          "id": "pair_41",
+          "label": "unrelated",
+          "cosine_similarity": 0.115501
+        },
+        {
+          "id": "pair_42",
+          "label": "unrelated",
+          "cosine_similarity": 0.215257
+        },
+        {
+          "id": "pair_43",
+          "label": "unrelated",
+          "cosine_similarity": 0.236811
+        },
+        {
+          "id": "pair_44",
+          "label": "unrelated",
+          "cosine_similarity": 0.139883
+        },
+        {
+          "id": "pair_45",
+          "label": "unrelated",
+          "cosine_similarity": 0.143537
+        },
+        {
+          "id": "pair_46",
+          "label": "unrelated",
+          "cosine_similarity": 0.18421
+        },
+        {
+          "id": "pair_47",
+          "label": "unrelated",
+          "cosine_similarity": 0.155812
+        },
+        {
+          "id": "pair_48",
+          "label": "unrelated",
+          "cosine_similarity": 0.260266
+        },
+        {
+          "id": "pair_49",
+          "label": "unrelated",
+          "cosine_similarity": 0.14781
+        },
+        {
+          "id": "pair_50",
+          "label": "unrelated",
+          "cosine_similarity": 0.107948
+        },
+        {
+          "id": "pair_51",
+          "label": "unrelated",
+          "cosine_similarity": 0.27537
+        },
+        {
+          "id": "pair_52",
+          "label": "unrelated",
+          "cosine_similarity": 0.183019
+        },
+        {
+          "id": "pair_53",
+          "label": "unrelated",
+          "cosine_similarity": 0.14188
+        },
+        {
+          "id": "pair_54",
+          "label": "unrelated",
+          "cosine_similarity": 0.166682
+        },
+        {
+          "id": "pair_55",
+          "label": "unrelated",
+          "cosine_similarity": 0.14116
+        },
+        {
+          "id": "pair_56",
+          "label": "unrelated",
+          "cosine_similarity": 0.169546
+        },
+        {
+          "id": "pair_57",
+          "label": "unrelated",
+          "cosine_similarity": 0.210229
+        },
+        {
+          "id": "pair_58",
+          "label": "unrelated",
+          "cosine_similarity": 0.158151
+        },
+        {
+          "id": "pair_59",
+          "label": "unrelated",
+          "cosine_similarity": 0.20805
+        },
+        {
+          "id": "pair_60",
+          "label": "unrelated",
+          "cosine_similarity": 0.207939
+        }
+      ],
+      "calibrated_thresholds": {
+        "borderline_threshold": 0.65,
+        "auto_merge_threshold": 0.78,
+        "same_story_auto": 19,
+        "same_story_borderline": 1,
+        "same_story_missed": 0,
+        "negative_auto_fp": 0,
+        "negative_borderline_llm": 0
+      }
+    },
+    {
+      "model_name": "qwen3-embedding:8b-q8_0",
+      "dimensions": 4096,
+      "input_kind": "plain_v1",
+      "prefix": "",
+      "warm_single_item_latency_ms": {
+        "samples": 10,
+        "avg": 84.7,
+        "p50": 86.59,
+        "max": 93.11
+      },
+      "summary": {
+        "same_story": {
+          "count": 20,
+          "min": 0.7614,
+          "p10": 0.8417,
+          "p50": 0.8849,
+          "p90": 0.9463,
+          "max": 0.9556
+        },
+        "same_topic_diff": {
+          "count": 20,
+          "min": 0.2447,
+          "p10": 0.3484,
+          "p50": 0.5079,
+          "p90": 0.5931,
+          "max": 0.6435
+        },
+        "unrelated": {
+          "count": 20,
+          "min": 0.087,
+          "p10": 0.1067,
+          "p50": 0.1663,
+          "p90": 0.2287,
+          "max": 0.2613
+        }
+      },
+      "per_pair": [
+        {
+          "id": "pair_01",
+          "label": "same_story",
+          "cosine_similarity": 0.917
+        },
+        {
+          "id": "pair_02",
+          "label": "same_story",
+          "cosine_similarity": 0.761402
+        },
+        {
+          "id": "pair_03",
+          "label": "same_story",
+          "cosine_similarity": 0.841848
+        },
+        {
+          "id": "pair_04",
+          "label": "same_story",
+          "cosine_similarity": 0.938846
+        },
+        {
+          "id": "pair_05",
+          "label": "same_story",
+          "cosine_similarity": 0.865623
+        },
+        {
+          "id": "pair_06",
+          "label": "same_story",
+          "cosine_similarity": 0.863561
+        },
+        {
+          "id": "pair_07",
+          "label": "same_story",
+          "cosine_similarity": 0.950056
+        },
+        {
+          "id": "pair_08",
+          "label": "same_story",
+          "cosine_similarity": 0.88292
+        },
+        {
+          "id": "pair_09",
+          "label": "same_story",
+          "cosine_similarity": 0.955566
+        },
+        {
+          "id": "pair_10",
+          "label": "same_story",
+          "cosine_similarity": 0.905436
+        },
+        {
+          "id": "pair_11",
+          "label": "same_story",
+          "cosine_similarity": 0.907834
+        },
+        {
+          "id": "pair_12",
+          "label": "same_story",
+          "cosine_similarity": 0.886796
+        },
+        {
+          "id": "pair_13",
+          "label": "same_story",
+          "cosine_similarity": 0.839881
+        },
+        {
+          "id": "pair_14",
+          "label": "same_story",
+          "cosine_similarity": 0.897656
+        },
+        {
+          "id": "pair_15",
+          "label": "same_story",
+          "cosine_similarity": 0.858765
+        },
+        {
+          "id": "pair_16",
+          "label": "same_story",
+          "cosine_similarity": 0.874718
+        },
+        {
+          "id": "pair_17",
+          "label": "same_story",
+          "cosine_similarity": 0.879185
+        },
+        {
+          "id": "pair_18",
+          "label": "same_story",
+          "cosine_similarity": 0.943851
+        },
+        {
+          "id": "pair_19",
+          "label": "same_story",
+          "cosine_similarity": 0.86216
+        },
+        {
+          "id": "pair_20",
+          "label": "same_story",
+          "cosine_similarity": 0.945935
+        },
+        {
+          "id": "pair_21",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.516546
+        },
+        {
+          "id": "pair_22",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.47215
+        },
+        {
+          "id": "pair_23",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.535775
+        },
+        {
+          "id": "pair_24",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.50987
+        },
+        {
+          "id": "pair_25",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.522419
+        },
+        {
+          "id": "pair_26",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.505961
+        },
+        {
+          "id": "pair_27",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.361163
+        },
+        {
+          "id": "pair_28",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.582915
+        },
+        {
+          "id": "pair_29",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.355192
+        },
+        {
+          "id": "pair_30",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.456564
+        },
+        {
+          "id": "pair_31",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.436304
+        },
+        {
+          "id": "pair_32",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.643485
+        },
+        {
+          "id": "pair_33",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.244672
+        },
+        {
+          "id": "pair_34",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.542062
+        },
+        {
+          "id": "pair_35",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.489458
+        },
+        {
+          "id": "pair_36",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.510182
+        },
+        {
+          "id": "pair_37",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.602897
+        },
+        {
+          "id": "pair_38",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.287066
+        },
+        {
+          "id": "pair_39",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.592053
+        },
+        {
+          "id": "pair_40",
+          "label": "same_topic_diff",
+          "cosine_similarity": 0.40783
+        },
+        {
+          "id": "pair_41",
+          "label": "unrelated",
+          "cosine_similarity": 0.163958
+        },
+        {
+          "id": "pair_42",
+          "label": "unrelated",
+          "cosine_similarity": 0.202927
+        },
+        {
+          "id": "pair_43",
+          "label": "unrelated",
+          "cosine_similarity": 0.201671
+        },
+        {
+          "id": "pair_44",
+          "label": "unrelated",
+          "cosine_similarity": 0.135839
+        },
+        {
+          "id": "pair_45",
+          "label": "unrelated",
+          "cosine_similarity": 0.15782
+        },
+        {
+          "id": "pair_46",
+          "label": "unrelated",
+          "cosine_similarity": 0.225771
+        },
+        {
+          "id": "pair_47",
+          "label": "unrelated",
+          "cosine_similarity": 0.108381
+        },
+        {
+          "id": "pair_48",
+          "label": "unrelated",
+          "cosine_similarity": 0.261302
+        },
+        {
+          "id": "pair_49",
+          "label": "unrelated",
+          "cosine_similarity": 0.151945
+        },
+        {
+          "id": "pair_50",
+          "label": "unrelated",
+          "cosine_similarity": 0.153299
+        },
+        {
+          "id": "pair_51",
+          "label": "unrelated",
+          "cosine_similarity": 0.255358
+        },
+        {
+          "id": "pair_52",
+          "label": "unrelated",
+          "cosine_similarity": 0.1752
+        },
+        {
+          "id": "pair_53",
+          "label": "unrelated",
+          "cosine_similarity": 0.091839
+        },
+        {
+          "id": "pair_54",
+          "label": "unrelated",
+          "cosine_similarity": 0.19688
+        },
+        {
+          "id": "pair_55",
+          "label": "unrelated",
+          "cosine_similarity": 0.086993
+        },
+        {
+          "id": "pair_56",
+          "label": "unrelated",
+          "cosine_similarity": 0.152113
+        },
+        {
+          "id": "pair_57",
+          "label": "unrelated",
+          "cosine_similarity": 0.206163
+        },
+        {
+          "id": "pair_58",
+          "label": "unrelated",
+          "cosine_similarity": 0.168617
+        },
+        {
+          "id": "pair_59",
+          "label": "unrelated",
+          "cosine_similarity": 0.174024
+        },
+        {
+          "id": "pair_60",
+          "label": "unrelated",
+          "cosine_similarity": 0.14557
+        }
+      ]
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c` & `1d-ops` (`Implemented & Approved`) plus Milestone `1d` (`Implemented — In Implementation Review`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), and Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)).
+> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d` & `1e` (`Implemented & Approved`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), and Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)).
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -150,11 +150,39 @@ LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and 
    - Setting `llm_paused=true` (via Settings UI or `smartrss settings set llm_paused true`) stops **both** daemon and `run-once` enrichment and triggers a best-effort post-commit Ollama `keep_alive: 0` unload across the configured model and any active prompt `model_override`.
    - **Quiet hours and `cron_window` apply only to `worker run` (daemon mode)**; `worker run-once` intentionally bypasses both so explicit/scheduled batch runs drain immediately. In `WORKER_MODE=cron`, configure quiet hours directly in your systemd timer `OnCalendar=` or crontab schedule.
 
-4. **Opt-in live LLM smoke & throughput benchmark (`1d-T16`)**:
+4. **Opt-in live LLM & embedding benchmarks (`1d-T16`, `1e-T16`)**:
    ```bash
    LLM_BASE_URL=http://127.0.0.1:11434 uv run --directory backend pytest -m live_llm -s
    ```
-   *(Provisional 2026-11-28 results on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S with `qwen3.5:35b-a3b-q8_0`: **Ollama `0.40.18`** `10/10` valid, `0` parse retries, `48.0 tok/s`, `17.5 min/day` warm / `25.8 min/day` cold-start; **llama.cpp `mev_ryzen495` ROCm `-c 8192 -np 1`** `10/10` valid, `0` parse retries, `49.2 tok/s`, `17.2 min/day` warm — both well under the `< 85 min/day` budget; re-run on the Ryzen AI Max+ 395 target server before treating capacity figures as final.)*
+   *(Provisional 2026-11-28 results on AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S: **`1d-T16`** `qwen3.5:35b-a3b-q8_0` — Ollama `0.40.18` `10/10` valid, `0` parse retries, `48.0 tok/s`, `17.5 min/day` warm; llama.cpp `mev_ryzen495` ROCm `-c 8192 -np 1` `10/10` valid, `49.2 tok/s`, `17.2 min/day` warm. **`1e-T16`** `nomic-embed-text:latest` on Ollama `0.40.18` — single-item p50 `9.7 ms`, 60-pair calibration `same_story` min `0.8905` vs negative max `0.8241` (`100%` separation at `(0.81, 0.88)`), borderline `confirm_same_story` `2/2` accurate (`1.4 s` warm). Re-run on the Ryzen AI Max+ 395 target server before treating capacity or threshold calibration figures as final.)*
+
+## Story Clustering & Local Embeddings (`1e`)
+
+SmartRSS deduplicates cross-feed URL reposts and groups overlapping story coverage before LLM enrichment (`cluster_item` → `enrich_item`):
+
+1. **Embedding runtime configuration (`.env`)**:
+   - **Ollama (recommended single-server setup)**: Pull `ollama pull nomic-embed-text` on the host. Leave `LLM_EMBED_RUNTIME` and `LLM_EMBED_BASE_URL` blank to reuse `LLM_RUNTIME` / `LLM_BASE_URL`; `LLM_EMBED_MODEL` defaults to `nomic-embed-text:latest` (set `LLM_EMBED_MODEL=` empty to run exact-URL dedup only).
+   - **`llama.cpp` (`llama-server`)**: Because a single `llama-server` process cannot serve chat and `--embedding` simultaneously, start a lightweight second server (`llama-server --embedding --pooling mean -b 2048 -ub 2048 -m <embed.gguf> --port 8082 -a nomic-embed-text:latest`) and set:
+     ```env
+     LLM_EMBED_RUNTIME=llamacpp
+     LLM_EMBED_BASE_URL=http://host.docker.internal:8082
+     LLM_EMBED_MODEL=nomic-embed-text:latest
+     ```
+2. **Clustering CLI commands**:
+   ```bash
+   # Check both chat and embedding runtime health (prints pull hint on model_missing)
+   docker compose exec api smartrss llm health
+
+   # Backfill unclustered working-set items (idempotent; preserves existing enrichments)
+   docker compose exec api smartrss cluster backfill --scope working-set
+
+   # Run clustering stage once (useful in cron mode or to drain semantic-pending items)
+   docker compose run --rm worker smartrss worker run-once --stage cluster --json
+
+   # Switch embedding models safely (batch-halving under LOCK_LLM_SLOT, preserves exclusions)
+   docker compose exec api smartrss cluster re-embed --model qwen3-embedding:8b-q8_0 --since-days 30 --recluster
+   ```
+   See [`.agents/skills/re-embed-and-recluster/SKILL.md`](.agents/skills/re-embed-and-recluster/SKILL.md) for the full model-switching runbook.
 
 ## Backups & Restore Runbook
 

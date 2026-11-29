@@ -8,9 +8,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
+from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.llm.prompts import FEED_INSTRUCTIONS_BUDGET_TOKENS, estimate_tokens
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
-from smartrss.sync.schemas import ItemEnrichmentDTO
+from smartrss.sync.schemas import ItemEnrichmentDTO, SyncClusterDTO, SyncItemDTO
 
 
 class HealthResponse(BaseModel):
@@ -263,6 +264,21 @@ class LLMUnloadResponse(BaseModel):
     errors: dict[str, str] = Field(default_factory=dict)
 
 
+class EmbeddingHealthResponse(BaseModel):
+    configured: bool
+    enabled: bool
+    runtime: Literal["ollama", "llamacpp"]
+    model_name: str
+    status: Literal["ok", "disabled", "unconfigured", "model_missing", "unreachable"]
+    dimensions: int | None = None
+    semantic_pending_count: int = 0
+    unavailable_since: datetime | None = None
+    breaker_open: bool = False
+    checked_at: datetime
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
 class SystemHealthResponse(BaseModel):
     db: Literal["ok", "error"]
     instance_epoch: uuid.UUID
@@ -271,6 +287,20 @@ class SystemHealthResponse(BaseModel):
     dead_letter_count: int
     recent_runs: list[PipelineRunResponse]
     llm: LLMHealthResponse
+    embedding: EmbeddingHealthResponse
+
+
+class ClusterMemberDTO(SyncItemDTO):
+    """Hydrated cluster member DTO with server-side merge provenance (1e §7.2, J-14)."""
+
+    cluster_match_reason: str | None = None
+    cluster_match_similarity: float | None = None
+    cluster_matched_at: datetime | None = None
+
+
+class ClusterDetailResponse(BaseModel):
+    cluster: SyncClusterDTO
+    items: list[ClusterMemberDTO]
 
 
 class AppSettingsResponse(BaseModel):
@@ -287,6 +317,11 @@ class AppSettingsResponse(BaseModel):
     enrichment_cron_expression: str = "0 */2 * * *"
     enrichment_window_minutes: int = 60
     enrichment_timezone: str = "UTC"
+    clustering_enabled: bool = True
+    cluster_window_hours: int = 72
+    cluster_max_span_hours: int = 168
+    cluster_borderline_llm_enabled: bool = True
+    cluster_model_thresholds: dict[str, dict[str, float]] = Field(default_factory=dict)
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
 
@@ -303,6 +338,11 @@ class AppSettingsUpdateRequest(BaseModel):
     enrichment_cron_expression: str | None = Field(default=None, min_length=5, max_length=120)
     enrichment_window_minutes: int | None = Field(default=None, ge=5, le=1440)
     enrichment_timezone: str | None = Field(default=None, min_length=1, max_length=100)
+    clustering_enabled: bool | None = None
+    cluster_window_hours: int | None = Field(default=None, ge=1, le=720)
+    cluster_max_span_hours: int | None = Field(default=None, ge=1, le=2160)
+    cluster_borderline_llm_enabled: bool | None = None
+    cluster_model_thresholds: dict[str, Any] | None = None
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -317,6 +357,15 @@ class AppSettingsUpdateRequest(BaseModel):
         if value is None:
             return None
         return validate_timezone_name(value)
+
+    @field_validator("cluster_model_thresholds")
+    @classmethod
+    def _check_cluster_thresholds(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, dict[str, float]] | None:
+        if value is None:
+            return None
+        return validate_cluster_model_thresholds(value)
 
     @model_validator(mode="after")
     def _reject_explicit_nulls(self) -> AppSettingsUpdateRequest:

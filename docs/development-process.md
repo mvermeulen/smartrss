@@ -124,9 +124,10 @@ Documentation is a **first-class deliverable**, kept continuously synchronized w
   2. its entry in [`docs/design/README.md`](design/README.md);
   3. the "Component Designs" row in [`docs/README.md`](README.md);
   4. the review's row in [`docs/README.md`](README.md), plus the review file's own `Status` header (and an owner-decision line on approval);
-  5. the `Current Phase` line in [`AGENTS.md`](../AGENTS.md).
+  5. the `Current Phase` line in [`AGENTS.md`](../AGENTS.md);
+  6. the `Current Implementation` line at the top of the root [`README.md`](../README.md).
 
-  *(`1b`: the design header still said "awaiting implementation review" after the review was written.)*
+  *(`1b`: the design header still said "awaiting implementation review" after the review was written. `1d`: the approval commit updated locations 1–5 but left the root `README.md` saying "In Implementation Review".)*
 - Agents never set `Approved` or `Implementation Approved` on their own initiative; they do so only when the owner explicitly says to, in the same commit that records it.
 
 ### 4.2 Docs-in-the-Same-Change Rule

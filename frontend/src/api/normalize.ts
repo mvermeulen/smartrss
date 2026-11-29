@@ -8,6 +8,8 @@
 
 import type {
   CategoryResponse,
+  ClusterDetailResponse,
+  ClusterMemberDTO,
   DeadLetterJobResponse,
   DeadLetterListResponse,
   DeviceResponse,
@@ -58,6 +60,11 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   enrichment_cron_expression: "0 */2 * * *",
   enrichment_window_minutes: 60,
   enrichment_timezone: "UTC",
+  clustering_enabled: true,
+  cluster_window_hours: 72,
+  cluster_max_span_hours: 168,
+  cluster_borderline_llm_enabled: true,
+  cluster_model_thresholds: {},
 };
 
 function normalizeItemEnrichment(
@@ -66,6 +73,9 @@ function normalizeItemEnrichment(
   if (!dto) return null;
   return {
     ...dto,
+    inherited_from_item_id: dto.inherited_from_item_id
+      ? dto.inherited_from_item_id.toLowerCase()
+      : null,
     takeaways: dto.takeaways ?? [],
     error_summary: dto.error_summary ?? null,
     created_at: toCanonicalIsoOrNull(dto.created_at),
@@ -175,6 +185,14 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
     enrichment_window_minutes:
       dto.enrichment_window_minutes ?? DEFAULT_APP_SETTINGS.enrichment_window_minutes,
     enrichment_timezone: dto.enrichment_timezone ?? DEFAULT_APP_SETTINGS.enrichment_timezone,
+    clustering_enabled: dto.clustering_enabled ?? DEFAULT_APP_SETTINGS.clustering_enabled,
+    cluster_window_hours: dto.cluster_window_hours ?? DEFAULT_APP_SETTINGS.cluster_window_hours,
+    cluster_max_span_hours:
+      dto.cluster_max_span_hours ?? DEFAULT_APP_SETTINGS.cluster_max_span_hours,
+    cluster_borderline_llm_enabled:
+      dto.cluster_borderline_llm_enabled ?? DEFAULT_APP_SETTINGS.cluster_borderline_llm_enabled,
+    cluster_model_thresholds:
+      dto.cluster_model_thresholds ?? DEFAULT_APP_SETTINGS.cluster_model_thresholds,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -231,6 +249,9 @@ function normalizePushItemSnapshot(snap: SyncPushItemSnapshot): SyncPushItemSnap
   return {
     ...snap,
     id: snap.id.toLowerCase(),
+    ...(snap.cluster_id !== undefined
+      ? { cluster_id: snap.cluster_id ? snap.cluster_id.toLowerCase() : null }
+      : {}),
     read_at: toCanonicalIsoOrNull(snap.read_at),
     starred_at: toCanonicalIsoOrNull(snap.starred_at),
     expired_at: toCanonicalIsoOrNull(snap.expired_at),
@@ -386,6 +407,26 @@ export function normalizeSystemHealth(dto: SystemHealthResponse): SystemHealthRe
           warnings: dto.llm.warnings ?? [],
         }
       : undefined,
+    embedding: dto.embedding
+      ? {
+          ...dto.embedding,
+          checked_at: toCanonicalIso(dto.embedding.checked_at),
+          unavailable_since: toCanonicalIsoOrNull(dto.embedding.unavailable_since),
+          warnings: dto.embedding.warnings ?? [],
+        }
+      : undefined,
+  };
+}
+
+export function normalizeClusterDetail(dto: ClusterDetailResponse): ClusterDetailResponse {
+  return {
+    cluster: normalizeSyncCluster(dto.cluster),
+    items: dto.items.map((m): ClusterMemberDTO => ({
+      ...normalizeSyncItem(m),
+      cluster_match_reason: m.cluster_match_reason ?? null,
+      cluster_match_similarity: m.cluster_match_similarity ?? null,
+      cluster_matched_at: toCanonicalIsoOrNull(m.cluster_matched_at),
+    })),
   };
 }
 

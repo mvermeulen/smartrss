@@ -51,6 +51,28 @@ export function CurationSettingsPanel({
   );
   const [llmSchedMsg, setLlmSchedMsg] = useState<string | null>(null);
 
+  // 1e Deduplication & Clustering settings
+  const initialThresholds = appSettings?.cluster_model_thresholds ?? {};
+  const initialModelKey = Object.keys(initialThresholds)[0] ?? "nomic-embed-text:latest";
+  const [clusteringEnabled, setClusteringEnabled] = useState(
+    appSettings?.clustering_enabled ?? DEFAULT_APP_SETTINGS.clustering_enabled,
+  );
+  const [clusterWindowHours, setClusterWindowHours] = useState(
+    appSettings?.cluster_window_hours ?? DEFAULT_APP_SETTINGS.cluster_window_hours,
+  );
+  const [borderlineLlmEnabled, setBorderlineLlmEnabled] = useState(
+    appSettings?.cluster_borderline_llm_enabled ??
+      DEFAULT_APP_SETTINGS.cluster_borderline_llm_enabled,
+  );
+  const [thresholdModelKey, setThresholdModelKey] = useState(initialModelKey);
+  const [autoMergeThreshold, setAutoMergeThreshold] = useState(
+    initialThresholds[initialModelKey]?.auto_merge_threshold ?? 0.88,
+  );
+  const [borderlineThreshold, setBorderlineThreshold] = useState(
+    initialThresholds[initialModelKey]?.borderline_threshold ?? 0.81,
+  );
+  const [clusteringMsg, setClusteringMsg] = useState<string | null>(null);
+
   // Interest profile state
   const [profile, setProfile] = useState<InterestProfileResponse | null>(null);
   const [profileDraft, setProfileDraft] = useState(cachedInterestProfile?.profile_markdown ?? "");
@@ -99,6 +121,23 @@ export function CurationSettingsPanel({
         appSettings.enrichment_window_minutes ?? DEFAULT_APP_SETTINGS.enrichment_window_minutes,
       );
       setTimezone(appSettings.enrichment_timezone ?? DEFAULT_APP_SETTINGS.enrichment_timezone);
+      setClusteringEnabled(
+        appSettings.clustering_enabled ?? DEFAULT_APP_SETTINGS.clustering_enabled,
+      );
+      setClusterWindowHours(
+        appSettings.cluster_window_hours ?? DEFAULT_APP_SETTINGS.cluster_window_hours,
+      );
+      setBorderlineLlmEnabled(
+        appSettings.cluster_borderline_llm_enabled ??
+          DEFAULT_APP_SETTINGS.cluster_borderline_llm_enabled,
+      );
+      const map = appSettings.cluster_model_thresholds ?? {};
+      const key = Object.keys(map)[0] ?? "nomic-embed-text:latest";
+      if (map[key]) {
+        setThresholdModelKey(key);
+        setAutoMergeThreshold(map[key].auto_merge_threshold);
+        setBorderlineThreshold(map[key].borderline_threshold);
+      }
     }
   }, [appSettings]);
 
@@ -261,6 +300,52 @@ export function CurationSettingsPanel({
     }
   };
 
+  const thresholdValidationError = (() => {
+    if (!Number.isFinite(borderlineThreshold) || !Number.isFinite(autoMergeThreshold)) {
+      return "Thresholds must be valid numbers.";
+    }
+    if (borderlineThreshold < 0.5 || autoMergeThreshold > 0.99) {
+      return "Thresholds must stay within 0.50 to 0.99.";
+    }
+    if (borderlineThreshold > autoMergeThreshold) {
+      return "Borderline threshold must be <= auto-merge threshold.";
+    }
+    if (
+      !Number.isInteger(clusterWindowHours) ||
+      clusterWindowHours < 1 ||
+      clusterWindowHours > 720
+    ) {
+      return "Cluster window must be between 1 and 720 hours.";
+    }
+    return null;
+  })();
+
+  const handleSaveClustering = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiClient || !isOnline || thresholdValidationError) return;
+    setClusteringMsg(null);
+    try {
+      const nextThresholds = { ...(appSettings?.cluster_model_thresholds ?? {}) };
+      const trimmedModel = thresholdModelKey.trim();
+      if (trimmedModel) {
+        nextThresholds[trimmedModel] = {
+          auto_merge_threshold: Number(autoMergeThreshold.toFixed(4)),
+          borderline_threshold: Number(borderlineThreshold.toFixed(4)),
+        };
+      }
+      await apiClient.updateSettings({
+        clustering_enabled: clusteringEnabled,
+        cluster_window_hours: clusterWindowHours,
+        cluster_borderline_llm_enabled: borderlineLlmEnabled,
+        cluster_model_thresholds: nextThresholds,
+      });
+      setClusteringMsg("Deduplication & clustering settings saved.");
+      await onSettingsUpdated();
+    } catch (err) {
+      setClusteringMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const profileTokens = estimateTokens(profileDraft);
   const promptTokens = estimateTokens(promptDraft);
   const currentProfileVersion = profile?.version ?? cachedInterestProfile?.version ?? 1;
@@ -410,6 +495,138 @@ export function CurationSettingsPanel({
               className="text-emerald-700 dark:text-emerald-400"
             >
               {llmSchedMsg}
+            </span>
+          )}
+        </div>
+      </form>
+
+      {/* 1e Deduplication & Story Clustering Controls */}
+      <form
+        data-testid="clustering-settings-form"
+        onSubmit={handleSaveClustering}
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Deduplication &amp; Story Clustering</h2>
+            <p className="text-[11px] text-slate-500">
+              Groups cross-feed duplicates by canonical URL and local embedding cosine similarity.
+            </p>
+          </div>
+          {!isOnline && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Read-only while detached
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="clustering-enabled-checkbox"
+              disabled={!isOnline}
+              checked={clusteringEnabled}
+              onChange={(e) => setClusteringEnabled(e.target.checked)}
+            />
+            Enable Semantic Story Clustering
+          </label>
+
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="cluster-borderline-llm-checkbox"
+              disabled={!isOnline || !clusteringEnabled}
+              checked={borderlineLlmEnabled}
+              onChange={(e) => setBorderlineLlmEnabled(e.target.checked)}
+            />
+            Confirm Borderline Matches with Chat LLM
+          </label>
+
+          <div>
+            <label className="block font-medium">Clustering Time Window (1–720 hours)</label>
+            <input
+              type="number"
+              min={1}
+              max={720}
+              data-testid="cluster-window-hours-input"
+              disabled={!isOnline}
+              value={clusterWindowHours}
+              onChange={(e) => setClusterWindowHours(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Threshold Override Model Key</label>
+            <input
+              type="text"
+              data-testid="cluster-threshold-model-input"
+              disabled={!isOnline}
+              value={thresholdModelKey}
+              onChange={(e) => setThresholdModelKey(e.target.value)}
+              placeholder="nomic-embed-text:latest"
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Borderline Threshold (0.50–0.99)</label>
+            <input
+              type="number"
+              step={0.01}
+              min={0.5}
+              max={0.99}
+              data-testid="cluster-borderline-threshold-input"
+              disabled={!isOnline}
+              value={borderlineThreshold}
+              onChange={(e) => setBorderlineThreshold(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Auto-Merge Threshold (0.50–0.99)</label>
+            <input
+              type="number"
+              step={0.01}
+              min={0.5}
+              max={0.99}
+              data-testid="cluster-auto-merge-threshold-input"
+              disabled={!isOnline}
+              value={autoMergeThreshold}
+              onChange={(e) => setAutoMergeThreshold(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+
+        {thresholdValidationError && (
+          <p
+            role="alert"
+            data-testid="clustering-threshold-error"
+            className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400"
+          >
+            {thresholdValidationError}
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            data-testid="save-clustering-settings-btn"
+            disabled={!isOnline || Boolean(thresholdValidationError)}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save Clustering Settings
+          </button>
+          {clusteringMsg && (
+            <span
+              role="status"
+              data-testid="clustering-settings-status"
+              className="text-emerald-700 dark:text-emerald-400"
+            >
+              {clusteringMsg}
             </span>
           )}
         </div>

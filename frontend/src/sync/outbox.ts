@@ -202,6 +202,61 @@ export async function enqueueItemStarred(
   return inserted;
 }
 
+export async function enqueueSplitCluster(
+  db: SmartRSSDB,
+  itemId: string,
+  sourceClusterId: string,
+  displayLabel = "Article",
+  nowIso = new Date().toISOString(),
+): Promise<OutboxRow> {
+  const id = itemId.toLowerCase();
+  const clusterId = sourceClusterId.toLowerCase();
+  const mutationId = uuidv4();
+  const payload: SyncMutationInput = {
+    type: "split_cluster",
+    client_mutation_id: mutationId,
+    client_timestamp: nowIso,
+    item_id: id,
+    source_cluster_id: clusterId,
+  };
+
+  let inserted!: OutboxRow;
+  await db.transaction("rw", [db.items_base, db.items, db.outbox], async () => {
+    const base = await db.items_base.get(id);
+    const row: OutboxRow = {
+      client_mutation_id: mutationId,
+      created_at: nowIso,
+      payload,
+      entity_key: `item:${id}`,
+      target_absent: base === undefined,
+      captured_item_ids: null,
+      display_label: displayLabel,
+      attempts: 0,
+      last_error: null,
+    };
+    const localSeq = await db.outbox.add(row);
+    inserted = { ...row, local_seq: localSeq };
+    if (base) {
+      await recomputeItemInTx(db, id);
+    }
+  });
+  return inserted;
+}
+
+export async function enqueueMarkClusterRead(
+  db: SmartRSSDB,
+  itemIds: string[],
+  clusterTitle = "Story cluster",
+  nowIso = new Date().toISOString(),
+): Promise<OutboxRow[]> {
+  return enqueueBulkMarkRead(db, {
+    scope: "items",
+    itemIds,
+    displayLabel: `Mark cluster read: ${clusterTitle}`,
+    nowIso,
+  });
+}
+
 export async function enqueueFeedField(
   db: SmartRSSDB,
   feedId: string,
@@ -388,7 +443,7 @@ export async function enqueueBulkMarkRead(
 
 function collectEntityTargets(row: OutboxRow): { itemIds: string[]; feedIds: string[] } {
   const m = row.payload;
-  if (m.type === "item_set_state" || m.type === "item_set_starred") {
+  if (m.type === "item_set_state" || m.type === "item_set_starred" || m.type === "split_cluster") {
     return { itemIds: [m.item_id], feedIds: [] };
   }
   if (m.type === "feed_set_field") {
@@ -1116,7 +1171,9 @@ export async function prepareOutboxForRestore(
           continue;
         }
         const entityKey =
-          jr.payload.type === "item_set_state" || jr.payload.type === "item_set_starred"
+          jr.payload.type === "item_set_state" ||
+          jr.payload.type === "item_set_starred" ||
+          jr.payload.type === "split_cluster"
             ? `item:${jr.payload.item_id}`
             : jr.payload.type === "feed_set_field"
               ? `feed:${jr.payload.feed_id}`

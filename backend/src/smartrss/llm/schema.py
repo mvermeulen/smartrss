@@ -230,3 +230,51 @@ def sanitize_error_summary(error: str | None, *, max_chars: int = 200) -> str | 
     if len(cleaned) <= max_chars:
         return cleaned
     return f"{cleaned[: max_chars - 3].rstrip()}..."
+
+
+class BorderlineClusterDecision(BaseModel):
+    """Strict structured output contract for borderline same-story confirmation (1e §4.3)."""
+
+    model_config = ConfigDict(extra="ignore", strict=False)
+
+    same_story: bool
+    reason: str = Field(min_length=1, max_length=240)
+
+    @field_validator("same_story", mode="before")
+    @classmethod
+    def _strict_same_story(cls, value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("same_story must be a strict JSON boolean")
+        return value
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _clean_reason(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("reason must be a string")
+        cleaned = _WHITESPACE_RE.sub(" ", value.replace("\x00", " ").strip())
+        if not cleaned:
+            raise ValueError("reason must be non-empty")
+        return cleaned[:240]
+
+
+def borderline_cluster_json_schema() -> dict[str, Any]:
+    """Return strict JSON Schema for borderline cluster confirmation (1e §4.3)."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["same_story", "reason"],
+        "properties": {
+            "same_story": {"type": "boolean"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 240},
+        },
+    }
+
+
+def extract_and_validate_borderline_decision(raw_text: str) -> BorderlineClusterDecision:
+    """Strip thinking/fences, parse JSON object, and validate BorderlineClusterDecision."""
+    cleaned = unwrap_markdown_fence(strip_think_blocks(raw_text))
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("Borderline cluster decision output must be a JSON object")
+    return BorderlineClusterDecision.model_validate(parsed)

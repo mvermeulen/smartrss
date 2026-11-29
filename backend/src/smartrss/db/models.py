@@ -1,14 +1,73 @@
-"""SQLAlchemy 2.0 ORM models for Milestones 1a–1b."""
+"""SQLAlchemy 2.0 ORM models for Milestones 1a–1e."""
 
 from __future__ import annotations
 
+import math
 import uuid
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import UserDefinedType
+
+
+def format_pgvector_literal(vec: Sequence[float]) -> str:
+    """Format a validated finite float sequence as a PostgreSQL pgvector literal."""
+    if not vec:
+        raise ValueError("pgvector embedding must not be empty")
+    parts: list[str] = []
+    for x in vec:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise ValueError(f"pgvector component must be numeric, got {type(x).__name__}")
+        fx = float(x)
+        if not math.isfinite(fx):
+            raise ValueError("pgvector component must be finite (no NaN/Inf)")
+        parts.append(f"{fx:.8g}")
+    return "[" + ",".join(parts) + "]"
+
+
+def parse_pgvector_literal(raw: str | Sequence[float] | None) -> list[float] | None:
+    """Parse a pgvector text literal '[0.1,0.2,...]' into a Python list of floats."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        return [float(x) for x in raw]
+    stripped = raw.strip()
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        raise ValueError(f"Invalid pgvector literal: {raw[:40]!r}")
+    inner = stripped[1:-1].strip()
+    if not inner:
+        return []
+    return [float(part) for part in inner.split(",")]
+
+
+class PgVector(UserDefinedType[list[float]]):
+    """Lightweight untyped pgvector VECTOR column type (zero connection codec hooks, L5)."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        return "VECTOR"
+
+    def bind_processor(self, dialect: Any) -> Callable[[Any], str | None]:
+        def process(value: Any) -> str | None:
+            if value is None:
+                return None
+            if isinstance(value, str):
+                return value
+            return format_pgvector_literal(value)
+
+        return process
+
+    def result_processor(self, dialect: Any, coltype: Any) -> Callable[[Any], list[float] | None]:
+        def process(value: Any) -> list[float] | None:
+            return parse_pgvector_literal(value)
+
+        return process
+
 
 DEFAULT_RESEARCH_POLICY: dict[str, Any] = {
     "enabled": False,
@@ -191,6 +250,11 @@ class Item(Base):
     feed_id: Mapped[uuid.UUID] = mapped_column(
         postgresql.UUID(as_uuid=True), sa.ForeignKey("feeds.id"), nullable=False
     )
+    cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("clusters.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     guid: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     raw_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     canonical_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
@@ -215,6 +279,13 @@ class Item(Base):
     unexpired_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
     ingest_sync_seq: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, default=0)
     search_vector: Mapped[Any | None] = mapped_column(postgresql.TSVECTOR(), nullable=True)
+    # Milestone 1e server-only clustering provenance & outage recovery columns (non-synced)
+    semantic_pending_reason: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    cluster_match_reason: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    cluster_match_similarity: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    cluster_matched_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -368,6 +439,23 @@ class AppSettings(Base):
         sa.DateTime(timezone=True), nullable=True
     )
     llm_last_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    # Milestone 1e synced clustering configuration columns
+    clustering_enabled: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=True)
+    cluster_window_hours: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=72)
+    cluster_max_span_hours: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=168)
+    cluster_borderline_llm_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True
+    )
+    cluster_model_thresholds: Mapped[dict[str, dict[str, float]]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=dict,
+    )
+    # Milestone 1e worker-owned internal embedding outage columns (never client-synced)
+    embed_unavailable_since: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    embed_last_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -419,6 +507,11 @@ class ItemEnrichment(Base):
     )
     is_current: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=True)
     status: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    inherited_from_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     prompt_config_id: Mapped[uuid.UUID | None] = mapped_column(
         postgresql.UUID(as_uuid=True),
         sa.ForeignKey("prompt_configs.id", ondelete="SET NULL"),
@@ -479,6 +572,64 @@ class ItemTag(Base):
         sa.ForeignKey("tags.id", ondelete="CASCADE"),
         primary_key=True,
     )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class Cluster(Base):
+    __tablename__ = "clusters"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    representative_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    title: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    max_relevance_tier: Mapped[int | None] = mapped_column(sa.SmallInteger(), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    item_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+
+
+class ClusterExclusion(Base):
+    __tablename__ = "cluster_exclusions"
+
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    excluded_cluster_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("clusters.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ItemEmbedding(Base):
+    __tablename__ = "item_embeddings"
+
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    model_name: Mapped[str] = mapped_column(sa.Text(), primary_key=True)
+    dimensions: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    input_kind: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    input_hash: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(PgVector(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

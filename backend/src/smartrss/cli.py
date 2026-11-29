@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -22,6 +23,7 @@ from smartrss.db.engine import build_engine, build_sessionmaker
 from smartrss.db.models import AppSettings, Device, PromptConfig, SyncState
 from smartrss.db.recanonicalize import recanonicalize_all_items
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
+from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.feeds.service import (
     MAX_OPML_BYTES,
     FeedAlreadySubscribedError,
@@ -42,6 +44,7 @@ from smartrss.security.auth import create_pairing_code, revoke_device
 from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
 from smartrss.worker.llm_slot import load_effective_model
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
+from smartrss.worker.stages.cluster_item import backfill_unclustered_items, re_embed_items
 from smartrss.worker.stages.enrich_item import backfill_unenriched_items
 
 app = typer.Typer(name="smartrss", no_args_is_help=True)
@@ -53,6 +56,7 @@ db_app = typer.Typer(help="Database migration and operational commands", no_args
 search_app = typer.Typer(help="Full-text search index commands", no_args_is_help=True)
 feeds_app = typer.Typer(help="Headless feed management commands", no_args_is_help=True)
 llm_app = typer.Typer(help="Local LLM health and backfill commands", no_args_is_help=True)
+cluster_app = typer.Typer(help="Story clustering and embedding commands", no_args_is_help=True)
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -62,6 +66,7 @@ app.add_typer(db_app, name="db")
 app.add_typer(search_app, name="search")
 app.add_typer(feeds_app, name="feeds")
 app.add_typer(llm_app, name="llm")
+app.add_typer(cluster_app, name="cluster")
 
 EX_CONFIG = 78
 
@@ -72,6 +77,8 @@ VALID_SETTINGS_MIN: dict[str, int] = {
     "llm_quiet_hours_start": 0,
     "llm_quiet_hours_end": 0,
     "enrichment_window_minutes": 5,
+    "cluster_window_hours": 1,
+    "cluster_max_span_hours": 1,
 }
 VALID_SETTINGS_MAX: dict[str, int] = {
     "backfill_cap": 500,
@@ -80,13 +87,23 @@ VALID_SETTINGS_MAX: dict[str, int] = {
     "llm_quiet_hours_start": 23,
     "llm_quiet_hours_end": 23,
     "enrichment_window_minutes": 1440,
+    "cluster_window_hours": 720,
+    "cluster_max_span_hours": 2160,
 }
-BOOL_SETTING_KEYS: frozenset[str] = frozenset({"llm_paused", "llm_quiet_hours_enabled"})
+BOOL_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "llm_paused",
+        "llm_quiet_hours_enabled",
+        "clustering_enabled",
+        "cluster_borderline_llm_enabled",
+    }
+)
 STR_SETTING_KEYS: frozenset[str] = frozenset(
     {"enrichment_schedule_mode", "enrichment_cron_expression", "enrichment_timezone"}
 )
+JSON_SETTING_KEYS: frozenset[str] = frozenset({"cluster_model_thresholds"})
 ALL_SETTING_KEYS: frozenset[str] = (
-    frozenset(VALID_SETTINGS_MIN) | BOOL_SETTING_KEYS | STR_SETTING_KEYS
+    frozenset(VALID_SETTINGS_MIN) | BOOL_SETTING_KEYS | STR_SETTING_KEYS | JSON_SETTING_KEYS
 )
 
 
@@ -218,9 +235,9 @@ def worker_run() -> None:
 
 @worker_app.command("run-once")
 def worker_run_once_cmd(
-    stage: Literal["all", "poll", "extract", "enrich", "expire", "maintenance"] = typer.Option(
-        "all", "--stage", help="Pipeline stage(s) to run"
-    ),
+    stage: Literal[
+        "all", "poll", "extract", "cluster", "enrich", "expire", "maintenance"
+    ] = typer.Option("all", "--stage", help="Pipeline stage(s) to run"),
     feed: uuid.UUID | None = typer.Option(None, "--feed", help="Restrict to single feed UUID"),
     force_poll: bool = typer.Option(False, "--force-poll", help="Ignore next_fetch_at"),
     max_duration: int = typer.Option(
@@ -260,8 +277,9 @@ def worker_run_once_cmd(
                 f"status={summary.status} duration_ms={summary.duration_ms} "
                 f"feeds_polled={summary.feeds_polled} not_modified={summary.feeds_not_modified} "
                 f"ingested={summary.items_ingested} extracted={summary.items_extracted} "
-                f"enriched={summary.items_enriched} llm_ms={summary.total_llm_ms} "
-                f"failed={summary.jobs_failed} deferred={summary.jobs_deferred}"
+                f"clustered={summary.items_clustered} enriched={summary.items_enriched} "
+                f"llm_ms={summary.total_llm_ms} failed={summary.jobs_failed} "
+                f"deferred={summary.jobs_deferred}"
             )
         return summary.exit_code
 
@@ -269,9 +287,20 @@ def worker_run_once_cmd(
     raise typer.Exit(code=exit_code)
 
 
-def _parse_and_validate_setting(key: str, raw_value: str | int | bool) -> int | bool | str:
+def _parse_and_validate_setting(
+    key: str, raw_value: str | int | bool | Mapping[str, object]
+) -> int | bool | str | dict[str, dict[str, float]]:
     if key not in ALL_SETTING_KEYS:
         raise ValueError(f"Unsupported key {key!r}. Allowed: {', '.join(sorted(ALL_SETTING_KEYS))}")
+    if key in JSON_SETTING_KEYS:
+        if isinstance(raw_value, str):
+            try:
+                parsed_json = json.loads(raw_value)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{key} must be valid JSON: {exc}") from exc
+        else:
+            parsed_json = raw_value
+        return validate_cluster_model_thresholds(parsed_json)
     if key in BOOL_SETTING_KEYS:
         if isinstance(raw_value, bool):
             return raw_value
@@ -282,8 +311,8 @@ def _parse_and_validate_setting(key: str, raw_value: str | int | bool) -> int | 
             return False
         raise ValueError(f"{key} must be a boolean (true/false), got {raw_value!r}")
     if key in VALID_SETTINGS_MIN:
-        if isinstance(raw_value, bool):
-            raise ValueError(f"{key} must be an integer, got boolean")
+        if isinstance(raw_value, (bool, Mapping)):
+            raise ValueError(f"{key} must be an integer, got {type(raw_value).__name__}")
         try:
             int_val = int(raw_value)
         except (TypeError, ValueError) as exc:
@@ -331,6 +360,11 @@ def settings_get() -> None:
                             "enrichment_cron_expression": row.enrichment_cron_expression,
                             "enrichment_window_minutes": row.enrichment_window_minutes,
                             "enrichment_timezone": row.enrichment_timezone,
+                            "clustering_enabled": row.clustering_enabled,
+                            "cluster_window_hours": row.cluster_window_hours,
+                            "cluster_max_span_hours": row.cluster_max_span_hours,
+                            "cluster_borderline_llm_enabled": row.cluster_borderline_llm_enabled,
+                            "cluster_model_thresholds": row.cluster_model_thresholds,
                             "last_retention_cleanup_at": (
                                 row.last_retention_cleanup_at.isoformat()
                                 if row.last_retention_cleanup_at
@@ -395,9 +429,11 @@ def settings_set(
             if paused_now:
                 async with LLMAdapter(cfg) as adapter:
                     unload_res = await adapter.unload_models(models_to_unload)
-                if unload_res.errors:
+                    embed_unload_res = await adapter.unload_embed_model()
+                combined_errors = {**unload_res.errors, **embed_unload_res.errors}
+                if combined_errors:
                     typer.echo(
-                        f"Warning: LLM unload on pause had errors: {unload_res.errors}",
+                        f"Warning: LLM unload on pause had errors: {combined_errors}",
                         err=True,
                     )
         finally:
@@ -410,7 +446,7 @@ async def update_app_setting(
     session: AsyncSession,
     *,
     key: str,
-    value: int | bool | str,
+    value: int | bool | str | Mapping[str, object],
 ) -> AppSettings:
     """Update an app_settings column, stamp updated_at, and emit app_settings sync upsert."""
     validated = _parse_and_validate_setting(key, value)
@@ -854,6 +890,7 @@ def llm_health_cmd(
 
         async with LLMAdapter(cfg) as adapter:
             st = await adapter.check_llm_health(force=True, model=effective_model)
+            emb = await adapter.check_embed_health(force=True)
         return {
             "configured": st.configured,
             "runtime": st.runtime,
@@ -864,9 +901,21 @@ def llm_health_cmd(
             "checked_at": st.checked_at.isoformat(),
             "error": st.error,
             "warnings": st.warnings,
+            "embedding": {
+                "configured": emb.configured,
+                "enabled": emb.enabled,
+                "runtime": emb.runtime,
+                "model_name": emb.model_name,
+                "status": emb.status,
+                "checked_at": emb.checked_at.isoformat(),
+                "error": emb.error,
+                "warnings": emb.warnings,
+            },
         }
 
     payload = asyncio.run(_run())
+    emb_payload = payload["embedding"]
+    assert isinstance(emb_payload, dict)
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
@@ -876,11 +925,30 @@ def llm_health_cmd(
             + (f" server_n_ctx={payload['server_n_ctx']}" if payload["server_n_ctx"] else "")
             + (f" error={payload['error']}" if payload["error"] else "")
         )
+        typer.echo(
+            f"embedding status={emb_payload['status']} runtime={emb_payload['runtime']} "
+            f"model={emb_payload['model_name'] or '(disabled)'}"
+            + (f" error={emb_payload['error']}" if emb_payload.get("error") else "")
+        )
+        if emb_payload["status"] == "model_missing" and emb_payload["runtime"] == "ollama":
+            typer.echo(
+                f"HINT: Run `ollama pull {emb_payload['model_name']}` on the host to enable "
+                "semantic story clustering."
+            )
         warnings = payload.get("warnings")
         if isinstance(warnings, list):
             for warn in warnings:
                 typer.echo(f"WARNING: {warn}")
-    if payload["status"] != "ok":
+        emb_warnings = emb_payload.get("warnings")
+        if isinstance(emb_warnings, list):
+            for warn in emb_warnings:
+                typer.echo(f"WARNING (embedding): {warn}")
+    embed_unhealthy = (
+        bool(emb_payload["enabled"])
+        and bool(emb_payload["configured"])
+        and (emb_payload["status"] != "ok")
+    )
+    if payload["status"] != "ok" or embed_unhealthy:
         raise typer.Exit(code=1)
 
 
@@ -922,6 +990,133 @@ def llm_backfill_cmd(
         typer.echo(
             f"eligible={payload['eligible_count']} enqueued={payload['enqueued_count']} "
             f"already_active={payload['already_active_count']}"
+        )
+
+
+@cluster_app.command("backfill")
+def cluster_backfill_cmd(
+    scope: Literal["working-set", "unread", "all"] = typer.Option(
+        "working-set", "--scope", help="Item scope: working-set (default), unread, or all"
+    ),
+    since_days: int = typer.Option(
+        14, "--since-days", min=1, help="Age window in days for read/pending items"
+    ),
+    semantic_pending: bool = typer.Option(
+        False,
+        "--semantic-pending",
+        help="Target items with semantic_pending_reason IS NOT NULL",
+    ),
+    include_all_age: bool = typer.Option(
+        False,
+        "--all",
+        help="Ignore --since-days age limit (with --semantic-pending or --scope all)",
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", min=1, help="Maximum number of eligible items to enqueue"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Idempotently enqueue priority-90 cluster_item jobs without touching enrichments (1e §6.4)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, int]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            res = await backfill_unclustered_items(
+                factory,
+                scope=scope,
+                since_days=since_days,
+                semantic_pending=semantic_pending,
+                include_all_age=include_all_age,
+                limit=limit,
+            )
+            return {
+                "eligible_count": res.eligible_count,
+                "enqueued_count": res.enqueued_count,
+                "already_active_count": res.already_active_count,
+            }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload))
+    else:
+        typer.echo(
+            f"eligible={payload['eligible_count']} enqueued={payload['enqueued_count']} "
+            f"already_active={payload['already_active_count']}"
+        )
+
+
+@cluster_app.command("re-embed")
+def cluster_re_embed_cmd(
+    model: str | None = typer.Option(
+        None, "--model", help="Target embedding model name (default: LLM_EMBED_MODEL)"
+    ),
+    since_days: int = typer.Option(
+        30, "--since-days", min=1, help="Re-embed items fetched within the last N days"
+    ),
+    include_all: bool = typer.Option(
+        False, "--all", help="Re-embed all archive items regardless of age"
+    ),
+    recluster: bool = typer.Option(
+        False, "--recluster", help="Enqueue priority-90 cluster_item re-clustering after embedding"
+    ),
+    wait_slot_seconds: int = typer.Option(
+        30, "--wait-slot-seconds", min=1, help="Max seconds to wait for LOCK_LLM_SLOT per batch"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Batch re-embed items for a target model under LOCK_LLM_SLOT (1e §6.4, J-12)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with LLMAdapter(cfg) as adapter:
+                res = await re_embed_items(
+                    engine,
+                    factory,
+                    adapter,
+                    model_name=model,
+                    since_days=since_days,
+                    include_all=include_all,
+                    recluster=recluster,
+                    wait_slot_seconds=float(wait_slot_seconds),
+                    settings=cfg,
+                )
+            return {
+                "model_name": res.model_name,
+                "dimensions": res.dimensions,
+                "scanned_count": res.scanned_count,
+                "embedded_count": res.embedded_count,
+                "skipped_fresh_count": res.skipped_fresh_count,
+                "recluster_enqueued_count": res.recluster_enqueued_count,
+                "failed_count": res.failed_count,
+            }
+        finally:
+            await engine.dispose()
+
+    try:
+        payload = asyncio.run(_run())
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        if json_output:
+            typer.echo(json.dumps({"error": str(exc)}))
+        else:
+            typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(payload))
+    else:
+        typer.echo(
+            f"model={payload['model_name']} dims={payload['dimensions']} "
+            f"scanned={payload['scanned_count']} embedded={payload['embedded_count']} "
+            f"skipped_fresh={payload['skipped_fresh_count']} "
+            f"recluster_enqueued={payload['recluster_enqueued_count']} "
+            f"failed={payload['failed_count']}"
         )
 
 

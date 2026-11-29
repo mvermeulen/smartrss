@@ -32,6 +32,11 @@ _PATCHABLE_FIELDS: tuple[str, ...] = (
     "enrichment_cron_expression",
     "enrichment_window_minutes",
     "enrichment_timezone",
+    "clustering_enabled",
+    "cluster_window_hours",
+    "cluster_max_span_hours",
+    "cluster_borderline_llm_enabled",
+    "cluster_model_thresholds",
 )
 
 
@@ -105,14 +110,19 @@ async def update_app_settings(
 
     resp = AppSettingsResponse.model_validate(row)
 
-    # Q-7, C6: Post-commit best-effort Ollama keep_alive=0 unload outside the request tx
+    # Q-7, C6: Post-commit best-effort Ollama keep_alive=0 unload (chat + embed) outside tx
     if paused_now:
         try:
-            unload_res = await llm_adapter.unload_models(models_to_unload)
+            chat_unload = await llm_adapter.unload_models(models_to_unload)
+            embed_unload = await llm_adapter.unload_embed_model()
+            combined_unloaded = list(
+                dict.fromkeys([*chat_unload.unloaded_models, *embed_unload.unloaded_models])
+            )
+            combined_errors = {**chat_unload.errors, **embed_unload.errors}
             resp.llm_unload = LLMUnloadResponse(
-                attempted=unload_res.attempted,
-                unloaded_models=unload_res.unloaded_models,
-                errors=unload_res.errors,
+                attempted=chat_unload.attempted or embed_unload.attempted,
+                unloaded_models=combined_unloaded,
+                errors=combined_errors,
             )
         except Exception as exc:
             resp.llm_unload = LLMUnloadResponse(

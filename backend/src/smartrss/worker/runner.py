@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 
 import sqlalchemy as sa
 from sqlalchemy.exc import ProgrammingError
@@ -24,6 +25,7 @@ from smartrss.jobs.locks import LOCK_RUN_ONCE, advisory_session_lock
 from smartrss.jobs.metrics import create_pipeline_run, finalize_pipeline_run
 from smartrss.jobs.queue import (
     DEFAULT_LEASE_SECONDS,
+    ReapResult,
     claim_next_job,
     complete_job,
     compute_queue_wait_ms,
@@ -45,6 +47,7 @@ from smartrss.worker.llm_slot import (
     run_llm_once_slot,
 )
 from smartrss.worker.scheduler import dispatch_due_jobs, run_scheduler_tick
+from smartrss.worker.stages.cluster_item import handle_reaped_cluster_dead_letter
 from smartrss.worker.stages.enrich_item import mark_enrich_item_failed
 from smartrss.worker.stages.expire_items import run_expire_items
 from smartrss.worker.stages.extract_content import (
@@ -69,12 +72,14 @@ IO_JOB_TYPES: tuple[str, ...] = (
 )
 ALL_1A_JOB_TYPES: tuple[str, ...] = IO_JOB_TYPES
 ALL_1D_JOB_TYPES: tuple[str, ...] = IO_JOB_TYPES + LLM_JOB_TYPES
+ALL_1E_JOB_TYPES: tuple[str, ...] = ALL_1D_JOB_TYPES
 
 STAGE_TO_JOB_TYPES: dict[str, tuple[str, ...]] = {
-    "all": ALL_1D_JOB_TYPES,
+    "all": ALL_1E_JOB_TYPES,
     "poll": ("poll_feed",),
     "extract": ("extract_content",),
-    "enrich": LLM_JOB_TYPES,
+    "cluster": ("cluster_item",),
+    "enrich": ("enrich_item",),
     "expire": ("expire_items",),
     "maintenance": ("retention_cleanup",),
 }
@@ -91,6 +96,7 @@ class _RunCounters:
     feeds_not_modified: int = 0
     items_polled: int = 0
     items_extracted: int = 0
+    items_clustered: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
     jobs_failed: int = 0
@@ -108,6 +114,7 @@ class RunOnceSummary:
     items_ingested: int = 0
     items_polled: int = 0
     items_extracted: int = 0
+    items_clustered: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
     jobs_failed: int = 0
@@ -412,6 +419,23 @@ async def _count_ready_running_and_deferred(
     return int(ready_or_own_running), int(deferred)
 
 
+async def _reap_stale_leases_with_handlers(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> ReapResult:
+    """Single shared reaper invocation wiring all stage dead-letter callbacks (X-03-F2)."""
+    return await reap_stale_leases(
+        session_factory,
+        on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
+            session_factory, fid, err
+        ),
+        on_extract_dead_letter=lambda iid: mark_extract_content_failed(session_factory, iid),
+        on_cluster_dead_letter=partial(handle_reaped_cluster_dead_letter, session_factory),
+        on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
+            session_factory, iid, error_message=err
+        ),
+    )
+
+
 async def run_worker_once(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -450,18 +474,7 @@ async def run_worker_once(
             started = time.monotonic()
 
             # 1. Always run stale-lease reaper first
-            reap_res = await reap_stale_leases(
-                session_factory,
-                on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
-                    session_factory, fid, err
-                ),
-                on_extract_dead_letter=lambda iid: mark_extract_content_failed(
-                    session_factory, iid
-                ),
-                on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
-                    session_factory, iid, error_message=err
-                ),
-            )
+            reap_res = await _reap_stale_leases_with_handlers(session_factory)
 
             # 2. Create pipeline_runs row & dispatch due I/O jobs
             async with session_factory() as session:
@@ -567,6 +580,7 @@ async def run_worker_once(
                 io_coord_task = asyncio.create_task(_io_coordinator())
                 all_tasks.append(io_coord_task)
 
+            llm_job_types = tuple(jt for jt in job_types if jt in LLM_JOB_TYPES)
             llm_task: asyncio.Task[LLMSlotOnceResult] | None = None
             if include_llm:
                 llm_task = asyncio.create_task(
@@ -578,6 +592,7 @@ async def run_worker_once(
                         deadline=deadline,
                         work_changed=work_changed,
                         io_done=io_done,
+                        allowed_job_types=llm_job_types,
                         feed_id=feed_id,
                         settings=cfg,
                         counters=counters,
@@ -601,6 +616,7 @@ async def run_worker_once(
                         installed_sigs.append(sig)
 
             llm_gate_reason: str | None = None
+            llm_gated_types: tuple[str, ...] = ()
             try:
                 remaining = max(0.1, deadline - time.monotonic())
                 done, pending = await asyncio.wait(all_tasks, timeout=remaining)
@@ -618,6 +634,7 @@ async def run_worker_once(
                 if llm_task is not None and llm_task.done() and not llm_task.cancelled():
                     llm_res = llm_task.result()
                     llm_gate_reason = llm_res.gate_reason
+                    llm_gated_types = llm_res.gated_job_types
                     if llm_res.timed_out:
                         timed_out = True
             except Exception as exc:
@@ -630,6 +647,7 @@ async def run_worker_once(
                         feeds_not_modified=counters.feeds_not_modified,
                         items_polled=counters.items_polled,
                         items_extracted=counters.items_extracted,
+                        items_clustered=counters.items_clustered,
                         items_enriched=counters.items_enriched,
                         jobs_failed=counters.jobs_failed,
                         total_llm_ms=counters.total_llm_ms,
@@ -647,6 +665,7 @@ async def run_worker_once(
                     items_ingested=counters.items_polled,
                     items_polled=counters.items_polled,
                     items_extracted=counters.items_extracted,
+                    items_clustered=counters.items_clustered,
                     items_enriched=counters.items_enriched,
                     total_llm_ms=counters.total_llm_ms,
                     jobs_failed=counters.jobs_failed,
@@ -657,7 +676,11 @@ async def run_worker_once(
                 for sig in installed_sigs:
                     loop.remove_signal_handler(sig)
 
-            gated_types: tuple[str, ...] = LLM_JOB_TYPES if llm_gate_reason is not None else ()
+            gated_types: tuple[str, ...] = (
+                llm_gated_types
+                if llm_gated_types
+                else (llm_job_types if llm_gate_reason is not None else ())
+            )
             async with session_factory() as session:
                 ready_or_own, deferred_count = await _count_ready_running_and_deferred(
                     session,
@@ -693,6 +716,7 @@ async def run_worker_once(
                     feeds_not_modified=counters.feeds_not_modified,
                     items_polled=counters.items_polled,
                     items_extracted=counters.items_extracted,
+                    items_clustered=counters.items_clustered,
                     items_enriched=counters.items_enriched,
                     jobs_failed=counters.jobs_failed,
                     total_llm_ms=counters.total_llm_ms,
@@ -711,6 +735,7 @@ async def run_worker_once(
                 items_ingested=counters.items_polled,
                 items_polled=counters.items_polled,
                 items_extracted=counters.items_extracted,
+                items_clustered=counters.items_clustered,
                 items_enriched=counters.items_enriched,
                 total_llm_ms=counters.total_llm_ms,
                 jobs_failed=counters.jobs_failed,
@@ -775,6 +800,18 @@ async def run_worker_daemon(
             "warnings": startup_health.warnings,
         },
     )
+    embed_startup_health = await active_adapter.check_embed_health(force=True)
+    logger.info(
+        "embed_startup_health",
+        extra={
+            "configured": embed_startup_health.configured,
+            "enabled": embed_startup_health.enabled,
+            "runtime": embed_startup_health.runtime,
+            "model": embed_startup_health.model_name,
+            "status": embed_startup_health.status,
+            "error": embed_startup_health.error,
+        },
+    )
 
     resolved_engine = engine
     if resolved_engine is None:
@@ -813,18 +850,7 @@ async def run_worker_daemon(
     async def _reaper_loop() -> None:
         while not stop.is_set():
             try:
-                await reap_stale_leases(
-                    session_factory,
-                    on_poll_feed_dead_letter=lambda fid, err: record_poll_feed_unexpected_failure(
-                        session_factory, fid, err
-                    ),
-                    on_extract_dead_letter=lambda iid: mark_extract_content_failed(
-                        session_factory, iid
-                    ),
-                    on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
-                        session_factory, iid, error_message=err
-                    ),
-                )
+                await _reap_stale_leases_with_handlers(session_factory)
             except Exception:
                 logger.exception("Reaper pass error")
             with contextlib.suppress(TimeoutError):
@@ -897,6 +923,7 @@ async def run_worker_daemon(
             settings=cfg,
             in_flight=in_flight,
             breaker=LLMCircuitBreaker(),
+            embed_breaker=LLMCircuitBreaker(),
             idle_poll_seconds=idle_poll_seconds,
             heartbeat_interval_seconds=heartbeat_interval_seconds,
         )
@@ -916,7 +943,13 @@ async def run_worker_daemon(
 
         logger.info("Worker daemon shutting down (grace=%ss)", shutdown_grace_seconds)
         sched_task.cancel()
-        reaper_task.cancel()
+        # Allow any in-flight reaper pass (including post-commit dead-letter callbacks) to finish
+        # cleanly on stop.wait() before cancelling (X-03-F3).
+        _reap_done, reap_pending = await asyncio.wait(
+            {reaper_task}, timeout=min(shutdown_grace_seconds, 5.0)
+        )
+        if reap_pending:
+            reaper_task.cancel()
         await asyncio.gather(sched_task, reaper_task, return_exceptions=True)
 
         worker_group: list[asyncio.Task[object]] = [*io_tasks, llm_task]

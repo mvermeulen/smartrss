@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, Tag
 from smartrss.db.sync_log import execute_synced
+from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.fts_text import (
     MAX_FTS_BODY_CHARS,
     SnippetFragment,
@@ -52,6 +53,7 @@ class SearchResultRow:
 
     id: uuid.UUID
     feed_id: uuid.UUID
+    cluster_id: uuid.UUID | None
     raw_url: str
     canonical_url: str
     title: str
@@ -229,6 +231,7 @@ async def _load_batch_enrichment_and_tags(
     for enr in enr_rows:
         enr_map[enr.item_id] = {
             "status": enr.status,
+            "inherited_from_item_id": enr.inherited_from_item_id,
             "tldr": enr.tldr,
             "takeaways": list(enr.takeaways or []),
             "depth_type": enr.depth_type,
@@ -294,7 +297,7 @@ async def reindex_all_items(
             entries = []
             for r in rows:
                 enr = enr_map.get(r.id)
-                is_ok = enr is not None and enr.get("status") == "completed"
+                is_ok = enr is not None and enr.get("status") in ENRICHED_STATUSES
                 entries.append(
                     SearchVectorInput(
                         item_id=r.id,
@@ -390,7 +393,7 @@ async def search_items(
         enr_conds: list[Any] = [
             ItemEnrichment.item_id == Item.id,
             ItemEnrichment.is_current.is_(True),
-            ItemEnrichment.status == "completed",
+            ItemEnrichment.status.in_(ENRICHED_STATUSES),
         ]
         if depth is not None:
             enr_conds.append(ItemEnrichment.depth_type == depth)
@@ -439,6 +442,7 @@ async def search_items(
     page_stmt = sa.select(
         Item.id,
         Item.feed_id,
+        Item.cluster_id,
         Item.raw_url,
         Item.canonical_url,
         Item.title,
@@ -523,6 +527,7 @@ async def search_items(
             SearchResultRow(
                 id=row.id,
                 feed_id=row.feed_id,
+                cluster_id=row.cluster_id,
                 raw_url=row.raw_url,
                 canonical_url=row.canonical_url,
                 title=row.title,

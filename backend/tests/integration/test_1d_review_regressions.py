@@ -1075,6 +1075,7 @@ async def test_h01_f2_cli_health_and_worker_startup_probe_effective_override_mod
     monkeypatch.setenv("LLM_RUNTIME", "ollama")
     monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:11434")
     monkeypatch.setenv("LLM_CHAT_MODEL", "qwen3.5:35b-a3b-q8_0-ctx256k")
+    monkeypatch.setenv("LLM_EMBED_MODEL", "")
     get_settings.cache_clear()
 
     real_init = LLMAdapter.__init__
@@ -1084,12 +1085,14 @@ async def test_h01_f2_cli_health_and_worker_startup_probe_effective_override_mod
 
     monkeypatch.setattr(LLMAdapter, "__init__", _patched_init)
     runner = CliRunner()
-    res = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health", "--json"])
-    assert res.exit_code == 0, res.output
-    data = json.loads(res.output)
-    assert data["status"] == "ok"
-    assert data["model_name"] == "gemma4:26b"
-    get_settings.cache_clear()
+    try:
+        res = await asyncio.to_thread(runner.invoke, cli_app, ["llm", "health", "--json"])
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)
+        assert data["status"] == "ok"
+        assert data["model_name"] == "gemma4:26b"
+    finally:
+        get_settings.cache_clear()
 
     # 2. Worker daemon startup probe (`llm_startup_health`) passes effective model to adapter
     seen_startup_probes: list[tuple[str | None, str]] = []

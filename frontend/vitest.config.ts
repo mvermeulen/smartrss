@@ -22,6 +22,7 @@ export default defineConfig({
         "src/api/**/*.ts",
         "src/sync/**/*.ts",
         "src/search/**/*.ts",
+        "src/reader/**/*.ts",
       ],
       exclude: ["src/test/**"],
     },

@@ -20,6 +20,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   default_sort: "relevance",
   density: "comfortable",
   auto_mark_read_on_select: false,
+  groupClusters: true,
 };
 
 export async function getAuthMeta(db: SmartRSSDB): Promise<AuthMeta | null> {

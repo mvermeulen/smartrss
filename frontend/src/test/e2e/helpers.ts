@@ -24,12 +24,18 @@ export interface SeedResult {
   category_ids: { tech: string; science: string; temp: string };
   feed_ids: { alpha: string; beta: string; broken?: string };
   item_ids: string[];
+  cluster_ids?: string[];
   dead_letter_job_ids: number[];
 }
 
 export interface DbStateSnapshot {
   sync_mutation_count: number;
-  items: Record<string, { state: string; is_starred: boolean; title: string }>;
+  cluster_exclusion_count?: number;
+  clusters?: Record<string, { item_count: number; representative_item_id: string | null }>;
+  items: Record<
+    string,
+    { state: string; is_starred: boolean; title: string; cluster_id?: string | null }
+  >;
   feeds: Record<
     string,
     {
@@ -64,12 +70,14 @@ export function resetAndSeed(opts?: {
   healthFixtures?: boolean;
   includeExpired?: boolean;
   enrichedFixtures?: boolean;
+  clusterFixtures?: boolean;
 }): SeedResult {
   const args = ["reset-and-seed", "--items", String(opts?.items ?? 6)];
   if (opts?.hostile) args.push("--hostile");
   if (opts?.healthFixtures) args.push("--health-fixtures");
   if (opts?.includeExpired) args.push("--include-expired");
   if (opts?.enrichedFixtures) args.push("--enriched-fixtures");
+  if (opts?.clusterFixtures) args.push("--cluster-fixtures");
   return runBackendHelper<SeedResult>(args);
 }
 
