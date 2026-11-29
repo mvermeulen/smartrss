@@ -4,7 +4,7 @@
 - **Scope:** `milestone/1e` at `5e68fe8` (implementation commit; approved design at `078668d`; base `main` = `6901b95`). The implementation diff `078668d..5e68fe8` touches 76 files, +11,695 / −483. Committed branch diff (no process deviation).
 - **Specs checked:** [`1e` design](../design/1e-deduplication-and-clustering.md) (Approved 2026-11-28), [`1e` design review](2026-11-28-1e-design-review.md) (`J-01`–`J-14`, `J-03-F1`, `J-06-F1`, `RR-J1`–`RR-J3`), `data-model.md`, `architecture.md`, ADR 0001/0003/0004/0006, [review checklist](../review-checklist.md)
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-29) — awaiting verification`
+- **Status:** `Addressed (2026-11-29) — awaiting verification (pass 2)`
 
 ## Review outcome
 
@@ -268,3 +268,100 @@ All 11 findings (`X-01`–`X-11`, including all 2 Major, 4 Minor, and 5 Nit find
 - **Client runner**: **32 passed** (94.87% coverage).
 - **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).
 - **Playwright E2E (`make test-e2e`)**: **10 passed** (31.3s), including `1e-T14` (`clustering_1e.spec.ts` offline split → reload → reconnect).
+
+## Verification pass (2026-11-29)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass against fix commit `0dd531b`.
+- **`make check`** (exit `0`): backend **291 passed**, 2 deselected, coverage **92.42%**, all critical-module gates OK (`cluster_item.py` 92.25%, `llm_slot.py` 90.99%, `enrich_item.py` 94.39%, `clustering.py` 93.68%, `sync/service.py` 93.56%, `adapter.py` 92.62%, `scheduling.py` 95.68%); second backend suite 32 passed (94.87%); frontend **73 passed**, critical-90 gate OK (`clusterGrouping.ts` 100% lines / 92.43% branches). These match the resolution notes exactly.
+- **Revert method:** one path at a time. Each time I copied the file, made a minimal edit, ran the cited test with `-k`, restored the file and confirmed with `git diff --quiet`. The tree was clean after every check and after all temporary tests.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `X-01` | ⚠️ Partially resolved | **The llama.cpp case is fixed:**<ul><li>Classification: reverting the `(400, 500)` too-large → `LLMContextLengthError` mapping fails 2 `test_x01*` tests.</li><li>Byte cap: removing the `_truncate_utf8_bytes(raw_body, …)` call fails `test_x01_llamacpp_too_large_500_fixture_and_utf8_byte_budget`. Changing the constants does not, because that test asserts against the constants themselves; acceptable.</li><li>Priority-80 claim cap: reverting it fails `test_x01`.</li><li>Poison guard: reverting it fails `test_x01_poison_item_daemon_and_two_run_once_recovery`.</li><li>`-b 2048 -ub 2048` is documented in `README.md`, `.env.example`, the skill and design §5.1.</li></ul>**However, the new poison guard opens a new route to permanent loss of semantic clustering:** see follow-up `X-01-F1`. |
+| `X-02` | ✅ Resolved | `test_x02_1e_t15_real_pg_hypothesis_cluster_and_wire_invariants` now drives the production paths. Removing `recompute_cluster_metadata`'s `2 → 1` `delete` fails it, and so does `max` → `min` on `max_relevance_tier`. |
+| `X-03` | ⚠️ Partially resolved | **(a)** Disabling the cluster assignment in `mark_cluster_item_failed` fails `test_x03`. **(b)** Forwarding the reaper payload into the hook is tested, but only through a lambda written inside the test (`test_1e_review_regressions.py:950`). Reverting the two production callbacks in `worker/runner.py` (`:466`, `:860`) back to `chain_enrich=True, is_backfill=False` leaves the **full suite green** (291 passed). See follow-up `X-03-F1`. |
+| `X-04` | ✅ Resolved | Each of the three re-checks fails `test_x04` when disabled: the `cluster_item` Step-3 `if not target_valid`, the `enrich_item` cluster-mismatch re-check, and the primary-`completed` filter. |
+| `X-05` | ✅ Resolved | `LLM_EMBED_KEEP_ALIVE` and `(0.78, 0.90)` no longer appear outside review docs. `.env.example` and `docker-compose.yml` defaults are 16 / 30. The batch flags are documented. |
+| `X-06` | ⚠️ Partially resolved | **Pair 3** (`split + restore` vs `cluster_item` Step 3) can fail: with `cluster_item` inverted to lock clusters before the item, and the barrier between the two locks, it raises `DeadlockDetected`. **Pair 4** (`mark_cluster_item_failed` vs `split_cluster` + `_set_extraction_status`) **cannot fail**: with the hook inverted the same way (candidate cluster locked before the item, barrier between), it still passes. Neither competitor holds a row the inverted hook needs. See follow-up `X-06-F1`. |
+| `X-07` | ✅ Resolved | Removing the status-rank tie-break fails the `X-07` `vitest` case, and so does disabling the `allItems` unread computation. `App.tsx:477` wires `allItems`. `data-model.md` §4.8 is aligned. |
+| `X-08` | ✅ Resolved | The migration defines `_PgVector` inline. The `1e-T04` upgrade → downgrade → upgrade test passes in `make check`. |
+| `X-09` | ✅ Resolved (Nit follow-up `X-09-F1`) | Disabling the guard fails `test_x09` (a self-confirm call happens). |
+| `X-10` | ✅ Resolved | The star-restore upsert (`sync/service.py:1021-1026`), the `re-embed` slot timeout (`cluster_item.py:1667`) and the batch-1 oversize path (`:1681`) no longer appear in `Missing`. `clear_worker_embed_outage` is now used. |
+| `X-11` | ✅ Resolved | Reverting the `embed_active` gating in `system.py` fails `test_x11`, and so does reverting the `clear_worker_embed_outage` calls in `llm_slot.py`. |
+
+**Counts:** 8 ✅, 3 ⚠️, 0 ❌.
+
+### Follow-ups
+
+#### `X-01-F1` (Major) — The poison-item guard blames items for an endpoint-wide failure that the shallow probe misses, permanently dropping semantic clustering for every affected item (*verified by reproduction*)
+
+- **Location:** `worker/stages/cluster_item.py:701-751`.
+- **Problem**: The guard decides an item is "poison" when its `embed()` call fails with `LLMUnavailableError` while `check_embed_health(force=True)` reports `ok`:
+  - in the daemon, after two consecutive half-open trials on the same item;
+  - in `run-once`, after one immediate retry once the probe has been verified.
+
+  For the standard shared Ollama setup, `check_embed_health` only looks the model up in the `/api/tags` list. It never exercises `POST /api/embed`. This is checklist `L7`, and it is the same class as `H-01`. So a runtime-wide embed failure is attributed to items one after another. Examples: Ollama returning HTTP 500 "model requires more system memory" because it cannot load the embedding model next to the chat model, or a crashed runner, while `/api/tags` stays `200`.
+
+  Each poisoned item loses its pending state with no embedding:
+  - `semantic_pending_reason` is set to `NULL`, and it keeps only a URL-only cluster;
+  - `embed_breaker.record_success()` closes the breaker;
+  - `embed_unavailable_since` is cleared, so System Health reports healthy.
+
+  The items are never recovered once the runtime is fixed. Before `0dd531b` the same condition left them `embed_outage`, and the sweep recovered them later.
+- **Reproduction**: a temporary integration test, deleted afterwards. It used an embed endpoint that always raises `LLMUnavailableError('Embedding HTTP 500: {"error":"model requires more system memory …"}')`, with the embed health probe returning `ok`.
+  - **`run_worker_once --stage cluster`, 5 `embed_outage` items:** `still_pending = 0`, `item_embeddings = 0`, `embed_unavailable_since = None`. The single run poisoned every pending item.
+  - **`run_llm_daemon_loop`, 4 `embed_outage` items, backoff patched to 0.1 s:** after 4 s, 18 `embed` calls, `still_pending = 0`, `item_embeddings = 0`, breaker closed, `embed_unavailable_since = None`.
+- **Expected fix — invariant: an embedding failure is attributed to one item only when the real embedding path has just been shown to work for a different, known-good input; otherwise it is an outage and the item stays `semantic_pending_reason = 'embed_outage'`.** For example:
+  - before attributing, embed a fixed canary string (for instance `"clustering: ok"`) through the same `embed()` call with the same client, runtime and model. Attribute the failure to the item only if the canary succeeds and the item still fails;
+  - or count only a real `embed()` success on another item since this item's last failure.
+
+  The tag-list probe must not be the evidence.
+- **Regression tests**:
+  - The two reproductions above (`run-once` and the daemon loop), asserting: items stay `embed_outage`, the breaker stays open, `embed_unavailable_since` is set, zero items poisoned. Then the endpoint recovers and everything drains to `0`.
+  - The existing `test_x01` scenario, where the canary succeeds and only the poison item fails, must still drain.
+
+#### `X-03-F1` (Minor) — The production reaper callbacks are untested
+
+- **Location:** `worker/runner.py:466-472` and `:860-866`.
+- **Problem**: The lambdas that forward the payload's `chain_enrich` / `is_backfill` are the production wiring. The `X-03` test passes its own lambda to `reap_stale_leases`, so a regression in `runner.py` stays green: proven by revert, with the full suite still at 291 passed.
+- **Expected fix — invariant: a reaped `chain_enrich=False` job never enqueues `enrich_item` through the code path the worker actually runs.** Factor the callback into one named function used by both `run_worker_once` and `run_worker_daemon`, and test that function. Alternatively, drive the reaper through `run_worker_once` with an expired `chain_enrich=False` lease.
+
+#### `X-06-F1` (Nit) — Pair 4 of the lock-order test cannot fail
+
+- **Location:** `test_x06_missing_lock_order_writer_pairs_zero_deadlocks`, Pair 4.
+- **Problem**: The competitors (`split_cluster` of a *different* item, and `_set_extraction_status`, which never locks `clusters`) hold no row the hook needs. Inverting the hook's lock order therefore cannot deadlock.
+- **Expected fix**: make a competitor contend on the hook's own item *and* the target cluster, for example `sync_push(item_set_state)` on the dead-lettered item followed by a cluster-locking writer, or a concurrent `cluster_item` Step 3 for the same item. Show `DeadlockDetected` with the hook inverted. Otherwise, state in the test that this pair only proves absence of blocking.
+
+#### `X-09-F1` (Nit) — The self-candidate guard rewrites merge provenance
+
+- **Location:** `cluster_item.py:827-832`.
+- **Problem**: When the best candidate is the item's own cluster, the guard always sets `match_reason = "embedding_auto"` and `cluster_match_similarity = effective_sim`, even when `effective_sim` is below `borderline_threshold`. This also overwrites a `user_split` provenance once other items have joined the split singleton. `J-14` audit data becomes misleading.
+- **Expected fix**: when the item stays in place below `auto_merge_threshold`, keep the existing `cluster_match_reason` / similarity.
+
+### Drift checks
+
+- **Status locations:** `docs/README.md` has one `1e` implementation-review row, with no duplicates. The design header, `docs/design/README.md`, the `docs/README.md` Component Designs row, `AGENTS.md` and the root `README.md` all still say "`1e` Implemented — In Implementation Review", which is consistent.
+- **Critical modules:** `CRITICAL_MODULES` still lists `domain/clustering.py` and `worker/stages/cluster_item.py`, as design §10.1 requires.
+- **Files:** no untracked files.
+
+### Residual risks for owner awareness (no acceptance needed yet)
+
+- The UTF-8 byte cap (1,200 bytes) keeps CJK input under a 512-token physical batch. It does **not** do so for symbol-heavy ASCII: about 1 byte per token, so about 1,500 tokens. With default `llama-server` flags, such items now dead-letter as Class 2 and get a URL-only cluster (no breaker impact) instead of being clustered semantically. The documented `-b 2048 -ub 2048` flags remove this.
+
+---
+
+## Resolutions — Pass 2 (2026-11-29)
+
+All 4 verification follow-ups (`X-01-F1`, `X-03-F1`, `X-06-F1`, `X-09-F1`) have been resolved on `milestone/1e` with proven regression / lock-inversion tests and synced docs.
+
+| ID | Disposition | Fix Summary & Files | Proven Regression Test & Revert/Inversion Evidence |
+| :--- | :--- | :--- | :--- |
+| **`X-01-F1`** | **Fixed** | Replaced the shallow `check_embed_health(force=True)` check inside `run_cluster_item` (`backend/src/smartrss/worker/stages/cluster_item.py:701-745`) with a **real canary `embed()` call** (`await llm_adapter.embed([f"{resolve_embedding_template(embed_model).prefix}ok"], model=embed_model)`). An `LLMUnavailableError` is attributed to one item **only** when the canary succeeds through the real `embed()` endpoint with the same client/runtime/model **and** an immediate retry of the item still raises `LLMUnavailableError`; if the canary also fails (e.g., Ollama OOM while `/api/tags` stays `200`), it is treated as a shared outage (`semantic_pending_reason='embed_outage'`, `embed_breaker` stays open, `embed_unavailable_since` stays set, zero items poisoned). Removed now-unused `record_trial_item_failure` from `LLMCircuitBreaker` (`worker/llm_slot.py`) and updated `docs/design/1e-deduplication-and-clustering.md` §6.2. | `test_x01_f1_endpoint_wide_oom_with_shallow_probe_ok_never_poisons_items` (`tests/integration/test_1e_review_regressions.py`): reproduces both `run_worker_once --stage cluster` (5 items) and `run_llm_daemon_loop` (4 items) under endpoint-wide Ollama OOM 500 with `/api/tags` returning `200` — asserts all items remain `embed_outage`, `item_embeddings == 0`, `embed_unavailable_since` set, then recovers all items to `0` with real embeddings; existing `test_x01` still drains when canary succeeds and only the poison item fails. **Revert proof**: reverting the canary call back to `check_embed_health(force=True)` failed `test_x01_f1_*`. All lines `701-745` covered (`cluster_item.py` 93.27%). |
+| **`X-03-F1`** | **Fixed** | Factored the production reaper dead-letter callback into a single shared helper `handle_reaped_cluster_dead_letter` (`backend/src/smartrss/worker/stages/cluster_item.py:1233-1249`) wired via `partial(handle_reaped_cluster_dead_letter, session_factory)` at both `run_worker_once` (`worker/runner.py:466`) and `run_worker_daemon` (`worker/runner.py:854`). Updated `test_x03` part (c) to drive an expired `chain_enrich=False, is_backfill=True` stale lease directly through production `run_worker_once(..., stage="cluster")`. | `test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload` (`tests/integration/test_1e_review_regressions.py`). **Revert proof**: reverting `runner.py:466` to pass `payload=None` failed `test_x03` (`enr_for_c is None`). Both `handle_reaped_cluster_dead_letter` and `runner.py:466` covered. |
+| **`X-06-F1`** | **Fixed** | Strengthened Pair 4 in `test_x06_missing_lock_order_writer_pairs_zero_deadlocks` (`tests/integration/test_1e_review_regressions.py`) so the concurrent `sync_push(..., max_attempts=1)` batch contends on **both** `it_p4c` (`ItemSetStateMutation` `expired -> unread`, Step 3c) **and** `cid_p4` (`SplitClusterMutation`, Step 3d). Also fixed `test_x02` (`1e-T15`) to record `job.item_id` (rather than `target_item.id`) after `claim_next_job`, eliminating a seed-dependent flake when queued jobs belong to earlier items (verified 5/5 Hypothesis seeds). | `test_x06_missing_lock_order_writer_pairs_zero_deadlocks`. **Lock-inversion proof**: temporarily inverting `mark_cluster_item_failed` (`Cluster` lock before barrier → `Item` lock after barrier) raised real PostgreSQL `(psycopg.errors.DeadlockDetected) deadlock detected` (`40P01`) in `test_x06`; restored strict order passes with zero deadlocks. |
+| **`X-09-F1`** | **Fixed** | Updated the self-candidate guard in `run_cluster_item` (`backend/src/smartrss/worker/stages/cluster_item.py:812-834`, `1124-1140`) to preserve existing `cluster_match_reason`, `cluster_match_similarity`, and `cluster_matched_at` whenever the item stays in place below `auto_merge_threshold` OR already has `cluster_match_reason == "user_split"`. | `test_x09_recluster_skips_self_borderline_confirm` (`tests/integration/test_1e_review_regressions.py`): asserts borderline (`0.84`) re-cluster preserves `singleton`/`None` and high-sim (`1.0`) re-cluster of a `user_split` item preserves `user_split`/`None`. **Revert proofs**: reverting sub-threshold check failed `assert 'embedding_auto' == 'singleton'`; reverting `user_split` check failed `assert 'embedding_auto' == 'user_split'`. |
+
+### Post-Resolution Verification — Pass 2 (`make check`)
+- **Backend**: `ruff check`, `ruff format --check`, `mypy src` (0 issues across 69 files), **292 passed, 2 deselected**, total coverage **92.52%** (all critical-90 gates pass: `domain/clustering.py` 93.68%, `worker/stages/cluster_item.py` 93.27%, `worker/llm_slot.py` 90.98%, `worker/stages/enrich_item.py` 94.39%, `sync/service.py` 93.56%, `llm/adapter.py` 92.62%, `llm/scheduling.py` 95.68%).
+- **Client runner**: **32 passed** (94.87% coverage).
+- **Frontend**: `eslint`, `prettier --check`, `tsc --noEmit`, **73 passed**, critical-90 gate OK (`src/reader/clusterGrouping.ts` 100% lines / 92.43% branches).

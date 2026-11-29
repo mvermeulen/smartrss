@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 
 import sqlalchemy as sa
 from sqlalchemy.exc import ProgrammingError
@@ -45,7 +46,7 @@ from smartrss.worker.llm_slot import (
     run_llm_once_slot,
 )
 from smartrss.worker.scheduler import dispatch_due_jobs, run_scheduler_tick
-from smartrss.worker.stages.cluster_item import mark_cluster_item_failed
+from smartrss.worker.stages.cluster_item import handle_reaped_cluster_dead_letter
 from smartrss.worker.stages.enrich_item import mark_enrich_item_failed
 from smartrss.worker.stages.expire_items import run_expire_items
 from smartrss.worker.stages.extract_content import (
@@ -463,13 +464,7 @@ async def run_worker_once(
                 on_extract_dead_letter=lambda iid: mark_extract_content_failed(
                     session_factory, iid
                 ),
-                on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
-                    session_factory,
-                    iid,
-                    error_message=err,
-                    chain_enrich=bool(pl.get("chain_enrich", True)),
-                    is_backfill=bool(pl.get("is_backfill", False)),
-                ),
+                on_cluster_dead_letter=partial(handle_reaped_cluster_dead_letter, session_factory),
                 on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
                     session_factory, iid, error_message=err
                 ),
@@ -857,12 +852,8 @@ async def run_worker_daemon(
                     on_extract_dead_letter=lambda iid: mark_extract_content_failed(
                         session_factory, iid
                     ),
-                    on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
-                        session_factory,
-                        iid,
-                        error_message=err,
-                        chain_enrich=bool(pl.get("chain_enrich", True)),
-                        is_backfill=bool(pl.get("is_backfill", False)),
+                    on_cluster_dead_letter=partial(
+                        handle_reaped_cluster_dead_letter, session_factory
                     ),
                     on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
                         session_factory, iid, error_message=err

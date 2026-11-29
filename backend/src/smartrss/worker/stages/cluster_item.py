@@ -36,6 +36,7 @@ from smartrss.domain.clustering import (
     cosine_similarity,
     is_dedupable_canonical_url,
     pick_best_semantic_candidate,
+    resolve_embedding_template,
     resolve_model_thresholds,
     select_cluster_representative,
 )
@@ -77,8 +78,6 @@ class BreakerLike(Protocol):
     def check_client_error_escalation(
         self, *, signature: tuple[int, str], item_id: uuid.UUID
     ) -> bool: ...
-
-    def record_trial_item_failure(self, item_id: uuid.UUID) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,6 +658,8 @@ async def run_cluster_item(
         item_raw_summary = item_row.raw_summary
         item_fetched_at = item_row.fetched_at
         item_current_cluster_id = item_row.cluster_id
+        item_current_match_reason = item_row.cluster_match_reason
+        item_current_match_similarity = item_row.cluster_match_similarity
         reusable_vector: list[float] | None = None
         reusable_dims: int | None = None
         if (
@@ -675,6 +676,7 @@ async def run_cluster_item(
     target_cluster_id: uuid.UUID | None = exact_url_cluster_id
     match_reason: str = "exact_url" if exact_url_cluster_id is not None else "singleton"
     match_similarity: float | None = 1.0 if exact_url_cluster_id is not None else None
+    preserve_provenance = False
     degraded_semantic = False
     poison_embed_item = False
     borderline_deferred = False
@@ -699,50 +701,32 @@ async def run_cluster_item(
             try:
                 embed_res = await llm_adapter.embed([embed_text], model=embed_model)
             except LLMUnavailableError as exc:
-                # X-01: General half-open / verified-healthy poison-item guard (L8).
-                # One item's deterministic 5xx must not keep embed_breaker open forever.
+                # X-01 / X-01-F1: Attribute an embedding failure to one item ONLY when the real
+                # embed() execution path succeeds right now for a known-good canary input with the
+                # same client, runtime, and model (never trust shallow /api/tags probes, L7/L10).
                 if active_embed_breaker.half_open or probe_verified_healthy:
-                    e_health = await llm_adapter.check_embed_health(force=True)
-                    if e_health.status == "ok":
-                        if active_embed_breaker.half_open:
-                            trial_fails = active_embed_breaker.record_trial_item_failure(item_id)
-                            if trial_fails >= 2:
-                                poison_embed_item = True
-                                active_embed_breaker.record_success()
-                                logger.warning(
-                                    "cluster_item_poison_embed_skipped",
-                                    extra={"item_id": str(item_id), "error": str(exc)[:300]},
-                                )
-                            else:
-                                active_embed_breaker.record_outage(
-                                    reason="embed_unavailable", error=str(exc)
-                                )
-                                await record_worker_embed_outage(session_factory, error=str(exc))
-                                degraded_semantic = True
-                        else:
-                            # run-once with verified healthy probe: retry once immediately
-                            try:
-                                embed_res = await llm_adapter.embed([embed_text], model=embed_model)
-                            except LLMUnavailableError as retry_exc:
-                                e_health2 = await llm_adapter.check_embed_health(force=True)
-                                if e_health2.status == "ok":
-                                    poison_embed_item = True
-                                    active_embed_breaker.record_success()
-                                    logger.warning(
-                                        "cluster_item_poison_embed_skipped",
-                                        extra={
-                                            "item_id": str(item_id),
-                                            "error": str(retry_exc)[:300],
-                                        },
-                                    )
-                                else:
-                                    active_embed_breaker.record_outage(
-                                        reason="embed_unavailable", error=str(retry_exc)
-                                    )
-                                    await record_worker_embed_outage(
-                                        session_factory, error=str(retry_exc)
-                                    )
-                                    degraded_semantic = True
+                    canary_text = f"{resolve_embedding_template(embed_model).prefix}ok"
+                    canary_ok = False
+                    try:
+                        await llm_adapter.embed([canary_text], model=embed_model)
+                        canary_ok = True
+                    except Exception:
+                        canary_ok = False
+
+                    if canary_ok:
+                        # Real embed path works for canary; retry item once to rule out 1-shot blip
+                        try:
+                            embed_res = await llm_adapter.embed([embed_text], model=embed_model)
+                        except LLMUnavailableError as retry_exc:
+                            poison_embed_item = True
+                            active_embed_breaker.record_success()
+                            logger.warning(
+                                "cluster_item_poison_embed_skipped",
+                                extra={
+                                    "item_id": str(item_id),
+                                    "error": str(retry_exc)[:300],
+                                },
+                            )
                     else:
                         active_embed_breaker.record_outage(
                             reason="embed_unavailable", error=str(exc)
@@ -825,11 +809,20 @@ async def run_cluster_item(
                 best_cand, eff_sim, rep_item_id = best_sem
                 thresholds = resolve_model_thresholds(embed_model, model_thresholds_overrides)
                 if best_cand.cluster_id == item_current_cluster_id:
-                    # X-09: Best candidate is already the item's own cluster; never confirm
-                    # against self under LOCK_LLM_SLOT — keep item in its current cluster.
+                    # X-09 / X-09-F1: Best candidate is already the item's own cluster; never
+                    # confirm against self under LOCK_LLM_SLOT. Preserve existing provenance when
+                    # below auto_merge_threshold or when the item was explicitly user_split.
                     target_cluster_id = item_current_cluster_id
-                    match_reason = "embedding_auto"
-                    match_similarity = round(eff_sim, 6)
+                    if (
+                        eff_sim >= thresholds.auto_merge_threshold
+                        and item_current_match_reason != "user_split"
+                    ):
+                        match_reason = "embedding_auto"
+                        match_similarity = round(eff_sim, 6)
+                    else:
+                        preserve_provenance = True
+                        match_reason = item_current_match_reason or "singleton"
+                        match_similarity = item_current_match_similarity
                 elif eff_sim >= thresholds.auto_merge_threshold:
                     target_cluster_id = best_cand.cluster_id
                     match_reason = "embedding_auto"
@@ -1129,9 +1122,12 @@ async def run_cluster_item(
 
         # Update server-only provenance & semantic_pending_reason (never triggers sync by itself)
         if not (
-            match_reason == "singleton"
-            and locked_item.cluster_match_reason == "user_split"
-            and final_cluster_id == old_cluster_id
+            (preserve_provenance and final_cluster_id == old_cluster_id)
+            or (
+                match_reason == "singleton"
+                and locked_item.cluster_match_reason == "user_split"
+                and final_cluster_id == old_cluster_id
+            )
         ):
             locked_item.cluster_match_reason = match_reason
             locked_item.cluster_match_similarity = match_similarity
@@ -1230,6 +1226,23 @@ async def run_cluster_item(
         degraded_semantic=degraded_semantic,
         borderline_deferred=borderline_deferred,
         rerun_enqueued=rerun_enqueued,
+    )
+
+
+async def handle_reaped_cluster_dead_letter(
+    session_factory: async_sessionmaker[AsyncSession],
+    item_id: uuid.UUID,
+    error_message: str,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Shared production reaper callback for dead-lettered cluster_item jobs (X-03, X-03-F1)."""
+    pl = payload or {}
+    await mark_cluster_item_failed(
+        session_factory,
+        item_id,
+        error_message=error_message,
+        chain_enrich=bool(pl.get("chain_enrich", True)),
+        is_backfill=bool(pl.get("is_backfill", False)),
     )
 
 

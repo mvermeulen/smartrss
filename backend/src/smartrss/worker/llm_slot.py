@@ -91,8 +91,6 @@ class LLMCircuitBreaker:
     next_probe_mono: float = 0.0
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
-    last_trial_fail_item_id: uuid.UUID | None = None
-    last_trial_fail_count: int = 0
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -112,17 +110,6 @@ class LLMCircuitBreaker:
         self.next_probe_mono = 0.0
         self.last_client_error_sig = None
         self.last_client_error_item_id = None
-        self.last_trial_fail_item_id = None
-        self.last_trial_fail_count = 0
-
-    def record_trial_item_failure(self, item_id: uuid.UUID) -> int:
-        """Track consecutive probe-ok trial failures for the same item (X-01, L8)."""
-        if self.last_trial_fail_item_id == item_id:
-            self.last_trial_fail_count += 1
-        else:
-            self.last_trial_fail_item_id = item_id
-            self.last_trial_fail_count = 1
-        return self.last_trial_fail_count
 
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono

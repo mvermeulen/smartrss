@@ -29,6 +29,7 @@ from smartrss.db.models import (
     Cluster,
     ClusterExclusion,
     Item,
+    ItemEmbedding,
     ItemEnrichment,
     Job,
     SyncState,
@@ -40,7 +41,7 @@ from smartrss.domain.clustering import (
     select_cluster_representative,
 )
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
-from smartrss.jobs.queue import claim_next_job, enqueue_job, reap_stale_leases
+from smartrss.jobs.queue import claim_next_job, enqueue_job
 from smartrss.llm.adapter import (
     BorderlineConfirmResult,
     EmbeddingCallResult,
@@ -408,6 +409,225 @@ async def test_x01_poison_item_daemon_and_two_run_once_recovery(
         assert st_after is not None and st_after.embed_unavailable_since is None
 
 
+async def test_x01_f1_endpoint_wide_oom_with_shallow_probe_ok_never_poisons_items(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X-01-F1: Endpoint-wide embed failure (e.g. Ollama OOM) while /api/tags returns 200
+    must NEVER poison items or close embed_breaker; all items stay embed_outage and recover."""
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        feed = await _create_feed(s, title="X01-F1 OOM Feed")
+        await s.commit()
+
+    oom_active = True
+
+    def _oom_embed(texts: list[str], _m: str | None) -> EmbeddingCallResult:
+        if oom_active:
+            raise LLMUnavailableError(
+                'Embedding HTTP 500: {"error":"model requires more system memory (4.2 GiB)"}'
+            )
+        return EmbeddingCallResult(
+            "nomic-embed-text:latest",
+            8,
+            [_make_2d_angle(0.1 * (i + 1), 8) for i, _ in enumerate(texts)],
+            10,
+            4,
+        )
+
+    def _shallow_ok_health(_force: bool, _model: str | None) -> EmbedHealthStatus:
+        return EmbedHealthStatus(
+            configured=True,
+            enabled=True,
+            runtime="ollama",
+            model_name="nomic-embed-text:latest",
+            status="ok",
+            checked_at=datetime.now(UTC),
+        )
+
+    oom_adapter = ScriptedClusterAdapter(embed_fn=_oom_embed, embed_health_fn=_shallow_ok_health)
+    http_stub = StubSafeHttpClient(
+        lambda url, _h: FetchResult(200, url, None, {}, b"", "text/plain")
+    )
+
+    # (a) run_worker_once --stage cluster with 5 embed_outage items during endpoint-wide OOM
+    for i in range(5):
+        await _seed_and_enqueue_cluster(
+            session_factory,
+            feed.id,
+            guid=f"x01f1-cron-{i}",
+            url=f"https://x01f1.example.com/cron/{i}",
+            title=f"X01-F1 Cron Item {i}",
+            fetched_at=now - timedelta(minutes=20 - i),
+            semantic_pending_reason="embed_outage",
+            enqueue=False,
+        )
+
+    await run_worker_once(
+        db_engine,
+        session_factory,
+        http_stub,
+        stage="cluster",
+        llm_adapter=oom_adapter,
+        settings=oom_adapter.settings,
+    )
+    async with session_factory() as s:
+        pending_cron = int(
+            (
+                await s.execute(
+                    sa.select(sa.func.count())
+                    .select_from(Item)
+                    .where(Item.semantic_pending_reason == "embed_outage")
+                )
+            ).scalar_one()
+        )
+        emb_count_cron = int(
+            (await s.execute(sa.select(sa.func.count()).select_from(ItemEmbedding))).scalar_one()
+        )
+        st_cron = await s.get(AppSettings, 1)
+        assert pending_cron == 5
+        assert emb_count_cron == 0
+        assert st_cron is not None and st_cron.embed_unavailable_since is not None
+
+    # Once endpoint recovers, run_worker_once drains all 5 items to 0 with real embeddings!
+    oom_active = False
+    await run_worker_once(
+        db_engine,
+        session_factory,
+        http_stub,
+        stage="cluster",
+        llm_adapter=oom_adapter,
+        settings=oom_adapter.settings,
+    )
+    async with session_factory() as s:
+        pending_after_rec = int(
+            (
+                await s.execute(
+                    sa.select(sa.func.count())
+                    .select_from(Item)
+                    .where(Item.semantic_pending_reason.is_not(None))
+                )
+            ).scalar_one()
+        )
+        emb_after_rec = int(
+            (await s.execute(sa.select(sa.func.count()).select_from(ItemEmbedding))).scalar_one()
+        )
+        st_after_rec = await s.get(AppSettings, 1)
+        assert pending_after_rec == 0
+        assert emb_after_rec == 5
+        assert st_after_rec is not None and st_after_rec.embed_unavailable_since is None
+
+    # (b) run_llm_daemon_loop with 4 embed_outage items during endpoint-wide OOM (backoff patched)
+    oom_active = True
+    oom_adapter.embed_calls.clear()
+    daemon_items: list[Item] = []
+    for i in range(4):
+        daemon_items.append(
+            await _seed_and_enqueue_cluster(
+                session_factory,
+                feed.id,
+                guid=f"x01f1-daemon-{i}",
+                url=f"https://x01f1.example.com/daemon/{i}",
+                title=f"X01-F1 Daemon Item {i}",
+                fetched_at=now - timedelta(minutes=10 - i),
+                semantic_pending_reason="embed_outage",
+                enqueue=False,
+            )
+        )
+    daemon_item_ids = [it.id for it in daemon_items]
+
+    monkeypatch.setattr("smartrss.worker.llm_slot.BREAKER_BACKOFF_SECONDS", (0, 0, 0))
+    daemon_breaker = LLMCircuitBreaker()
+    stop = asyncio.Event()
+    daemon_task = asyncio.create_task(
+        run_llm_daemon_loop(
+            db_engine,
+            session_factory,
+            oom_adapter,
+            worker_id="daemon:x01f1:0",
+            stop=stop,
+            settings=oom_adapter.settings,
+            embed_breaker=daemon_breaker,
+            idle_poll_seconds=0.01,
+        )
+    )
+    try:
+        # Let multiple half-open probe+canary cycles execute while endpoint is OOM
+        for _ in range(100):
+            if len(oom_adapter.embed_calls) >= 6:
+                break
+            await asyncio.sleep(0.01)
+        assert len(oom_adapter.embed_calls) >= 6
+
+        async with session_factory() as s:
+            still_pending = int(
+                (
+                    await s.execute(
+                        sa.select(sa.func.count())
+                        .select_from(Item)
+                        .where(
+                            Item.id.in_(daemon_item_ids),
+                            Item.semantic_pending_reason == "embed_outage",
+                        )
+                    )
+                ).scalar_one()
+            )
+            daemon_embs = int(
+                (
+                    await s.execute(
+                        sa.select(sa.func.count())
+                        .select_from(ItemEmbedding)
+                        .where(ItemEmbedding.item_id.in_(daemon_item_ids))
+                    )
+                ).scalar_one()
+            )
+            st_oom = await s.get(AppSettings, 1)
+            assert still_pending == 4
+            assert daemon_embs == 0
+            assert st_oom is not None and st_oom.embed_unavailable_since is not None
+
+        # Now runtime recovers -> daemon drains all 4 items to 0 with real embeddings!
+        oom_active = False
+        rem = -1
+        for _ in range(300):
+            async with session_factory() as s:
+                rem = int(
+                    (
+                        await s.execute(
+                            sa.select(sa.func.count())
+                            .select_from(Item)
+                            .where(
+                                Item.id.in_(daemon_item_ids),
+                                Item.semantic_pending_reason.is_not(None),
+                            )
+                        )
+                    ).scalar_one()
+                )
+            if rem == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert rem == 0
+    finally:
+        stop.set()
+        await asyncio.wait_for(daemon_task, timeout=5.0)
+
+    assert daemon_breaker.is_open is False
+    async with session_factory() as s:
+        daemon_embs_after = int(
+            (
+                await s.execute(
+                    sa.select(sa.func.count())
+                    .select_from(ItemEmbedding)
+                    .where(ItemEmbedding.item_id.in_(daemon_item_ids))
+                )
+            ).scalar_one()
+        )
+        st_final = await s.get(AppSettings, 1)
+        assert daemon_embs_after == 4
+        assert st_final is not None and st_final.embed_unavailable_since is None
+
+
 # ---------------------------------------------------------------------------
 # X-02: Real-PG Hypothesis property test 1e-T15 exercising production code
 # ---------------------------------------------------------------------------
@@ -601,11 +821,12 @@ async def test_x02_1e_t15_real_pg_hypothesis_cluster_and_wire_invariants(
                         embed_breaker=eb,
                         settings=adapter.settings,
                     )
-                    async with session_factory() as s_chk:
-                        chk = await s_chk.get(Item, target_item.id)
-                        if chk is not None and chk.state == "unread":
-                            clustered_ids.add(target_item.id)
-                            skipped_enrich_ids.discard(target_item.id)
+                    if job.item_id is not None:
+                        async with session_factory() as s_chk:
+                            chk = await s_chk.get(Item, job.item_id)
+                            if chk is not None and chk.state == "unread":
+                                clustered_ids.add(job.item_id)
+                                skipped_enrich_ids.discard(job.item_id)
 
             elif op_kind == "enrich":
                 tier_by_title[target_item.title] = int(arg)
@@ -631,8 +852,8 @@ async def test_x02_1e_t15_real_pg_hypothesis_cluster_and_wire_invariants(
                         queue_wait_ms=0,
                         started_monotonic=time.monotonic(),
                     )
-                    if enr_out.metric_status == "skipped":
-                        skipped_enrich_ids.add(target_item.id)
+                    if enr_out.metric_status == "skipped" and job.item_id is not None:
+                        skipped_enrich_ids.add(job.item_id)
 
             elif op_kind == "split":
                 async with session_factory() as s:
@@ -809,6 +1030,7 @@ async def test_x02_1e_t15_real_pg_hypothesis_cluster_and_wire_invariants(
 
 
 async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
+    db_engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """X-03: Dead-lettered cluster_item gets cluster (exact-URL or singleton) & reaper payload."""
@@ -910,8 +1132,9 @@ async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
         cl_abd = await s.get(Cluster, ref_d.cluster_id)
         assert cl_abd is not None and cl_abd.item_count == 3
 
-    # (c) Reaped stale cluster_item with payload={"chain_enrich": False, "is_backfill": True}
-    #     assigns singleton cluster and enqueues ZERO enrich_item jobs!
+    # (c) X-03-F1: Drive stale running cluster_item with payload={"chain_enrich": False,
+    #     "is_backfill": True} through production run_worker_once (using runner.py's shared
+    #     handle_reaped_cluster_dead_letter callback) -> assigns singleton, ZERO enrich_item!
     async with session_factory() as s:
         it_c = make_test_item(
             feed_a.id,
@@ -945,18 +1168,21 @@ async def test_x03_dead_letter_assigns_cluster_and_reaper_respects_payload(
         )
         await s.commit()
 
-    reap_res = await reap_stale_leases(
-        session_factory,
-        on_cluster_dead_letter=lambda iid, err, pl: mark_cluster_item_failed(
-            session_factory,
-            iid,
-            error_message=err,
-            chain_enrich=bool((pl or {}).get("chain_enrich", True)),
-            is_backfill=bool((pl or {}).get("is_backfill", False)),
-        ),
+    http_stub = StubSafeHttpClient(
+        lambda url, _h: FetchResult(200, url, None, {}, b"", "text/plain")
     )
-    assert it_c.id in reap_res.dead_lettered_cluster_items
+    run_reap = await run_worker_once(
+        db_engine,
+        session_factory,
+        http_stub,
+        stage="cluster",
+        llm_adapter=ok_adapter,
+        settings=ok_adapter.settings,
+    )
+    assert run_reap.status == "completed"
     async with session_factory() as s:
+        reaped_job = await s.get(Job, reap_job_id)
+        assert reaped_job is not None and reaped_job.status == "failed"
         ref_c = await s.get(Item, it_c.id)
         assert ref_c is not None and ref_c.cluster_id is not None
         enr_for_c = (
@@ -1441,6 +1667,7 @@ async def test_x06_missing_lock_order_writer_pairs_zero_deadlocks(
         it_p4c = make_test_item(
             feed_a.id, guid="x06-p4c", url="https://x06.example.com/p4", title="P4 C"
         )
+        it_p4c.state = "expired"
         cid_p4 = uuid.uuid4()
         cl_p4 = Cluster(
             id=cid_p4,
@@ -1486,19 +1713,28 @@ async def test_x06_missing_lock_order_writer_pairs_zero_deadlocks(
             on_before_lock_clusters=_pause_failed,
         )
 
-    async def _run_split_p4() -> Any:
+    async def _run_split_and_restore_p4() -> Any:
+        # X-06-F1: Competitor locks BOTH it_p4c (Step 3c) AND cid_p4 (Step 3d), so inverting
+        # mark_cluster_item_failed (clusters -> barrier -> items) deterministically deadlocks 40P01!
         await asyncio.wait_for(f_locked_items.wait(), timeout=3.0)
         asyncio.get_running_loop().call_later(0.05, release_f.set)
         async with session_factory() as s_push:
             req = SyncPushRequest(
                 mutations=[
+                    ItemSetStateMutation(
+                        client_mutation_id=uuid.uuid4(),
+                        client_timestamp=datetime.now(UTC),
+                        type="item_set_state",
+                        item_id=it_p4c.id,
+                        state="unread",
+                    ),
                     SplitClusterMutation(
                         client_mutation_id=uuid.uuid4(),
                         client_timestamp=datetime.now(UTC),
                         type="split_cluster",
                         item_id=it_p4a.id,
                         source_cluster_id=cid_p4,
-                    )
+                    ),
                 ]
             )
             return await sync_push(s_push, device_id=device_id, request=req, max_attempts=1)
@@ -1516,9 +1752,9 @@ async def test_x06_missing_lock_order_writer_pairs_zero_deadlocks(
             await s_ext.commit()
 
     _, split_p4_res, _ = await asyncio.gather(
-        _run_mark_failed(), _run_split_p4(), _run_extract_p4()
+        _run_mark_failed(), _run_split_and_restore_p4(), _run_extract_p4()
     )
-    assert split_p4_res.results[0].outcome == "applied"
+    assert [r.outcome for r in split_p4_res.results] == ["applied", "applied"]
     async with session_factory() as s:
         ref_p4c = await s.get(Item, it_p4c.id)
         assert ref_p4c is not None and ref_p4c.cluster_id is not None
@@ -1630,7 +1866,54 @@ async def test_x09_recluster_skips_self_borderline_confirm(
     assert out.cluster_id == orig_cid
     async with session_factory() as s:
         cl = await s.get(Cluster, orig_cid)
+        ra_after = await s.get(Item, it_a.id)
         assert cl is not None and cl.item_count == 2
+        # X-09-F1: Staying in place below auto_merge_threshold must preserve existing provenance!
+        assert ra_after is not None
+        assert ra_after.cluster_match_reason == "singleton"
+        assert ra_after.cluster_match_similarity is None
+
+    # X-09-F1 part 2: Re-clustering a user_split item whose cluster gained a high-sim peer
+    # must ALSO preserve cluster_match_reason == "user_split" and similarity == None!
+    async with session_factory() as s:
+        ra_split = await s.get(Item, it_a.id)
+        assert ra_split is not None
+        ra_split.cluster_match_reason = "user_split"
+        ra_split.cluster_match_similarity = None
+        ra_split.extracted_text = "Second update to user-split item."
+        await sync_log.record(s, [SyncEvent("item", it_a.id, "upsert")])
+        await enqueue_job(
+            s,
+            job_type="cluster_item",
+            dedupe_key=f"item:{it_a.id}",
+            feed_id=feed_a.id,
+            item_id=it_a.id,
+            priority=50,
+            payload={"is_backfill": False, "chain_enrich": False},
+        )
+        recluster_split_job = await claim_next_job(s, worker_id="w:x09", job_types=["cluster_item"])
+        await s.commit()
+    assert recluster_split_job is not None
+
+    recluster_phase = False  # high cosine sim 1.0 >= auto_merge_threshold to sibling B!
+    adapter.confirm_calls.clear()
+    await run_cluster_item(
+        session_factory,
+        adapter,
+        job=recluster_split_job,
+        worker_id="w:x09",
+        claimed_attempt=recluster_split_job.attempts,
+        queue_wait_ms=0,
+        started_monotonic=time.monotonic(),
+        settings=adapter.settings,
+    )
+    assert adapter.confirm_calls == []
+    async with session_factory() as s:
+        ra_final = await s.get(Item, it_a.id)
+        assert ra_final is not None
+        assert ra_final.cluster_id == orig_cid
+        assert ra_final.cluster_match_reason == "user_split"
+        assert ra_final.cluster_match_similarity is None
 
 
 # ---------------------------------------------------------------------------
