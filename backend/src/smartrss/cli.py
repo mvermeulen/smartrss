@@ -59,6 +59,7 @@ search_app = typer.Typer(help="Full-text search index commands", no_args_is_help
 feeds_app = typer.Typer(help="Headless feed management commands", no_args_is_help=True)
 llm_app = typer.Typer(help="Local LLM health and backfill commands", no_args_is_help=True)
 cluster_app = typer.Typer(help="Story clustering and embedding commands", no_args_is_help=True)
+research_app = typer.Typer(help="Mini-research and PDF commands", no_args_is_help=True)
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -69,6 +70,7 @@ app.add_typer(search_app, name="search")
 app.add_typer(feeds_app, name="feeds")
 app.add_typer(llm_app, name="llm")
 app.add_typer(cluster_app, name="cluster")
+app.add_typer(research_app, name="research")
 
 EX_CONFIG = 78
 
@@ -81,6 +83,12 @@ VALID_SETTINGS_MIN: dict[str, int] = {
     "enrichment_window_minutes": 5,
     "cluster_window_hours": 1,
     "cluster_max_span_hours": 1,
+    "research_max_sources_per_item": 1,
+    "research_max_pdf_mb": 1,
+    "research_max_html_mb": 1,
+    "research_max_pdf_pages": 5,
+    "research_max_hops_cap": 1,
+    "research_timeout_seconds": 5,
 }
 VALID_SETTINGS_MAX: dict[str, int] = {
     "backfill_cap": 500,
@@ -91,6 +99,12 @@ VALID_SETTINGS_MAX: dict[str, int] = {
     "enrichment_window_minutes": 1440,
     "cluster_window_hours": 720,
     "cluster_max_span_hours": 2160,
+    "research_max_sources_per_item": 5,
+    "research_max_pdf_mb": 50,
+    "research_max_html_mb": 20,
+    "research_max_pdf_pages": 200,
+    "research_max_hops_cap": 2,
+    "research_timeout_seconds": 120,
 }
 BOOL_SETTING_KEYS: frozenset[str] = frozenset(
     {
@@ -98,6 +112,8 @@ BOOL_SETTING_KEYS: frozenset[str] = frozenset(
         "llm_quiet_hours_enabled",
         "clustering_enabled",
         "cluster_borderline_llm_enabled",
+        "research_enabled",
+        "research_auto_heuristic_enabled",
     }
 )
 STR_SETTING_KEYS: frozenset[str] = frozenset(
@@ -267,7 +283,8 @@ def worker_run_once_cmd(
                 f"status={summary.status} duration_ms={summary.duration_ms} "
                 f"feeds_polled={summary.feeds_polled} not_modified={summary.feeds_not_modified} "
                 f"ingested={summary.items_ingested} extracted={summary.items_extracted} "
-                f"clustered={summary.items_clustered} enriched={summary.items_enriched} "
+                f"clustered={summary.items_clustered} researched={summary.items_researched} "
+                f"enriched={summary.items_enriched} "
                 f"llm_ms={summary.total_llm_ms} failed={summary.jobs_failed} "
                 f"deferred={summary.jobs_deferred}"
             )
@@ -355,6 +372,14 @@ def settings_get() -> None:
                             "cluster_max_span_hours": row.cluster_max_span_hours,
                             "cluster_borderline_llm_enabled": row.cluster_borderline_llm_enabled,
                             "cluster_model_thresholds": row.cluster_model_thresholds,
+                            "research_enabled": row.research_enabled,
+                            "research_auto_heuristic_enabled": row.research_auto_heuristic_enabled,
+                            "research_max_sources_per_item": row.research_max_sources_per_item,
+                            "research_max_pdf_mb": row.research_max_pdf_mb,
+                            "research_max_html_mb": row.research_max_html_mb,
+                            "research_max_pdf_pages": row.research_max_pdf_pages,
+                            "research_max_hops_cap": row.research_max_hops_cap,
+                            "research_timeout_seconds": row.research_timeout_seconds,
                             "last_retention_cleanup_at": (
                                 row.last_retention_cleanup_at.isoformat()
                                 if row.last_retention_cleanup_at
@@ -1149,6 +1174,98 @@ def cluster_re_embed_cmd(
             f"skipped_fresh={payload['skipped_fresh_count']} "
             f"recluster_enqueued={payload['recluster_enqueued_count']} "
             f"failed={payload['failed_count']}"
+        )
+
+
+@research_app.command("run")
+def research_run(
+    item_id: uuid.UUID = typer.Argument(..., help="UUID of the item to research"),
+    force_refetch: bool = typer.Option(
+        True,
+        "--force-refetch/--no-force-refetch",
+        help="Bypass the 7-day cross-item cache and refetch sources",
+    ),
+    include_pdfs: bool = typer.Option(
+        False,
+        "--include-pdfs/--no-include-pdfs",
+        help="Allow PDF parsing for this item even if feed fetch_pdfs is off",
+    ),
+    execute: bool = typer.Option(
+        False,
+        "--execute",
+        help=(
+            "Worker-container-only: immediately drain the research stage via run-once "
+            "(run via `docker compose run --rm -T worker`, never inside the `api` container)"
+        ),
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON output to stdout"),
+) -> None:
+    """Enqueue priority-10 mini-research for one item (1f §8.3, F-02; --execute is worker-only)."""
+    from smartrss.db.models import Item
+    from smartrss.jobs.queue import enqueue_or_merge_research_job
+
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                app_settings = await session.get(AppSettings, 1)
+                if app_settings is not None and not app_settings.research_enabled:
+                    raise RuntimeError("Mini-research is currently disabled in global settings.")
+                item = await session.get(Item, item_id)
+                if item is None:
+                    raise ValueError(f"Item {item_id} not found")
+                enq_id, rerun_id = await enqueue_or_merge_research_job(
+                    session,
+                    item_id=item.id,
+                    feed_id=item.feed_id,
+                    trigger_reason="user_request",
+                    force_refetch=force_refetch,
+                    include_pdfs_override=include_pdfs,
+                    priority=10,
+                )
+                await session.commit()
+
+            result: dict[str, object] = {
+                "item_id": str(item_id),
+                "job_id": enq_id or rerun_id,
+                "status": "rerun_marked" if rerun_id is not None else "queued",
+                "force_refetch": force_refetch,
+                "include_pdfs": include_pdfs,
+            }
+            if execute:
+                policy = SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
+                async with SafeHttpClient(policy) as http_client:
+                    summary = await run_worker_once(
+                        engine,
+                        factory,
+                        http_client,
+                        stage="research",
+                        concurrency=cfg.worker_io_concurrency,
+                        settings=cfg,
+                    )
+                result["run_once"] = summary.to_dict()
+            return result
+        finally:
+            await engine.dispose()
+
+    try:
+        out = asyncio.run(_run())
+    except (ValueError, RuntimeError) as exc:
+        if json_output:
+            typer.echo(json.dumps({"error": str(exc)}))
+        else:
+            typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(out))
+    else:
+        typer.echo(
+            f"item_id={out['item_id']} job_id={out['job_id']} status={out['status']} "
+            f"force_refetch={out['force_refetch']} include_pdfs={out['include_pdfs']}"
         )
 
 

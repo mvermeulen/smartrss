@@ -37,6 +37,14 @@ _PATCHABLE_FIELDS: tuple[str, ...] = (
     "cluster_max_span_hours",
     "cluster_borderline_llm_enabled",
     "cluster_model_thresholds",
+    "research_enabled",
+    "research_auto_heuristic_enabled",
+    "research_max_sources_per_item",
+    "research_max_pdf_mb",
+    "research_max_html_mb",
+    "research_max_pdf_pages",
+    "research_max_hops_cap",
+    "research_timeout_seconds",
 )
 
 

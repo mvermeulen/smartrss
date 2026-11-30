@@ -687,6 +687,7 @@ class LLMAdapter:
         model: str | None = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        include_research_context: bool = False,
     ) -> EnrichmentCallResult:
         """Call the local LLM with bounded parse-retry recovery and strict schema validation."""
         eff_model = (model or self._settings.llm_chat_model).strip()
@@ -694,16 +695,25 @@ class LLMAdapter:
         started = time.monotonic()
         last_fallback_tps: float | None = None
         last_error_summary = ""
+        req_schema = enrichment_json_schema(include_research_context=include_research_context)
+        eff_max_output: int | None = (
+            max(self._settings.llm_max_output_tokens, 1280)
+            if include_research_context and self.effective_num_ctx >= 4096
+            else None
+        )
 
         for attempt in range(MAX_PARSE_RETRIES + 1):
             turn_messages = list(messages)
             if attempt > 0:
+                extra_key = (
+                    ", research_context (string or null)" if include_research_context else ""
+                )
                 corrective = (
                     "Your previous response did not match the required JSON schema. "
                     f"Validation error: {last_error_summary}. "
                     "Return ONLY a valid JSON object with keys: tldr, takeaways (2-5 items), "
                     "tags (1-6 kebab-case strings), depth_type, relevance_tier (integer 1-5), "
-                    "relevance_rationale."
+                    f"relevance_rationale{extra_key}."
                 )[:MAX_CORRECTIVE_TURN_CHARS]
                 turn_messages.append({"role": "user", "content": corrective})
 
@@ -718,6 +728,8 @@ class LLMAdapter:
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
+                schema=req_schema,
+                max_output_tokens=eff_max_output,
                 estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
             )
 
@@ -748,6 +760,7 @@ class LLMAdapter:
                 output, tag_pairs = extract_and_validate_enrichment(
                     content,
                     require_nonempty_tags=(attempt < MAX_PARSE_RETRIES),
+                    allow_research_context=include_research_context,
                 )
                 metrics.parse_retries = attempt
                 metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))

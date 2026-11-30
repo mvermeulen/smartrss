@@ -891,6 +891,7 @@ export function App() {
             cluster={selectedCluster}
             clusterMembers={selectedClusterMembers}
             categories={categories}
+            appSettings={appSettings}
             isOnline={isOnline}
             apiClient={apiClient}
             onToggleRead={() => void toggleItemRead(selectedEntry)}
@@ -907,6 +908,7 @@ export function App() {
             onSplitFromCluster={(itemId, cid, title) =>
               void handleSplitFromCluster(itemId, cid, title)
             }
+            onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
           />
         </div>
       )}
@@ -917,6 +919,7 @@ export function App() {
           apiClient={apiClient}
           categories={categories}
           feeds={feeds}
+          appSettings={appSettings}
           onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
         />
       )}

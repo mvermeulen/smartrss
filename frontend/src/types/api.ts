@@ -353,6 +353,14 @@ export interface AppSettingsUpdateRequest {
   cluster_max_span_hours?: number;
   cluster_borderline_llm_enabled?: boolean;
   cluster_model_thresholds?: Record<string, ClusterModelThresholdEntry>;
+  research_enabled?: boolean;
+  research_auto_heuristic_enabled?: boolean;
+  research_max_sources_per_item?: number;
+  research_max_pdf_mb?: number;
+  research_max_html_mb?: number;
+  research_max_pdf_pages?: number;
+  research_max_hops_cap?: number;
+  research_timeout_seconds?: number;
 }
 
 export interface AppSettingsResponse {
@@ -372,6 +380,14 @@ export interface AppSettingsResponse {
   cluster_max_span_hours: number;
   cluster_borderline_llm_enabled: boolean;
   cluster_model_thresholds: Record<string, ClusterModelThresholdEntry>;
+  research_enabled: boolean;
+  research_auto_heuristic_enabled: boolean;
+  research_max_sources_per_item: number;
+  research_max_pdf_mb: number;
+  research_max_html_mb: number;
+  research_max_pdf_pages: number;
+  research_max_hops_cap: number;
+  research_timeout_seconds: number;
   updated_at: string;
   llm_unload?: LLMUnloadResponse | null;
 }
@@ -435,6 +451,30 @@ export interface ReEnrichItemResponse {
   queued: boolean;
   job_id: number | null;
   after_running_job: number | null;
+}
+
+export interface TriggerResearchRequest {
+  force_refetch?: boolean;
+  include_pdfs?: boolean;
+}
+
+export interface TriggerResearchResponse {
+  item_id: string;
+  job_id: number | null;
+  status: "queued" | "rerun_marked";
+  force_refetch: boolean;
+}
+
+export interface ResearchSourceDetailDTO extends ResearchSourceDTO {
+  hop_depth: number;
+  fetched_at: string | null;
+  excerpt_chars: number;
+}
+
+export interface ItemResearchSourcesResponse {
+  item_id: string;
+  inherited_from_item_id: string | null;
+  sources: ResearchSourceDetailDTO[];
 }
 
 export interface ReEnrichFeedResponse {

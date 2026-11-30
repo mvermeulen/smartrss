@@ -6,11 +6,41 @@ import type { ItemResponse, SearchItemDTO } from "../../types/api";
 import type {
   FeedMutableField,
   FeedStatus,
+  ResearchSourceDTO,
+  SyncAppSettingsDTO,
   SyncCategoryDTO,
   SyncClusterDTO,
   SyncFeedDTO,
 } from "../../types/sync";
 import { SafeHtml } from "./SafeHtml";
+
+function formatSourceTypeBadge(sourceType: string): string {
+  switch (sourceType.toLowerCase()) {
+    case "pdf":
+      return "PDF";
+    case "arxiv":
+      return "arXiv";
+    case "repo":
+      return "Repo";
+    case "html":
+      return "Web";
+    default:
+      return "Source";
+  }
+}
+
+function formatContentBytes(bytes: number | null | undefined): string | null {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
 
 export function ReadingPane({
   item,
@@ -20,6 +50,7 @@ export function ReadingPane({
   cluster,
   clusterMembers,
   categories,
+  appSettings,
   isOnline,
   apiClient,
   onToggleRead,
@@ -30,6 +61,7 @@ export function ReadingPane({
   onSelectItemId,
   onMarkClusterRead,
   onSplitFromCluster,
+  onSyncAfterOnlineWrite,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
   isArchiveOnly: boolean;
@@ -38,6 +70,7 @@ export function ReadingPane({
   cluster?: SyncClusterDTO | null;
   clusterMembers?: readonly LocalItemRecord[];
   categories: readonly SyncCategoryDTO[];
+  appSettings?: SyncAppSettingsDTO | null;
   isOnline: boolean;
   apiClient: SmartRSSApiClient | null;
   onToggleRead: () => void;
@@ -52,6 +85,7 @@ export function ReadingPane({
   onSelectItemId?: (itemId: string) => void;
   onMarkClusterRead?: (itemIds: string[], title: string) => void;
   onSplitFromCluster?: (itemId: string, sourceClusterId: string, title: string) => void;
+  onSyncAfterOnlineWrite?: () => Promise<void>;
 }) {
   const [bodyTab, setBodyTab] = useState<"summary" | "excerpt" | "extracted">("summary");
   const [fullItem, setFullItem] = useState<ItemResponse | null>(null);
@@ -59,6 +93,7 @@ export function ReadingPane({
   const [fullError, setFullError] = useState<string | null>(null);
   const [feedMenuOpen, setFeedMenuOpen] = useState(false);
   const [reEnrichBusy, setReEnrichBusy] = useState(false);
+  const [digDeeperBusy, setDigDeeperBusy] = useState(false);
   const [reEnrichToast, setReEnrichToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -123,6 +158,139 @@ export function ReadingPane({
     } finally {
       setReEnrichBusy(false);
     }
+  };
+
+  const researchDisabledGlobally = appSettings?.research_enabled === false;
+
+  const handleDigDeeper = async (includePdfs = false) => {
+    if (!apiClient || !isOnline || researchDisabledGlobally) return;
+    setDigDeeperBusy(true);
+    setReEnrichToast(null);
+    try {
+      const res = await apiClient.triggerItemResearch(item.id, {
+        force_refetch: true,
+        include_pdfs: includePdfs,
+      });
+      if (res.status === "rerun_marked") {
+        setReEnrichToast("Research rerun queued — will update primary-source synthesis shortly.");
+      } else {
+        setReEnrichToast("Research queued — will update primary-source synthesis shortly.");
+      }
+      void onSyncAfterOnlineWrite?.();
+    } catch (err) {
+      setReEnrichToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDigDeeperBusy(false);
+    }
+  };
+
+  const handleEnablePdfsAndDigDeeper = () => {
+    if (!feed) return;
+    onMutateFeedField(feed, "research_policy.fetch_pdfs", true);
+    if (isOnline && apiClient && !researchDisabledGlobally) {
+      void handleDigDeeper(true);
+    }
+  };
+
+  const renderResearchSourcesList = (sources: readonly ResearchSourceDTO[]) => {
+    if (sources.length === 0) return null;
+    return (
+      <div
+        data-testid="research-sources-list"
+        className="mt-2.5 flex flex-col gap-1.5 border-t border-sky-200 pt-2 dark:border-sky-900"
+      >
+        <div className="text-[11px] font-semibold text-sky-900 dark:text-sky-200">
+          Primary Research Sources
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {sources.map((src, i) => {
+            const href = safeExternalHref(src.source_url);
+            const typeBadge = formatSourceTypeBadge(src.source_type);
+            const sizeLabel = formatContentBytes(src.content_bytes);
+            const pageLabel =
+              src.page_count != null
+                ? src.truncated
+                  ? `${src.page_count}p truncated`
+                  : `${src.page_count}p`
+                : null;
+            const isPdfSkippedOff =
+              src.fetch_status === "skipped_guardrail" &&
+              (src.source_type === "pdf" || src.source_type === "arxiv") &&
+              Boolean(feed && !feed.research_policy.fetch_pdfs);
+
+            const statusBadge =
+              src.fetch_status === "skipped_guardrail" ? (
+                <span
+                  data-testid={`research-source-status-${i}`}
+                  title={src.error_message ?? "Skipped by research guardrail"}
+                  className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                >
+                  Skipped
+                </span>
+              ) : src.fetch_status === "failed" ? (
+                <span
+                  data-testid={`research-source-status-${i}`}
+                  title={src.error_message ?? "Source fetch failed"}
+                  className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                >
+                  Failed
+                </span>
+              ) : null;
+
+            return (
+              <div
+                key={src.id ?? `${src.source_url}-${i}`}
+                data-testid={`research-source-pill-${i}`}
+                className="flex flex-wrap items-center gap-1.5 rounded border border-sky-300 bg-white/80 px-2 py-1 text-[11px] dark:border-sky-800 dark:bg-slate-900/70"
+              >
+                <span className="rounded bg-sky-100 px-1 py-0.5 font-mono text-[10px] font-semibold text-sky-900 dark:bg-sky-900/60 dark:text-sky-200">
+                  {typeBadge}
+                </span>
+                {href ? (
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-sky-800 hover:underline dark:text-sky-300"
+                  >
+                    {src.title || src.source_url}
+                  </a>
+                ) : (
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
+                    {src.title || "(blocked unsafe URL)"}
+                  </span>
+                )}
+                {pageLabel && (
+                  <span className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {pageLabel}
+                  </span>
+                )}
+                {sizeLabel && (
+                  <span className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {sizeLabel}
+                  </span>
+                )}
+                {statusBadge}
+                {isPdfSkippedOff && (
+                  <span className="flex flex-wrap items-center gap-1.5 text-[10px] text-amber-800 dark:text-amber-300">
+                    <span>PDF skipped (feed PDF fetching is off)</span>
+                    <button
+                      type="button"
+                      data-testid="enable-pdfs-dig-deeper-btn"
+                      disabled={digDeeperBusy}
+                      onClick={handleEnablePdfsAndDigDeeper}
+                      className="rounded border border-amber-400 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-950 hover:bg-amber-100 disabled:opacity-40 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
+                    >
+                      Enable PDFs for this feed &amp; Dig Deeper
+                    </button>
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -207,6 +375,22 @@ export function ReadingPane({
           >
             {reEnrichBusy ? "Queuing…" : "Re-enrich"}
           </button>
+          <button
+            type="button"
+            data-testid="dig-deeper-btn"
+            disabled={!isOnline || digDeeperBusy || researchDisabledGlobally}
+            title={
+              !isOnline
+                ? "Requires server connection"
+                : researchDisabledGlobally
+                  ? "Mini-research is disabled in Settings"
+                  : "Fetch primary sources (papers, docs, repos) and synthesize context"
+            }
+            onClick={() => void handleDigDeeper(false)}
+            className="rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200 dark:hover:bg-sky-900"
+          >
+            {digDeeperBusy ? "Researching…" : "Dig Deeper"}
+          </button>
 
           {feed && (
             <div className="relative ml-auto">
@@ -262,6 +446,7 @@ export function ReadingPane({
                     <span>Mini-research enabled</span>
                     <input
                       type="checkbox"
+                      data-testid="quick-feed-research-enabled-checkbox"
                       checked={Boolean(feed.research_policy.enabled)}
                       onChange={(e) =>
                         onMutateFeedField(feed, "research_policy.enabled", e.target.checked)
@@ -272,6 +457,7 @@ export function ReadingPane({
                     <span>Fetch PDFs for feed</span>
                     <input
                       type="checkbox"
+                      data-testid="quick-feed-fetch-pdfs-checkbox"
                       checked={Boolean(feed.research_policy.fetch_pdfs)}
                       onChange={(e) =>
                         onMutateFeedField(feed, "research_policy.fetch_pdfs", e.target.checked)
@@ -413,6 +599,9 @@ export function ReadingPane({
                 {item.enrichment.error_summary}
               </p>
             )}
+            {item.research_sources &&
+              item.research_sources.length > 0 &&
+              renderResearchSourcesList(item.research_sources)}
           </div>
         ) : item.enrichment ? (
           <div
@@ -473,31 +662,31 @@ export function ReadingPane({
               </div>
             )}
             {item.enrichment.research_context && (
-              <p className="mt-2 border-t border-sky-200 pt-2 text-slate-700 dark:border-sky-900 dark:text-slate-300">
-                <strong>Primary Source Synthesis:</strong> {item.enrichment.research_context}
-              </p>
-            )}
-            {item.research_sources && item.research_sources.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-2">
-                {item.research_sources.map((src, i) => {
-                  const href = safeExternalHref(src.source_url);
-                  return href ? (
-                    <a
-                      key={i}
-                      href={href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="rounded border border-sky-300 px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:text-sky-300"
-                    >
-                      [{src.source_type}] {src.title || src.source_url}
-                    </a>
-                  ) : null;
-                })}
+              <div
+                data-testid="research-context-callout"
+                className="mt-2.5 rounded-md border border-sky-200 bg-white/80 p-2.5 text-slate-800 dark:border-sky-900 dark:bg-slate-900/70 dark:text-slate-200"
+              >
+                <div className="text-[11px] font-semibold text-sky-900 dark:text-sky-200">
+                  Primary Source Synthesis
+                </div>
+                <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed">
+                  {item.enrichment.research_context}
+                </p>
               </div>
             )}
+            {item.research_sources &&
+              item.research_sources.length > 0 &&
+              renderResearchSourcesList(item.research_sources)}
           </div>
         ) : (
-          <p className="mt-3 text-xs italic text-slate-400">AI enrichment pending</p>
+          <>
+            <p className="mt-3 text-xs italic text-slate-400">AI enrichment pending</p>
+            {item.research_sources && item.research_sources.length > 0 && (
+              <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-4 pb-3 pt-1 text-xs dark:border-sky-900 dark:bg-sky-950/30">
+                {renderResearchSourcesList(item.research_sources)}
+              </div>
+            )}
+          </>
         )}
 
         {/* Content body view selector */}

@@ -57,6 +57,10 @@ from smartrss.worker.stages.extract_content import (
     run_extract_content,
 )
 from smartrss.worker.stages.maintenance import run_retention_cleanup
+from smartrss.worker.stages.mini_research import (
+    handle_reaped_research_dead_letter,
+    run_mini_research,
+)
 from smartrss.worker.stages.poll_feed import (
     PollFeedUnexpectedError,
     record_poll_feed_unexpected_failure,
@@ -68,6 +72,7 @@ logger = logging.getLogger(__name__)
 IO_JOB_TYPES: tuple[str, ...] = (
     "poll_feed",
     "extract_content",
+    "mini_research",
     "expire_items",
     "retention_cleanup",
 )
@@ -80,6 +85,7 @@ STAGE_TO_JOB_TYPES: dict[str, tuple[str, ...]] = {
     "poll": ("poll_feed",),
     "extract": ("extract_content",),
     "cluster": ("cluster_item",),
+    "research": ("mini_research",),
     "enrich": ("enrich_item",),
     "expire": ("expire_items",),
     "maintenance": ("retention_cleanup",),
@@ -98,6 +104,7 @@ class _RunCounters:
     items_polled: int = 0
     items_extracted: int = 0
     items_clustered: int = 0
+    items_researched: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
     jobs_failed: int = 0
@@ -116,6 +123,7 @@ class RunOnceSummary:
     items_polled: int = 0
     items_extracted: int = 0
     items_clustered: int = 0
+    items_researched: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
     jobs_failed: int = 0
@@ -230,6 +238,22 @@ async def execute_claimed_job(
             metric_status = ext_outcome.metric_status
             if counters is not None and ext_outcome.extraction_status == "ok":
                 counters.items_extracted += 1
+        elif job.job_type == "mini_research":
+            res_outcome = await run_mini_research(
+                session_factory,
+                http_client,
+                rate_limiter,
+                job=job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                run_id=job.run_id,
+            )
+            if counters is not None and res_outcome.metric_status == "ok":
+                counters.items_researched += 1
+            if res_outcome.completed_atomically:
+                return
+            metric_status = res_outcome.metric_status
         elif job.job_type == "expire_items":
             await run_expire_items(session_factory)
         elif job.job_type == "retention_cleanup":
@@ -343,6 +367,13 @@ async def execute_claimed_job(
                 await mark_extract_content_failed(
                     session_factory, job.item_id, is_backfill=is_backfill, run_id=job.run_id
                 )
+            elif job.job_type == "mini_research" and dead_lettered and job.item_id is not None:
+                await handle_reaped_research_dead_letter(
+                    session_factory,
+                    job.item_id,
+                    err_str,
+                    dict(job.payload) if isinstance(job.payload, dict) else {},
+                )
     finally:
         hb_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -431,6 +462,7 @@ async def _reap_stale_leases_with_handlers(
         ),
         on_extract_dead_letter=lambda iid: mark_extract_content_failed(session_factory, iid),
         on_cluster_dead_letter=partial(handle_reaped_cluster_dead_letter, session_factory),
+        on_research_dead_letter=partial(handle_reaped_research_dead_letter, session_factory),
         on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
             session_factory, iid, error_message=err
         ),
@@ -732,6 +764,7 @@ async def run_worker_once(
                     items_polled=counters.items_polled,
                     items_extracted=counters.items_extracted,
                     items_clustered=counters.items_clustered,
+                    items_researched=counters.items_researched,
                     items_enriched=counters.items_enriched,
                     jobs_failed=counters.jobs_failed,
                     total_llm_ms=counters.total_llm_ms,
@@ -751,6 +784,7 @@ async def run_worker_once(
                 items_polled=counters.items_polled,
                 items_extracted=counters.items_extracted,
                 items_clustered=counters.items_clustered,
+                items_researched=counters.items_researched,
                 items_enriched=counters.items_enriched,
                 total_llm_ms=counters.total_llm_ms,
                 jobs_failed=counters.jobs_failed,

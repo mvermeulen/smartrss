@@ -1,0 +1,131 @@
+{
+  "description": "Shared cluster representative priority fixture vectors verified identically by backend select_cluster_representative (1f-T11c) and frontend compareRepresentativePriority (1f-T14, F-08).",
+  "cases": [
+    {
+      "name": "higher_relevance_tier_wins_over_research_context",
+      "expected_winner_id": "00000000-0000-4000-8000-000000000002",
+      "members": [
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": "Deep primary-source benchmark confirms 2x speedup.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T10:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "relevance_tier": 5,
+          "enrichment_status": "completed",
+          "research_context": null,
+          "extraction_status": "fallback_rss",
+          "fetched_at": "2026-11-30T11:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "name": "completed_wins_over_inherited_with_research_context",
+      "expected_winner_id": "00000000-0000-4000-8000-000000000012",
+      "members": [
+        {
+          "id": "00000000-0000-4000-8000-000000000011",
+          "relevance_tier": 4,
+          "enrichment_status": "inherited",
+          "research_context": "Inherited synthesis text.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T09:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000012",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": null,
+          "extraction_status": "fallback_rss",
+          "fetched_at": "2026-11-30T10:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "name": "research_context_breaks_tie_among_equal_tier_completed_over_extraction_and_earlier_fetch",
+      "expected_winner_id": "00000000-0000-4000-8000-000000000023",
+      "members": [
+        {
+          "id": "00000000-0000-4000-8000-000000000021",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": null,
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T08:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000022",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": "   ",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T08:30:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000023",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": "ArXiv paper confirms architecture details and ablations.",
+          "extraction_status": "fallback_rss",
+          "fetched_at": "2026-11-30T12:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "name": "extraction_ok_wins_when_both_have_research_context",
+      "expected_winner_id": "00000000-0000-4000-8000-000000000032",
+      "members": [
+        {
+          "id": "00000000-0000-4000-8000-000000000031",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": "Synthesis A.",
+          "extraction_status": "fallback_rss",
+          "fetched_at": "2026-11-30T08:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000032",
+          "relevance_tier": 4,
+          "enrichment_status": "completed",
+          "research_context": "Synthesis B.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T09:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "name": "earliest_fetched_at_then_lowest_id_breaks_final_tie",
+      "expected_winner_id": "00000000-0000-4000-8000-000000000041",
+      "members": [
+        {
+          "id": "00000000-0000-4000-8000-000000000042",
+          "relevance_tier": 3,
+          "enrichment_status": "completed",
+          "research_context": "Synthesis.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T08:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000041",
+          "relevance_tier": 3,
+          "enrichment_status": "completed",
+          "research_context": "Synthesis.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T08:00:00.000Z"
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000040",
+          "relevance_tier": 3,
+          "enrichment_status": "completed",
+          "research_context": "Synthesis.",
+          "extraction_status": "ok",
+          "fetched_at": "2026-11-30T08:05:00.000Z"
+        }
+      ]
+    }
+  ]
+}

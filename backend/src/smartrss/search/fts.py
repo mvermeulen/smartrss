@@ -12,7 +12,7 @@ from typing import Any, Literal
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, Tag
+from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, ResearchSource, Tag
 from smartrss.db.sync_log import execute_synced
 from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.fts_text import (
@@ -35,7 +35,7 @@ class NegationOnlySearchQueryError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SearchVectorInput:
-    """Fields required to rebuild items.search_vector for one item (incl. 1d enrichment)."""
+    """Fields required to rebuild items.search_vector (incl. 1d enrichment & 1f research)."""
 
     item_id: uuid.UUID
     title: str
@@ -45,6 +45,8 @@ class SearchVectorInput:
     tldr: str | None = None
     takeaways: Sequence[str] = ()
     tags: Sequence[str] = ()
+    research_context: str | None = None
+    research_source_titles: Sequence[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,10 +107,20 @@ _UPDATE_SEARCH_VECTOR_SQL = sa.text(
 
 def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, Any]:
     weight_b_parts = [
-        p for p in (entry.author or "", " ".join(entry.tags), entry.tldr or "") if p.strip()
+        p
+        for p in (
+            entry.author or "",
+            " ".join(entry.tags),
+            entry.tldr or "",
+            entry.research_context or "",
+        )
+        if p.strip()
     ]
     summary_plain = strip_html_to_plain_text(entry.raw_summary)
-    weight_c_parts = [p for p in (" ".join(entry.takeaways), summary_plain) if p.strip()]
+    source_titles = " ".join(t for t in entry.research_source_titles if t and t.strip())
+    weight_c_parts = [
+        p for p in (" ".join(entry.takeaways), source_titles, summary_plain) if p.strip()
+    ]
     return {
         "fts_cfg": fts_cfg,
         "item_id": entry.item_id,
@@ -169,6 +181,8 @@ async def rebuild_item_search_vector(
     tldr: str | None = None,
     takeaways: Sequence[str] = (),
     tags: Sequence[str] = (),
+    research_context: str | None = None,
+    research_source_titles: Sequence[str] = (),
     fts_language: str = "english",
 ) -> None:
     """Rebuild items.search_vector for a single item without emitting a sync_changes event."""
@@ -182,9 +196,88 @@ async def rebuild_item_search_vector(
         tldr=tldr,
         takeaways=tuple(takeaways),
         tags=tuple(tags),
+        research_context=research_context,
+        research_source_titles=tuple(research_source_titles),
     )
     params = await asyncio.to_thread(_build_vector_params, entry, fts_cfg)
     await execute_synced(session, _UPDATE_SEARCH_VECTOR_SQL.bindparams(**params), lambda _res: [])
+
+
+async def load_research_source_titles_batch(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+    *,
+    inherited_from_by_item: dict[uuid.UUID, uuid.UUID] | None = None,
+) -> dict[uuid.UUID, list[str]]:
+    """Batch-load research_sources.title (hydrating primary titles for inherited peers, D7)."""
+    if not item_ids:
+        return {}
+
+    own_rows = (
+        await session.execute(
+            sa.select(ResearchSource.item_id, ResearchSource.title)
+            .where(
+                ResearchSource.item_id == sa.any_(sa.cast(list(item_ids), sa.ARRAY(sa.UUID()))),
+                ResearchSource.title.is_not(None),
+            )
+            .order_by(ResearchSource.created_at.asc(), ResearchSource.id.asc())
+        )
+    ).all()
+    titles_map: dict[uuid.UUID, list[str]] = {}
+    for iid, title in own_rows:
+        if title and title.strip():
+            titles_map.setdefault(iid, []).append(title.strip())
+
+    # Hydrate primary source titles for inherited peers that have zero own research_sources rows
+    if inherited_from_by_item:
+        missing_peer_to_primary: dict[uuid.UUID, uuid.UUID] = {
+            peer_id: primary_id
+            for peer_id, primary_id in inherited_from_by_item.items()
+            if peer_id not in titles_map
+        }
+        if missing_peer_to_primary:
+            # Check which peers actually have zero own rows (even untitled ones)
+            own_any_ids = set(
+                (
+                    await session.execute(
+                        sa.select(ResearchSource.item_id)
+                        .where(
+                            ResearchSource.item_id
+                            == sa.any_(
+                                sa.cast(list(missing_peer_to_primary.keys()), sa.ARRAY(sa.UUID()))
+                            )
+                        )
+                        .distinct()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            need_primary = {
+                pid: prim for pid, prim in missing_peer_to_primary.items() if pid not in own_any_ids
+            }
+            if need_primary:
+                primary_ids = sorted(set(need_primary.values()))
+                prim_rows = (
+                    await session.execute(
+                        sa.select(ResearchSource.item_id, ResearchSource.title)
+                        .where(
+                            ResearchSource.item_id
+                            == sa.any_(sa.cast(primary_ids, sa.ARRAY(sa.UUID()))),
+                            ResearchSource.title.is_not(None),
+                        )
+                        .order_by(ResearchSource.created_at.asc(), ResearchSource.id.asc())
+                    )
+                ).all()
+                prim_titles: dict[uuid.UUID, list[str]] = {}
+                for pid, title in prim_rows:
+                    if title and title.strip():
+                        prim_titles.setdefault(pid, []).append(title.strip())
+                for peer_id, prim_id in need_primary.items():
+                    if prim_id in prim_titles:
+                        titles_map[peer_id] = list(prim_titles[prim_id])
+
+    return titles_map
 
 
 async def rebuild_items_search_vectors_batch(
@@ -294,6 +387,15 @@ async def reindex_all_items(
 
             batch_ids = [r.id for r in rows]
             enr_map, tags_map = await _load_batch_enrichment_and_tags(session, batch_ids)
+            inherited_map: dict[uuid.UUID, uuid.UUID] = {
+                iid: enr["inherited_from_item_id"]
+                for iid, enr in enr_map.items()
+                if enr.get("status") == "inherited"
+                and enr.get("inherited_from_item_id") is not None
+            }
+            src_titles_map = await load_research_source_titles_batch(
+                session, batch_ids, inherited_from_by_item=inherited_map
+            )
 
             entries = []
             for r in rows:
@@ -309,6 +411,10 @@ async def reindex_all_items(
                         tldr=enr["tldr"] if is_ok and enr is not None else None,
                         takeaways=enr["takeaways"] if is_ok and enr is not None else (),
                         tags=tags_map.get(r.id, ()),
+                        research_context=enr["research_context"]
+                        if is_ok and enr is not None
+                        else None,
+                        research_source_titles=src_titles_map.get(r.id, ()),
                     )
                 )
             await rebuild_items_search_vectors_batch(session, entries, fts_language=fts_cfg)

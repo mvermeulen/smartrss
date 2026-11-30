@@ -44,9 +44,15 @@ export interface DbStateSnapshot {
       category_id: string | null;
       config_version: number;
       curation_instructions: string;
+      research_policy?: {
+        enabled: boolean;
+        fetch_pdfs: boolean;
+        guidance: string;
+        max_hops: number;
+      };
     }
   >;
-  jobs: Record<string, { status: string; job_type: string }>;
+  jobs: Record<string, { status: string; job_type: string; item_id?: string | null }>;
   devices: Record<string, { name: string; revoked_at: string | null }>;
 }
 
@@ -71,6 +77,7 @@ export function resetAndSeed(opts?: {
   includeExpired?: boolean;
   enrichedFixtures?: boolean;
   clusterFixtures?: boolean;
+  researchFixtures?: boolean;
 }): SeedResult {
   const args = ["reset-and-seed", "--items", String(opts?.items ?? 6)];
   if (opts?.hostile) args.push("--hostile");
@@ -78,6 +85,7 @@ export function resetAndSeed(opts?: {
   if (opts?.includeExpired) args.push("--include-expired");
   if (opts?.enrichedFixtures) args.push("--enriched-fixtures");
   if (opts?.clusterFixtures) args.push("--cluster-fixtures");
+  if (opts?.researchFixtures) args.push("--research-fixtures");
   return runBackendHelper<SeedResult>(args);
 }
 

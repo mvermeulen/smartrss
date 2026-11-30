@@ -36,7 +36,7 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_job
+from smartrss.jobs.queue import enqueue_job
 from smartrss.security.safe_http import SSRFPolicy
 
 router = APIRouter(prefix="/api/v1/feeds", tags=["feeds"])
@@ -341,10 +341,10 @@ async def re_enrich_feed_unread(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
 
     eff_limit = limit if limit is not None else (body.limit if body is not None else 50)
-    item_ids = list(
+    items = list(
         (
             await session.execute(
-                sa.select(Item.id)
+                sa.select(Item)
                 .where(Item.feed_id == feed_id, Item.state == "unread")
                 .order_by(Item.fetched_at.desc(), Item.id.desc())
                 .limit(eff_limit)
@@ -354,19 +354,54 @@ async def re_enrich_feed_unread(
         .all()
     )
 
+    import asyncio
+
+    from smartrss.db.models import AppSettings
+    from smartrss.domain.research import ExtractedLink, extract_links_from_summary_html
+    from smartrss.worker.stages.mini_research import chain_research_or_enrich
+
+    app_settings = await session.get(AppSettings, 1)
+    # Z-04 / F-12: Batch-parse raw_summary links off the event loop once per backfill request
+    # whenever global heuristic mode is active and the feed is not already opted in.
+    feed_rp = feed.research_policy or {}
+    need_heuristic_summary_parse = (
+        bool(items)
+        and feed.status == "active"
+        and (bool(app_settings.research_enabled) if app_settings is not None else True)
+        and (
+            bool(app_settings.research_auto_heuristic_enabled)
+            if app_settings is not None
+            else False
+        )
+        and not (bool(feed_rp.get("enabled", False)) or bool(feed_rp.get("fetch_pdfs", False)))
+    )
+    summary_links_by_item: dict[uuid.UUID, list[ExtractedLink]] = {}
+    if need_heuristic_summary_parse:
+        parse_inputs = [(it.id, it.raw_summary, it.raw_url) for it in items]
+
+        def _parse_batch() -> dict[uuid.UUID, list[ExtractedLink]]:
+            return {
+                iid: extract_links_from_summary_html(raw_sum, base_url=raw_url)
+                for iid, raw_sum, raw_url in parse_inputs
+            }
+
+        summary_links_by_item = await asyncio.to_thread(_parse_batch)
+
     enqueued_count = 0
     already_active_count = 0
-    for iid in item_ids:
-        job_id = await enqueue_job(
+    for item_row in items:
+        _jtype, job_id = await chain_research_or_enrich(
             session,
-            job_type="enrich_item",
-            dedupe_key=f"item:{iid}",
-            feed_id=feed_id,
-            item_id=iid,
+            item=item_row,
+            feed=feed,
+            settings=app_settings,
             priority=90,
-            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-            payload={"is_backfill": True},
+            is_backfill=True,
+            force_enrich=False,
             bump_existing=False,
+            summary_links=summary_links_by_item.get(item_row.id)
+            if need_heuristic_summary_parse
+            else None,
         )
         if job_id is not None:
             enqueued_count += 1

@@ -89,9 +89,9 @@ async def _clean_db_for_integration(
             await conn.execute(
                 sa.text(
                     "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                    "item_embeddings, cluster_exclusions, item_enrichments, item_tags, tags, "
-                    "items, clusters, feeds, categories, sync_changes, pairing_codes, devices "
-                    "RESTART IDENTITY CASCADE"
+                    "research_sources, item_embeddings, cluster_exclusions, item_enrichments, "
+                    "item_tags, tags, items, clusters, feeds, categories, sync_changes, "
+                    "pairing_codes, devices RESTART IDENTITY CASCADE"
                 )
             )
             await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
@@ -141,6 +141,10 @@ async def _clean_db_for_integration(
                     "cluster_max_span_hours = 168, cluster_borderline_llm_enabled = TRUE, "
                     "cluster_model_thresholds = '{}'::jsonb, "
                     "embed_unavailable_since = NULL, embed_last_error = NULL, "
+                    "research_enabled = TRUE, research_auto_heuristic_enabled = FALSE, "
+                    "research_max_sources_per_item = 2, research_max_pdf_mb = 20, "
+                    "research_max_html_mb = 5, research_max_pdf_pages = 50, "
+                    "research_max_hops_cap = 1, research_timeout_seconds = 30, "
                     "updated_at = now() WHERE id = 1"
                 )
             )
@@ -223,6 +227,9 @@ class StubSafeHttpClient(SafeHttpClient):
         headers: Any = None,
         max_bytes: int | None = None,
         total_timeout: float | None = None,
+        allowed_media_types: Any = None,
+        max_bytes_by_media_type: Any = None,
+        sniff_pdf_for_octet_stream: bool = False,
     ) -> FetchResult:
         hdrs = dict(headers or {})
         self.calls.append((url, hdrs))

@@ -20,6 +20,7 @@ from smartrss.db.models import Device
 from smartrss.llm.schema import DepthType
 from smartrss.search.fts import NegationOnlySearchQueryError, search_items
 from smartrss.sync.schemas import ItemEnrichmentDTO
+from smartrss.sync.service import load_research_sources_for_items
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
@@ -80,6 +81,15 @@ async def search_endpoint(
             detail=str(exc),
         ) from exc
 
+    enr_by_item: dict[uuid.UUID, ItemEnrichmentDTO] = {
+        r.id: ItemEnrichmentDTO(**r.enrichment) for r in page.results if r.enrichment is not None
+    }
+    research_by_item = await load_research_sources_for_items(
+        session,
+        [r.id for r in page.results],
+        enrichments_by_item=enr_by_item,
+    )
+
     return SearchResponse(
         query=page.query,
         sort=page.sort,
@@ -109,11 +119,9 @@ async def search_endpoint(
                     read_state_updated_at=r.read_state_updated_at,
                     starred_updated_at=r.starred_updated_at,
                     ingest_sync_seq=r.ingest_sync_seq,
-                    enrichment=(
-                        ItemEnrichmentDTO(**r.enrichment) if r.enrichment is not None else None
-                    ),
+                    enrichment=enr_by_item.get(r.id),
                     tags=list(r.tags),
-                    research_sources=[],
+                    research_sources=list(research_by_item.get(r.id, [])),
                     user_feedback=None,
                     updated_at=r.updated_at,
                 ),

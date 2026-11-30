@@ -43,10 +43,8 @@ from smartrss.domain.clustering import (
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.jobs.queue import (
-    DEFAULT_ENRICH_MAX_ATTEMPTS,
     complete_job_with_payload,
     enqueue_job,
-    enqueue_or_mark_rerun,
 )
 from smartrss.llm.adapter import (
     LLMAdapter,
@@ -203,6 +201,7 @@ async def recompute_cluster_metadata(
                 Item.extraction_status,
                 ItemEnrichment.status.label("enrichment_status"),
                 ItemEnrichment.relevance_tier,
+                ItemEnrichment.research_context,
             )
             .outerjoin(
                 ItemEnrichment,
@@ -233,6 +232,7 @@ async def recompute_cluster_metadata(
             extraction_status=row.extraction_status,
             enrichment_status=row.enrichment_status,
             relevance_tier=row.relevance_tier,
+            has_research_context=bool(row.research_context and row.research_context.strip()),
         )
         for row in rows
     ]
@@ -1172,7 +1172,7 @@ async def run_cluster_item(
             else ("chat_outage" if borderline_deferred else None)
         )
 
-        # Chain enrich_item for active feeds & unread items (or explicit repair force_enrich, Y-05)
+        # Chain mini_research or enrich_item for active feeds & unread items (F-04, F-05, Y-05)
         cur_feed = await session.get(Feed, locked_item.feed_id)
         if (
             chain_enrich
@@ -1180,18 +1180,17 @@ async def run_cluster_item(
             and cur_feed.status == "active"
             and (locked_item.state == "unread" or force_enrich)
         ):
-            enrich_prio = 30 if force_enrich else (90 if is_backfill else 50)
-            await enqueue_or_mark_rerun(
+            from smartrss.worker.stages.mini_research import chain_research_or_enrich
+
+            await chain_research_or_enrich(
                 session,
-                job_type="enrich_item",
-                dedupe_key=f"item:{item_id}",
-                feed_id=locked_item.feed_id,
-                item_id=item_id,
+                item=locked_item,
+                feed=cur_feed,
+                priority=30 if force_enrich else (90 if is_backfill else 50),
                 run_id=job.run_id,
-                priority=enrich_prio,
-                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                payload={"is_backfill": is_backfill and not force_enrich},
-                bump_existing=force_enrich or (not is_backfill),
+                is_backfill=is_backfill,
+                force_enrich=force_enrich,
+                bump_existing=True,
             )
 
         # Stale-input / rerun_requested check (W-02, C1)
@@ -1411,17 +1410,17 @@ async def mark_cluster_item_failed(
             and cur_feed is not None
             and cur_feed.status == "active"
         ):
-            await enqueue_or_mark_rerun(
+            from smartrss.worker.stages.mini_research import chain_research_or_enrich
+
+            await chain_research_or_enrich(
                 session,
-                job_type="enrich_item",
-                dedupe_key=f"item:{item_id}",
-                feed_id=locked_item.feed_id,
-                item_id=item_id,
-                run_id=run_id,
+                item=locked_item,
+                feed=cur_feed,
                 priority=90 if is_backfill else 50,
-                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                payload={"is_backfill": is_backfill},
-                bump_existing=not is_backfill,
+                run_id=run_id,
+                is_backfill=is_backfill,
+                force_enrich=False,
+                bump_existing=True,
             )
         if sync_events:
             await sync_log.record(session, sync_events)

@@ -28,6 +28,7 @@ import type {
   HealthResponse,
   InterestProfileResponse,
   InterestProfileUpdateRequest,
+  ItemResearchSourcesResponse,
   ItemResponse,
   MetricsWindow,
   OpmlImportRequest,
@@ -43,6 +44,8 @@ import type {
   SearchResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
+  TriggerResearchRequest,
+  TriggerResearchResponse,
 } from "../types/api";
 import type {
   SyncAppSettingsDTO,
@@ -60,6 +63,7 @@ import {
   normalizeDeviceResponse,
   normalizeFeedResponse,
   normalizeInterestProfile,
+  normalizeItemResearchSources,
   normalizeItemResponse,
   normalizePromptConfig,
   normalizePromptConfigUpdate,
@@ -491,6 +495,26 @@ export class SmartRSSApiClient {
       `/api/v1/items/${encodeURIComponent(itemId)}/re-enrich`,
     );
     return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async triggerItemResearch(
+    itemId: string,
+    body: TriggerResearchRequest = { force_refetch: true },
+  ): Promise<TriggerResearchResponse> {
+    const res = await this.requestJson<TriggerResearchResponse>(
+      "POST",
+      `/api/v1/items/${encodeURIComponent(itemId)}/research`,
+      { body },
+    );
+    return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async getItemResearchSources(itemId: string): Promise<ItemResearchSourcesResponse> {
+    const res = await this.requestJson<ItemResearchSourcesResponse>(
+      "GET",
+      `/api/v1/items/${encodeURIComponent(itemId)}/research-sources`,
+    );
+    return normalizeItemResearchSources(res);
   }
 
   async reEnrichFeedUnread(feedId: string, limit = 50): Promise<ReEnrichFeedResponse> {

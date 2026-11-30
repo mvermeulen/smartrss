@@ -16,6 +16,7 @@ from smartrss.sync.service import (
     _hydrate_items_enrichments_and_tags,
     _item_hydration_columns,
     _row_to_sync_item_dto,
+    load_research_sources_for_items,
 )
 
 router = APIRouter(prefix="/api/v1/clusters", tags=["clusters"])
@@ -55,10 +56,19 @@ async def get_cluster_detail(
         )
     ).all()
 
-    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, [row.id for row in rows])
+    member_ids = [row.id for row in rows]
+    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, member_ids)
+    research_map = await load_research_sources_for_items(
+        session, member_ids, enrichments_by_item=enr_map
+    )
     members = []
     for row in rows:
-        base = _row_to_sync_item_dto(row, enrichment=enr_map.get(row.id), tags=tags_map.get(row.id))
+        base = _row_to_sync_item_dto(
+            row,
+            enrichment=enr_map.get(row.id),
+            tags=tags_map.get(row.id),
+            research_sources=research_map.get(row.id),
+        )
         members.append(
             ClusterMemberDTO(
                 **base.model_dump(),

@@ -1,17 +1,31 @@
-"""Item inspection & manual re-enrichment endpoints (1a + 1d §7.3, W-02)."""
+"""Item inspection, manual re-enrichment, and mini-research endpoints (1a + 1d §7.3 + 1f §8.1)."""
 
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.api.deps import get_current_device, get_db_session
-from smartrss.api.schemas import ItemListResponse, ItemResponse, ReEnrichItemResponse
-from smartrss.db.models import Device, Item
-from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
+from smartrss.api.schemas import (
+    ItemListResponse,
+    ItemResearchSourcesResponse,
+    ItemResponse,
+    ReEnrichItemResponse,
+    ResearchSourceDetailDTO,
+    TriggerResearchRequest,
+    TriggerResearchResponse,
+)
+from smartrss.db.models import AppSettings, Device, Item, ItemEnrichment, ResearchSource
+from smartrss.jobs.queue import (
+    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    enqueue_or_mark_rerun,
+    enqueue_or_merge_research_job,
+)
+from smartrss.llm.schema import sanitize_error_summary
 
 router = APIRouter(prefix="/api/v1/items", tags=["items"])
 
@@ -100,4 +114,148 @@ async def re_enrich_item(
         queued=(job_id is not None or after_running_job is not None),
         job_id=job_id,
         after_running_job=after_running_job,
+    )
+
+
+async def _fetch_research_source_details(
+    session: AsyncSession,
+    target_item_id: uuid.UUID,
+) -> list[ResearchSourceDetailDTO]:
+    rows = (
+        await session.execute(
+            sa.select(
+                ResearchSource.id,
+                ResearchSource.source_url,
+                ResearchSource.source_type,
+                ResearchSource.title,
+                ResearchSource.trigger_reason,
+                ResearchSource.fetch_status,
+                ResearchSource.page_count,
+                ResearchSource.content_bytes,
+                ResearchSource.truncated,
+                ResearchSource.error_message,
+                ResearchSource.hop_depth,
+                ResearchSource.fetched_at,
+                sa.func.char_length(sa.func.coalesce(ResearchSource.extracted_excerpt, "")).label(
+                    "excerpt_chars"
+                ),
+            )
+            .where(ResearchSource.item_id == target_item_id)
+            .order_by(
+                ResearchSource.hop_depth.asc(),
+                ResearchSource.created_at.asc(),
+                ResearchSource.id.asc(),
+            )
+        )
+    ).all()
+    return [
+        ResearchSourceDetailDTO(
+            id=row.id,
+            source_url=row.source_url,
+            source_type=row.source_type,
+            title=row.title,
+            trigger_reason=row.trigger_reason,
+            fetch_status=row.fetch_status,
+            page_count=row.page_count,
+            content_bytes=row.content_bytes,
+            truncated=bool(row.truncated),
+            error_message=(
+                sanitize_error_summary(row.error_message) if row.error_message else None
+            ),
+            hop_depth=int(row.hop_depth),
+            fetched_at=row.fetched_at,
+            excerpt_chars=int(row.excerpt_chars or 0),
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/{item_id}/research",
+    response_model=TriggerResearchResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def trigger_item_research(
+    item_id: uuid.UUID,
+    body: TriggerResearchRequest = Body(default_factory=TriggerResearchRequest),
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> TriggerResearchResponse:
+    """Queue interactive priority-10 'Dig Deeper' research or merge into active job (1f §8.1)."""
+    item = await session.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+
+    app_settings = await session.get(AppSettings, 1)
+    if app_settings is not None and not app_settings.research_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Mini-research is currently disabled in global settings.",
+        )
+
+    queued_id, running_id = await enqueue_or_merge_research_job(
+        session,
+        item_id=item_id,
+        feed_id=item.feed_id,
+        trigger_reason="user_request",
+        force_refetch=body.force_refetch,
+        include_pdfs_override=body.include_pdfs,
+        is_backfill=False,
+        skip_inheritance=True,
+        priority=10,
+    )
+    await session.commit()
+
+    resp_status: Literal["queued", "rerun_marked"] = (
+        "queued" if queued_id is not None else "rerun_marked"
+    )
+    return TriggerResearchResponse(
+        item_id=item_id,
+        job_id=queued_id if queued_id is not None else running_id,
+        status=resp_status,
+        force_refetch=body.force_refetch,
+    )
+
+
+@router.get("/{item_id}/research-sources", response_model=ItemResearchSourcesResponse)
+async def get_item_research_sources(
+    item_id: uuid.UUID,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ItemResearchSourcesResponse:
+    """Return slim research-source details, falling back read-only to inherited primary."""
+    item = await session.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+
+    own_sources = await _fetch_research_source_details(session, item_id)
+    if own_sources:
+        return ItemResearchSourcesResponse(
+            item_id=item_id,
+            inherited_from_item_id=None,
+            sources=own_sources,
+        )
+
+    enr = (
+        await session.execute(
+            sa.select(ItemEnrichment).where(
+                ItemEnrichment.item_id == item_id,
+                ItemEnrichment.is_current.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if enr is not None and enr.status == "inherited" and enr.inherited_from_item_id is not None:
+        inherited_sources = await _fetch_research_source_details(
+            session, enr.inherited_from_item_id
+        )
+        return ItemResearchSourcesResponse(
+            item_id=item_id,
+            inherited_from_item_id=enr.inherited_from_item_id,
+            sources=inherited_sources,
+        )
+
+    return ItemResearchSourcesResponse(
+        item_id=item_id,
+        inherited_from_item_id=None,
+        sources=[],
     )

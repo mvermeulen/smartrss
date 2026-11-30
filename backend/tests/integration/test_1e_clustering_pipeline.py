@@ -273,7 +273,7 @@ async def test_1e_t04_migration_0005_dims_constraint_and_q5_sync_guard(
 
         cfg = make_alembic_config(scratch_url)
         alembic_command.upgrade(cfg, "0004_milestone_1d_llm_enrich")
-        alembic_command.upgrade(cfg, "head")
+        alembic_command.upgrade(cfg, "0005_milestone_1e_clustering")
 
         sync_eng = sa.create_engine(scratch_url)
         try:

@@ -94,6 +94,29 @@ class ResponseTooLargeError(SafeHttpError):
     """Raised when wire payload or decompressed body exceeds max_bytes."""
 
 
+class UnsupportedMediaTypeError(SafeHttpError):
+    """Raised when response Content-Type or magic bytes violate allowed_media_types (1f §4.1)."""
+
+    def __init__(self, message: str, *, media_type: str | None = None) -> None:
+        super().__init__(message)
+        self.media_type = media_type
+
+
+PDF_MAGIC_SNIFF_BYTES = 1024
+DEFAULT_PER_HOST_MIN_INTERVALS: dict[str, float] = {
+    "arxiv.org": 3.0,
+    "export.arxiv.org": 3.0,
+}
+
+
+def parse_media_type(content_type: str | None) -> str:
+    """Normalize HTTP Content-Type header to lowercase media type; missing/empty -> octet-stream."""
+    if not content_type:
+        return "application/octet-stream"
+    base = content_type.split(";", 1)[0].strip().lower()
+    return base if base else "application/octet-stream"
+
+
 async def default_dns_resolver(host: str, port: int) -> list[IPAddress]:
     """Resolve A/AAAA records using the event loop's getaddrinfo."""
     loop = asyncio.get_running_loop()
@@ -405,11 +428,25 @@ def _normalize_content_encoding(raw_header: str | None) -> str:
     raise UnsupportedEncodingError(f"Unsupported Content-Encoding: {enc!r}")
 
 
+def _check_pdf_magic_prefix(chunks: list[bytes], *, total_bytes: int, eof: bool) -> bool:
+    """Return True once verified, False if still buffering (< 1024 bytes), or raise if invalid."""
+    if not eof and total_bytes < PDF_MAGIC_SNIFF_BYTES:
+        return False
+    prefix = b"".join(chunks)[:PDF_MAGIC_SNIFF_BYTES]
+    if b"%PDF-" not in prefix:
+        raise UnsupportedMediaTypeError(
+            "Octet-stream payload does not contain %PDF- header within first 1024 bytes",
+            media_type="application/octet-stream",
+        )
+    return True
+
+
 async def _read_bounded_body(
     response: httpx.Response,
     *,
     encoding: str,
     max_bytes: int,
+    require_pdf_magic: bool = False,
 ) -> bytes:
     content_length_raw = response.headers.get("content-length")
     if content_length_raw:
@@ -423,6 +460,7 @@ async def _read_bounded_body(
 
     wire_total = 0
     out_chunks: list[bytes] = []
+    magic_verified = not require_pdf_magic
 
     if encoding == "identity":
         async for chunk in response.aiter_raw():
@@ -430,6 +468,12 @@ async def _read_bounded_body(
             if wire_total > max_bytes:
                 raise ResponseTooLargeError(f"Response exceeded {max_bytes} bytes")
             out_chunks.append(chunk)
+            if not magic_verified:
+                magic_verified = _check_pdf_magic_prefix(
+                    out_chunks, total_bytes=wire_total, eof=False
+                )
+        if not magic_verified:
+            _check_pdf_magic_prefix(out_chunks, total_bytes=wire_total, eof=True)
         return b"".join(out_chunks)
 
     if encoding in ("gzip", "x-gzip"):
@@ -451,6 +495,10 @@ async def _read_bounded_body(
                 if out:
                     out_chunks.append(out)
                     decompressed_total += len(out)
+                    if not magic_verified:
+                        magic_verified = _check_pdf_magic_prefix(
+                            out_chunks, total_bytes=decompressed_total, eof=False
+                        )
 
                 if dec.unconsumed_tail:
                     if decompressed_total >= max_bytes:
@@ -471,6 +519,9 @@ async def _read_bounded_body(
             raise ResponseTooLargeError(f"Decompressed gzip response exceeded {max_bytes} bytes")
         if tail:
             out_chunks.append(tail)
+            decompressed_total += len(tail)
+        if not magic_verified:
+            _check_pdf_magic_prefix(out_chunks, total_bytes=decompressed_total, eof=True)
         return b"".join(out_chunks)
 
     # deflate: try zlib-wrapped first, fallback to raw deflate on first-chunk header failure
@@ -506,6 +557,10 @@ async def _read_bounded_body(
             if out:
                 out_chunks.append(out)
                 decompressed_total += len(out)
+                if not magic_verified:
+                    magic_verified = _check_pdf_magic_prefix(
+                        out_chunks, total_bytes=decompressed_total, eof=False
+                    )
 
             if dec.unconsumed_tail:
                 if decompressed_total >= max_bytes:
@@ -522,6 +577,9 @@ async def _read_bounded_body(
         raise ResponseTooLargeError(f"Decompressed deflate response exceeded {max_bytes} bytes")
     if tail:
         out_chunks.append(tail)
+        decompressed_total += len(tail)
+    if not magic_verified:
+        _check_pdf_magic_prefix(out_chunks, total_bytes=decompressed_total, eof=True)
     return b"".join(out_chunks)
 
 
@@ -566,6 +624,9 @@ class SafeHttpClient:
         headers: Mapping[str, str] | None = None,
         max_bytes: int | None = None,
         total_timeout: float | None = None,
+        allowed_media_types: frozenset[str] | None = None,
+        max_bytes_by_media_type: Mapping[str, int] | None = None,
+        sniff_pdf_for_octet_stream: bool = False,
     ) -> FetchResult:
         """Fetch a URL with SSRF validation, manual redirect revalidation, and bounded streaming."""
         effective_max_bytes = max_bytes if max_bytes is not None else self.default_max_bytes
@@ -619,11 +680,38 @@ class SafeHttpClient:
                         hop_retried = False
                         continue
 
+                    media_type = parse_media_type(response.headers.get("content-type"))
+                    require_pdf_magic = False
+                    body_max_bytes = effective_max_bytes
+                    if 200 <= status < 300:
+                        if (
+                            allowed_media_types is not None
+                            and media_type not in allowed_media_types
+                        ):
+                            if (
+                                sniff_pdf_for_octet_stream
+                                and media_type == "application/octet-stream"
+                            ):
+                                require_pdf_magic = True
+                            else:
+                                raise UnsupportedMediaTypeError(
+                                    f"Unsupported Content-Type: {media_type!r}",
+                                    media_type=media_type,
+                                )
+                        if max_bytes_by_media_type is not None:
+                            if media_type in max_bytes_by_media_type:
+                                body_max_bytes = max_bytes_by_media_type[media_type]
+                            elif require_pdf_magic and "application/pdf" in max_bytes_by_media_type:
+                                body_max_bytes = max_bytes_by_media_type["application/pdf"]
+                    else:
+                        body_max_bytes = min(effective_max_bytes, 1_048_576)
+
                     encoding = _normalize_content_encoding(response.headers.get("content-encoding"))
                     body_bytes = await _read_bounded_body(
                         response,
                         encoding=encoding,
-                        max_bytes=effective_max_bytes,
+                        max_bytes=body_max_bytes,
+                        require_pdf_magic=require_pdf_magic,
                     )
                     norm_headers = {k.lower(): v for k, v in response.headers.items()}
                     permanent_url = (
@@ -648,16 +736,26 @@ class DomainRateLimiter:
         self,
         *,
         min_interval_seconds: float = 1.5,
+        per_host_min_intervals: Mapping[str, float] | None = None,
         clock: Callable[[], float] | None = None,
         max_idle_seconds: float = 600.0,
         prune_threshold: int = 256,
     ) -> None:
         self._min_interval = min_interval_seconds
+        merged_overrides = dict(DEFAULT_PER_HOST_MIN_INTERVALS)
+        if per_host_min_intervals is not None:
+            for host_key, interval_val in per_host_min_intervals.items():
+                merged_overrides[host_key.strip().lower()] = float(interval_val)
+        self._per_host_min_intervals = merged_overrides
         self._clock = clock or time.monotonic
         self._max_idle_seconds = max_idle_seconds
         self._prune_threshold = prune_threshold
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_request: dict[str, float] = {}
+
+    def min_interval_for(self, host: str) -> float:
+        """Return effective minimum interval in seconds for the normalized host (F-13)."""
+        return self._per_host_min_intervals.get(host.strip().lower(), self._min_interval)
 
     def prune_idle(self) -> int:
         """Evict unlocked idle domain entries older than max_idle_seconds (I-23)."""
@@ -699,7 +797,7 @@ class _DomainSlot:
             last = self._limiter._last_request.get(self._host)
             if last is not None:
                 elapsed = self._limiter._clock() - last
-                wait = self._limiter._min_interval - elapsed
+                wait = self._limiter.min_interval_for(self._host) - elapsed
                 if wait > 0:
                     await asyncio.sleep(wait)
         except BaseException:
