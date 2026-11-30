@@ -234,6 +234,11 @@ Times are MST.
   - **`Y-06` measurement:** polls from 19:46 onwards are on the fixed pool; these 10 schema failures and the pre-shutdown `ReadError` must be excluded from the failure rate.
 - **About 19:53 — andorra's localhost runner updated in place:** the owner ran `git pull` (`cd088ae → 37b2105`), then `make install-client API_ORIGIN=http://10.0.0.64:8080`, on andorra. It built with npm and printed "installed and running" only once the runner was listening (`Y-02`, now on a second host). The runner kept its pairing, IndexedDB and cursor: pulls carried on at the same epoch with no re-bootstrap and no re-pairing (`last_seen_at` 19:54:31).
   - **`npm audit` during the install:** 7 vulnerabilities (2 critical). All are in dev and test tooling (`vitest`, `tinypool`, `@vitest/mocker`, `@vitest/coverage-v8`, `glob`, `minimatch`, `test-exclude`); `npm audit --omit=dev` finds **0** in the runtime dependencies shipped in the client bundle. Not a finding; a `vitest` upgrade is routine maintenance (§3a).
+- **About 19:58 — Owner-verified UI fixes on the updated clients:**
+  - **`Y-04`:** the Unread / All filter in category and feed views works.
+  - **`Y-03`:** Edit Feed has a Category field.
+  - **`Y-07`:** the Last polled and Next poll columns appear, with the Deferred flag, in Feeds & OPML and in Feed Health.
+  - **loveland's runner:** reinstalled the same way (`make install-client`, from `main`). Its build is byte-identical to andorra's (`main-0sa-MFc-.js`, `main-Dzrfkmyf.css`), so the client build is reproducible across the two hosts. Its tab wasn't open at 19:59 (last seen 18:28); it should resume from its stored cursor without a re-bootstrap.
 ---
 
 ## 1. Major
@@ -497,6 +502,13 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - **Not yet exercised:** the open checklist items below.
 
 ### Live-test checklist
+- [x] **Fixes verified live after the merge (19:44–19:58):**
+  - `Y-05`: the migrate-time repair on production (9 items);
+  - `Y-02`: the install readiness wait on both hosts;
+  - `Y-03`, `Y-04` and `Y-07` in the UI (owner-verified);
+  - offline replay of 7 reads on andorra.
+
+  Still to check: `Y-06` (the poll failure rate under the fixed pool) and `Y-08` (a drill on `0006`).
 
 - [x] `make setup` in daemon mode from a moved-aside `.env`.
 - [x] Production restore of the 1a–1c dump, epoch rotation, and migrations `0003`–`0005` on real data.
