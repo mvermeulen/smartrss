@@ -1,6 +1,6 @@
 # Component Design 1f: Mini-Research & Sandboxed PDFs
 
-> **Status:** **In Design Review** *(Drafted 2026-11-30; design review [`F-01`–`F-14`](../reviews/2026-11-30-1f-design-review.md) addressed 2026-11-30 with owner decisions `Q-1`–`Q-5` incorporated — awaiting Claude Code verification pass and project owner approval)*
+> **Status:** **Approved** *(by the project owner 2026-11-30; drafted 2026-11-30; design review [`F-01`–`F-14`](../reviews/2026-11-30-1f-design-review.md) addressed and verified 2026-11-30 with owner decisions `Q-1`–`Q-5` incorporated)*
 > **Milestone:** `1f` — Mini-Research & Sandboxed PDFs ([Requirements §6](../requirements.md#6-milestones--phasing))
 > **Requirements Covered:** `FR-RES-01`, `FR-RES-02`, `FR-RES-03`, `FR-FEED-06`, `FR-LLM-01`, `FR-SYNC-01`, `FR-SYNC-03`, `FR-STATE-04` (FTS & detached search parity for `research_context` and source titles), `FR-UI-01`, `FR-UI-02`, `NFR-SEC-02`, `NFR-SEC-03`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)

@@ -4,7 +4,7 @@
 - **Scope**: [`docs/design/1f-mini-research-and-pdfs.md`](../design/1f-mini-research-and-pdfs.md) (`In Design Review`, commit `4f971b1`), checked against [`requirements.md`](../requirements.md) (`FR-RES-01`–`03`, `FR-FEED-06`, `US-03`, `NFR-SEC-02`/`03`), [`architecture.md`](../architecture.md) §3–§5, [`data-model.md`](../data-model.md) §4.8, [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), the `1d` and `1e` designs, the code on `main` it builds on (`jobs/queue.py`, `worker/runner.py`, `worker/stages/{cluster_item,enrich_item,extract_content}.py`, `extract/{client,runner}.py`, `security/safe_http.py`, `frontend/src/reader/clusterGrouping.ts`), and [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `F-`
-- **Status**: `Addressed (2026-11-30) — awaiting verification` (owner decisions recorded 2026-11-30: `Q-1`–`Q-3` Option A; `Q-4` AGPL accepted, pin 1.28.x; `Q-5` Re-enrich reuses existing sources)
+- **Status**: `Verified (2026-11-30)` — all `F-01`–`F-14` resolved in the design (verification pass 1); **`1f` design Approved by project owner 2026-11-30** (owner decisions recorded 2026-11-30: `Q-1`–`Q-3` Option A; `Q-4` AGPL accepted, pin 1.28.x; `Q-5` Re-enrich reuses existing sources)
 
 ## Review outcome
 
@@ -273,3 +273,38 @@ All 14 findings (`F-01`–`F-14`) and all 5 recorded owner decisions (`Q-1`–`Q
 
 ### Baseline Verification (`make check`)
 - Verified cleanly after all documentation updates (no code changes): `ruff check`, `ruff format --check`, `mypy src`, Backend `pytest` (`324 passed, 2 deselected`, `93%` total coverage, all critical modules ≥ 90%), Client runner (`32 passed`, `95%`), Frontend (`77 passed`, `92.29%`, all critical ≥ 90% and core ≥ 80% gates passed).
+
+---
+
+## Verification pass 1 (2026-11-30)
+
+- **Scope:** `6433050` on `milestone/1f` (over `f116950`). It changes only docs: the `1f` design, `architecture.md`, `data-model.md`, `docs/design/README.md`, `docs/README.md` and this review. No code changed, so `make check` and revert checks don't apply to this design-only pass. The resolution reports `make check` green on the unchanged code.
+- **Method:** I read each fix in the revised design against the finding's invariant. I checked that every name the design cites exists in the code (`_requeue_priority_expr`, `_strip_rerun_payload_expr` in `jobs/queue.py:50,61`; `compareRepresentativePriority` in `clusterGrouping.ts:68`), and searched for leftover text that contradicts the fixes. None remains: no `1,536 MiB`, `<1.27`, `actual_limit`, "retry 3", "first streamed chunk", or `fetched_at DESC` cache index.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `F-01` | ✅ | §2.1 states the invariant and the formula: 384 MiB worker + 2 × 512 MiB HTML + 1 × 512 MiB PDF = 1,920 MiB ≤ 2,048 MiB. It's enforced by separate HTML (2) and PDF (1) semaphores, with the PDF `RLIMIT_AS` lowered to 512 MiB. In my measurements a normal 200-page paper peaked at 54 MiB, so that's ample. §4.3 now says `RLIMIT_AS` is the only hard memory bound, and maps `RuntimeError`/`MemoryError`/OOM/`SIGKILL`/`SIGSEGV` to `failed`. `1f-T04` adds the text-bomb RSS test and a check of the formula against `docker-compose.yml`. |
+| `F-02` | ✅ | §6.1 states the invariant. A waiting job gets its payload merged under the row lock (`trigger_reason` upgraded monotonically, `force_refetch` and `include_pdfs_override` OR-ed, priority `LEAST`). A running job gets merged `rerun_*` fields, with a retry if it finishes in between. On release or requeue the `rerun_*` fields are promoted, never dropped. Step 3 reads the post-lock payload, and `1f-T08(d′)` tests the waiting and running paths separately. |
+| `F-03` | ✅ | `pymupdf>=1.28.2,<1.29`, with the reason for deferring 2.x, when to review the pin, and a static `uv.lock` range check in `1f-T03`. |
+| `F-04` | ✅ | One `chain_research_or_enrich` helper for all four automated entry points, carrying `priority`, `run_id` and `is_backfill`. `Q-5` (Re-enrich reuses sources) is stated. `1f-T07` has a parametrised test over the four entry points. |
+| `F-05` | ✅ | A duplicate skips research only if the primary's research satisfies its own feed's policy; otherwise it runs its own research and sets `skip_inheritance`. The inheritance gate also skips when the duplicate has its own `ok` sources, a check on the data itself, so a `skip_inheritance` flag lost in a queue merge can't bring the bug back. Deferral now counts the primary's `mini_research` jobs. Tests: `1f-T11(d)` and `(e)`; `architecture.md` §4.1 is synced. |
+| `F-06` | ✅ | Step 3 finds the current `inherited` peers that have no sources of their own, locks `[item, *peers]` in `id ASC` order, rebuilds their `search_vector`, and emits a peer `upsert`. The rule is added to §3.5. Test: `1f-T11(a′)`. |
+| `F-07` | ✅ | §7.3 now extends the as-built `Y-10` sequence: shrink (article plus research) → **1b** research-free retry → summary only → metadata only → `LLMConfigOverflowError`. `1f-T10(e)` asserts the exact sequence. |
+| `F-08` | ✅ | §9.5 mirrors the tiebreaker in `compareRepresentativePriority`, with a shared fixture vector across `1f-T11(c)` and `1f-T14`. |
+| `F-09` | ✅ | One `per_item_deadline_s = min(timeout × max_sources + 15, 180)`, with a 40 s heartbeat for budgets over the 120 s lease. |
+| `F-10` | ✅ | `content_fetched_at` is kept unchanged on cache copies, and the index and the 7-day window are keyed on it. `1f-T09` checks a day-6 copy and day-8 expiry. `data-model.md` §4.8 is synced. |
+| `F-11` | ✅ | The magic-byte check buffers up to 1,024 bytes or the end of the body; a missing or empty `Content-Type` is treated as octet-stream and sniffed only for expected PDFs. |
+| `F-12` | ✅ | `raw_summary` links use a stdlib `HTMLParser` bounded by `MAX_HTML_PARSE_CHARS`, run in a thread; `lxml` stays in the subprocess. |
+| `F-13` | ✅ | 3 s per-host interval for arXiv with the existing User-Agent. `architecture.md` §5.2 (2,400 tokens) and `data-model.md` §4.5, §4.8 and §4.9 (`mini_research` prompt name marked reserved) are synced. |
+| `F-14` | ✅ | §2.1 records the AGPL-3.0 / commercial licence, the owner's acceptance, what the planned MIT licence means for a combined distribution, that running PyMuPDF in a separate process doesn't change this, and `pypdfium2` as the permissive fallback. |
+
+### Notes for the implementation review (not design follow-ups)
+
+- **`F-01` budget at the maximum settings:** the 384 MiB worker allowance covers "≤ 4 buffered bodies". At the default 20 MB PDF cap that's comfortable. At the allowed maximum (`research_max_pdf_mb = 50`), four bodies plus their transient copies use most of that allowance and of the 128 MiB margin. The `1f-T04` formula test should therefore use the *maximum* allowed settings, and the implementation review should measure the daemon's real peak RSS.
+- **HTML semaphore:** `Semaphore(2)` for HTML also limits `extract_content` to 2 concurrent parses, down from up to 4 today. That's fine for a single user; just note any throughput change in the implementation.
+- **`F-14` README note:** the MIT `LICENSE` and the README's AGPL note have since landed on `main` (PR #9, `cc1ac6e`). When `milestone/1f` next merges `main`, §2.1's "when the MIT `LICENSE` is added" can become a reference to the README section.
+- **Drift checks:** the `docs/README.md` and `docs/design/README.md` rows and the design header agree. The root `README.md` `Current Implementation` line is unchanged, which is correct while the design isn't approved. No untracked files apart from `.env.1a-1c` (secrets; stays out of git).
+
+**Result:** 14 of 14 ✅, no follow-ups. Status: **`Verified (2026-11-30)`**. The `1f` design is ready for the owner's approval decision.
+
+**Owner decision (2026-11-30):** the project owner approved the `1f` component design after verification pass 1. Coding of `1f` may start.
