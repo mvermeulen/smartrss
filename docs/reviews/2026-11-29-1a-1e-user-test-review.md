@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved.
+- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved. **`Y-10` added 2026-11-30** (enrichment fails permanently when the prompt overflows the context).
 
 ## Review outcome
 
@@ -28,6 +28,7 @@ The findings:
 - **`Y-05` (Major):** boilerplate stored as extracted text. On The Register, 9 of 10 items got the same sidebar block, which gave wrong summaries and tiers and auto-merged 9 unrelated articles into one cluster that anti-snowball couldn't stop. The class is general: paywall, consent and bot-check pages behave the same way.
 - **`Y-06` (Minor):** in daemon mode about 1 poll in 6 fails with `ReadError` on a stale pooled connection, so Feed Health keeps flapping to `degraded`. It's still happening: 21 of 135 polls since the restore.
 - **`Y-09` (Minor, found after approval):** the documented upgrade order (`make up`, then `make migrate`) starts the new worker before the migration. Nothing checks the schema version, so 10 polls failed with `UndefinedColumn` and their feeds dropped to `degraded` for about a minute, until the job retry succeeded.
+- **`Y-10` (Minor, found live 2026-11-30):** the prompt-size estimate (UTF-8 bytes ÷ 3.5) undercounts dense text. An LWN security-update table came to 8,860 tokens against a 6,512-token estimate cap, the model rejected it, and context-length errors are dead-lettered on the first attempt. The item has no summary, and Re-enrich repeats the same prompt and fails the same way.
 - **`Y-01` (Minor):** the restore runbook's commands only work with `.env` loaded into the host shell.
 - **`Y-03` (Minor, owner-reported):** an existing feed's category can't be changed from the Feeds tab.
 - **`Y-02` (Nit):** `install-client` says "running" before the runner listens.
@@ -51,7 +52,7 @@ Every fix needs a regression test shown to fail with the fix reverted, and `make
 | :--- | :--- |
 | Blocker | — |
 | Major | `Y-05` (found live) |
-| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom), `Y-09` (found live after approval) |
+| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom), `Y-09` (found live after approval), `Y-10` (owner-reported, 2026-11-30) |
 | Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement), `Y-08` (owner-requested) |
 
 ---
@@ -239,6 +240,7 @@ Times are MST.
   - **`Y-03`:** Edit Feed has a Category field.
   - **`Y-07`:** the Last polled and Next poll columns appear, with the Deferred flag, in Feeds & OPML and in Feed Health.
   - **loveland's runner:** reinstalled the same way (`make install-client`, from `main`). Its build is byte-identical to andorra's (`main-0sa-MFc-.js`, `main-Dzrfkmyf.css`), so the client build is reproducible across the two hosts. Its tab wasn't open at 19:59 (last seen 18:28); it should resume from its stored cursor without a re-bootstrap.
+- **2026-11-30 13:50 UTC — Enrichment failure on an overlong prompt (owner-reported):** the reader showed *"AI enrichment failed … LLM context/batch length exceeded (HTTP 400): request (8860 tokens) exceeds the available context size (8192 tokens)"* on LWN's "Security updates for Monday" (17,758 bytes of extracted text, mostly a Markdown table of advisory IDs, package names and dates). It's the only failed enrichment among 344 current ones. **`Y-10`**. The owner chose **not** to raise `LLM_NUM_CTX` as a workaround, so the item stays failed until the fix lands.
 ---
 
 ## 1. Major
@@ -352,6 +354,34 @@ Times are MST.
 
   Each needs the usual revert check.
 - **Workaround until fixed:** run `make migrate` straight after `make up`; the job retry covers a gap of a few seconds. For a slow or uncertain migration, stop the worker first: `docker compose stop worker && make up && make migrate`.
+
+### Y-10 — Enrichment fails permanently when the real prompt is longer than the estimate allows (owner-reported, 2026-11-30)
+
+- **Where:**
+  - `backend/src/smartrss/llm/prompts.py:143-147`: `estimate_tokens` counts UTF-8 bytes ÷ 3.5. `truncate_head_tail_to_tokens` (`:179-191`) sizes the article with the same ratio.
+  - `prompts.py:320-341`: the prompt budget is `effective_num_ctx − max_output_tokens − SAFETY_MARGIN_TOKENS (256) − RETRY_BUDGET_TOKENS (400)` = 6,512 estimated tokens at the default 8,192 / 1,024. The article gets whatever is left, up to `MAX_ARTICLE_CONTENT_TOKENS` (3,800).
+  - `backend/src/smartrss/worker/llm_slot.py:655-668`: `LLMContextLengthError` is item-deterministic (Class 2), so it's a permanent dead-letter after 1 attempt. That's the `1d` design ([§4.3](../design/1d-llm-adapter-and-enrichment.md), `W-09`, test `1d-T10`).
+  - `backend/src/smartrss/llm/adapter.py:589-627`: the estimate-drift check runs only on a successful response, so an overflow never logs `llm_prompt_token_estimate_drift` (0 in the last 24 h).
+- **What happened (verified live, 2026-11-30 13:50 UTC):** LWN's "Security updates for Monday" (item `1c7563c5…`) has 17,758 bytes of extracted text, almost all a Markdown table (`| Debian | DLA-4949-1 | LTS | chromium | 2026-11-28 |` …). Pipes, advisory IDs, version strings and dates average far fewer bytes per token than prose. The builder kept the prompt within its 6,512-token estimate, but Ollama counted **8,860** (at least 36% over), which is above the 8,192 context even before the 1,024 output reservation. It returned HTTP 400, and the job was dead-lettered on its first attempt: `item_enrichments.status = 'failed'`, with no TL;DR, tier or tags.
+- **Impact:**
+  - Any article dense in digits, symbols, code, tables or non-Latin script can overflow. Security advisories, release notes and changelogs are typical, and those are the `release-notes` depth type the enrichment is meant to handle.
+  - The failure is permanent and repeatable: **Re-enrich** rebuilds the identical prompt and fails the same way, so the user has no way to recover it short of raising `LLM_NUM_CTX` for every item.
+  - The 656-token margin can't absorb a 36% estimate error on a 6,500-token prompt. Only a ratio of at most about 1.10 is tolerated before the reply reservation is eaten into.
+  - Low rate so far: 1 of 344 current enrichments.
+- **Suggested fix (invariant: an article never ends with no enrichment just because its text is too long for the context; length problems shrink the input instead of failing the item):**
+  1. **Retry once with a smaller article, using the runtime's own count.** On `LLMContextLengthError`, parse the actual prompt size from the error body when present (`request (N tokens)` on Ollama and llama.cpp). Scale the article budget by `estimated ÷ actual`, less about 10% headroom, rebuild with the same head-and-tail truncation, and call again in the same job. If the body has no count, halve the article budget. Mark the result `prompt_truncated` or article-truncated as today, so the reader can show it.
+  2. **Fall back rather than fail.** If the retry still overflows, or the article budget drops below `MIN_ARTICLE_CONTENT_TOKENS` (512), enrich from the title, metadata and stripped RSS summary only, marked truncated. Only an overflow with no article content at all (fixed sections alone too big) stays a failure, and that's already `PromptConfigOverflowError`, a slot-level configuration error.
+  3. **Make the first estimate less optimistic for dense text.** For example, use fewer bytes per token when the share of digits, punctuation and non-ASCII characters is high, or ask the runtime to tokenise when it offers an endpoint (llama.cpp `/tokenize`). This reduces how often step 1 is needed; it's not a substitute for it.
+  4. **Log the drift on overflow too.** Emit `llm_prompt_token_estimate_drift` (estimated vs actual) from the 400 path, so the estimator can be tuned from live data.
+- **Design and docs:** this changes the `1d` error taxonomy. `LLMContextLengthError` becomes "shrink and retry, then fall back" for `enrich_item`, rather than an immediate permanent dead-letter. Update [`1d`](../design/1d-llm-adapter-and-enrichment.md) §4.3, §6.4 step 5 and the `1d-T10` row in the same commit. The borderline-cluster confirmation (`adapter.py:1172`) already falls back conservatively on the same error, and needs no change.
+- **Tests:**
+  - a unit test of the builder: with a recorded dense-table fixture (an LWN-style security table), a stubbed runtime that rejects with `request (N tokens)`, and the retry's article budget scaled down accordingly;
+  - an integration test of `enrich_item`: the first call raises `LLMContextLengthError` and the second succeeds → `status = 'completed'`, truncated flag set, job `done` in 1 attempt;
+  - an integration test: both calls overflow → a summary-only enrichment is stored (not `failed`), and the job isn't dead-lettered;
+  - a test that the drift warning is logged on the 400 path.
+
+  Each code path (retry, fallback, estimator if changed) needs its own revert check. `prompts.py`, `adapter.py` and `worker/llm_slot.py` are all in `CRITICAL_MODULES`, so the ≥ 90% gate applies.
+- **Workaround until fixed:** raising `LLM_NUM_CTX` (for example to 16384) makes overflows rarer, at the cost of GPU memory. The owner chose not to do this (2026-11-30). The affected item stays failed and can be re-enriched once the fix is deployed.
 
 ## 3. Nit
 
