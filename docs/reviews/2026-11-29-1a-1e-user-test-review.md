@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Addressed (2026-11-30) — awaiting verification` (pass 3 follow-ups `Y-10-F1` and `Y-09-F1` addressed; `Y-09` ✅ resolved in pass 3, `Y-10` fix confirmed against the live model; owner decisions 2026-11-30: `schema: ahead` stays warn-only, `make up` / `setup-server.sh` stop the worker before migrating; `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30).
+- **Status**: `Verified (2026-11-30)` — all findings `Y-01`–`Y-10` and follow-ups resolved. `Y-01`–`Y-08` (with `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`) were **Approved by project owner 2026-11-29** and confirmed live. `Y-09` and `Y-10` (with `Y-09-F1`, `Y-10-F1`) were verified in passes 3 and 4 (2026-11-30, all revert-proven) and **Approved by project owner 2026-11-30**. Owner decisions 2026-11-30: `schema: ahead` stays warn-only; `make up` and `setup-server.sh` stop the worker before migrating. The live test closed 2026-11-30.
 
 ## Review outcome
 
@@ -897,3 +897,25 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - Backend: **324 passed**, 2 deselected (`live_llm`), total coverage **92.76%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.14%, `worker/stages/enrich_item.py` 94.62%).
   - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
   - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 4 (2026-11-30 — `Y-09-F1`, `Y-10-F1`)
+
+- **Scope:** `e156798` (over `c6831ef`): `Makefile`, `scripts/setup-server.sh`, two test files, `README.md`, `1d-ops` design, `review-checklist.md` (`D8`), and the review. No change under `backend/src`; the `Y-10-F1` change is test-only.
+- **`make check`:** exit `0`.
+  - Backend: **324 passed** (323 + the new `Y-10-F1` test), 2 deselected; total coverage 92.79% (the resolution says 92.76%); all critical modules ≥ 90% (`llm/prompts.py` 95.76%).
+  - Client runner: 32 passed, 94.87%. Frontend: 77 passed; gates passed.
+- **`docker compose --dry-run stop worker`:** exit `0` with `COMPOSE_PROFILES` empty (cron mode, where `worker` is outside the active profile) and with `daemon`. A fresh install or a cron-mode host doesn't fail on the new step.
+
+| Follow-up | Verdict | Evidence (each revert run on its own; files restored byte-identical by SHA-256) |
+| :--- | :--- | :--- |
+| `Y-09-F1` | ✅ resolved | `Makefile`: removing `stop worker` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` fails (`not in list`); moving it *after* the migration → the same test fails (`assert 3 < 1`), so the test checks the order, not just the presence. `setup-server.sh`: removing it → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` fails; moving it after the migration → fails. `README.md`, `1d-ops` §1, §4 step 4 and `1d-ops-T04`, and checklist `D8` all updated. |
+| `Y-10-F1` | ✅ resolved | New `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle`: dense table head, long prose middle (the whole article measures 3.5 bytes/token), dense changelog tail. With only the "tighten once" step reverted (`tighter_bpt = bpt`), it fails (`assert 1400 <= 800`). That step was the one path in pass 3 that the full suite didn't catch. |
+
+- **Observation (no action):** in cron mode, `docker compose stop worker` doesn't stop a `docker compose run worker` already started by the systemd timer. A run-once that starts during the migration uses the new image and is refused by the `Y-09` schema guard (`schema_behind`, exit `1`), so it can't run on the old schema. One already in progress finishes on old code, the same window as before for cron mode. That's acceptable at single-user scale.
+- **Drift checks:** the `docs/README.md` row and the status header agree. The root `README.md` `Current Implementation` line is unchanged, which is correct: this review doesn't change milestone status. No untracked files apart from `.env.1a-1c` (secrets; stays out of git).
+
+**Result:** `Y-09-F1` ✅ and `Y-10-F1` ✅. With pass 3, every finding `Y-01`–`Y-10` and every follow-up is resolved. Status: **`Verified (2026-11-30)`**. The `Y-09`/`Y-10` fixes are ready for the owner's approval decision; after that, the branch can go to a PR and merge.
+
+**Owner decision (2026-11-30):** the project owner approved the `Y-09` and `Y-10` fixes (with follow-ups `Y-09-F1` and `Y-10-F1`) after verification pass 4. All `Y-01`–`Y-10` fixes are now approved.
