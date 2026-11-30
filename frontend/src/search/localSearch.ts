@@ -25,8 +25,10 @@ interface IndexedDoc {
   title: string;
   tags_text: string;
   tldr: string;
+  research_context: string;
   author: string;
   takeaways_text: string;
+  research_source_titles: string;
   lead_excerpt: string;
 }
 
@@ -54,8 +56,13 @@ function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
     title: item.title,
     tags_text: (item.tags ?? []).join(" "),
     tldr: enriched ? (item.enrichment?.tldr ?? "") : "",
+    research_context: enriched ? (item.enrichment?.research_context ?? "") : "",
     author: item.author ?? "",
     takeaways_text: enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
+    research_source_titles: (item.research_sources ?? [])
+      .map((s) => s.title ?? "")
+      .filter((t) => t.length > 0)
+      .join(" "),
     lead_excerpt: item.lead_excerpt ?? "",
   };
 }
@@ -206,12 +213,15 @@ function itemMatchesFacets(item: LocalItemRecord, filters: LocalSearchFilters): 
 }
 
 function combinedSearchableLower(item: LocalItemRecord): string {
+  const enriched = isItemEnriched(item);
   return [
     item.title,
     item.author ?? "",
     (item.tags ?? []).join(" "),
-    item.enrichment?.tldr ?? "",
-    (item.enrichment?.takeaways ?? []).join(" "),
+    enriched ? (item.enrichment?.tldr ?? "") : "",
+    enriched ? (item.enrichment?.research_context ?? "") : "",
+    enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
+    (item.research_sources ?? []).map((s) => s.title ?? "").join(" "),
     item.lead_excerpt ?? "",
   ]
     .join(" ")
@@ -229,15 +239,26 @@ export class LocalSearchIndex {
 
   private createMiniSearch(): MiniSearch<IndexedDoc> {
     return new MiniSearch<IndexedDoc>({
-      fields: ["title", "tags_text", "tldr", "author", "takeaways_text", "lead_excerpt"],
+      fields: [
+        "title",
+        "tags_text",
+        "tldr",
+        "research_context",
+        "author",
+        "takeaways_text",
+        "research_source_titles",
+        "lead_excerpt",
+      ],
       storeFields: [],
       searchOptions: {
         boost: {
           title: 4.0,
           tags_text: 3.0,
           tldr: 3.0,
+          research_context: 2.0,
           author: 2.0,
           takeaways_text: 1.5,
+          research_source_titles: 1.5,
           lead_excerpt: 1.0,
         },
         prefix: true,
@@ -344,11 +365,31 @@ export class LocalSearchIndex {
     const highlightTerms = [...parsed.positivePhrases, ...parsed.positiveTerms];
 
     const results: SearchResultDTO[] = pageSlice.map(({ item, score }) => {
-      const snippetSource = item.lead_excerpt || item.title;
+      let snippet: SnippetFragmentDTO[][] = [];
+      if (!parsed.isEmpty) {
+        const snippetCandidates = [
+          item.lead_excerpt,
+          isItemEnriched(item) ? item.enrichment?.research_context : null,
+          isItemEnriched(item) ? item.enrichment?.tldr : null,
+          (item.research_sources ?? [])
+            .map((s) => s.title ?? "")
+            .filter((t) => t.length > 0)
+            .join(" — "),
+          item.title,
+        ];
+        for (const candidate of snippetCandidates) {
+          if (!candidate) continue;
+          const built = buildSafeSnippets(candidate, highlightTerms);
+          if (built.length > 0) {
+            snippet = built;
+            break;
+          }
+        }
+      }
       return {
         item: toSearchItemDTO(item),
         rank: score,
-        snippet: parsed.isEmpty ? [] : buildSafeSnippets(snippetSource, highlightTerms),
+        snippet,
       };
     });
 

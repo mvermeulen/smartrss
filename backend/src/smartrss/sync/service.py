@@ -24,6 +24,7 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ResearchSource,
     SyncChange,
     SyncMutation,
     SyncState,
@@ -55,6 +56,7 @@ from smartrss.sync.schemas import (
     ItemMarkBulkReadMutation,
     ItemSetStarredMutation,
     ItemSetStateMutation,
+    ResearchSourceDTO,
     ReservedFutureMutation,
     SplitClusterMutation,
     SyncAppSettingsDTO,
@@ -122,6 +124,7 @@ def _row_to_sync_item_dto(
     *,
     enrichment: ItemEnrichmentDTO | None = None,
     tags: list[str] | None = None,
+    research_sources: list[ResearchSourceDTO] | None = None,
 ) -> SyncItemDTO:
     capped_summary, truncated = cap_raw_summary(row.raw_summary_slice)
     lead_excerpt = derive_lead_excerpt(
@@ -153,10 +156,109 @@ def _row_to_sync_item_dto(
         ingest_sync_seq=row.ingest_sync_seq,
         enrichment=enrichment,
         tags=list(tags) if tags is not None else [],
-        research_sources=[],
+        research_sources=list(research_sources) if research_sources is not None else [],
         user_feedback=None,
         updated_at=row.updated_at,
     )
+
+
+def _research_source_row_to_dto(row: Any) -> ResearchSourceDTO:
+    """Convert a slim ResearchSource projection row to ResearchSourceDTO (omits excerpt)."""
+    return ResearchSourceDTO(
+        id=row.id,
+        source_url=row.source_url,
+        source_type=row.source_type,
+        title=row.title,
+        trigger_reason=row.trigger_reason,
+        fetch_status=row.fetch_status,
+        page_count=row.page_count,
+        content_bytes=row.content_bytes,
+        truncated=bool(row.truncated),
+        error_message=(sanitize_error_summary(row.error_message) if row.error_message else None),
+    )
+
+
+async def _fetch_own_research_sources_chunked(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, list[ResearchSourceDTO]]:
+    """Fetch slim ResearchSourceDTO lists for item_ids in 500-ID chunks (D3)."""
+    by_item: dict[uuid.UUID, list[ResearchSourceDTO]] = {}
+    if not item_ids:
+        return by_item
+
+    unique_ids = list(dict.fromkeys(item_ids))
+    for start in range(0, len(unique_ids), HYDRATION_CHUNK_SIZE):
+        chunk = unique_ids[start : start + HYDRATION_CHUNK_SIZE]
+        rows = (
+            await session.execute(
+                sa.select(
+                    ResearchSource.id,
+                    ResearchSource.item_id,
+                    ResearchSource.source_url,
+                    ResearchSource.source_type,
+                    ResearchSource.title,
+                    ResearchSource.trigger_reason,
+                    ResearchSource.fetch_status,
+                    ResearchSource.page_count,
+                    ResearchSource.content_bytes,
+                    ResearchSource.truncated,
+                    ResearchSource.error_message,
+                )
+                .where(ResearchSource.item_id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))))
+                .order_by(
+                    ResearchSource.hop_depth.asc(),
+                    ResearchSource.created_at.asc(),
+                    ResearchSource.id.asc(),
+                )
+            )
+        ).all()
+        for row in rows:
+            by_item.setdefault(row.item_id, []).append(_research_source_row_to_dto(row))
+    return by_item
+
+
+async def load_research_sources_for_items(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+    *,
+    enrichments_by_item: dict[uuid.UUID, ItemEnrichmentDTO] | None = None,
+) -> dict[uuid.UUID, list[ResearchSourceDTO]]:
+    """Batch-hydrate ResearchSourceDTO[] with read-only inherited primary fallback (F-06)."""
+    if not item_ids:
+        return {}
+
+    own_map = await _fetch_own_research_sources_chunked(session, item_ids)
+    if not enrichments_by_item:
+        return own_map
+
+    # Identify inherited items with zero own rows and resolve their primary sources in one batch
+    inherited_target_by_item: dict[uuid.UUID, uuid.UUID] = {}
+    missing_primary_ids: list[uuid.UUID] = []
+    for iid in item_ids:
+        if own_map.get(iid):
+            continue
+        enr = enrichments_by_item.get(iid)
+        if enr is not None and enr.status == "inherited" and enr.inherited_from_item_id is not None:
+            primary_id = enr.inherited_from_item_id
+            inherited_target_by_item[iid] = primary_id
+            if primary_id not in own_map:
+                missing_primary_ids.append(primary_id)
+
+    primary_extra_map = (
+        await _fetch_own_research_sources_chunked(session, missing_primary_ids)
+        if missing_primary_ids
+        else {}
+    )
+
+    result: dict[uuid.UUID, list[ResearchSourceDTO]] = {
+        iid: list(srcs) for iid, srcs in own_map.items()
+    }
+    for iid, primary_id in inherited_target_by_item.items():
+        primary_srcs = own_map.get(primary_id) or primary_extra_map.get(primary_id)
+        if primary_srcs:
+            result[iid] = list(primary_srcs)
+    return result
 
 
 async def _hydrate_items_enrichments_and_tags(
@@ -273,11 +375,18 @@ async def sync_bootstrap(
     has_more = len(raw_items) > limit
     page_items = raw_items[:limit]
     next_cursor = page_items[-1].id if has_more else None
-    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(
-        session, [r.id for r in page_items]
+    page_item_ids = [r.id for r in page_items]
+    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, page_item_ids)
+    research_map = await load_research_sources_for_items(
+        session, page_item_ids, enrichments_by_item=enr_map
     )
     item_dtos = [
-        _row_to_sync_item_dto(r, enrichment=enr_map.get(r.id), tags=tags_map.get(r.id))
+        _row_to_sync_item_dto(
+            r,
+            enrichment=enr_map.get(r.id),
+            tags=tags_map.get(r.id),
+            research_sources=research_map.get(r.id),
+        )
         for r in page_items
     ]
 
@@ -467,6 +576,9 @@ async def sync_pull(
     pull_item_ids = upsert_ids.get("item", [])
     if pull_item_ids:
         enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, pull_item_ids)
+        research_map = await load_research_sources_for_items(
+            session, pull_item_ids, enrichments_by_item=enr_map
+        )
         for start in range(0, len(pull_item_ids), HYDRATION_CHUNK_SIZE):
             chunk = pull_item_ids[start : start + HYDRATION_CHUNK_SIZE]
             item_rows = (
@@ -476,7 +588,10 @@ async def sync_pull(
             ).all()
             for r in item_rows:
                 items_map[r.id] = _row_to_sync_item_dto(
-                    r, enrichment=enr_map.get(r.id), tags=tags_map.get(r.id)
+                    r,
+                    enrichment=enr_map.get(r.id),
+                    tags=tags_map.get(r.id),
+                    research_sources=research_map.get(r.id),
                 )
 
     app_settings_dto: SyncAppSettingsDTO | None = None

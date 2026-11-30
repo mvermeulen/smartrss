@@ -578,6 +578,7 @@ async def test_1b_t12_alembic_0002_backfill_and_downgrade_round_trip(
                     ),
                     {"id": item_id},
                 )
+                conn.execute(sa.text("UPDATE sync_state SET current_seq = 7 WHERE id = 1"))
         finally:
             sync_eng.dispose()
 

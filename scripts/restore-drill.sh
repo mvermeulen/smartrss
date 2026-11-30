@@ -40,6 +40,7 @@ DRILL_TABLES=(
   item_embeddings
   item_enrichments
   item_tags
+  research_sources
   tags
   interest_profiles
   prompt_configs

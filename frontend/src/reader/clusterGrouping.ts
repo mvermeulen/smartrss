@@ -60,12 +60,12 @@ function enrichmentStatusRank(item: LocalItemRecord): number {
 }
 
 /**
- * Deterministic representative comparator aligned verbatim with backend 1e §5.5
+ * Deterministic representative comparator aligned verbatim with backend 1e §5.5 + 1f §7.4.4 (F-08)
  * `select_cluster_representative`:
  *   relevance_tier DESC -> enrichment status (completed > inherited > other) DESC
- *   -> extraction_status === "ok" DESC -> fetched_at ASC -> id ASC.
+ *   -> hasResearchContext DESC -> extraction_status === "ok" DESC -> fetched_at ASC -> id ASC.
  */
-function compareRepresentativePriority(a: LocalItemRecord, b: LocalItemRecord): number {
+export function compareRepresentativePriority(a: LocalItemRecord, b: LocalItemRecord): number {
   const ta = getEffectiveRelevanceTier(a) ?? -1;
   const tb = getEffectiveRelevanceTier(b) ?? -1;
   if (ta !== tb) return tb - ta;
@@ -73,6 +73,10 @@ function compareRepresentativePriority(a: LocalItemRecord, b: LocalItemRecord): 
   const ra = enrichmentStatusRank(a);
   const rb = enrichmentStatusRank(b);
   if (ra !== rb) return rb - ra;
+
+  const aRes = a.enrichment?.research_context?.trim() ? 1 : 0;
+  const bRes = b.enrichment?.research_context?.trim() ? 1 : 0;
+  if (aRes !== bRes) return bRes - aRes;
 
   const aOk = a.extraction_status === "ok" ? 1 : 0;
   const bOk = b.extraction_status === "ok" ? 1 : 0;

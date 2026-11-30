@@ -11,8 +11,12 @@ from pathlib import Path
 
 
 def main() -> int:
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    mode = payload.get("html")
+    header_line = sys.stdin.buffer.readline(65_536)
+    payload = json.loads(header_line.decode("utf-8"))
+    if payload.get("mode") == "html":
+        mode = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    else:
+        mode = payload.get("html")
     url = payload.get("url", "")
 
     if mode == "env-check":

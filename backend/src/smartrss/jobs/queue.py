@@ -26,6 +26,7 @@ DEFAULT_LLM_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_ENRICH_MAX_ATTEMPTS = 3
 DEFAULT_CLUSTER_MAX_ATTEMPTS = 3
+DEFAULT_RESEARCH_MAX_ATTEMPTS = 2
 LEASE_EXPIRED_ERROR = "lease expired (worker crash/timeout)"
 
 
@@ -45,6 +46,7 @@ class ReapResult:
     dead_lettered_extract_items: tuple[uuid.UUID, ...]
     dead_lettered_enrich_items: tuple[uuid.UUID, ...] = ()
     dead_lettered_cluster_items: tuple[uuid.UUID, ...] = ()
+    dead_lettered_research_items: tuple[uuid.UUID, ...] = ()
 
 
 def _requeue_priority_expr() -> Any:
@@ -59,8 +61,47 @@ def _requeue_priority_expr() -> Any:
 
 
 def _strip_rerun_payload_expr() -> Any:
-    """Strip rerun_requested / rerun_priority keys from payload on requeue (W-02-F1)."""
-    return sa.text("COALESCE(payload, '{}'::jsonb) - 'rerun_requested' - 'rerun_priority'")
+    """Promote merged research rerun_* options & strip rerun_* keys on requeue (W-02-F1, F-02)."""
+    return sa.text(
+        """
+        (
+            COALESCE(payload, CAST('{}' AS jsonb))
+            || CASE
+                WHEN payload ? 'rerun_trigger_reason'
+                  OR payload ? 'rerun_force_refetch'
+                  OR payload ? 'rerun_include_pdfs_override'
+                THEN jsonb_build_object(
+                    'trigger_reason',
+                    CASE
+                        WHEN payload->>'trigger_reason' = 'user_request'
+                          OR payload->>'rerun_trigger_reason' = 'user_request'
+                            THEN 'user_request'
+                        WHEN payload->>'trigger_reason' = 'feed_policy'
+                          OR payload->>'rerun_trigger_reason' = 'feed_policy'
+                            THEN 'feed_policy'
+                        ELSE COALESCE(
+                            payload->>'rerun_trigger_reason',
+                            payload->>'trigger_reason',
+                            'feed_policy'
+                        )
+                    END,
+                    'force_refetch',
+                    COALESCE(CAST(payload->>'force_refetch' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_force_refetch' AS boolean), false),
+                    'include_pdfs_override',
+                    COALESCE(CAST(payload->>'include_pdfs_override' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false)
+                )
+                ELSE CAST('{}' AS jsonb)
+            END
+        )
+        - 'rerun_requested'
+        - 'rerun_priority'
+        - 'rerun_trigger_reason'
+        - 'rerun_force_refetch'
+        - 'rerun_include_pdfs_override'
+        """
+    )
 
 
 async def enqueue_job(
@@ -203,6 +244,209 @@ async def enqueue_or_mark_rerun(
         priority=priority,
         max_attempts=max_attempts,
         bump_existing=bump_existing,
+    )
+    return retry_id, None
+
+
+async def _enqueue_or_merge_queued_research(
+    session: AsyncSession,
+    *,
+    dedupe_key: str,
+    feed_id: uuid.UUID | None,
+    item_id: uuid.UUID,
+    run_id: uuid.UUID | None,
+    priority: int,
+    max_attempts: int,
+    trigger_reason: str,
+    force_refetch: bool,
+    include_pdfs_override: bool,
+    is_backfill: bool,
+    skip_inheritance: bool,
+) -> int | None:
+    """Insert a queued mini_research job or atomically merge options into an existing one (F-02)."""
+    payload: dict[str, Any] = {
+        "trigger_reason": trigger_reason,
+        "force_refetch": force_refetch,
+        "include_pdfs_override": include_pdfs_override,
+        "is_backfill": is_backfill,
+        "skip_inheritance": skip_inheritance,
+    }
+    stmt = postgresql.insert(Job).values(
+        job_type="mini_research",
+        dedupe_key=dedupe_key,
+        payload=payload,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        status="queued",
+        max_attempts=max_attempts,
+        run_after=sa.func.now(),
+    )
+    merged_payload_sql = sa.text(
+        """
+        COALESCE(jobs.payload, CAST('{}' AS jsonb)) || jsonb_build_object(
+            'trigger_reason',
+            CASE
+                WHEN jobs.payload->>'trigger_reason' = 'user_request'
+                  OR EXCLUDED.payload->>'trigger_reason' = 'user_request'
+                    THEN 'user_request'
+                WHEN jobs.payload->>'trigger_reason' = 'feed_policy'
+                  OR EXCLUDED.payload->>'trigger_reason' = 'feed_policy'
+                    THEN 'feed_policy'
+                ELSE COALESCE(
+                    EXCLUDED.payload->>'trigger_reason',
+                    jobs.payload->>'trigger_reason',
+                    'heuristic'
+                )
+            END,
+            'force_refetch',
+            COALESCE(CAST(jobs.payload->>'force_refetch' AS boolean), false)
+              OR COALESCE(CAST(EXCLUDED.payload->>'force_refetch' AS boolean), false),
+            'include_pdfs_override',
+            COALESCE(CAST(jobs.payload->>'include_pdfs_override' AS boolean), false)
+              OR COALESCE(CAST(EXCLUDED.payload->>'include_pdfs_override' AS boolean), false),
+            'skip_inheritance',
+            COALESCE(CAST(jobs.payload->>'skip_inheritance' AS boolean), false)
+              OR COALESCE(CAST(EXCLUDED.payload->>'skip_inheritance' AS boolean), false),
+            'is_backfill',
+            COALESCE(CAST(jobs.payload->>'is_backfill' AS boolean), false)
+              AND COALESCE(CAST(EXCLUDED.payload->>'is_backfill' AS boolean), false)
+        )
+        """
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[Job.job_type, Job.dedupe_key],
+        index_where=sa.text("status IN ('queued', 'running')"),
+        set_={
+            "priority": sa.func.least(Job.priority, stmt.excluded.priority),
+            "run_after": sa.func.least(Job.run_after, stmt.excluded.run_after),
+            "payload": merged_payload_sql,
+            "updated_at": sa.func.now(),
+        },
+        where=Job.status == "queued",
+    )
+    result = await session.execute(stmt.returning(Job.id))
+    return result.scalar_one_or_none()
+
+
+async def mark_running_research_job_rerun(
+    session: AsyncSession,
+    *,
+    dedupe_key: str,
+    priority: int,
+    trigger_reason: str,
+    force_refetch: bool,
+    include_pdfs_override: bool,
+) -> int | None:
+    """Atomically record merged rerun_* options on a running mini_research job (F-02)."""
+    sql = sa.text(
+        """
+        UPDATE jobs
+        SET payload = COALESCE(payload, CAST('{}' AS jsonb)) || jsonb_build_object(
+                'rerun_requested', true,
+                'rerun_priority', LEAST(
+                    COALESCE(CAST(payload->>'rerun_priority' AS int), CAST(:priority AS int)),
+                    CAST(:priority AS int)
+                ),
+                'rerun_trigger_reason',
+                CASE
+                    WHEN payload->>'rerun_trigger_reason' = 'user_request'
+                      OR CAST(:trigger_reason AS text) = 'user_request'
+                        THEN 'user_request'
+                    WHEN payload->>'rerun_trigger_reason' = 'feed_policy'
+                      OR CAST(:trigger_reason AS text) = 'feed_policy'
+                        THEN 'feed_policy'
+                    ELSE CAST(:trigger_reason AS text)
+                END,
+                'rerun_force_refetch',
+                COALESCE(CAST(payload->>'rerun_force_refetch' AS boolean), false)
+                  OR CAST(:force_refetch AS boolean),
+                'rerun_include_pdfs_override',
+                COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false)
+                  OR CAST(:include_pdfs_override AS boolean)
+            ),
+            updated_at = now()
+        WHERE job_type = 'mini_research'
+          AND dedupe_key = :dedupe_key
+          AND status = 'running'
+        RETURNING id
+        """
+    )
+    result = await session.execute(
+        sql,
+        {
+            "dedupe_key": dedupe_key,
+            "priority": priority,
+            "trigger_reason": trigger_reason,
+            "force_refetch": force_refetch,
+            "include_pdfs_override": include_pdfs_override,
+        },
+    )
+    return result.scalar_one_or_none()
+
+
+async def enqueue_or_merge_research_job(
+    session: AsyncSession,
+    *,
+    item_id: uuid.UUID,
+    feed_id: uuid.UUID | None,
+    trigger_reason: str = "feed_policy",
+    force_refetch: bool = False,
+    include_pdfs_override: bool = False,
+    is_backfill: bool = False,
+    skip_inheritance: bool = False,
+    run_id: uuid.UUID | None = None,
+    priority: int = 50,
+    max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
+) -> tuple[int | None, int | None]:
+    """Enqueue mini_research or atomically merge options into any active queued/running job (F-02).
+
+    Returns (queued_or_merged_job_id, rerun_marked_running_job_id).
+    """
+    dedupe_key = f"item:{item_id}"
+    queued_id = await _enqueue_or_merge_queued_research(
+        session,
+        dedupe_key=dedupe_key,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+        is_backfill=is_backfill,
+        skip_inheritance=skip_inheritance,
+    )
+    if queued_id is not None:
+        return queued_id, None
+
+    running_id = await mark_running_research_job_rerun(
+        session,
+        dedupe_key=dedupe_key,
+        priority=priority,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+    )
+    if running_id is not None:
+        return None, running_id
+
+    # Running job finished right between statements; retry insert/merge once
+    retry_id = await _enqueue_or_merge_queued_research(
+        session,
+        dedupe_key=dedupe_key,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+        is_backfill=is_backfill,
+        skip_inheritance=skip_inheritance,
     )
     return retry_id, None
 
@@ -623,8 +867,9 @@ async def release_job_without_attempt(
     claimed_attempt: int,
     run_after_delay_seconds: int = 30,
     error: str | None = None,
+    keep_attempt_count: bool = False,
 ) -> bool:
-    """Release a running job back to queued WITHOUT consuming an attempt (W-01, Q-4, W-02-F1)."""
+    """Release a running job back to queued (W-01, Q-4, W-02-F1, 1f F-02)."""
     delay = max(0, int(run_after_delay_seconds))
     values: dict[str, Any] = {
         "status": "queued",
@@ -634,11 +879,12 @@ async def release_job_without_attempt(
         "lease_expires_at": None,
         "heartbeat_at": None,
         "run_after": sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, delay),
-        "attempts": sa.func.greatest(Job.attempts - 1, 0),
         "priority": _requeue_priority_expr(),
         "payload": _strip_rerun_payload_expr(),
         "updated_at": sa.func.now(),
     }
+    if not keep_attempt_count:
+        values["attempts"] = sa.func.greatest(Job.attempts - 1, 0)
     if error is not None:
         values["last_error"] = error[:2000]
 
@@ -741,6 +987,9 @@ async def reap_stale_leases(
     on_cluster_dead_letter: (
         Callable[[uuid.UUID, str, dict[str, Any]], Awaitable[None]] | None
     ) = None,
+    on_research_dead_letter: (
+        Callable[[uuid.UUID, str, dict[str, Any]], Awaitable[None]] | None
+    ) = None,
     on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
@@ -749,13 +998,14 @@ async def reap_stale_leases(
     dead_poll_feeds: list[uuid.UUID] = []
     dead_extract_items: list[uuid.UUID] = []
     dead_cluster_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
+    dead_research_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     dead_enrich_items: list[uuid.UUID] = []
 
     async with session_factory() as session:
         locked = await try_advisory_xact_lock(session, LOCK_REAPER)
         if not locked:
             await session.rollback()
-            return ReapResult(0, 0, (), (), (), ())
+            return ReapResult(0, 0, (), (), (), (), ())
 
         rows = (
             (
@@ -809,6 +1059,10 @@ async def reap_stale_leases(
                     dead_extract_items.append(job.item_id)
                 elif job.job_type == "cluster_item" and job.item_id is not None:
                     dead_cluster_items.append(
+                        (job.item_id, dict(job.payload) if isinstance(job.payload, dict) else {})
+                    )
+                elif job.job_type == "mini_research" and job.item_id is not None:
+                    dead_research_items.append(
                         (job.item_id, dict(job.payload) if isinstance(job.payload, dict) else {})
                     )
                 elif job.job_type == "enrich_item" and job.item_id is not None:
@@ -870,6 +1124,58 @@ async def reap_stale_leases(
                 str(orphan_err) if orphan_err else LEASE_EXPIRED_ERROR,
                 dict(orphan_payload) if isinstance(orphan_payload, dict) else {},
             )
+    if on_research_dead_letter is not None:
+        handled_research_items: set[uuid.UUID] = set()
+        for item_id, payload in dead_research_items:
+            await on_research_dead_letter(item_id, LEASE_EXPIRED_ERROR, payload)
+            handled_research_items.add(item_id)
+
+        # C12 / X-03-F4: Idempotent repair sweep for failed mini_research jobs whose post-commit
+        # enrich_item chaining was lost to crash/SIGKILL.
+        async with session_factory() as repair_session:
+            orphan_res_rows = (
+                await repair_session.execute(
+                    sa.text(
+                        """
+                        SELECT DISTINCT ON (j.item_id)
+                               j.item_id,
+                               j.last_error,
+                               j.payload
+                        FROM jobs j
+                        JOIN items i ON i.id = j.item_id
+                        JOIN feeds f ON f.id = i.feed_id
+                        WHERE j.job_type = 'mini_research'
+                          AND j.status = 'failed'
+                          AND f.status = 'active'
+                          AND i.state = 'unread'
+                          AND NOT (j.item_id = ANY(CAST(:handled_ids AS uuid[])))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM item_enrichments ie
+                              WHERE ie.item_id = j.item_id AND ie.is_current IS TRUE
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM jobs j2
+                              WHERE j2.job_type IN ('mini_research', 'enrich_item')
+                                AND j2.item_id = j.item_id
+                                AND j2.status IN ('queued', 'running')
+                          )
+                        ORDER BY j.item_id, j.id DESC
+                        """
+                    ),
+                    {"handled_ids": list(handled_research_items)},
+                )
+            ).all()
+        for orphan_item_id, orphan_err, orphan_payload in orphan_res_rows:
+            orphan_uid = (
+                orphan_item_id
+                if isinstance(orphan_item_id, uuid.UUID)
+                else uuid.UUID(str(orphan_item_id))
+            )
+            await on_research_dead_letter(
+                orphan_uid,
+                str(orphan_err) if orphan_err else LEASE_EXPIRED_ERROR,
+                dict(orphan_payload) if isinstance(orphan_payload, dict) else {},
+            )
     if on_enrich_dead_letter is not None:
         for item_id in dead_enrich_items:
             await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)
@@ -881,6 +1187,7 @@ async def reap_stale_leases(
         dead_lettered_extract_items=tuple(dead_extract_items),
         dead_lettered_enrich_items=tuple(dead_enrich_items),
         dead_lettered_cluster_items=tuple(iid for iid, _ in dead_cluster_items),
+        dead_lettered_research_items=tuple(iid for iid, _ in dead_research_items),
     )
 
 

@@ -299,6 +299,10 @@ async def test_1d_t06_migration_0004_seed_upgrade_and_pre0004_sync(
         factory = build_sessionmaker(async_eng, strict_sync_guard=True)
         try:
             async with factory() as s:
+                # 0004 seeds 1d-v1; ensure_default_prompts upgrades to current defaults (1f-v1)
+                assert await ensure_default_prompts(s) == 2
+                await s.commit()
+                # Second call is idempotent
                 assert await ensure_default_prompts(s) == 0
                 await s.commit()
 

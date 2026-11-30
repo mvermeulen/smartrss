@@ -36,7 +36,7 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_job
+from smartrss.jobs.queue import enqueue_job
 from smartrss.security.safe_http import SSRFPolicy
 
 router = APIRouter(prefix="/api/v1/feeds", tags=["feeds"])
@@ -341,10 +341,10 @@ async def re_enrich_feed_unread(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
 
     eff_limit = limit if limit is not None else (body.limit if body is not None else 50)
-    item_ids = list(
+    items = list(
         (
             await session.execute(
-                sa.select(Item.id)
+                sa.select(Item)
                 .where(Item.feed_id == feed_id, Item.state == "unread")
                 .order_by(Item.fetched_at.desc(), Item.id.desc())
                 .limit(eff_limit)
@@ -354,18 +354,21 @@ async def re_enrich_feed_unread(
         .all()
     )
 
+    from smartrss.db.models import AppSettings
+    from smartrss.worker.stages.mini_research import chain_research_or_enrich
+
+    app_settings = await session.get(AppSettings, 1)
     enqueued_count = 0
     already_active_count = 0
-    for iid in item_ids:
-        job_id = await enqueue_job(
+    for item_row in items:
+        _jtype, job_id = await chain_research_or_enrich(
             session,
-            job_type="enrich_item",
-            dedupe_key=f"item:{iid}",
-            feed_id=feed_id,
-            item_id=iid,
+            item=item_row,
+            feed=feed,
+            settings=app_settings,
             priority=90,
-            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-            payload={"is_backfill": True},
+            is_backfill=True,
+            force_enrich=False,
             bump_existing=False,
         )
         if job_id is not None:

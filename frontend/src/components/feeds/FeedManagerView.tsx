@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
 import { estimateTokens } from "../../api/normalize";
 import type { FeedResponse, FeedUpdateRequest, OpmlImportResponse } from "../../types/api";
-import type { SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
+import type { SyncAppSettingsDTO, SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
 import { describeDeferredPoll, formatRelativePollTime } from "./feedSchedule";
 import { cleanPastedFeedUrl } from "./feedUrlInput";
 
@@ -13,12 +13,14 @@ export function FeedManagerView({
   apiClient,
   categories,
   feeds,
+  appSettings,
   onSyncAfterOnlineWrite,
 }: {
   isOnline: boolean;
   apiClient: SmartRSSApiClient | null;
   categories: readonly SyncCategoryDTO[];
   feeds: readonly SyncFeedDTO[];
+  appSettings?: SyncAppSettingsDTO | null;
   onSyncAfterOnlineWrite: () => Promise<void>;
 }) {
   // Add feed state
@@ -44,6 +46,10 @@ export function FeedManagerView({
   const [editCategoryId, setEditCategoryId] = useState("");
   const [editPoll, setEditPoll] = useState(60);
   const [editFullText, setEditFullText] = useState(true);
+  const [editResearchEnabled, setEditResearchEnabled] = useState(false);
+  const [editResearchFetchPdfs, setEditResearchFetchPdfs] = useState(false);
+  const [editResearchMaxHops, setEditResearchMaxHops] = useState(1);
+  const [editResearchGuidance, setEditResearchGuidance] = useState("");
   const [editInstructions, setEditInstructions] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const [reEnrichStatus, setReEnrichStatus] = useState<string | null>(null);
@@ -95,6 +101,12 @@ export function FeedManagerView({
     setEditCategoryId(feed.category_id ?? "");
     setEditPoll(feed.poll_interval_minutes);
     setEditFullText(feed.fetch_full_text);
+    setEditResearchEnabled(Boolean(feed.research_policy?.enabled));
+    setEditResearchFetchPdfs(Boolean(feed.research_policy?.fetch_pdfs));
+    setEditResearchMaxHops(
+      typeof feed.research_policy?.max_hops === "number" ? feed.research_policy.max_hops : 1,
+    );
+    setEditResearchGuidance(feed.research_policy?.guidance ?? "");
     setEditInstructions(feed.curation_instructions);
     setEditError(null);
     setConflictState(null);
@@ -165,6 +177,27 @@ export function FeedManagerView({
     }
     if (editPoll !== editingFeed.poll_interval_minutes) patch.poll_interval_minutes = editPoll;
     if (editFullText !== editingFeed.fetch_full_text) patch.fetch_full_text = editFullText;
+
+    const origEnabled = Boolean(editingFeed.research_policy?.enabled);
+    const origFetchPdfs = Boolean(editingFeed.research_policy?.fetch_pdfs);
+    const origMaxHops =
+      typeof editingFeed.research_policy?.max_hops === "number"
+        ? editingFeed.research_policy.max_hops
+        : 1;
+    const origGuidance = editingFeed.research_policy?.guidance ?? "";
+    if (
+      editResearchEnabled !== origEnabled ||
+      editResearchFetchPdfs !== origFetchPdfs ||
+      editResearchMaxHops !== origMaxHops ||
+      editResearchGuidance !== origGuidance
+    ) {
+      patch.research_policy = {
+        enabled: editResearchEnabled,
+        fetch_pdfs: editResearchFetchPdfs,
+        max_hops: editResearchMaxHops,
+        guidance: editResearchGuidance,
+      };
+    }
 
     const targetInstructions = overrideInstructions ?? editInstructions;
     if (targetInstructions !== editingFeed.curation_instructions) {
@@ -608,6 +641,76 @@ export function FeedManagerView({
                   />
                   Fetch full text
                 </label>
+              </div>
+              <div
+                data-testid="edit-feed-research-policy-section"
+                className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+              >
+                <div className="font-semibold text-slate-700 dark:text-slate-200">
+                  Mini-Research Policy
+                </div>
+                <div className="flex flex-wrap gap-4">
+                  <label className="flex items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      data-testid="edit-feed-research-enabled"
+                      checked={editResearchEnabled}
+                      onChange={(e) => setEditResearchEnabled(e.target.checked)}
+                    />
+                    Enable automatic mini-research
+                  </label>
+                  <label className="flex items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      data-testid="edit-feed-research-fetch-pdfs"
+                      checked={editResearchFetchPdfs}
+                      onChange={(e) => setEditResearchFetchPdfs(e.target.checked)}
+                    />
+                    Fetch &amp; parse linked PDFs
+                  </label>
+                </div>
+                <div>
+                  <label htmlFor="edit-feed-research-max-hops" className="block font-medium">
+                    Max link hops
+                  </label>
+                  <select
+                    id="edit-feed-research-max-hops"
+                    data-testid="edit-feed-research-max-hops"
+                    value={editResearchMaxHops}
+                    onChange={(e) => setEditResearchMaxHops(Number(e.target.value))}
+                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value={0}>0 — Direct URL only</option>
+                    <option value={1}>1 — Linked primary source</option>
+                    <option value={2}>2 — Landing page → PDF</option>
+                  </select>
+                  {appSettings?.research_max_hops_cap != null &&
+                    editResearchMaxHops > appSettings.research_max_hops_cap && (
+                      <p
+                        data-testid="edit-feed-hops-cap-hint"
+                        className="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
+                      >
+                        Global max-hops cap is currently {appSettings.research_max_hops_cap} in
+                        Settings (effective hops will be capped at{" "}
+                        {appSettings.research_max_hops_cap}).
+                      </p>
+                    )}
+                </div>
+                <div>
+                  <label htmlFor="edit-feed-research-guidance" className="block font-medium">
+                    Research guidance (optional, max 1,000 chars)
+                  </label>
+                  <textarea
+                    id="edit-feed-research-guidance"
+                    data-testid="edit-feed-research-guidance"
+                    rows={2}
+                    maxLength={1000}
+                    value={editResearchGuidance}
+                    onChange={(e) => setEditResearchGuidance(e.target.value)}
+                    placeholder="e.g. Follow linked arXiv papers and official GitHub benchmarks"
+                    className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
               </div>
               <div>
                 <div className="flex items-center justify-between gap-2">

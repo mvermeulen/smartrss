@@ -11,7 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validat
 from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.llm.prompts import FEED_INSTRUCTIONS_BUDGET_TOKENS, estimate_tokens
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
-from smartrss.sync.schemas import ItemEnrichmentDTO, SyncClusterDTO, SyncItemDTO
+from smartrss.sync.schemas import (
+    ItemEnrichmentDTO,
+    ResearchSourceDTO,
+    SyncClusterDTO,
+    SyncItemDTO,
+)
 
 
 class HealthResponse(BaseModel):
@@ -83,8 +88,8 @@ class CategoryResponse(BaseModel):
 class ResearchPolicySchema(BaseModel):
     enabled: bool = False
     fetch_pdfs: bool = False
-    guidance: str = ""
-    max_hops: int = Field(default=1, ge=1, le=3)
+    guidance: str = Field(default="", max_length=1000)
+    max_hops: int = Field(default=1, ge=0, le=2)
 
 
 class FeedCreateRequest(BaseModel):
@@ -328,6 +333,14 @@ class AppSettingsResponse(BaseModel):
     cluster_max_span_hours: int = 168
     cluster_borderline_llm_enabled: bool = True
     cluster_model_thresholds: dict[str, dict[str, float]] = Field(default_factory=dict)
+    research_enabled: bool = True
+    research_auto_heuristic_enabled: bool = False
+    research_max_sources_per_item: int = 2
+    research_max_pdf_mb: int = 20
+    research_max_html_mb: int = 5
+    research_max_pdf_pages: int = 50
+    research_max_hops_cap: int = 1
+    research_timeout_seconds: int = 30
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
 
@@ -349,6 +362,14 @@ class AppSettingsUpdateRequest(BaseModel):
     cluster_max_span_hours: int | None = Field(default=None, ge=1, le=2160)
     cluster_borderline_llm_enabled: bool | None = None
     cluster_model_thresholds: dict[str, Any] | None = None
+    research_enabled: bool | None = None
+    research_auto_heuristic_enabled: bool | None = None
+    research_max_sources_per_item: int | None = Field(default=None, ge=1, le=5)
+    research_max_pdf_mb: int | None = Field(default=None, ge=1, le=50)
+    research_max_html_mb: int | None = Field(default=None, ge=1, le=20)
+    research_max_pdf_pages: int | None = Field(default=None, ge=5, le=200)
+    research_max_hops_cap: int | None = Field(default=None, ge=1, le=2)
+    research_timeout_seconds: int | None = Field(default=None, ge=5, le=120)
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -444,6 +465,32 @@ class ReEnrichItemResponse(BaseModel):
     after_running_job: int | None = None
 
 
+class TriggerResearchRequest(BaseModel):
+    force_refetch: bool = True
+    include_pdfs: bool = False
+
+
+class TriggerResearchResponse(BaseModel):
+    item_id: uuid.UUID
+    job_id: int | None
+    status: Literal["queued", "rerun_marked"]
+    force_refetch: bool
+
+
+class ResearchSourceDetailDTO(ResearchSourceDTO):
+    """Online inspection DTO for GET /api/v1/items/{id}/research-sources (1f §8.1)."""
+
+    hop_depth: int = 0
+    fetched_at: datetime | None = None
+    excerpt_chars: int = 0
+
+
+class ItemResearchSourcesResponse(BaseModel):
+    item_id: uuid.UUID
+    inherited_from_item_id: uuid.UUID | None = None
+    sources: list[ResearchSourceDetailDTO] = Field(default_factory=list)
+
+
 class ReEnrichFeedRequest(BaseModel):
     limit: int = Field(default=50, ge=1, le=200)
 
@@ -484,7 +531,7 @@ class SearchItemDTO(BaseModel):
     ingest_sync_seq: int
     enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
-    research_sources: list[Any] = Field(default_factory=list)
+    research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
     user_feedback: Any | None = None
     updated_at: datetime
 

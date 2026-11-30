@@ -265,6 +265,12 @@ class Item(Base):
     raw_summary: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_text: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_body_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    extracted_links: Mapped[list[dict[str, str]]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
     extraction_status: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="pending")
     entry_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     content_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
@@ -457,6 +463,31 @@ class AppSettings(Base):
         sa.DateTime(timezone=True), nullable=True
     )
     embed_last_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    # Milestone 1f synced mini-research guardrail columns
+    research_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    research_auto_heuristic_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
+    research_max_sources_per_item: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=2, server_default=sa.text("2")
+    )
+    research_max_pdf_mb: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=20, server_default=sa.text("20")
+    )
+    research_max_html_mb: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=5, server_default=sa.text("5")
+    )
+    research_max_pdf_pages: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=50, server_default=sa.text("50")
+    )
+    research_max_hops_cap: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=1, server_default=sa.text("1")
+    )
+    research_timeout_seconds: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=30, server_default=sa.text("30")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -632,5 +663,44 @@ class ItemEmbedding(Base):
     input_hash: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     embedding: Mapped[list[float]] = mapped_column(PgVector(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ResearchSource(Base):
+    __tablename__ = "research_sources"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    canonical_source_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    source_type: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    title: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    trigger_reason: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    fetch_status: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    hop_depth: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=1, server_default=sa.text("1")
+    )
+    extracted_excerpt: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    truncated: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
+    page_count: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    content_bytes: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    content_fetched_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    fetched_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

@@ -25,6 +25,7 @@ from smartrss.db.models import (
     ItemTag,
     Job,
     PromptConfig,
+    ResearchSource,
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
@@ -35,6 +36,10 @@ from smartrss.domain.clustering import (
     is_dedupable_canonical_url,
 )
 from smartrss.domain.fts_text import strip_html_to_plain_text
+from smartrss.domain.research import (
+    compute_research_sources_fingerprint,
+    should_auto_research,
+)
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
     complete_job_with_payload,
@@ -52,15 +57,18 @@ from smartrss.llm.adapter import (
 )
 from smartrss.llm.prompts import (
     MIN_ARTICLE_CONTENT_TOKENS,
+    MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
     BuiltEnrichmentPrompt,
     PromptConfigOverflowError,
+    ResearchSourcePromptInput,
     build_enrichment_prompt,
     compute_overflow_retry_article_budget,
+    compute_overflow_retry_research_budget,
     resolve_effective_model,
 )
 from smartrss.llm.schema import NormalizedTag
-from smartrss.search.fts import rebuild_item_search_vector
+from smartrss.search.fts import load_research_source_titles_batch, rebuild_item_search_vector
 from smartrss.worker.stages.cluster_item import recompute_cluster_metadata
 
 logger = logging.getLogger(__name__)
@@ -70,7 +78,7 @@ BACKFILL_CHUNK_SIZE = 500
 
 @dataclass(frozen=True, slots=True)
 class EnrichInputFingerprint:
-    """Snapshot of enrichment inputs taken before LLM I/O for stale-read detection (C1, W-02)."""
+    """Snapshot of enrichment inputs before LLM I/O for stale-read detection (C1, W-02, 1f)."""
 
     entry_hash: str | None
     content_hash: str | None
@@ -79,6 +87,7 @@ class EnrichInputFingerprint:
     interest_profile_version: int | None
     system_prompt_id: uuid.UUID
     user_prompt_id: uuid.UUID
+    research_sources_fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,6 +461,9 @@ async def _try_lazy_inherit_enrichment(
         copied_slugs = await _copy_item_tags_from_primary(
             session, source_item_id=primary_id, target_item_id=item_id
         )
+        inh_titles_map = await load_research_source_titles_batch(
+            session, [item_id], inherited_from_by_item={item_id: primary_id}
+        )
         await rebuild_item_search_vector(
             session,
             item_id=item_id,
@@ -464,6 +476,8 @@ async def _try_lazy_inherit_enrichment(
             tldr=primary_enr.tldr,
             takeaways=list(primary_enr.takeaways) if primary_enr.takeaways else (),
             tags=copied_slugs,
+            research_context=primary_enr.research_context,
+            research_source_titles=inh_titles_map.get(item_id, ()),
             fts_language=cfg.fts_language,
         )
 
@@ -553,8 +567,23 @@ async def run_enrich_item(
         item_has_completed = False
         inherit_candidate: tuple[uuid.UUID, bool] | None = None
         primary_has_active_job = False
+        ok_research_rows: list[ResearchSource] = []
         if item_feed is not None:
             cur_item_row, cur_feed_row = item_feed
+            ok_research_rows = list(
+                (
+                    await session.execute(
+                        sa.select(ResearchSource)
+                        .where(
+                            ResearchSource.item_id == item_id,
+                            ResearchSource.fetch_status == "ok",
+                        )
+                        .order_by(ResearchSource.created_at.asc(), ResearchSource.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
             cur_status = (
                 await session.execute(
                     sa.select(ItemEnrichment.status).where(
@@ -564,30 +593,82 @@ async def run_enrich_item(
                 )
             ).scalar_one_or_none()
             item_has_completed = cur_status == "completed"
+            job_payload_dict = dict(job.payload) if isinstance(job.payload, dict) else {}
+            skip_inherit_flag = bool(
+                job_payload_dict.get("skip_inheritance") or job_payload_dict.get("force")
+            )
 
-            # Lazy exact-URL inheritance check (J-01, §5.3)
+            # Lazy exact-URL inheritance check (J-01, 1e §5.3, 1f F-05)
             if (
                 job.priority != 10
+                and not skip_inherit_flag
+                and not ok_research_rows
                 and not item_has_completed
                 and cur_feed_row.status == "active"
                 and cur_item_row.state == "unread"
                 and cur_item_row.cluster_id is not None
             ):
                 inherit_candidate = await _find_inheritance_primary(session, item_row=cur_item_row)
-                if inherit_candidate is not None and not inherit_candidate[1]:
-                    primary_id = inherit_candidate[0]
-                    active_id = (
-                        await session.execute(
-                            sa.select(Job.id)
-                            .where(
-                                Job.job_type == "enrich_item",
-                                Job.dedupe_key == f"item:{primary_id}",
-                                Job.status.in_(("queued", "running")),
-                            )
-                            .limit(1)
+                if inherit_candidate is not None:
+                    primary_id, primary_completed = inherit_candidate
+                    app_settings_row = await session.get(AppSettings, 1)
+                    dup_needs_research, _ = should_auto_research(
+                        item_raw_url=cur_item_row.raw_url,
+                        item_canonical_url=cur_item_row.canonical_url,
+                        extracted_links=list(cur_item_row.extracted_links or ()),
+                        raw_summary=cur_item_row.raw_summary,
+                        feed_status=cur_feed_row.status,
+                        feed_research_policy=cur_feed_row.research_policy,
+                        research_enabled=(
+                            bool(app_settings_row.research_enabled)
+                            if app_settings_row is not None
+                            else True
+                        ),
+                        research_auto_heuristic_enabled=(
+                            bool(app_settings_row.research_auto_heuristic_enabled)
+                            if app_settings_row is not None
+                            else False
+                        ),
+                        research_max_hops_cap=(
+                            int(app_settings_row.research_max_hops_cap)
+                            if app_settings_row is not None
+                            else 1
+                        ),
+                    )
+                    if dup_needs_research:
+                        from smartrss.worker.stages.mini_research import (
+                            primary_satisfies_duplicate_research_policy,
                         )
-                    ).scalar_one_or_none()
-                    primary_has_active_job = active_id is not None
+
+                        prim_ok, prim_active = await primary_satisfies_duplicate_research_policy(
+                            session,
+                            primary_item_id=primary_id,
+                            duplicate_feed=cur_feed_row,
+                        )
+                        if primary_completed and not prim_ok and not prim_active:
+                            # Primary's enrichment does not satisfy duplicate's feed policy (F-05)
+                            inherit_candidate = None
+                        elif not primary_completed and not prim_ok and not prim_active:
+                            # Primary is not researching to satisfy duplicate's policy (F-05)
+                            inherit_candidate = None
+                        elif primary_completed and prim_active:
+                            # Primary has mini_research in flight; defer rather than inherit stale
+                            inherit_candidate = (primary_id, False)
+                            primary_has_active_job = True
+
+                    if inherit_candidate is not None and not inherit_candidate[1]:
+                        active_id = (
+                            await session.execute(
+                                sa.select(Job.id)
+                                .where(
+                                    Job.job_type.in_(("mini_research", "enrich_item")),
+                                    Job.dedupe_key == f"item:{primary_id}",
+                                    Job.status.in_(("queued", "running")),
+                                )
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        primary_has_active_job = active_id is not None
 
     if item_feed is None:
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
@@ -696,6 +777,23 @@ async def run_enrich_item(
 
     profile_version = profile.version if profile is not None else None
     profile_md = profile.profile_markdown if profile is not None else ""
+    research_prompt_inputs: list[ResearchSourcePromptInput] = [
+        ResearchSourcePromptInput(
+            source_url=rs.source_url,
+            source_type=rs.source_type,
+            title=rs.title,
+            page_count=rs.page_count,
+            excerpt=rs.extracted_excerpt,
+        )
+        for rs in ok_research_rows
+        if rs.extracted_excerpt and rs.extracted_excerpt.strip()
+    ]
+    step2_research_fp = compute_research_sources_fingerprint(
+        [
+            (rs.canonical_source_url, rs.fetch_status, rs.extracted_excerpt)
+            for rs in ok_research_rows
+        ]
+    )
     step2_fingerprint = EnrichInputFingerprint(
         entry_hash=item_row.entry_hash,
         content_hash=item_row.content_hash,
@@ -704,18 +802,27 @@ async def run_enrich_item(
         interest_profile_version=profile_version,
         system_prompt_id=sys_prompt.id,
         user_prompt_id=usr_prompt.id,
+        research_sources_fingerprint=step2_research_fp,
     )
 
-    # Step 3: Prompt assembly & lock-free LLM HTTP I/O with context-overflow recovery (Y-10)
+    # Step 3: Prompt assembly & lock-free LLM I/O with overflow recovery (Y-10, 1f F-07)
     effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
 
     def _build_prompt(
         *,
         article_budget_override: int | None = None,
+        research_budget_override: int | None = None,
+        include_research_sources: bool = True,
         summary_only: bool = False,
         force_prompt_truncated: bool = False,
     ) -> BuiltEnrichmentPrompt:
         try:
+            want_rc = include_research_sources and not summary_only and bool(research_prompt_inputs)
+            eff_max_out = (
+                max(cfg.llm_max_output_tokens, 1280)
+                if want_rc and llm_adapter.effective_num_ctx >= 4096
+                else cfg.llm_max_output_tokens
+            )
             return build_enrichment_prompt(
                 system_template=sys_prompt.template_text,
                 user_template=usr_prompt.template_text,
@@ -730,8 +837,11 @@ async def run_enrich_item(
                 item_extracted_text=item_row.extracted_text,
                 item_raw_summary=item_row.raw_summary,
                 effective_num_ctx=llm_adapter.effective_num_ctx,
-                max_output_tokens=cfg.llm_max_output_tokens,
+                max_output_tokens=eff_max_out,
                 article_budget_override=article_budget_override,
+                research_sources=research_prompt_inputs,
+                research_budget_override=research_budget_override,
+                include_research_sources=include_research_sources,
                 summary_only=summary_only,
                 force_prompt_truncated=force_prompt_truncated,
             )
@@ -751,19 +861,31 @@ async def run_enrich_item(
             context_holder.append(meta)
         return meta
 
+    async def _call_enrich(prompt_obj: BuiltEnrichmentPrompt) -> EnrichmentCallResult:
+        if prompt_obj.has_research_sources:
+            return await llm_adapter.enrich(
+                prompt_obj.messages,
+                model=effective_model,
+                estimated_prompt_tokens=prompt_obj.estimated_prompt_tokens,
+                estimated_system_tokens=prompt_obj.estimated_system_tokens,
+                include_research_context=True,
+            )
+        return await llm_adapter.enrich(
+            prompt_obj.messages,
+            model=effective_model,
+            estimated_prompt_tokens=prompt_obj.estimated_prompt_tokens,
+            estimated_system_tokens=prompt_obj.estimated_system_tokens,
+        )
+
     built = _build_prompt()
     ctx_meta = _update_ctx(built)
 
     call_result: EnrichmentCallResult | None = None
     try:
-        call_result = await llm_adapter.enrich(
-            built.messages,
-            model=effective_model,
-            estimated_prompt_tokens=built.estimated_prompt_tokens,
-            estimated_system_tokens=built.estimated_system_tokens,
-        )
+        call_result = await _call_enrich(built)
     except (LLMContextLengthError, LLMContextTruncatedError) as overflow_exc:
         last_overflow: LLMContextLengthError | LLMContextTruncatedError = overflow_exc
+        had_initial_research = built.has_research_sources
         retry_budget = compute_overflow_retry_article_budget(
             previous_article_budget=built.article_budget_tokens,
             previous_article_estimated_tokens=built.article_estimated_tokens,
@@ -773,6 +895,19 @@ async def run_enrich_item(
             max_output_tokens=cfg.llm_max_output_tokens,
             context_limit_tokens=last_overflow.context_limit_tokens,
         )
+        retry_research_budget = (
+            compute_overflow_retry_research_budget(
+                previous_research_budget=built.research_budget_tokens,
+                previous_research_estimated_tokens=built.research_estimated_tokens,
+                estimated_prompt_tokens=built.estimated_prompt_tokens,
+                actual_prompt_tokens=last_overflow.actual_prompt_tokens,
+                effective_num_ctx=llm_adapter.effective_num_ctx,
+                max_output_tokens=cfg.llm_max_output_tokens,
+                context_limit_tokens=last_overflow.context_limit_tokens,
+            )
+            if had_initial_research
+            else 0
+        )
         logger.warning(
             "enrich_prompt_context_overflow_recovering",
             extra={
@@ -781,27 +916,44 @@ async def run_enrich_item(
                 "actual_prompt_tokens": last_overflow.actual_prompt_tokens,
                 "previous_article_budget": built.article_budget_tokens,
                 "retry_article_budget": retry_budget,
+                "previous_research_budget": built.research_budget_tokens,
+                "retry_research_budget": retry_research_budget,
             },
         )
 
-        # 1. Shrunk-article retry scaled by runtime's actual token count (or half budget)
+        # 1. Shrunk article (+ shrunk research when >= MIN_RESEARCH_FALLBACK_TOKENS) retry (F-07)
         if retry_budget >= MIN_ARTICLE_CONTENT_TOKENS and built.article_estimated_tokens > 0:
+            use_shrunk_research = (
+                had_initial_research and retry_research_budget >= MIN_RESEARCH_FALLBACK_TOKENS
+            )
+            if not had_initial_research or use_shrunk_research:
+                built = _build_prompt(
+                    article_budget_override=retry_budget,
+                    research_budget_override=retry_research_budget if use_shrunk_research else 0,
+                    include_research_sources=use_shrunk_research,
+                    force_prompt_truncated=True,
+                )
+                ctx_meta = _update_ctx(built)
+                try:
+                    call_result = await _call_enrich(built)
+                except (LLMContextLengthError, LLMContextTruncatedError) as retry_exc:
+                    last_overflow = retry_exc
+
+        # 1b. Research-free retry (1f F-07: drop research excerpts BEFORE cutting to summary_only)
+        if call_result is None and had_initial_research:
+            rf_article_budget = max(MIN_ARTICLE_CONTENT_TOKENS, retry_budget)
             built = _build_prompt(
-                article_budget_override=retry_budget,
+                article_budget_override=rf_article_budget,
+                include_research_sources=False,
                 force_prompt_truncated=True,
             )
             ctx_meta = _update_ctx(built)
             try:
-                call_result = await llm_adapter.enrich(
-                    built.messages,
-                    model=effective_model,
-                    estimated_prompt_tokens=built.estimated_prompt_tokens,
-                    estimated_system_tokens=built.estimated_system_tokens,
-                )
-            except (LLMContextLengthError, LLMContextTruncatedError) as retry_exc:
-                last_overflow = retry_exc
+                call_result = await _call_enrich(built)
+            except (LLMContextLengthError, LLMContextTruncatedError) as rf_exc:
+                last_overflow = rf_exc
 
-        # 2. Summary-only fallback (title + metadata + stripped RSS summary, marked truncated)
+        # 2. Summary-only fallback (title + metadata + stripped RSS summary, no research, Y-10)
         if call_result is None:
             used_extracted = item_row.extraction_status == "ok" and bool(
                 item_row.extracted_text and item_row.extracted_text.strip()
@@ -818,34 +970,26 @@ async def run_enrich_item(
                     built = _build_prompt(
                         summary_only=True,
                         article_budget_override=summary_cap,
+                        include_research_sources=False,
                         force_prompt_truncated=True,
                     )
                     ctx_meta = _update_ctx(built)
                     try:
-                        call_result = await llm_adapter.enrich(
-                            built.messages,
-                            model=effective_model,
-                            estimated_prompt_tokens=built.estimated_prompt_tokens,
-                            estimated_system_tokens=built.estimated_system_tokens,
-                        )
+                        call_result = await _call_enrich(built)
                     except (LLMContextLengthError, LLMContextTruncatedError) as sum_exc:
                         last_overflow = sum_exc
 
-        # 3. Metadata-only fallback when summary also overflowed or was absent
+        # 3. Metadata-only fallback when summary also overflowed or was absent (Y-10)
         if call_result is None and built.article_estimated_tokens > 0:
             built = _build_prompt(
                 summary_only=True,
                 article_budget_override=0,
+                include_research_sources=False,
                 force_prompt_truncated=True,
             )
             ctx_meta = _update_ctx(built)
             try:
-                call_result = await llm_adapter.enrich(
-                    built.messages,
-                    model=effective_model,
-                    estimated_prompt_tokens=built.estimated_prompt_tokens,
-                    estimated_system_tokens=built.estimated_system_tokens,
-                )
+                call_result = await _call_enrich(built)
             except (LLMContextLengthError, LLMContextTruncatedError) as meta_exc:
                 last_overflow = meta_exc
 
@@ -995,7 +1139,7 @@ async def run_enrich_item(
                 depth_type=output.depth_type,
                 relevance_tier=output.relevance_tier,
                 relevance_rationale=output.relevance_rationale,
-                research_context=None,
+                research_context=output.research_context if built.has_research_sources else None,
                 feed_instructions_hash=built.feed_instructions_hash,
                 prompt_truncated=built.prompt_truncated,
                 prompt_eval_ms=metrics.prompt_eval_ms,
@@ -1010,6 +1154,9 @@ async def run_enrich_item(
         saved_slugs = await _upsert_tags_and_replace_item_tags(
             session, item_id=item_id, tag_pairs=call_result.tags
         )
+        saved_research_context = output.research_context if built.has_research_sources else None
+        own_titles_map = await load_research_source_titles_batch(session, [item_id])
+        own_source_titles = own_titles_map.get(item_id, ())
 
         await rebuild_item_search_vector(
             session,
@@ -1023,6 +1170,8 @@ async def run_enrich_item(
             tldr=output.tldr,
             takeaways=output.takeaways,
             tags=saved_slugs,
+            research_context=saved_research_context,
+            research_source_titles=own_source_titles,
             fts_language=cfg.fts_language,
         )
 
@@ -1075,7 +1224,7 @@ async def run_enrich_item(
                         depth_type=output.depth_type,
                         relevance_tier=output.relevance_tier,
                         relevance_rationale=output.relevance_rationale,
-                        research_context=None,
+                        research_context=saved_research_context,
                         feed_instructions_hash=built.feed_instructions_hash,
                         prompt_truncated=built.prompt_truncated,
                         prompt_eval_ms=0,
@@ -1090,6 +1239,9 @@ async def run_enrich_item(
                 peer_slugs = await _upsert_tags_and_replace_item_tags(
                     session, item_id=peer_id, tag_pairs=call_result.tags
                 )
+                peer_titles_map = await load_research_source_titles_batch(
+                    session, [peer_id], inherited_from_by_item={peer_id: item_id}
+                )
                 await rebuild_item_search_vector(
                     session,
                     item_id=peer_id,
@@ -1102,6 +1254,8 @@ async def run_enrich_item(
                     tldr=output.tldr,
                     takeaways=output.takeaways,
                     tags=peer_slugs,
+                    research_context=saved_research_context,
+                    research_source_titles=peer_titles_map.get(peer_id, ()),
                     fts_language=cfg.fts_language,
                 )
                 sync_events.append(SyncEvent("item", peer_id, "upsert"))
@@ -1114,10 +1268,25 @@ async def run_enrich_item(
             if cluster_ev is not None:
                 sync_events.append(cluster_ev)
 
-        # Re-check input fingerprint & completed_payload.rerun_requested (W-02, C1)
+        # Re-check input fingerprint & completed_payload.rerun_requested (W-02, C1, 1f §7.4.1)
         cur_feed = await session.get(Feed, locked_item.feed_id)
         cur_sys, cur_usr = await _load_active_prompts(session)
         cur_profile = await _load_active_interest_profile(session)
+        cur_ok_res = (
+            await session.execute(
+                sa.select(
+                    ResearchSource.canonical_source_url,
+                    ResearchSource.fetch_status,
+                    ResearchSource.extracted_excerpt,
+                ).where(
+                    ResearchSource.item_id == item_id,
+                    ResearchSource.fetch_status == "ok",
+                )
+            )
+        ).all()
+        cur_research_fp = compute_research_sources_fingerprint(
+            [(r.canonical_source_url, r.fetch_status, r.extracted_excerpt) for r in cur_ok_res]
+        )
         fingerprint_changed = (
             locked_item.entry_hash != step2_fingerprint.entry_hash
             or locked_item.content_hash != step2_fingerprint.content_hash
@@ -1132,6 +1301,7 @@ async def run_enrich_item(
             )
             or (cur_sys is not None and cur_sys.id != step2_fingerprint.system_prompt_id)
             or (cur_usr is not None and cur_usr.id != step2_fingerprint.user_prompt_id)
+            or cur_research_fp != step2_fingerprint.research_sources_fingerprint
         )
         rerun_requested = bool((completed_payload or {}).get("rerun_requested"))
         if fingerprint_changed or rerun_requested:
@@ -1292,7 +1462,7 @@ async def backfill_unenriched_items(
 
             rows = (
                 await session.execute(
-                    sa.select(Item.id, Item.feed_id)
+                    sa.select(Item, Feed)
                     .join(Feed, Feed.id == Item.feed_id)
                     .where(*conds)
                     .order_by(Item.id.asc())
@@ -1303,18 +1473,21 @@ async def backfill_unenriched_items(
             if not rows:
                 break
 
-            for item_id, feed_id in rows:
+            from smartrss.worker.stages.mini_research import chain_research_or_enrich
+
+            app_settings = await session.get(AppSettings, 1)
+            for item_row, feed_row in rows:
                 eligible_count += 1
-                job_id = await enqueue_job(
+                _jtype, job_id = await chain_research_or_enrich(
                     session,
-                    job_type="enrich_item",
-                    dedupe_key=f"item:{item_id}",
-                    feed_id=feed_id,
-                    item_id=item_id,
+                    item=item_row,
+                    feed=feed_row,
+                    settings=app_settings,
                     priority=90,
-                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                    payload={"is_backfill": True, "source": "upgrade_backfill"},
+                    is_backfill=True,
+                    force_enrich=False,
                     bump_existing=False,
+                    extra_enrich_payload={"source": "upgrade_backfill"},
                 )
                 if job_id is not None:
                     enqueued_count += 1
@@ -1322,7 +1495,7 @@ async def backfill_unenriched_items(
                     already_active_count += 1
 
             await session.commit()
-            last_id = rows[-1][0]
+            last_id = rows[-1][0].id
 
     return BackfillResult(
         eligible_count=eligible_count,

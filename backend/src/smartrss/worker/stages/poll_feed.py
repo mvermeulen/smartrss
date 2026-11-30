@@ -787,11 +787,24 @@ async def _poll_after_precheck(
                 and entry.entry_hash != existing_item.entry_hash
             )
         ]
-        # H-03: Preserve current enrichment & tag FTS terms when existing items update at poll time
+        # H-03 / D7: Preserve current enrichment, tag & research FTS terms on poll-time updates
+        upd_item_ids = [ex.id for ex, _ in to_update]
         upd_enr_map, upd_tags_map = (
-            await _load_batch_enrichment_and_tags(session, [ex.id for ex, _ in to_update])
+            await _load_batch_enrichment_and_tags(session, upd_item_ids) if to_update else ({}, {})
+        )
+        from smartrss.search.fts import load_research_source_titles_batch
+
+        upd_inherited_map: dict[uuid.UUID, uuid.UUID] = {
+            iid: enr["inherited_from_item_id"]
+            for iid, enr in upd_enr_map.items()
+            if enr.get("status") == "inherited" and enr.get("inherited_from_item_id") is not None
+        }
+        upd_src_titles_map = (
+            await load_research_source_titles_batch(
+                session, upd_item_ids, inherited_from_by_item=upd_inherited_map
+            )
             if to_update
-            else ({}, {})
+            else {}
         )
         fts_entries: list[SearchVectorInput] = []
         for existing_item, entry in to_update:
@@ -827,6 +840,11 @@ async def _poll_after_precheck(
                 if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
                 else ()
             )
+            cur_research_context = (
+                cur_enr["research_context"]
+                if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
+                else None
+            )
             fts_entries.append(
                 SearchVectorInput(
                     item_id=existing_item.id,
@@ -839,6 +857,8 @@ async def _poll_after_precheck(
                     tldr=cur_tldr,
                     takeaways=cur_takeaways,
                     tags=tuple(upd_tags_map.get(existing_item.id, ())),
+                    research_context=cur_research_context,
+                    research_source_titles=tuple(upd_src_titles_map.get(existing_item.id, ())),
                 )
             )
             items_updated += 1

@@ -73,6 +73,35 @@ export function CurationSettingsPanel({
   );
   const [clusteringMsg, setClusteringMsg] = useState<string | null>(null);
 
+  // 1f Mini-Research & PDF Guardrails settings
+  const [researchEnabled, setResearchEnabled] = useState(
+    appSettings?.research_enabled ?? DEFAULT_APP_SETTINGS.research_enabled,
+  );
+  const [researchAutoHeuristic, setResearchAutoHeuristic] = useState(
+    appSettings?.research_auto_heuristic_enabled ??
+      DEFAULT_APP_SETTINGS.research_auto_heuristic_enabled,
+  );
+  const [researchMaxSources, setResearchMaxSources] = useState(
+    appSettings?.research_max_sources_per_item ??
+      DEFAULT_APP_SETTINGS.research_max_sources_per_item,
+  );
+  const [researchMaxPdfMb, setResearchMaxPdfMb] = useState(
+    appSettings?.research_max_pdf_mb ?? DEFAULT_APP_SETTINGS.research_max_pdf_mb,
+  );
+  const [researchMaxHtmlMb, setResearchMaxHtmlMb] = useState(
+    appSettings?.research_max_html_mb ?? DEFAULT_APP_SETTINGS.research_max_html_mb,
+  );
+  const [researchMaxPdfPages, setResearchMaxPdfPages] = useState(
+    appSettings?.research_max_pdf_pages ?? DEFAULT_APP_SETTINGS.research_max_pdf_pages,
+  );
+  const [researchMaxHopsCap, setResearchMaxHopsCap] = useState(
+    appSettings?.research_max_hops_cap ?? DEFAULT_APP_SETTINGS.research_max_hops_cap,
+  );
+  const [researchTimeoutSecs, setResearchTimeoutSecs] = useState(
+    appSettings?.research_timeout_seconds ?? DEFAULT_APP_SETTINGS.research_timeout_seconds,
+  );
+  const [researchMsg, setResearchMsg] = useState<string | null>(null);
+
   // Interest profile state
   const [profile, setProfile] = useState<InterestProfileResponse | null>(null);
   const [profileDraft, setProfileDraft] = useState(cachedInterestProfile?.profile_markdown ?? "");
@@ -138,6 +167,30 @@ export function CurationSettingsPanel({
         setAutoMergeThreshold(map[key].auto_merge_threshold);
         setBorderlineThreshold(map[key].borderline_threshold);
       }
+      setResearchEnabled(appSettings.research_enabled ?? DEFAULT_APP_SETTINGS.research_enabled);
+      setResearchAutoHeuristic(
+        appSettings.research_auto_heuristic_enabled ??
+          DEFAULT_APP_SETTINGS.research_auto_heuristic_enabled,
+      );
+      setResearchMaxSources(
+        appSettings.research_max_sources_per_item ??
+          DEFAULT_APP_SETTINGS.research_max_sources_per_item,
+      );
+      setResearchMaxPdfMb(
+        appSettings.research_max_pdf_mb ?? DEFAULT_APP_SETTINGS.research_max_pdf_mb,
+      );
+      setResearchMaxHtmlMb(
+        appSettings.research_max_html_mb ?? DEFAULT_APP_SETTINGS.research_max_html_mb,
+      );
+      setResearchMaxPdfPages(
+        appSettings.research_max_pdf_pages ?? DEFAULT_APP_SETTINGS.research_max_pdf_pages,
+      );
+      setResearchMaxHopsCap(
+        appSettings.research_max_hops_cap ?? DEFAULT_APP_SETTINGS.research_max_hops_cap,
+      );
+      setResearchTimeoutSecs(
+        appSettings.research_timeout_seconds ?? DEFAULT_APP_SETTINGS.research_timeout_seconds,
+      );
     }
   }, [appSettings]);
 
@@ -343,6 +396,58 @@ export function CurationSettingsPanel({
       await onSettingsUpdated();
     } catch (err) {
       setClusteringMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const researchValidationError = (() => {
+    if (!Number.isInteger(researchMaxSources) || researchMaxSources < 1 || researchMaxSources > 5) {
+      return "Max sources per item must be an integer between 1 and 5.";
+    }
+    if (!Number.isInteger(researchMaxPdfMb) || researchMaxPdfMb < 1 || researchMaxPdfMb > 50) {
+      return "Max PDF size must be an integer between 1 and 50 MB.";
+    }
+    if (!Number.isInteger(researchMaxHtmlMb) || researchMaxHtmlMb < 1 || researchMaxHtmlMb > 20) {
+      return "Max HTML size must be an integer between 1 and 20 MB.";
+    }
+    if (
+      !Number.isInteger(researchMaxPdfPages) ||
+      researchMaxPdfPages < 5 ||
+      researchMaxPdfPages > 200
+    ) {
+      return "Max PDF pages must be an integer between 5 and 200.";
+    }
+    if (!Number.isInteger(researchMaxHopsCap) || researchMaxHopsCap < 1 || researchMaxHopsCap > 2) {
+      return "Global max hops cap must be 1 or 2.";
+    }
+    if (
+      !Number.isInteger(researchTimeoutSecs) ||
+      researchTimeoutSecs < 5 ||
+      researchTimeoutSecs > 120
+    ) {
+      return "Per-source timeout must be an integer between 5 and 120 seconds.";
+    }
+    return null;
+  })();
+
+  const handleSaveResearch = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiClient || !isOnline || researchValidationError) return;
+    setResearchMsg(null);
+    try {
+      await apiClient.updateSettings({
+        research_enabled: researchEnabled,
+        research_auto_heuristic_enabled: researchAutoHeuristic,
+        research_max_sources_per_item: researchMaxSources,
+        research_max_pdf_mb: researchMaxPdfMb,
+        research_max_html_mb: researchMaxHtmlMb,
+        research_max_pdf_pages: researchMaxPdfPages,
+        research_max_hops_cap: researchMaxHopsCap,
+        research_timeout_seconds: researchTimeoutSecs,
+      });
+      setResearchMsg("Mini-research & PDF guardrails saved.");
+      await onSettingsUpdated();
+    } catch (err) {
+      setResearchMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -627,6 +732,166 @@ export function CurationSettingsPanel({
               className="text-emerald-700 dark:text-emerald-400"
             >
               {clusteringMsg}
+            </span>
+          )}
+        </div>
+      </form>
+
+      {/* 1f Mini-Research & PDF Guardrails */}
+      <form
+        data-testid="research-settings-form"
+        onSubmit={handleSaveResearch}
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Mini-Research &amp; PDF Guardrails</h2>
+            <p className="text-[11px] text-slate-500">
+              Controls selective primary-source fetching (arXiv, papers, docs, repos) and sandboxed
+              PDF extraction limits.
+            </p>
+          </div>
+          {!isOnline && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Read-only while detached
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="research-enabled-checkbox"
+              disabled={!isOnline}
+              checked={researchEnabled}
+              onChange={(e) => setResearchEnabled(e.target.checked)}
+            />
+            Enable Mini-Research Globally
+          </label>
+
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="research-auto-heuristic-checkbox"
+              disabled={!isOnline || !researchEnabled}
+              checked={researchAutoHeuristic}
+              onChange={(e) => setResearchAutoHeuristic(e.target.checked)}
+            />
+            Auto-Detect Primary Sources Across All Feeds
+          </label>
+
+          <div>
+            <label className="block font-medium">Max Sources per Item (1–5)</label>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              data-testid="research-max-sources-input"
+              disabled={!isOnline}
+              value={researchMaxSources}
+              onChange={(e) => setResearchMaxSources(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Global Max Link Hops Cap (1–2)</label>
+            <input
+              type="number"
+              min={1}
+              max={2}
+              data-testid="research-max-hops-cap-input"
+              disabled={!isOnline}
+              value={researchMaxHopsCap}
+              onChange={(e) => setResearchMaxHopsCap(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Max PDF Size (1–50 MB)</label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              data-testid="research-max-pdf-mb-input"
+              disabled={!isOnline}
+              value={researchMaxPdfMb}
+              onChange={(e) => setResearchMaxPdfMb(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Max HTML Size (1–20 MB)</label>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              data-testid="research-max-html-mb-input"
+              disabled={!isOnline}
+              value={researchMaxHtmlMb}
+              onChange={(e) => setResearchMaxHtmlMb(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Max PDF Pages Parsed (5–200)</label>
+            <input
+              type="number"
+              min={5}
+              max={200}
+              data-testid="research-max-pdf-pages-input"
+              disabled={!isOnline}
+              value={researchMaxPdfPages}
+              onChange={(e) => setResearchMaxPdfPages(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+
+          <div>
+            <label className="block font-medium">Per-Source Timeout (5–120 seconds)</label>
+            <input
+              type="number"
+              min={5}
+              max={120}
+              data-testid="research-timeout-seconds-input"
+              disabled={!isOnline}
+              value={researchTimeoutSecs}
+              onChange={(e) => setResearchTimeoutSecs(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+
+        {researchValidationError && (
+          <p
+            role="alert"
+            data-testid="research-settings-error"
+            className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400"
+          >
+            {researchValidationError}
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            data-testid="save-research-settings-btn"
+            disabled={!isOnline || Boolean(researchValidationError)}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save Research Guardrails
+          </button>
+          {researchMsg && (
+            <span
+              role="status"
+              data-testid="research-settings-status"
+              className="text-emerald-700 dark:text-emerald-400"
+            >
+              {researchMsg}
             </span>
           )}
         </div>

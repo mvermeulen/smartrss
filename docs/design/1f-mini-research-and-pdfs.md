@@ -1,6 +1,6 @@
 # Component Design 1f: Mini-Research & Sandboxed PDFs
 
-> **Status:** **Approved** *(by the project owner 2026-11-30; drafted 2026-11-30; design review [`F-01`–`F-14`](../reviews/2026-11-30-1f-design-review.md) addressed and verified 2026-11-30 with owner decisions `Q-1`–`Q-5` incorporated)*
+> **Status:** **Implemented — In Implementation Review** *(design Approved by the project owner 2026-11-30; design review [`F-01`–`F-14`](../reviews/2026-11-30-1f-design-review.md) addressed and verified 2026-11-30 with owner decisions `Q-1`–`Q-5` incorporated; implementation complete on branch `milestone/1f` 2026-11-30, awaiting implementation review)*
 > **Milestone:** `1f` — Mini-Research & Sandboxed PDFs ([Requirements §6](../requirements.md#6-milestones--phasing))
 > **Requirements Covered:** `FR-RES-01`, `FR-RES-02`, `FR-RES-03`, `FR-FEED-06`, `FR-LLM-01`, `FR-SYNC-01`, `FR-SYNC-03`, `FR-STATE-04` (FTS & detached search parity for `research_context` and source titles), `FR-UI-01`, `FR-UI-02`, `NFR-SEC-02`, `NFR-SEC-03`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)
@@ -639,3 +639,10 @@ Once this design is reviewed and marked **`Approved`** by the project owner:
 2. **Slice 2 — Domain & Worker Stage**: `smartrss/domain/research.py`, `worker/stages/mini_research.py`, `cluster_item` chaining, `worker/runner.py` registration + dead-letter handler + `pipeline_runs.items_researched`, CLI commands + `1f-T06`..`1f-T09`, `1f-T13`.
 3. **Slice 3 — Enrichment, FTS, Cluster Rep & API/Sync**: Prompt `1f-v1`, conditional schema, `Y-10` budget/overflow split, `EnrichInputFingerprint`, FTS writers, `select_cluster_representative`, REST endpoints + batch `ResearchSourceDTO` hydration + `1f-T10`..`1f-T12`.
 4. **Slice 4 — Frontend UI, Local Search & E2E**: `ReadingPane`, `FeedManagerView`, `CurationSettingsPanel`, `localSearch.ts`, `vitest` + Playwright E2E + `live_llm` smoke test (`1f-T14`..`1f-T16`), doc sync (`docs/data-model.md`, `docs/architecture.md`, `docs/README.md`, `docs/design/README.md`), and full `make check` before implementation review.
+
+### 12.1 Implementation Verification Notes (2026-11-30)
+- **Implementation refinements recorded during Slices 1–4**:
+  - `_escape_untrusted_text` in `backend/src/smartrss/llm/prompts.py` neutralizes both opening (`<tag>`) and closing (`</tag>`) fence tags inside untrusted source/article content.
+  - `ensure_default_prompts` preserves any operator-configured `model_override` when upgrading an active `origin='default'` prompt row from `1d-v1` to `1f-v1`.
+  - `extract/runner.py` always extracts `<title>` from HTML pages even when `extract_links=False` (e.g., hop-1 HTML sources under `effective_max_hops=1`) so `research_sources.title` is populated accurately.
+- **`1f-T16` Live LLM Benchmark** (local Ollama `http://127.0.0.1:11434`, `qwen3.5:35b-a3b-q8_0-ctx256k`, `LLM_NUM_CTX=8192`, `LLM_DISABLE_THINKING=True`, real isolated PyMuPDF subprocess over 2-page synthetic arXiv PDF with adversarial closing-tag prompt-injection probe): **PASS** (`wall_ms=32249`, `prompt_tokens=1293`, `completion_tokens=449`, `tier=4`; `research_context` grounded in extracted H200 speedup/recall/limitation metrics with zero prompt-injection execution).

@@ -15,6 +15,7 @@ import type {
   DeviceResponse,
   FeedResponse,
   InterestProfileResponse,
+  ItemResearchSourcesResponse,
   ItemResponse,
   PipelineRunResponse,
   PromptConfigResponse,
@@ -27,6 +28,7 @@ import type {
 } from "../types/api";
 import type {
   ItemEnrichmentDTO,
+  ResearchSourceDTO,
   SyncAppSettingsDTO,
   SyncBootstrapResponse,
   SyncCategoryDTO,
@@ -65,7 +67,43 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   cluster_max_span_hours: 168,
   cluster_borderline_llm_enabled: true,
   cluster_model_thresholds: {},
+  research_enabled: true,
+  research_auto_heuristic_enabled: false,
+  research_max_sources_per_item: 2,
+  research_max_pdf_mb: 20,
+  research_max_html_mb: 5,
+  research_max_pdf_pages: 50,
+  research_max_hops_cap: 1,
+  research_timeout_seconds: 30,
 };
+
+function normalizeResearchSource(dto: ResearchSourceDTO): ResearchSourceDTO {
+  return {
+    ...dto,
+    id: dto.id ? dto.id.toLowerCase() : undefined,
+    truncated: Boolean(dto.truncated),
+    page_count: dto.page_count ?? null,
+    content_bytes: dto.content_bytes ?? null,
+    error_message: dto.error_message ?? null,
+  };
+}
+
+export function normalizeItemResearchSources(
+  dto: ItemResearchSourcesResponse,
+): ItemResearchSourcesResponse {
+  return {
+    item_id: dto.item_id.toLowerCase(),
+    inherited_from_item_id: dto.inherited_from_item_id
+      ? dto.inherited_from_item_id.toLowerCase()
+      : null,
+    sources: (dto.sources ?? []).map((src) => ({
+      ...normalizeResearchSource(src),
+      hop_depth: src.hop_depth ?? 0,
+      fetched_at: toCanonicalIsoOrNull(src.fetched_at),
+      excerpt_chars: src.excerpt_chars ?? 0,
+    })),
+  };
+}
 
 function normalizeItemEnrichment(
   dto: ItemEnrichmentDTO | null | undefined,
@@ -148,7 +186,7 @@ export function normalizeSyncItem(dto: SyncItemDTO): SyncItemDTO {
     updated_at: toCanonicalIso(dto.updated_at),
     enrichment: normalizeItemEnrichment(dto.enrichment),
     tags: dto.tags ?? [],
-    research_sources: dto.research_sources ?? [],
+    research_sources: (dto.research_sources ?? []).map(normalizeResearchSource),
     user_feedback: dto.user_feedback
       ? {
           ...dto.user_feedback,
@@ -193,6 +231,18 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
       dto.cluster_borderline_llm_enabled ?? DEFAULT_APP_SETTINGS.cluster_borderline_llm_enabled,
     cluster_model_thresholds:
       dto.cluster_model_thresholds ?? DEFAULT_APP_SETTINGS.cluster_model_thresholds,
+    research_enabled: dto.research_enabled ?? DEFAULT_APP_SETTINGS.research_enabled,
+    research_auto_heuristic_enabled:
+      dto.research_auto_heuristic_enabled ?? DEFAULT_APP_SETTINGS.research_auto_heuristic_enabled,
+    research_max_sources_per_item:
+      dto.research_max_sources_per_item ?? DEFAULT_APP_SETTINGS.research_max_sources_per_item,
+    research_max_pdf_mb: dto.research_max_pdf_mb ?? DEFAULT_APP_SETTINGS.research_max_pdf_mb,
+    research_max_html_mb: dto.research_max_html_mb ?? DEFAULT_APP_SETTINGS.research_max_html_mb,
+    research_max_pdf_pages:
+      dto.research_max_pdf_pages ?? DEFAULT_APP_SETTINGS.research_max_pdf_pages,
+    research_max_hops_cap: dto.research_max_hops_cap ?? DEFAULT_APP_SETTINGS.research_max_hops_cap,
+    research_timeout_seconds:
+      dto.research_timeout_seconds ?? DEFAULT_APP_SETTINGS.research_timeout_seconds,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -320,7 +370,7 @@ export function normalizeSearchItem(dto: SearchItemDTO): SearchItemDTO {
     updated_at: toCanonicalIso(dto.updated_at),
     enrichment: normalizeItemEnrichment(dto.enrichment),
     tags: dto.tags ?? [],
-    research_sources: dto.research_sources ?? [],
+    research_sources: (dto.research_sources ?? []).map(normalizeResearchSource),
   };
 }
 

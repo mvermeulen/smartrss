@@ -92,6 +92,21 @@ class SyncInterestProfileDTO(BaseModel):
     profile_markdown: str
 
 
+class ResearchSourceDTO(BaseModel):
+    """Slim synced primary-source metadata DTO (omits extracted_excerpt; ADR 0005, 1f §8.2)."""
+
+    id: uuid.UUID
+    source_url: str
+    source_type: Literal["pdf", "arxiv", "html", "repo", "other"]
+    title: str | None = None
+    trigger_reason: Literal["feed_policy", "heuristic", "user_request"]
+    fetch_status: Literal["pending", "ok", "skipped_guardrail", "failed"]
+    page_count: int | None = None
+    content_bytes: int | None = None
+    truncated: bool = False
+    error_message: str | None = None
+
+
 class SyncItemDTO(BaseModel):
     """Metadata-only forward-compatible item aggregate (1b-D02, 1b-D06, 1d §7.1)."""
 
@@ -119,7 +134,7 @@ class SyncItemDTO(BaseModel):
     ingest_sync_seq: int
     enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
-    research_sources: list[Any] = Field(default_factory=list)
+    research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
     user_feedback: Any | None = None
     updated_at: datetime
 
@@ -143,6 +158,14 @@ class SyncAppSettingsDTO(BaseModel):
     cluster_max_span_hours: int = 168
     cluster_borderline_llm_enabled: bool = True
     cluster_model_thresholds: dict[str, dict[str, float]] = Field(default_factory=dict)
+    research_enabled: bool = True
+    research_auto_heuristic_enabled: bool = False
+    research_max_sources_per_item: int = 2
+    research_max_pdf_mb: int = 20
+    research_max_html_mb: int = 5
+    research_max_pdf_pages: int = 50
+    research_max_hops_cap: int = 1
+    research_timeout_seconds: int = 30
     updated_at: datetime
 
 

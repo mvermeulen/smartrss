@@ -25,6 +25,7 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ResearchSource,
     SyncChange,
     SyncState,
 )
@@ -107,6 +108,14 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "cluster_max_span_hours",
         "cluster_borderline_llm_enabled",
         "cluster_model_thresholds",
+        "research_enabled",
+        "research_auto_heuristic_enabled",
+        "research_max_sources_per_item",
+        "research_max_pdf_mb",
+        "research_max_html_mb",
+        "research_max_pdf_pages",
+        "research_max_hops_cap",
+        "research_timeout_seconds",
     }
 )
 
@@ -133,6 +142,7 @@ SYNCED_TABLES: frozenset[str] = frozenset(
         "interest_profiles",
         "item_enrichments",
         "item_tags",
+        "research_sources",
     }
 )
 
@@ -297,6 +307,8 @@ def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | 
     if isinstance(obj, ItemEnrichment):
         return ("item", obj.item_id)
     if isinstance(obj, ItemTag):
+        return ("item", obj.item_id)
+    if isinstance(obj, ResearchSource):
         return ("item", obj.item_id)
     return None
 

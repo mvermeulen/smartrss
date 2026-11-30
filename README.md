@@ -2,7 +2,7 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d` & `1e` (`Implemented & Approved`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), and Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)). Next: Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)) — design `Approved` 2026-11-30, implementation pending.
+> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d` & `1e` (`Implemented & Approved`) and Milestone `1f` (`Implemented — In Implementation Review`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), and Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)). Next: Feedback & Evaluation ([`1g`](docs/design/README.md)) — pending design.
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -96,7 +96,7 @@ docker compose exec -T api smartrss feeds import-opml - < ./feeds.opml
 docker compose exec -T api smartrss feeds export-opml > ./feeds-export.opml
 ```
 
-## Settings CLI (`1a` / `1d`)
+## Settings & Mini-Research CLI (`1a` / `1d` / `1f`)
 
 Initial `DEFAULT_*` env vars seed `app_settings` only during the first migration; the database is authoritative thereafter:
 ```bash
@@ -113,6 +113,17 @@ docker compose exec api smartrss settings set enrichment_schedule_mode cron_wind
 docker compose exec api smartrss settings set enrichment_cron_expression "0 */2 * * *"
 docker compose exec api smartrss settings set enrichment_window_minutes 60
 docker compose exec api smartrss settings set enrichment_timezone America/Denver
+# Milestone 1f mini-research guardrails and on-demand "Dig Deeper"
+docker compose exec api smartrss settings set research_enabled true
+docker compose exec api smartrss settings set research_auto_heuristic_enabled false
+docker compose exec api smartrss settings set research_max_sources_per_item 2
+docker compose exec api smartrss settings set research_max_pdf_mb 20
+docker compose exec api smartrss settings set research_max_html_mb 5
+docker compose exec api smartrss settings set research_max_pdf_pages 50
+docker compose exec api smartrss settings set research_max_hops_cap 1
+docker compose exec api smartrss settings set research_timeout_seconds 30
+docker compose exec api smartrss research run <item_id> --force-refetch --include-pdfs
+docker compose run --rm -T worker smartrss worker run-once --stage research --json
 ```
 
 ## Local LLM Enrichment Setup (`1d`)
@@ -268,4 +279,4 @@ make test-e2e            # Playwright E2E suite (1c-T09–1c-T15) against real A
 
 SmartRSS is released under the [MIT License](LICENSE).
 
-Third-party dependencies keep their own licences. In particular, the PDF extraction backend planned for milestone `1f`, [PyMuPDF](https://pymupdf.readthedocs.io/), is dual-licensed under the **GNU AGPL-3.0** or a commercial licence from Artifex. Running SmartRSS for yourself places no obligations on you. However, anyone who *distributes* SmartRSS together with PyMuPDF (for example a published Docker image or bundled package) must meet the AGPL-3.0 terms for that distribution.
+Third-party dependencies keep their own licences. In particular, the sandboxed PDF extraction backend introduced in milestone `1f`, [PyMuPDF](https://pymupdf.readthedocs.io/) (`pymupdf>=1.28.2,<1.29`), is dual-licensed under the **GNU AGPL-3.0** or a commercial licence from Artifex. Running SmartRSS for yourself places no obligations on you. However, anyone who *distributes* SmartRSS together with PyMuPDF (for example a published Docker image or bundled package) must meet the AGPL-3.0 terms for that distribution.

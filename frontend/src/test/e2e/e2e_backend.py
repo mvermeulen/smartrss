@@ -29,6 +29,7 @@ from smartrss.db.models import (
     ItemTag,
     Job,
     PipelineRun,
+    ResearchSource,
     StageMetric,
     SyncMutation,
     Tag,
@@ -71,9 +72,9 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 await conn.execute(
                     sa.text(
                         "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                        "item_embeddings, cluster_exclusions, item_enrichments, item_tags, tags, "
-                        "items, clusters, feeds, categories, sync_changes, pairing_codes, devices "
-                        "RESTART IDENTITY CASCADE"
+                        "research_sources, item_embeddings, cluster_exclusions, item_enrichments, "
+                        "item_tags, tags, items, clusters, feeds, categories, sync_changes, "
+                        "pairing_codes, devices RESTART IDENTITY CASCADE"
                     )
                 )
                 await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
@@ -112,6 +113,10 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                         "cluster_max_span_hours = 168, cluster_borderline_llm_enabled = TRUE, "
                         "cluster_model_thresholds = '{}'::jsonb, "
                         "embed_unavailable_since = NULL, embed_last_error = NULL, "
+                        "research_enabled = TRUE, research_auto_heuristic_enabled = FALSE, "
+                        "research_max_sources_per_item = 2, research_max_pdf_mb = 20, "
+                        "research_max_html_mb = 5, research_max_pdf_pages = 50, "
+                        "research_max_hops_cap = 1, research_timeout_seconds = 30, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -435,6 +440,69 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 events.append(SyncEvent("cluster", c2_id, "upsert"))
                 out["cluster_ids"] = [str(c1_id), str(c2_id)]
 
+            if args.research_fixtures and len(items_to_add) >= 1:
+                target_item = items_to_add[0]
+                session.add(
+                    ItemEnrichment(
+                        item_id=target_item.id,
+                        model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                        status="completed",
+                        tldr="Analysis of next-generation attention kernel scaling.",
+                        takeaways=[
+                            "Introduces fused warp-specialized kernels.",
+                            "Benchmarked on H200 clusters at 128K sequence length.",
+                        ],
+                        depth_type="paper-report",
+                        relevance_tier=5,
+                        relevance_rationale="Directly matches distributed systems and ML profile.",
+                        research_context=(
+                            "ArXiv primary paper confirms QuantumTensorZero achieves 2.8x "
+                            "throughput on H200 GPUs with zero accuracy regression."
+                        ),
+                        is_current=True,
+                    )
+                )
+                session.add_all(
+                    [
+                        ResearchSource(
+                            id=uuid.uuid4(),
+                            item_id=target_item.id,
+                            source_url="https://arxiv.org/pdf/2601.42424.pdf",
+                            canonical_source_url="https://arxiv.org/pdf/2601.42424.pdf",
+                            source_type="arxiv",
+                            title="QuantumTensorZero Paper",
+                            trigger_reason="feed_policy",
+                            fetch_status="ok",
+                            hop_depth=1,
+                            extracted_excerpt="QuantumTensorZero primary paper excerpt.",
+                            truncated=False,
+                            page_count=16,
+                            content_bytes=2_400_000,
+                            content_fetched_at=now - timedelta(seconds=10),
+                            fetched_at=now - timedelta(seconds=10),
+                            created_at=now - timedelta(seconds=10),
+                        ),
+                        ResearchSource(
+                            id=uuid.uuid4(),
+                            item_id=target_item.id,
+                            source_url="https://example.org/appendix.pdf",
+                            canonical_source_url="https://example.org/appendix.pdf",
+                            source_type="pdf",
+                            title="Appendix Benchmarks PDF",
+                            trigger_reason="feed_policy",
+                            fetch_status="skipped_guardrail",
+                            hop_depth=1,
+                            error_message=(
+                                'PDF fetching is disabled for this feed (enable "Fetch PDFs '
+                                'for this feed" to parse)'
+                            ),
+                            fetched_at=now,
+                            created_at=now,
+                        ),
+                    ]
+                )
+                await session.flush()
+
             for item in items_to_add:
                 events.append(SyncEvent("item", item.id, "upsert"))
 
@@ -619,9 +687,7 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
             clusters = (await session.execute(sa.select(Cluster))).scalars().all()
             exclusion_count = int(
                 (
-                    await session.execute(
-                        sa.select(sa.func.count()).select_from(ClusterExclusion)
-                    )
+                    await session.execute(sa.select(sa.func.count()).select_from(ClusterExclusion))
                 ).scalar_one()
             )
             feeds = (await session.execute(sa.select(Feed))).scalars().all()
@@ -660,10 +726,18 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
                         "category_id": str(f.category_id) if f.category_id else None,
                         "config_version": f.config_version,
                         "curation_instructions": f.curation_instructions,
+                        "research_policy": dict(f.research_policy or {}),
                     }
                     for f in feeds
                 },
-                "jobs": {str(j.id): {"status": j.status, "job_type": j.job_type} for j in jobs},
+                "jobs": {
+                    str(j.id): {
+                        "status": j.status,
+                        "job_type": j.job_type,
+                        "item_id": str(j.item_id) if j.item_id else None,
+                    }
+                    for j in jobs
+                },
                 "devices": {
                     str(d.id): {
                         "name": d.name,
@@ -716,6 +790,7 @@ def main() -> int:
     p_seed.add_argument("--include-expired", action="store_true")
     p_seed.add_argument("--enriched-fixtures", action="store_true")
     p_seed.add_argument("--cluster-fixtures", action="store_true")
+    p_seed.add_argument("--research-fixtures", action="store_true")
 
     p_pair = sub.add_parser("pair-code")
     p_pair.add_argument("--name", default="Second Device")

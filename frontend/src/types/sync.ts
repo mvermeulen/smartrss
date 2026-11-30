@@ -65,9 +65,14 @@ export interface ItemEnrichmentDTO {
 export interface ResearchSourceDTO {
   id?: string;
   source_url: string;
-  source_type: string;
+  source_type: "pdf" | "arxiv" | "html" | "repo" | "other" | string;
   title: string | null;
-  fetch_status: string;
+  trigger_reason?: "feed_policy" | "heuristic" | "user_request" | string;
+  fetch_status: "pending" | "ok" | "skipped_guardrail" | "failed" | string;
+  page_count?: number | null;
+  content_bytes?: number | null;
+  truncated?: boolean;
+  error_message?: string | null;
 }
 
 export interface UserFeedbackDTO {
@@ -142,6 +147,14 @@ export interface SyncAppSettingsDTO {
   cluster_max_span_hours?: number;
   cluster_borderline_llm_enabled?: boolean;
   cluster_model_thresholds?: Record<string, ClusterModelThresholdEntry>;
+  research_enabled?: boolean;
+  research_auto_heuristic_enabled?: boolean;
+  research_max_sources_per_item?: number;
+  research_max_pdf_mb?: number;
+  research_max_html_mb?: number;
+  research_max_pdf_pages?: number;
+  research_max_hops_cap?: number;
+  research_timeout_seconds?: number;
   updated_at: string;
 }
 

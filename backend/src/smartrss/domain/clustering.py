@@ -66,6 +66,7 @@ class ClusterMemberInfo:
     extraction_status: str
     enrichment_status: str | None
     relevance_tier: int | None
+    has_research_context: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,7 +406,7 @@ def select_cluster_representative(members: Sequence[ClusterMemberInfo]) -> Clust
     if not members:
         raise ValueError("Cannot select representative from an empty cluster")
 
-    def _rank_key(member: ClusterMemberInfo) -> tuple[int, int, int, datetime, str]:
+    def _rank_key(member: ClusterMemberInfo) -> tuple[int, int, int, int, datetime, str]:
         is_enriched = member.enrichment_status in ENRICHED_STATUSES
         tier = member.relevance_tier if (is_enriched and member.relevance_tier is not None) else 0
         if member.enrichment_status == "completed":
@@ -414,8 +415,16 @@ def select_cluster_representative(members: Sequence[ClusterMemberInfo]) -> Clust
             status_rank = 1
         else:
             status_rank = 0
+        research_rank = 1 if (is_enriched and member.has_research_context) else 0
         extraction_rank = 1 if member.extraction_status == "ok" else 0
-        return (-tier, -status_rank, -extraction_rank, member.fetched_at, str(member.id))
+        return (
+            -tier,
+            -status_rank,
+            -research_rank,
+            -extraction_rank,
+            member.fetched_at,
+            str(member.id),
+        )
 
     return min(members, key=_rank_key)
 

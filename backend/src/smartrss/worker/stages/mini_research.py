@@ -1,0 +1,1476 @@
+"""Bounded, sandboxed mini_research worker stage and chain_research_or_enrich helper (1f §6)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from smartrss.config import get_settings
+from smartrss.db.models import (
+    AppSettings,
+    Feed,
+    Item,
+    ItemEnrichment,
+    ItemTag,
+    Job,
+    ResearchSource,
+    StageMetric,
+    Tag,
+)
+from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+from smartrss.domain.clustering import ENRICHED_STATUSES, has_distinct_commentary
+from smartrss.domain.research import (
+    ResearchCandidate,
+    TriggerReason,
+    compute_per_item_deadline_seconds,
+    discover_candidates,
+    discover_hop2_candidate,
+    effective_max_hops_for,
+    extract_links_from_summary_html,
+    sanitize_research_error,
+    should_auto_research,
+)
+from smartrss.extract.client import extract_html_isolated, extract_pdf_isolated
+from smartrss.jobs.queue import (
+    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    DEFAULT_RESEARCH_MAX_ATTEMPTS,
+    enqueue_or_mark_rerun,
+    enqueue_or_merge_research_job,
+    release_job_without_attempt,
+)
+from smartrss.search.fts import load_research_source_titles_batch, rebuild_item_search_vector
+from smartrss.security.safe_http import (
+    DomainRateLimiter,
+    ResponseTooLargeError,
+    SafeHttpClient,
+    SafeHttpError,
+    SSRFBlockedError,
+    TooManyRedirectsError,
+    UnsupportedEncodingError,
+    UnsupportedMediaTypeError,
+    parse_media_type,
+)
+
+logger = logging.getLogger(__name__)
+
+RESEARCH_CACHE_DAYS = 7
+RESEARCH_TRANSIENT_RETRY_DELAY_SECONDS = 60
+RESEARCH_TRANSIENT_MAX_ATTEMPTS = 2
+MAX_HTML_EXCERPT_CHARS = 32_000
+MAX_SOURCE_TITLE_CHARS = 500
+MIN_HOP2_REMAINING_SECONDS = 5.0
+
+ALLOWED_RESEARCH_MEDIA_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "application/x-pdf",
+        "text/html",
+        "application/xhtml+xml",
+        "text/plain",
+    }
+)
+PDF_MEDIA_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "application/x-pdf",
+        "application/octet-stream",
+    }
+)
+_CHARSET_RE = re.compile(r"charset=([^\s;]+)", re.IGNORECASE)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchInputFingerprint:
+    """Snapshot of research inputs taken before Step 2 I/O for stale-read detection (C1)."""
+
+    raw_url: str
+    research_enabled: bool
+    effective_fetch_pdfs: bool
+    effective_max_hops: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedSourceSnapshot:
+    source_type: str
+    title: str | None
+    extracted_excerpt: str | None
+    truncated: bool
+    page_count: int | None
+    content_bytes: int | None
+    content_fetched_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _FetchedSourceOutcome:
+    source_url: str
+    canonical_source_url: str
+    source_type: str
+    title: str | None
+    trigger_reason: TriggerReason
+    fetch_status: str  # "ok" | "skipped_guardrail" | "failed"
+    hop_depth: int
+    extracted_excerpt: str | None = None
+    truncated: bool = False
+    page_count: int | None = None
+    content_bytes: int | None = None
+    error_message: str | None = None
+    preserved_content_fetched_at: datetime | None = None
+    is_transient_failure: bool = False
+    harvested_links: tuple[dict[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MiniResearchOutcome:
+    metric_status: str  # "ok" | "skipped" | "failed" | "released"
+    completed_atomically: bool = True
+    lease_lost: bool = False
+    sources_ok: int = 0
+    sources_skipped: int = 0
+    sources_failed: int = 0
+    rerun_enqueued: bool = False
+    cache_hits: int = 0
+
+
+def _extract_charset(content_type: str | None) -> str | None:
+    if not content_type:
+        return None
+    m = _CHARSET_RE.search(content_type)
+    if not m:
+        return None
+    return m.group(1).strip("\"'")
+
+
+def _clean_plain_excerpt(text: str, *, max_chars: int = MAX_HTML_EXCERPT_CHARS) -> tuple[str, bool]:
+    cleaned = _CONTROL_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned, False
+    return cleaned[:max_chars].rstrip(), True
+
+
+async def primary_satisfies_duplicate_research_policy(
+    session: AsyncSession,
+    *,
+    primary_item_id: uuid.UUID,
+    duplicate_feed: Feed,
+) -> tuple[bool, bool]:
+    """Check whether exact-URL primary A satisfies duplicate B's research policy (F-05).
+
+    Returns (primary_completed_satisfies, primary_active_job_satisfies).
+    """
+    dup_rp = duplicate_feed.research_policy or {}
+    dup_needs_pdf = bool(dup_rp.get("fetch_pdfs", False))
+
+    # 1. Check primary's existing research_sources
+    src_rows = (
+        await session.execute(
+            sa.select(
+                ResearchSource.fetch_status,
+                ResearchSource.source_type,
+                ResearchSource.error_message,
+            ).where(ResearchSource.item_id == primary_item_id)
+        )
+    ).all()
+    has_ok = any(r.fetch_status == "ok" for r in src_rows)
+    pdf_blocked_by_policy = any(
+        r.fetch_status == "skipped_guardrail"
+        and r.source_type in ("pdf", "arxiv")
+        and r.error_message is not None
+        and "pdf fetching is disabled" in r.error_message.lower()
+        for r in src_rows
+    )
+    primary_completed_satisfies = has_ok and (not dup_needs_pdf or not pdf_blocked_by_policy)
+
+    # 2. Check if primary has an active mini_research job whose policy satisfies B
+    active_job = (
+        await session.execute(
+            sa.select(Job.payload, Feed.research_policy)
+            .join(Item, Item.id == Job.item_id)
+            .join(Feed, Feed.id == Item.feed_id)
+            .where(
+                Job.job_type == "mini_research",
+                Job.dedupe_key == f"item:{primary_item_id}",
+                Job.status.in_(("queued", "running")),
+            )
+            .limit(1)
+        )
+    ).one_or_none()
+    primary_active_satisfies = False
+    if active_job is not None:
+        job_payload = active_job.payload if isinstance(active_job.payload, dict) else {}
+        prim_rp = active_job.research_policy if isinstance(active_job.research_policy, dict) else {}
+        prim_fetch_pdfs = bool(prim_rp.get("fetch_pdfs", False)) or bool(
+            job_payload.get("include_pdfs_override", False)
+        )
+        primary_active_satisfies = (not dup_needs_pdf) or prim_fetch_pdfs
+
+    return primary_completed_satisfies, primary_active_satisfies
+
+
+async def _find_exact_url_primary_in_cluster(
+    session: AsyncSession,
+    *,
+    item: Item,
+) -> Item | None:
+    if item.cluster_id is None:
+        return None
+    rows = (
+        (
+            await session.execute(
+                sa.select(Item)
+                .where(
+                    Item.cluster_id == item.cluster_id,
+                    Item.id != item.id,
+                    Item.canonical_url == item.canonical_url,
+                    Item.feed_id != item.feed_id,
+                )
+                .order_by(Item.fetched_at.asc(), Item.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for cand in rows:
+        if (cand.fetched_at, str(cand.id)) < (item.fetched_at, str(item.id)):
+            return cand
+    return None
+
+
+async def chain_research_or_enrich(
+    session: AsyncSession,
+    *,
+    item: Item,
+    feed: Feed,
+    settings: AppSettings | None = None,
+    priority: int = 50,
+    run_id: uuid.UUID | None = None,
+    is_backfill: bool = False,
+    force_enrich: bool = False,
+    bump_existing: bool = True,
+    extra_enrich_payload: dict[str, Any] | None = None,
+) -> tuple[str, int | None]:
+    """Shared routing helper for ALL 4 automated enrichment entry points (1f §5.2, F-04, F-05).
+
+    Routes through mini_research whenever the item qualifies under should_auto_research, has no
+    existing ok research_sources, and is not covered by a policy-satisfying exact-URL primary.
+    Returns (enqueued_job_type, job_id_or_none).
+    """
+    from smartrss.jobs.queue import enqueue_job
+
+    app_settings = settings or await session.get(AppSettings, 1)
+    research_enabled = bool(app_settings.research_enabled) if app_settings is not None else True
+    auto_heuristic = (
+        bool(app_settings.research_auto_heuristic_enabled) if app_settings is not None else False
+    )
+    max_hops_cap = int(app_settings.research_max_hops_cap) if app_settings is not None else 1
+
+    should_run, trigger_reason = should_auto_research(
+        item_raw_url=item.raw_url,
+        item_canonical_url=item.canonical_url,
+        extracted_links=list(item.extracted_links or ()),
+        raw_summary=item.raw_summary,
+        feed_status=feed.status,
+        feed_research_policy=feed.research_policy,
+        research_enabled=research_enabled,
+        research_auto_heuristic_enabled=auto_heuristic,
+        research_max_hops_cap=max_hops_cap,
+    )
+
+    skip_inheritance = False
+    if should_run and trigger_reason is not None:
+        # Skip if item already has ok research_sources (e.g. backfill or re-cluster after research)
+        existing_ok = (
+            await session.execute(
+                sa.select(ResearchSource.id)
+                .where(
+                    ResearchSource.item_id == item.id,
+                    ResearchSource.fetch_status == "ok",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_ok is not None:
+            should_run = False
+
+    if should_run and trigger_reason is not None:
+        # Policy-aware exact-URL duplicate skip (F-05)
+        primary = await _find_exact_url_primary_in_cluster(session, item=item)
+        if primary is not None and not has_distinct_commentary(
+            item_raw_summary=item.raw_summary,
+            item_content_hash=item.content_hash,
+            primary_raw_summary=primary.raw_summary,
+            primary_extracted_text=(
+                primary.extracted_text if primary.extraction_status == "ok" else None
+            ),
+            primary_content_hash=primary.content_hash,
+        ):
+            prim_ok, prim_active = await primary_satisfies_duplicate_research_policy(
+                session,
+                primary_item_id=primary.id,
+                duplicate_feed=feed,
+            )
+            if prim_ok or prim_active:
+                should_run = False
+            else:
+                # Duplicate's own feed requires research that primary does not satisfy (F-05)
+                skip_inheritance = True
+
+    if should_run and trigger_reason is not None:
+        res_prio = 30 if force_enrich else (90 if is_backfill else priority)
+        if not bump_existing:
+            job_id = await enqueue_job(
+                session,
+                job_type="mini_research",
+                dedupe_key=f"item:{item.id}",
+                feed_id=item.feed_id,
+                item_id=item.id,
+                run_id=run_id,
+                priority=res_prio,
+                max_attempts=DEFAULT_RESEARCH_MAX_ATTEMPTS,
+                payload={
+                    "trigger_reason": trigger_reason,
+                    "force_refetch": False,
+                    "include_pdfs_override": False,
+                    "is_backfill": is_backfill and not force_enrich,
+                    "skip_inheritance": skip_inheritance,
+                },
+                bump_existing=False,
+            )
+            return "mini_research", job_id
+        enq_id, rerun_id = await enqueue_or_merge_research_job(
+            session,
+            item_id=item.id,
+            feed_id=item.feed_id,
+            trigger_reason=trigger_reason,
+            force_refetch=False,
+            include_pdfs_override=False,
+            is_backfill=is_backfill and not force_enrich,
+            skip_inheritance=skip_inheritance,
+            run_id=run_id,
+            priority=res_prio,
+            max_attempts=DEFAULT_RESEARCH_MAX_ATTEMPTS,
+        )
+        return "mini_research", (enq_id or rerun_id)
+
+    enrich_prio = 30 if force_enrich else (90 if is_backfill else priority)
+    enrich_payload: dict[str, Any] = {"is_backfill": is_backfill and not force_enrich}
+    if extra_enrich_payload:
+        enrich_payload.update(extra_enrich_payload)
+    if force_enrich:
+        enrich_payload["force"] = True
+    if not bump_existing:
+        job_id = await enqueue_job(
+            session,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item.id}",
+            feed_id=item.feed_id,
+            item_id=item.id,
+            run_id=run_id,
+            priority=enrich_prio,
+            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+            payload=enrich_payload,
+            bump_existing=False,
+        )
+        return "enrich_item", job_id
+    enq_id, rerun_id = await enqueue_or_mark_rerun(
+        session,
+        job_type="enrich_item",
+        dedupe_key=f"item:{item.id}",
+        feed_id=item.feed_id,
+        item_id=item.id,
+        run_id=run_id,
+        priority=enrich_prio,
+        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+        payload=enrich_payload,
+        bump_existing=force_enrich or (not is_backfill),
+    )
+    return "enrich_item", (enq_id or rerun_id)
+
+
+async def _rebuild_item_and_peer_fts(
+    session: AsyncSession,
+    *,
+    locked_items: list[Item],
+    fts_language: str,
+) -> None:
+    """Rebuild search_vector for item and locked inherited peers preserving enrichment/tags (D7)."""
+    item_ids = [it.id for it in locked_items]
+    enr_rows = (
+        (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == sa.any_(sa.cast(item_ids, sa.ARRAY(sa.UUID()))),
+                    ItemEnrichment.is_current.is_(True),
+                    ItemEnrichment.status.in_(ENRICHED_STATUSES),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    enr_by_item = {e.item_id: e for e in enr_rows}
+    tag_rows = (
+        await session.execute(
+            sa.select(ItemTag.item_id, Tag.slug)
+            .join(Tag, Tag.id == ItemTag.tag_id)
+            .where(ItemTag.item_id == sa.any_(sa.cast(item_ids, sa.ARRAY(sa.UUID()))))
+            .order_by(Tag.slug.asc())
+        )
+    ).all()
+    tags_by_item: dict[uuid.UUID, list[str]] = {}
+    for iid, slug in tag_rows:
+        tags_by_item.setdefault(iid, []).append(slug)
+
+    inherited_map = {
+        iid: enr.inherited_from_item_id
+        for iid, enr in enr_by_item.items()
+        if enr.status == "inherited" and enr.inherited_from_item_id is not None
+    }
+    titles_by_item = await load_research_source_titles_batch(
+        session, item_ids, inherited_from_by_item=inherited_map
+    )
+
+    for it in locked_items:
+        enr = enr_by_item.get(it.id)
+        await rebuild_item_search_vector(
+            session,
+            item_id=it.id,
+            title=it.title,
+            author=it.author,
+            raw_summary=it.raw_summary,
+            extracted_text=it.extracted_text if it.extraction_status == "ok" else None,
+            tldr=enr.tldr if enr is not None else None,
+            takeaways=list(enr.takeaways) if enr is not None and enr.takeaways else (),
+            tags=tags_by_item.get(it.id, ()),
+            research_context=enr.research_context if enr is not None else None,
+            research_source_titles=titles_by_item.get(it.id, ()),
+            fts_language=fts_language,
+        )
+
+
+async def _fetch_single_candidate(
+    *,
+    cand: ResearchCandidate,
+    trigger_reason: TriggerReason,
+    effective_fetch_pdfs: bool,
+    effective_max_hops: int,
+    max_pdf_bytes: int,
+    max_html_bytes: int,
+    max_pdf_pages: int,
+    per_source_timeout_s: float,
+    cached: _CachedSourceSnapshot | None,
+    force_refetch: bool,
+    http_client: SafeHttpClient,
+    rate_limiter: DomainRateLimiter,
+) -> _FetchedSourceOutcome:
+    # 1. Policy block for PDF targets when fetch_pdfs is disabled
+    if cand.is_pdf_target and not effective_fetch_pdfs:
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="skipped_guardrail",
+            hop_depth=cand.hop_depth,
+            error_message=(
+                'PDF fetching is disabled for this feed (enable "Fetch PDFs for this feed" '
+                "to parse)"
+            ),
+        )
+
+    # 2. Non-self-renewing 7-day cross-item cache hit (Q-3, F-10)
+    if cached is not None and not force_refetch:
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cached.source_type,
+            title=cached.title or (cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None),
+            trigger_reason=trigger_reason,
+            fetch_status="ok",
+            hop_depth=cand.hop_depth,
+            extracted_excerpt=cached.extracted_excerpt,
+            truncated=cached.truncated,
+            page_count=cached.page_count,
+            content_bytes=cached.content_bytes,
+            preserved_content_fetched_at=cached.content_fetched_at,
+        )
+
+    # 3. Fetch via SafeHttpClient + DomainRateLimiter (S2, F-11, F-13)
+    host = urlsplit(cand.source_url).hostname
+    per_type_caps = {
+        "application/pdf": max_pdf_bytes,
+        "application/x-pdf": max_pdf_bytes,
+        "application/octet-stream": max_pdf_bytes,
+        "text/html": max_html_bytes,
+        "application/xhtml+xml": max_html_bytes,
+        "text/plain": max_html_bytes,
+    }
+    t_fetch_start = time.monotonic()
+    slot = await rate_limiter.acquire_slot(host)
+    async with slot:
+        try:
+            fetch_result = await http_client.fetch(
+                cand.source_url,
+                max_bytes=max(max_pdf_bytes, max_html_bytes),
+                total_timeout=max(1.0, per_source_timeout_s),
+                allowed_media_types=ALLOWED_RESEARCH_MEDIA_TYPES,
+                max_bytes_by_media_type=per_type_caps,
+                sniff_pdf_for_octet_stream=cand.is_pdf_target
+                or cand.source_type in ("pdf", "arxiv"),
+            )
+        except (
+            SSRFBlockedError,
+            UnsupportedMediaTypeError,
+            ResponseTooLargeError,
+            UnsupportedEncodingError,
+            TooManyRedirectsError,
+        ) as exc:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="skipped_guardrail",
+                hop_depth=cand.hop_depth,
+                error_message=sanitize_research_error(str(exc)),
+            )
+        except (SafeHttpError, TimeoutError, httpx.HTTPError, OSError) as exc:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="failed",
+                hop_depth=cand.hop_depth,
+                error_message=sanitize_research_error(f"{type(exc).__name__}: {exc}"),
+                is_transient_failure=True,
+            )
+
+    status_code = fetch_result.status_code
+    if status_code in (401, 402, 403, 451):
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="skipped_guardrail",
+            hop_depth=cand.hop_depth,
+            error_message=f"Access restricted (HTTP {status_code})",
+        )
+    if status_code in (404, 410) or (400 <= status_code < 500 and status_code != 429):
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="failed",
+            hop_depth=cand.hop_depth,
+            error_message=f"Source unavailable (HTTP {status_code})",
+            is_transient_failure=False,
+        )
+    if status_code == 429 or status_code >= 500 or status_code < 200 or status_code >= 300:
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="failed",
+            hop_depth=cand.hop_depth,
+            error_message=f"Transient HTTP {status_code}",
+            is_transient_failure=True,
+        )
+
+    body_bytes = fetch_result.body_bytes
+    content_bytes = len(body_bytes)
+    media_type = parse_media_type(fetch_result.content_type)
+    elapsed_fetch = time.monotonic() - t_fetch_start
+    remaining_parse_timeout = max(2.0, per_source_timeout_s - elapsed_fetch)
+
+    # 4. PDF extraction in isolated subprocess (S1, S5, F-01)
+    if media_type in PDF_MEDIA_TYPES:
+        if not effective_fetch_pdfs:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type="arxiv" if cand.source_type == "arxiv" else "pdf",
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="skipped_guardrail",
+                hop_depth=cand.hop_depth,
+                content_bytes=content_bytes,
+                error_message=(
+                    'PDF fetching is disabled for this feed (enable "Fetch PDFs for this feed" '
+                    "to parse)"
+                ),
+            )
+        pdf_res = await extract_pdf_isolated(
+            pdf_bytes=body_bytes,
+            max_pages=max_pdf_pages,
+            timeout_seconds=remaining_parse_timeout,
+        )
+        # Drop raw bytes immediately after subprocess parse (F-01 memory note)
+        del body_bytes
+        if pdf_res.ok and pdf_res.excerpt:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type="arxiv" if cand.source_type == "arxiv" else "pdf",
+                title=(pdf_res.title or cand.anchor_text or None),
+                trigger_reason=trigger_reason,
+                fetch_status="ok",
+                hop_depth=cand.hop_depth,
+                extracted_excerpt=pdf_res.excerpt,
+                truncated=pdf_res.truncated,
+                page_count=pdf_res.page_count,
+                content_bytes=content_bytes,
+            )
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type="arxiv" if cand.source_type == "arxiv" else "pdf",
+            title=(pdf_res.title or cand.anchor_text or None),
+            trigger_reason=trigger_reason,
+            fetch_status=pdf_res.status
+            if pdf_res.status in ("skipped_guardrail", "failed")
+            else "failed",
+            hop_depth=cand.hop_depth,
+            page_count=pdf_res.page_count,
+            content_bytes=content_bytes,
+            truncated=pdf_res.truncated,
+            error_message=sanitize_research_error(pdf_res.error or "PDF extraction failed"),
+        )
+
+    # 5. Plain text
+    if media_type == "text/plain":
+        charset = _extract_charset(fetch_result.content_type) or "utf-8"
+        try:
+            decoded = body_bytes.decode(charset, errors="replace")
+        except LookupError:
+            decoded = body_bytes.decode("utf-8", errors="replace")
+        excerpt, truncated = _clean_plain_excerpt(decoded)
+        if not excerpt:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="failed",
+                hop_depth=cand.hop_depth,
+                content_bytes=content_bytes,
+                error_message="Empty text/plain response",
+            )
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="ok",
+            hop_depth=cand.hop_depth,
+            extracted_excerpt=excerpt,
+            truncated=truncated,
+            content_bytes=content_bytes,
+        )
+
+    # 6. HTML extraction in isolated subprocess (E1: Content-Location + charset forwarded)
+    base_url = fetch_result.headers.get("content-location") or fetch_result.final_url
+    html_charset = _extract_charset(fetch_result.content_type)
+    want_hop2_links = effective_max_hops == 2 and cand.hop_depth == 1
+    html_res = await extract_html_isolated(
+        url=fetch_result.final_url,
+        html=body_bytes,
+        base_url=base_url,
+        charset=html_charset,
+        extract_links=want_hop2_links,
+        timeout_seconds=remaining_parse_timeout,
+    )
+    del body_bytes
+    if html_res.ok and html_res.text:
+        excerpt, truncated = _clean_plain_excerpt(html_res.text)
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=(html_res.title or cand.anchor_text or None),
+            trigger_reason=trigger_reason,
+            fetch_status="ok",
+            hop_depth=cand.hop_depth,
+            extracted_excerpt=excerpt,
+            truncated=truncated,
+            content_bytes=content_bytes,
+            harvested_links=html_res.links,
+        )
+    return _FetchedSourceOutcome(
+        source_url=cand.source_url,
+        canonical_source_url=cand.canonical_source_url,
+        source_type=cand.source_type,
+        title=(html_res.title or cand.anchor_text or None),
+        trigger_reason=trigger_reason,
+        fetch_status="failed",
+        hop_depth=cand.hop_depth,
+        content_bytes=content_bytes,
+        error_message=sanitize_research_error(html_res.error or "No main HTML content extracted"),
+    )
+
+
+async def run_mini_research(
+    session_factory: async_sessionmaker[AsyncSession],
+    http_client: SafeHttpClient,
+    rate_limiter: DomainRateLimiter,
+    *,
+    job: Job,
+    worker_id: str,
+    claimed_attempt: int,
+    queue_wait_ms: int,
+    run_id: uuid.UUID | None = None,
+    on_after_step2_io: Callable[[], Awaitable[None]] | None = None,
+) -> MiniResearchOutcome:
+    """Execute a single mini_research job with 3-step atomic lock-ordered commit (1f §6.2)."""
+    started_monotonic = time.monotonic()
+    item_id = job.item_id
+    if item_id is None:
+        return MiniResearchOutcome(metric_status="skipped", completed_atomically=False)
+
+    payload = dict(job.payload) if isinstance(job.payload, dict) else {}
+    raw_trigger = str(payload.get("trigger_reason") or "feed_policy")
+    trigger_reason: TriggerReason
+    if raw_trigger == "heuristic":
+        trigger_reason = "heuristic"
+    elif raw_trigger == "user_request":
+        trigger_reason = "user_request"
+    else:
+        trigger_reason = "feed_policy"
+    force_refetch = bool(payload.get("force_refetch", False))
+    include_pdfs_override = bool(payload.get("include_pdfs_override", False))
+    is_backfill = bool(payload.get("is_backfill", False))
+    payload_skip_inheritance = bool(payload.get("skip_inheritance", False))
+
+    # -----------------------------------------------------------------------
+    # Step 1 — Short Read Tx (no I/O, no locks held across Step 2)
+    # -----------------------------------------------------------------------
+    async with session_factory() as session:
+        item_feed = (
+            await session.execute(
+                sa.select(Item, Feed).join(Feed, Feed.id == Item.feed_id).where(Item.id == item_id)
+            )
+        ).one_or_none()
+        app_settings = await session.get(AppSettings, 1)
+        if item_feed is None:
+            duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+            upd = await session.execute(
+                sa.update(Job)
+                .where(
+                    Job.id == job.id,
+                    Job.status == "running",
+                    Job.locked_by == worker_id,
+                    Job.attempts == claimed_attempt,
+                )
+                .values(
+                    status="done",
+                    finished_at=sa.func.now(),
+                    queue_wait_ms=queue_wait_ms,
+                    duration_ms=duration_ms,
+                    updated_at=sa.func.now(),
+                )
+                .returning(Job.id)
+            )
+            lost = upd.scalar_one_or_none() is None
+            await session.commit()
+            return MiniResearchOutcome(
+                metric_status="skipped",
+                lease_lost=lost,
+            )
+
+        item_row, feed_row = item_feed
+        research_enabled = bool(app_settings.research_enabled) if app_settings is not None else True
+        max_sources = int(app_settings.research_max_sources_per_item) if app_settings else 2
+        max_pdf_bytes = (
+            (int(app_settings.research_max_pdf_mb) if app_settings else 20) * 1024 * 1024
+        )
+        max_html_bytes = (
+            (int(app_settings.research_max_html_mb) if app_settings else 5) * 1024 * 1024
+        )
+        max_pdf_pages = int(app_settings.research_max_pdf_pages) if app_settings else 50
+        max_hops_cap = int(app_settings.research_max_hops_cap) if app_settings else 1
+        timeout_seconds = int(app_settings.research_timeout_seconds) if app_settings else 30
+
+        rp = dict(feed_row.research_policy or {})
+        effective_fetch_pdfs = bool(rp.get("fetch_pdfs", False)) or include_pdfs_override
+        effective_max_hops = effective_max_hops_for(rp, global_max_hops_cap=max_hops_cap)
+
+        step1_fingerprint = ResearchInputFingerprint(
+            raw_url=item_row.raw_url,
+            research_enabled=research_enabled,
+            effective_fetch_pdfs=effective_fetch_pdfs,
+            effective_max_hops=effective_max_hops,
+        )
+
+        # Short-circuit if globally disabled
+        if not research_enabled:
+            duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+            # Lock item before jobs (C10)
+            await session.execute(sa.select(Item.id).where(Item.id == item_id).with_for_update())
+            res = await session.execute(
+                sa.update(Job)
+                .where(
+                    Job.id == job.id,
+                    Job.status == "running",
+                    Job.locked_by == worker_id,
+                    Job.attempts == claimed_attempt,
+                )
+                .values(
+                    status="done",
+                    finished_at=sa.func.now(),
+                    queue_wait_ms=queue_wait_ms,
+                    duration_ms=duration_ms,
+                    updated_at=sa.func.now(),
+                )
+                .returning(Job.id)
+            )
+            if res.scalar_one_or_none() is None:
+                await session.rollback()
+                return MiniResearchOutcome(metric_status="skipped", lease_lost=True)
+            if feed_row.status == "active" and (
+                item_row.state == "unread" or trigger_reason == "user_request"
+            ):
+                await enqueue_or_mark_rerun(
+                    session,
+                    job_type="enrich_item",
+                    dedupe_key=f"item:{item_id}",
+                    feed_id=feed_row.id,
+                    item_id=item_id,
+                    run_id=run_id or job.run_id,
+                    priority=10
+                    if trigger_reason == "user_request"
+                    else (90 if is_backfill else 50),
+                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                    payload={"is_backfill": is_backfill},
+                    bump_existing=trigger_reason == "user_request" or (not is_backfill),
+                )
+            session.add(
+                StageMetric(
+                    run_id=run_id or job.run_id,
+                    job_type="mini_research",
+                    feed_id=feed_row.id,
+                    item_id=item_id,
+                    status="skipped",
+                    queue_wait_ms=queue_wait_ms,
+                    duration_ms=duration_ms,
+                )
+            )
+            await session.commit()
+            return MiniResearchOutcome(metric_status="skipped")
+
+        # Snapshot fields needed outside DB tx
+        item_raw_url = item_row.raw_url
+        item_canonical_url = item_row.canonical_url
+        item_extracted_links = list(item_row.extracted_links or ())
+        item_raw_summary = item_row.raw_summary
+        feed_id = feed_row.id
+
+        # Check existing fresh ok rows on this item (anchored on content_fetched_at, F-10)
+        cache_cutoff = sa.func.now() - sa.func.make_interval(0, 0, 0, RESEARCH_CACHE_DAYS)
+        existing_fresh_urls: set[str] = set()
+        if not force_refetch:
+            existing_fresh_urls = set(
+                (
+                    await session.execute(
+                        sa.select(ResearchSource.canonical_source_url).where(
+                            ResearchSource.item_id == item_id,
+                            ResearchSource.fetch_status == "ok",
+                            ResearchSource.content_fetched_at.is_not(None),
+                            ResearchSource.content_fetched_at >= cache_cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        # Parse raw_summary links off the event loop (L3, F-12)
+        summary_links = await asyncio.to_thread(
+            extract_links_from_summary_html, item_raw_summary, base_url=item_raw_url
+        )
+        candidates = discover_candidates(
+            item_raw_url=item_raw_url,
+            item_canonical_url=item_canonical_url,
+            extracted_links=item_extracted_links,
+            summary_links=summary_links,
+            feed_research_policy=rp,
+            effective_fetch_pdfs=effective_fetch_pdfs,
+            effective_max_hops=effective_max_hops,
+            max_sources=max_sources,
+            trigger_reason=trigger_reason,
+        )
+
+        # Look up non-self-renewing 7-day cross-item cache hits (Q-3, F-10)
+        cache_by_url: dict[str, _CachedSourceSnapshot] = {}
+        if not force_refetch and candidates:
+            cand_urls = [
+                c.canonical_source_url
+                for c in candidates
+                if c.canonical_source_url not in existing_fresh_urls
+            ]
+            if cand_urls:
+                cache_rows = (
+                    (
+                        await session.execute(
+                            sa.select(ResearchSource)
+                            .where(
+                                ResearchSource.canonical_source_url
+                                == sa.any_(sa.cast(cand_urls, sa.ARRAY(sa.Text()))),
+                                ResearchSource.fetch_status == "ok",
+                                ResearchSource.content_fetched_at.is_not(None),
+                                ResearchSource.content_fetched_at >= cache_cutoff,
+                            )
+                            .order_by(
+                                ResearchSource.canonical_source_url.asc(),
+                                ResearchSource.content_fetched_at.desc(),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for crow in cache_rows:
+                    if (
+                        crow.canonical_source_url not in cache_by_url
+                        and crow.content_fetched_at is not None
+                    ):
+                        cache_by_url[crow.canonical_source_url] = _CachedSourceSnapshot(
+                            source_type=crow.source_type,
+                            title=crow.title,
+                            extracted_excerpt=crow.extracted_excerpt,
+                            truncated=crow.truncated,
+                            page_count=crow.page_count,
+                            content_bytes=crow.content_bytes,
+                            content_fetched_at=crow.content_fetched_at,
+                        )
+
+    # -----------------------------------------------------------------------
+    # Step 2 — Network Fetch & Subprocess Extraction (No DB Transaction Held)
+    # -----------------------------------------------------------------------
+    per_item_deadline_s = compute_per_item_deadline_seconds(
+        research_timeout_seconds=timeout_seconds,
+        research_max_sources_per_item=max_sources,
+    )
+    deadline_mono = time.monotonic() + per_item_deadline_s
+
+    # On explicit "Dig Deeper", if no candidates were found and extracted_links was empty,
+    # perform at most 1 bounded HTML fetch of item_raw_url to harvest outbound links (§4.4)
+    if (
+        trigger_reason == "user_request"
+        and not candidates
+        and not item_extracted_links
+        and effective_max_hops >= 1
+    ):
+        remaining = deadline_mono - time.monotonic()
+        if remaining >= 3.0:
+            host = urlsplit(item_raw_url).hostname
+            slot = await rate_limiter.acquire_slot(host)
+            async with slot:
+                try:
+                    page_fetch = await http_client.fetch(
+                        item_raw_url,
+                        max_bytes=max_html_bytes,
+                        total_timeout=min(float(timeout_seconds), remaining),
+                        allowed_media_types=frozenset({"text/html", "application/xhtml+xml"}),
+                    )
+                    if 200 <= page_fetch.status_code < 300:
+                        html_res = await extract_html_isolated(
+                            url=page_fetch.final_url,
+                            html=page_fetch.body_bytes,
+                            base_url=page_fetch.headers.get("content-location")
+                            or page_fetch.final_url,
+                            charset=_extract_charset(page_fetch.content_type),
+                            extract_links=True,
+                            timeout_seconds=max(
+                                2.0, min(float(timeout_seconds), deadline_mono - time.monotonic())
+                            ),
+                        )
+                        if html_res.links:
+                            candidates = discover_candidates(
+                                item_raw_url=item_raw_url,
+                                item_canonical_url=item_canonical_url,
+                                extracted_links=html_res.links,
+                                summary_links=summary_links,
+                                feed_research_policy=rp,
+                                effective_fetch_pdfs=effective_fetch_pdfs,
+                                effective_max_hops=effective_max_hops,
+                                max_sources=max_sources,
+                                trigger_reason=trigger_reason,
+                            )
+                except (SafeHttpError, TimeoutError, httpx.HTTPError, OSError):
+                    pass
+
+    outcomes: list[_FetchedSourceOutcome] = []
+    cache_hits = 0
+    visited_urls: set[str] = {item_canonical_url, *existing_fresh_urls}
+
+    for cand in candidates:
+        if cand.canonical_source_url in existing_fresh_urls:
+            continue
+        remaining = deadline_mono - time.monotonic()
+        if remaining < 2.0:
+            break
+        visited_urls.add(cand.canonical_source_url)
+        cached_snap = cache_by_url.get(cand.canonical_source_url)
+        if (
+            cached_snap is not None
+            and not force_refetch
+            and not (cand.is_pdf_target and not effective_fetch_pdfs)
+        ):
+            cache_hits += 1
+        outcome = await _fetch_single_candidate(
+            cand=cand,
+            trigger_reason=trigger_reason,
+            effective_fetch_pdfs=effective_fetch_pdfs,
+            effective_max_hops=effective_max_hops,
+            max_pdf_bytes=max_pdf_bytes,
+            max_html_bytes=max_html_bytes,
+            max_pdf_pages=max_pdf_pages,
+            per_source_timeout_s=min(float(timeout_seconds), remaining),
+            cached=cached_snap,
+            force_refetch=force_refetch,
+            http_client=http_client,
+            rate_limiter=rate_limiter,
+        )
+        outcomes.append(outcome)
+        if outcome.fetch_status != "ok":
+            logger.info(
+                "mini_research_candidate_non_ok",
+                extra={
+                    "item_id": str(item_id),
+                    "canonical_source_url": outcome.canonical_source_url,
+                    "source_type": outcome.source_type,
+                    "fetch_status": outcome.fetch_status,
+                    "reason": outcome.error_message,
+                },
+            )
+
+    # Hop-2 follow-up (at most 1 Tier-A paper/PDF/arXiv target from a succeeded hop-1 HTML page)
+    total_sources_after = len(existing_fresh_urls) + len(outcomes)
+    if (
+        effective_max_hops == 2
+        and total_sources_after < max_sources
+        and (deadline_mono - time.monotonic()) >= MIN_HOP2_REMAINING_SECONDS
+    ):
+        for hop1 in list(outcomes):
+            if (
+                hop1.fetch_status == "ok"
+                and hop1.hop_depth == 1
+                and hop1.source_type in ("html", "repo")
+                and hop1.harvested_links
+            ):
+                hop2_cand = discover_hop2_candidate(
+                    hop1_url=hop1.source_url,
+                    hop1_links=hop1.harvested_links,
+                    feed_research_policy=rp,
+                    effective_fetch_pdfs=effective_fetch_pdfs,
+                    visited_canonical_urls=visited_urls,
+                )
+                if hop2_cand is not None:
+                    visited_urls.add(hop2_cand.canonical_source_url)
+                    remaining = deadline_mono - time.monotonic()
+                    if remaining >= MIN_HOP2_REMAINING_SECONDS:
+                        hop2_out = await _fetch_single_candidate(
+                            cand=hop2_cand,
+                            trigger_reason=trigger_reason,
+                            effective_fetch_pdfs=effective_fetch_pdfs,
+                            effective_max_hops=effective_max_hops,
+                            max_pdf_bytes=max_pdf_bytes,
+                            max_html_bytes=max_html_bytes,
+                            max_pdf_pages=max_pdf_pages,
+                            per_source_timeout_s=min(float(timeout_seconds), remaining),
+                            cached=None,
+                            force_refetch=force_refetch,
+                            http_client=http_client,
+                            rate_limiter=rate_limiter,
+                        )
+                        outcomes.append(hop2_out)
+                    break
+
+    if on_after_step2_io is not None:
+        await on_after_step2_io()
+
+    # Transient retry decision before Step 3 commit:
+    # If ALL fetched candidates failed transiently (zero ok, zero skipped_guardrail) and attempt < 2
+    ok_count = sum(1 for o in outcomes if o.fetch_status == "ok")
+    skipped_count = sum(1 for o in outcomes if o.fetch_status == "skipped_guardrail")
+    failed_count = sum(1 for o in outcomes if o.fetch_status == "failed")
+    all_transient_failed = (
+        bool(outcomes)
+        and ok_count == 0
+        and skipped_count == 0
+        and all(o.is_transient_failure for o in outcomes)
+    )
+    if all_transient_failed and claimed_attempt < RESEARCH_TRANSIENT_MAX_ATTEMPTS:
+        async with session_factory() as session:
+            released = await release_job_without_attempt(
+                session,
+                job_id=job.id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_after_delay_seconds=RESEARCH_TRANSIENT_RETRY_DELAY_SECONDS,
+                error=outcomes[0].error_message or "Transient research fetch error",
+                keep_attempt_count=True,
+            )
+            await session.commit()
+        return MiniResearchOutcome(
+            metric_status="released",
+            lease_lost=not released,
+            sources_failed=failed_count,
+        )
+
+    # -----------------------------------------------------------------------
+    # Step 3 — Short Atomic Commit Tx (items (id ASC) -> research_sources -> jobs -> sync_state)
+    # -----------------------------------------------------------------------
+    duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+    async with session_factory() as session:
+        # Find current inherited peers of item_id that have zero own research_sources (F-06)
+        peer_rows = (
+            (
+                await session.execute(
+                    sa.select(ItemEnrichment.item_id).where(
+                        ItemEnrichment.is_current.is_(True),
+                        ItemEnrichment.status == "inherited",
+                        ItemEnrichment.inherited_from_item_id == item_id,
+                        ~sa.exists(
+                            sa.select(sa.literal(1)).where(
+                                ResearchSource.item_id == ItemEnrichment.item_id
+                            )
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        all_lock_ids = sorted({item_id, *peer_rows})
+
+        locked_items = list(
+            (
+                await session.execute(
+                    sa.select(Item)
+                    .where(Item.id == sa.any_(sa.cast(all_lock_ids, sa.ARRAY(sa.UUID()))))
+                    .order_by(Item.id.asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        locked_by_id = {it.id: it for it in locked_items}
+        locked_item = locked_by_id.get(item_id)
+        if locked_item is None:
+            await session.rollback()
+            return MiniResearchOutcome(metric_status="skipped", lease_lost=True)
+
+        # Unlocked pre-check to fast-abort before upserts if lease was already lost
+        pre_job = (
+            await session.execute(
+                sa.select(Job.status, Job.locked_by, Job.attempts).where(Job.id == job.id)
+            )
+        ).one_or_none()
+        if (
+            pre_job is None
+            or pre_job.status != "running"
+            or pre_job.locked_by != worker_id
+            or pre_job.attempts != claimed_attempt
+        ):
+            await session.rollback()
+            return MiniResearchOutcome(metric_status="skipped", lease_lost=True)
+
+        # Plain-read Feed & AppSettings to verify ResearchInputFingerprint (C1)
+        cur_feed = await session.get(Feed, locked_item.feed_id)
+        cur_settings = await session.get(AppSettings, 1)
+        cur_research_enabled = (
+            bool(cur_settings.research_enabled) if cur_settings is not None else True
+        )
+        cur_rp = dict(cur_feed.research_policy or {}) if cur_feed is not None else {}
+        cur_effective_fetch_pdfs = bool(cur_rp.get("fetch_pdfs", False)) or include_pdfs_override
+
+        db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+
+        needs_rerun = False
+        rows_written = False
+        if not cur_research_enabled:
+            # Global research flipped OFF mid-flight: discard Step 2 results cleanly (C1)
+            outcomes_to_persist: list[_FetchedSourceOutcome] = []
+        else:
+            had_pdf_skip = any(
+                o.fetch_status == "skipped_guardrail" and o.source_type in ("pdf", "arxiv")
+                for o in outcomes
+            )
+            if (
+                not step1_fingerprint.effective_fetch_pdfs
+                and cur_effective_fetch_pdfs
+                and had_pdf_skip
+            ) or locked_item.raw_url != step1_fingerprint.raw_url:
+                needs_rerun = True
+                outcomes_to_persist = [o for o in outcomes if o.fetch_status == "ok"]
+            else:
+                outcomes_to_persist = outcomes
+
+        # Upsert research_sources (locks research_sources strictly AFTER items, BEFORE jobs, C10)
+        for out in outcomes_to_persist:
+            row_content_fetched_at = (
+                out.preserved_content_fetched_at
+                if out.preserved_content_fetched_at is not None
+                else (db_now if out.fetch_status == "ok" else None)
+            )
+            upsert_stmt = (
+                postgresql.insert(ResearchSource)
+                .values(
+                    id=uuid.uuid4(),
+                    item_id=item_id,
+                    source_url=out.source_url,
+                    canonical_source_url=out.canonical_source_url,
+                    source_type=out.source_type,
+                    title=out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
+                    trigger_reason=out.trigger_reason,
+                    fetch_status=out.fetch_status,
+                    hop_depth=out.hop_depth,
+                    extracted_excerpt=out.extracted_excerpt,
+                    truncated=out.truncated,
+                    page_count=out.page_count,
+                    content_bytes=out.content_bytes,
+                    error_message=out.error_message,
+                    content_fetched_at=row_content_fetched_at,
+                    fetched_at=db_now,
+                    created_at=db_now,
+                    updated_at=db_now,
+                )
+                .on_conflict_do_update(
+                    index_elements=[ResearchSource.item_id, ResearchSource.canonical_source_url],
+                    set_={
+                        "source_url": out.source_url,
+                        "source_type": out.source_type,
+                        "title": out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
+                        "trigger_reason": out.trigger_reason,
+                        "fetch_status": out.fetch_status,
+                        "hop_depth": out.hop_depth,
+                        "extracted_excerpt": out.extracted_excerpt,
+                        "truncated": out.truncated,
+                        "page_count": out.page_count,
+                        "content_bytes": out.content_bytes,
+                        "error_message": out.error_message,
+                        "content_fetched_at": row_content_fetched_at,
+                        "fetched_at": db_now,
+                        "updated_at": db_now,
+                    },
+                )
+            )
+            await execute_synced(
+                session,
+                upsert_stmt,
+                lambda _res: [SyncEvent("item", item_id, "upsert")],
+            )
+            rows_written = True
+
+        # Rebuild search_vector for item + locked inherited peers (D7, F-06)
+        if rows_written:
+            await _rebuild_item_and_peer_fts(
+                session,
+                locked_items=locked_items,
+                fts_language=get_settings().fts_language,
+            )
+
+        # Fenced job completion RETURNING post-lock payload (C3, C4, F-02)
+        completed_payload = (
+            await session.execute(
+                sa.update(Job)
+                .where(
+                    Job.id == job.id,
+                    Job.status == "running",
+                    Job.locked_by == worker_id,
+                    Job.attempts == claimed_attempt,
+                )
+                .values(
+                    status="done",
+                    finished_at=db_now,
+                    queue_wait_ms=queue_wait_ms,
+                    duration_ms=duration_ms,
+                    updated_at=db_now,
+                )
+                .returning(Job.payload)
+            )
+        ).scalar_one_or_none()
+        if completed_payload is None:
+            # Concurrent reaper reclaimed lease -> roll back everything cleanly (C2/C3)
+            await session.rollback()
+            return MiniResearchOutcome(metric_status="skipped", lease_lost=True)
+
+        post_payload = dict(completed_payload) if isinstance(completed_payload, dict) else {}
+        rerun_requested = bool(post_payload.get("rerun_requested"))
+        rerun_enqueued = False
+
+        # Downstream chaining (jobs lock tier, after fenced job completion)
+        if rerun_requested or needs_rerun:
+            rerun_trigger = str(post_payload.get("rerun_trigger_reason") or trigger_reason)
+            if rerun_trigger not in ("feed_policy", "heuristic", "user_request"):
+                rerun_trigger = trigger_reason
+            rerun_force = bool(post_payload.get("rerun_force_refetch", False)) or (
+                force_refetch if not rerun_requested else False
+            )
+            rerun_include_pdfs = bool(post_payload.get("rerun_include_pdfs_override", False)) or (
+                include_pdfs_override if not rerun_requested else False
+            )
+            raw_rerun_prio = post_payload.get("rerun_priority")
+            rerun_prio = (
+                int(raw_rerun_prio)
+                if isinstance(raw_rerun_prio, int)
+                else (10 if rerun_trigger == "user_request" else 50)
+            )
+            await enqueue_or_merge_research_job(
+                session,
+                item_id=item_id,
+                feed_id=feed_id,
+                trigger_reason=rerun_trigger,
+                force_refetch=rerun_force,
+                include_pdfs_override=rerun_include_pdfs,
+                is_backfill=False,
+                skip_inheritance=payload_skip_inheritance,
+                run_id=run_id or job.run_id,
+                priority=rerun_prio,
+                max_attempts=DEFAULT_RESEARCH_MAX_ATTEMPTS,
+            )
+            rerun_enqueued = True
+        elif trigger_reason == "user_request":
+            # Coupled to enrich_item.py (priority==10 skips inheritance), + skip_inheritance
+            await enqueue_or_mark_rerun(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{item_id}",
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+                priority=10,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": False, "force": True, "skip_inheritance": True},
+                bump_existing=True,
+            )
+        elif cur_feed is not None and cur_feed.status == "active":
+            any_ok_persisted = any(o.fetch_status == "ok" for o in outcomes_to_persist) or bool(
+                existing_fresh_urls
+            )
+            await enqueue_or_mark_rerun(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{item_id}",
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+                priority=90 if is_backfill else 50,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={
+                    "is_backfill": is_backfill,
+                    "skip_inheritance": payload_skip_inheritance or any_ok_persisted,
+                },
+                bump_existing=not is_backfill,
+            )
+
+        # Determine metric_status (E2)
+        persisted_ok = sum(1 for o in outcomes_to_persist if o.fetch_status == "ok")
+        persisted_failed = sum(1 for o in outcomes_to_persist if o.fetch_status == "failed")
+        if not cur_research_enabled:
+            metric_status = "skipped"
+        elif persisted_ok > 0:
+            metric_status = "ok"
+        elif persisted_failed > 0:
+            metric_status = "failed"
+        else:
+            metric_status = "skipped"
+
+        session.add(
+            StageMetric(
+                run_id=run_id or job.run_id,
+                job_type="mini_research",
+                feed_id=feed_id,
+                item_id=item_id,
+                status=metric_status,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+            )
+        )
+
+        # Emit item upserts LAST (sync_state strictly after jobs, C10) incl. inherited peers (F-06)
+        if rows_written:
+            sync_events = [SyncEvent("item", it.id, "upsert") for it in locked_items]
+            await sync_log.record(session, sync_events)
+
+        await session.commit()
+
+    return MiniResearchOutcome(
+        metric_status=metric_status,
+        completed_atomically=True,
+        lease_lost=False,
+        sources_ok=persisted_ok,
+        sources_skipped=sum(
+            1 for o in outcomes_to_persist if o.fetch_status == "skipped_guardrail"
+        ),
+        sources_failed=persisted_failed,
+        rerun_enqueued=rerun_enqueued,
+        cache_hits=cache_hits,
+    )
+
+
+async def handle_reaped_research_dead_letter(
+    session_factory: async_sessionmaker[AsyncSession],
+    item_id: uuid.UUID,
+    error_message: str,
+    job_payload: dict[str, Any],
+) -> None:
+    """Dead-letter / reaper callback for mini_research: always chain enrich_item (C12, X-03-F4)."""
+    is_backfill = bool(job_payload.get("is_backfill", False))
+    trigger = str(job_payload.get("trigger_reason") or "feed_policy")
+    async with session_factory() as session:
+        locked_item = (
+            await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
+        ).scalar_one_or_none()
+        if locked_item is None:
+            await session.rollback()
+            return
+        cur_feed = await session.get(Feed, locked_item.feed_id)
+        if cur_feed is None:
+            await session.rollback()
+            return
+        if trigger == "user_request" or (
+            cur_feed.status == "active" and locked_item.state == "unread"
+        ):
+            await enqueue_or_mark_rerun(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{item_id}",
+                feed_id=cur_feed.id,
+                item_id=item_id,
+                priority=10 if trigger == "user_request" else (90 if is_backfill else 50),
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": is_backfill, "force": trigger == "user_request"},
+                bump_existing=trigger == "user_request" or (not is_backfill),
+            )
+        logger.warning(
+            "mini_research_dead_letter_chained_enrich",
+            extra={"item_id": str(item_id), "error": sanitize_research_error(error_message)},
+        )
+        await session.commit()

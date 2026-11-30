@@ -81,6 +81,19 @@ class EnrichmentOutput(BaseModel):
     depth_type: DepthType
     relevance_tier: int
     relevance_rationale: str = Field(min_length=1, max_length=400)
+    research_context: str | None = Field(default=None, max_length=1200)
+
+    @field_validator("research_context", mode="before")
+    @classmethod
+    def _clean_research_context(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("research_context must be a string or null")
+        cleaned = _WHITESPACE_RE.sub(" ", value.replace("\x00", " ").strip())
+        if not cleaned:
+            return None
+        return cleaned[:1200]
 
     @field_validator("tldr", mode="before")
     @classmethod
@@ -137,8 +150,29 @@ class EnrichmentOutput(BaseModel):
         return int(value)
 
 
-def enrichment_json_schema() -> dict[str, Any]:
-    """Return strict JSON Schema for Ollama `format` and llama.cpp `response_format`."""
+def enrichment_json_schema(*, include_research_context: bool = False) -> dict[str, Any]:
+    """Return strict JSON Schema for Ollama `format` and llama.cpp `response_format` (1f §7.2)."""
+    properties: dict[str, Any] = {
+        "tldr": {"type": "string", "minLength": 1, "maxLength": 600},
+        "takeaways": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 300},
+            "minItems": 2,
+            "maxItems": 5,
+        },
+        "tags": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 48},
+            "minItems": 1,
+            "maxItems": 6,
+        },
+        "depth_type": {"type": "string", "enum": list(VALID_DEPTH_TYPES)},
+        "relevance_tier": {"type": "integer", "minimum": 1, "maximum": 5},
+        "relevance_rationale": {"type": "string", "minLength": 1, "maxLength": 400},
+    }
+    if include_research_context:
+        properties["research_context"] = {"type": ["string", "null"], "maxLength": 1200}
+
     return {
         "type": "object",
         "additionalProperties": False,
@@ -150,24 +184,7 @@ def enrichment_json_schema() -> dict[str, Any]:
             "relevance_tier",
             "relevance_rationale",
         ],
-        "properties": {
-            "tldr": {"type": "string", "minLength": 1, "maxLength": 600},
-            "takeaways": {
-                "type": "array",
-                "items": {"type": "string", "minLength": 1, "maxLength": 300},
-                "minItems": 2,
-                "maxItems": 5,
-            },
-            "tags": {
-                "type": "array",
-                "items": {"type": "string", "minLength": 1, "maxLength": 48},
-                "minItems": 1,
-                "maxItems": 6,
-            },
-            "depth_type": {"type": "string", "enum": list(VALID_DEPTH_TYPES)},
-            "relevance_tier": {"type": "integer", "minimum": 1, "maximum": 5},
-            "relevance_rationale": {"type": "string", "minLength": 1, "maxLength": 400},
-        },
+        "properties": properties,
     }
 
 
@@ -191,6 +208,7 @@ def extract_and_validate_enrichment(
     raw_text: str,
     *,
     require_nonempty_tags: bool = True,
+    allow_research_context: bool = False,
 ) -> tuple[EnrichmentOutput, list[NormalizedTag]]:
     """Strip thinking/fences, parse JSON object, and validate strict EnrichmentOutput."""
     cleaned = unwrap_markdown_fence(strip_think_blocks(raw_text))
@@ -201,6 +219,8 @@ def extract_and_validate_enrichment(
     raw_tags = parsed.get("tags")
     tag_pairs = normalize_tag_list(raw_tags) if isinstance(raw_tags, list) else []
     model = EnrichmentOutput.model_validate(parsed)
+    if not allow_research_context and model.research_context is not None:
+        model = model.model_copy(update={"research_context": None})
 
     if require_nonempty_tags and not model.tags:
         raise ValueError("tags must contain at least 1 valid tag slug")

@@ -100,7 +100,13 @@ async def _rebuild_item_fts_preserving_enrichment(
     """Rebuild item FTS vector while preserving any existing current enrichment & tags (§7.2)."""
     cur_enr = (
         await session.execute(
-            sa.select(ItemEnrichment.tldr, ItemEnrichment.takeaways).where(
+            sa.select(
+                ItemEnrichment.tldr,
+                ItemEnrichment.takeaways,
+                ItemEnrichment.research_context,
+                ItemEnrichment.status,
+                ItemEnrichment.inherited_from_item_id,
+            ).where(
                 ItemEnrichment.item_id == item_id,
                 ItemEnrichment.is_current.is_(True),
                 ItemEnrichment.status.in_(ENRICHED_STATUSES),
@@ -119,6 +125,18 @@ async def _rebuild_item_fts_preserving_enrichment(
         .scalars()
         .all()
     )
+    from smartrss.search.fts import load_research_source_titles_batch
+
+    inherited_map = (
+        {item_id: cur_enr.inherited_from_item_id}
+        if cur_enr is not None
+        and cur_enr.status == "inherited"
+        and cur_enr.inherited_from_item_id is not None
+        else None
+    )
+    titles_map = await load_research_source_titles_batch(
+        session, [item_id], inherited_from_by_item=inherited_map
+    )
     await rebuild_item_search_vector(
         session,
         item_id=item_id,
@@ -129,6 +147,8 @@ async def _rebuild_item_fts_preserving_enrichment(
         tldr=cur_enr.tldr if cur_enr is not None else None,
         takeaways=list(cur_enr.takeaways) if cur_enr is not None and cur_enr.takeaways else (),
         tags=tag_slugs,
+        research_context=cur_enr.research_context if cur_enr is not None else None,
+        research_source_titles=titles_map.get(item_id, ()),
         fts_language=get_settings().fts_language,
     )
 
@@ -188,6 +208,7 @@ async def _downgrade_boilerplate_holders(
             .values(
                 extraction_status="fallback_rss",
                 extracted_text=None,
+                extracted_links=[],
                 content_hash=fallback_hash,
                 updated_at=now,
             ),
@@ -258,6 +279,7 @@ async def _set_extraction_status(
     extraction_status: str,
     extracted_text: str | None = None,
     extracted_body_hash: str | None = None,
+    extracted_links: list[dict[str, str]] | None = None,
     clear_extracted_text: bool = False,
     content_hash: str | None = None,
     is_backfill: bool = False,
@@ -274,6 +296,10 @@ async def _set_extraction_status(
         values["extracted_text"] = extracted_text
     elif clear_extracted_text:
         values["extracted_text"] = None
+    if extracted_links is not None:
+        values["extracted_links"] = extracted_links
+    elif clear_extracted_text:
+        values["extracted_links"] = []
     if extracted_body_hash is not None:
         values["extracted_body_hash"] = extracted_body_hash
     if content_hash is not None:
@@ -464,7 +490,12 @@ async def run_extract_content(
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
     html_input = _prepare_html_input(fetch_result.body_bytes, fetch_result.content_type)
-    extracted = await extract_html_isolated(url=fetch_result.final_url, html=html_input)
+    extracted = await extract_html_isolated(
+        url=fetch_result.final_url,
+        html=html_input,
+        base_url=fetch_result.headers.get("content-location") or fetch_result.final_url,
+        extract_links=True,
+    )
 
     async with session_factory() as session:
         if extracted.ok and extracted.text and len(extracted.text.strip()) >= MIN_EXTRACTED_CHARS:
@@ -567,6 +598,7 @@ async def run_extract_content(
                 extraction_status="ok",
                 extracted_text=extracted.text,
                 extracted_body_hash=body_hash,
+                extracted_links=list(extracted.links),
                 content_hash=new_content_hash,
                 is_backfill=is_backfill,
                 run_id=run_id,
