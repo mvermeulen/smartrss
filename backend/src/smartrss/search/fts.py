@@ -279,6 +279,7 @@ async def reindex_all_items(
                     Item.title,
                     Item.author,
                     Item.raw_summary,
+                    Item.extraction_status,
                     sa.func.left(Item.extracted_text, MAX_FTS_BODY_CHARS).label("body_slice"),
                 )
                 .order_by(Item.id.asc())
@@ -304,7 +305,7 @@ async def reindex_all_items(
                         title=r.title,
                         author=r.author,
                         raw_summary=r.raw_summary,
-                        extracted_text=r.body_slice,
+                        extracted_text=r.body_slice if r.extraction_status == "ok" else None,
                         tldr=enr["tldr"] if is_ok and enr is not None else None,
                         takeaways=enr["takeaways"] if is_ok and enr is not None else (),
                         tags=tags_map.get(r.id, ()),
@@ -498,7 +499,12 @@ async def search_items(
     )
 
     row_text_inputs = [
-        (row.title, row.raw_summary_slice, row.extracted_text_slice) for row in page_rows
+        (
+            row.title,
+            row.raw_summary_slice,
+            row.extracted_text_slice if row.extraction_status == "ok" else None,
+        )
+        for row in page_rows
     ]
     headline_inputs, lead_excerpts = await asyncio.to_thread(
         _prepare_page_texts,

@@ -12,6 +12,7 @@ export type ConnectionState =
 export type AppView = "reader" | "feeds" | "health" | "settings";
 
 export type StateFilter = "unread" | "starred" | "all" | "expired";
+export type ScopeReadFilter = "all" | "unread" | "starred";
 
 export type SortKey = "relevance" | "date" | "feed" | "depth";
 export type SortDir = "asc" | "desc";
@@ -24,6 +25,7 @@ export interface UiPrefs {
   density: "compact" | "comfortable";
   auto_mark_read_on_select: boolean;
   groupClusters: boolean;
+  scope_read_filter: ScopeReadFilter;
 }
 
 export interface ReaderScope {

@@ -10,6 +10,7 @@ import type {
   SystemMetricsResponse,
 } from "../../types/api";
 import type { StoragePersistenceStatus } from "../../types/ui";
+import { describeDeferredPoll, formatRelativePollTime } from "../feeds/feedSchedule";
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return "—";
@@ -607,32 +608,71 @@ export function SystemHealthView({
                     <th className="py-1.5 pr-3">Feed</th>
                     <th className="py-1.5 pr-3">User Intent</th>
                     <th className="py-1.5 pr-3">Server Health</th>
+                    <th className="py-1.5 pr-3">Last polled</th>
+                    <th className="py-1.5 pr-3">Next poll</th>
                     <th className="py-1.5 pr-3">Errors</th>
                     <th className="py-1.5 pr-3">Last Error</th>
                     <th className="py-1.5 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {feedHealth.map((f) => (
-                    <tr key={f.id}>
-                      <td className="py-1.5 pr-3 font-medium">{f.title}</td>
-                      <td className="py-1.5 pr-3 capitalize">{f.status}</td>
-                      <td className="py-1.5 pr-3 capitalize">{f.health_state}</td>
-                      <td className="py-1.5 pr-3">{f.consecutive_errors}</td>
-                      <td className="max-w-xs truncate py-1.5 pr-3 text-rose-600 dark:text-rose-400">
-                        {f.last_error ?? "—"}
-                      </td>
-                      <td className="py-1.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void handlePollNow(f.id)}
-                          className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                  {feedHealth.map((f) => {
+                    const deferredNote = describeDeferredPoll(
+                      f.last_fetched_at,
+                      f.next_fetch_at,
+                      f.poll_interval_minutes,
+                    );
+                    return (
+                      <tr key={f.id}>
+                        <td className="py-1.5 pr-3 font-medium">{f.title}</td>
+                        <td className="py-1.5 pr-3 capitalize">{f.status}</td>
+                        <td className="py-1.5 pr-3 capitalize">{f.health_state}</td>
+                        <td
+                          className="py-1.5 pr-3 text-slate-600 dark:text-slate-300"
+                          title={
+                            f.last_fetched_at
+                              ? new Date(f.last_fetched_at).toLocaleString()
+                              : undefined
+                          }
                         >
-                          Poll Now
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                          {formatRelativePollTime(f.last_fetched_at)}
+                        </td>
+                        <td
+                          className="py-1.5 pr-3 text-slate-600 dark:text-slate-300"
+                          title={
+                            deferredNote ??
+                            (f.next_fetch_at
+                              ? new Date(f.next_fetch_at).toLocaleString()
+                              : undefined)
+                          }
+                        >
+                          <span>{formatRelativePollTime(f.next_fetch_at)}</span>
+                          {deferredNote && (
+                            <span
+                              data-testid={`feed-health-deferred-badge-${f.id}`}
+                              title={deferredNote}
+                              className="ml-1.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                            >
+                              Deferred
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 pr-3">{f.consecutive_errors}</td>
+                        <td className="max-w-xs truncate py-1.5 pr-3 text-rose-600 dark:text-rose-400">
+                          {f.last_error ?? "—"}
+                        </td>
+                        <td className="py-1.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void handlePollNow(f.id)}
+                            className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                          >
+                            Poll Now
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

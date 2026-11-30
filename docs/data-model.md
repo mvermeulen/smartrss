@@ -172,8 +172,9 @@ stateDiagram-v2
 | `published_at` | `TIMESTAMPTZ` | Display timestamp, clamped to `<= fetched_at` |
 | `fetched_at` | `TIMESTAMPTZ` (NOT NULL, indexed) | Authoritative clock for unread expiration |
 | `raw_summary` | `TEXT` | Untrusted RSS HTML (sanitized on client) |
-| `extracted_text` | `TEXT` | Server-extracted plain text |
-| `extraction_status` | `TEXT` (`pending`, `ok`, `fallback_rss`, `failed`) | |
+| `extracted_text` | `TEXT` | Server-extracted plain text (`NULL` unless `extraction_status = 'ok'`; all downstream readers gate on `extraction_status = 'ok'`, `Y-05`) |
+| `extracted_body_hash` | `TEXT` (NULL, partial-indexed) | Server-only (never client-synced) SHA-256 of whitespace-normalized extracted body excluding title; retained across `fallback_rss` downgrades so repeated cross-item boilerplate/paywall/sidebar extractions are rejected on arrival (`Y-05`) |
+| `extraction_status` | `TEXT` (`pending`, `ok`, `fallback_rss`, `failed`) | Set to `fallback_rss` (and earlier `ok` holders downgraded) if `extracted_body_hash` collides across distinct `canonical_url`s on the same feed or site within `±cluster_window_hours` (`Y-05`) |
 | `entry_hash` | `TEXT` | SHA-256 of normalized feed-entry `title + "\n" + raw_summary`; owned by `poll_feed` for update detection (never overwritten by extraction) |
 | `content_hash` | `TEXT` | SHA-256 of normalized `title + "\n" + (extracted_text or raw_summary)`; updated by `extract_content` on `ok` and used for `1e` content dedup |
 | `state` | `TEXT` (`unread`, `read`, `expired`) | |
@@ -219,7 +220,7 @@ stateDiagram-v2
 Separates vector storage from `item_enrichments` so changing the embedding model or dimension never breaks existing rows or mixes vector spaces:
 - `item_id (UUID FK → items.id ON DELETE CASCADE)`, `model_name (TEXT)`, `dimensions (INT)`, `input_kind (TEXT NOT NULL DEFAULT 'nomic_clustering_v1')`, `input_hash (TEXT NOT NULL)`, `embedding (VECTOR NOT NULL)` (stored L2-normalized, guarded by `CHECK (vector_dims(embedding) = dimensions)`, `J-13`), `created_at (TIMESTAMPTZ)`.
 - Composite PK: `(item_id, model_name)`.
-- Canonical embedding input: per-model fixed template (`nomic_clustering_v1`: `"clustering: {title}\n\n{excerpt}"` for `nomic-embed-text*`; `qwen3_story_v1` for `qwen3-embedding*`; `plain_v1` fallback) over `title + first 1,500 chars of extracted_text (or raw_summary)`, with `input_kind` baked into `input_hash` (`J-06`).
+- Canonical embedding input: per-model fixed template (`nomic_clustering_v1`: `"clustering: {title}\n\n{excerpt}"` for `nomic-embed-text*`; `qwen3_story_v1` for `qwen3-embedding*`; `plain_v1` fallback) over `title + first 1,500 chars of extracted_text (only when extraction_status = 'ok', else raw_summary, Y-05)`, with `input_kind` baked into `input_hash` (`J-06`).
 - Milestone `1e` executes exact window-scoped cosine scans filtered strictly to `model_name = :active_model` and items within `±cluster_window_hours` (`Q-6`, `J-05`); partial HNSW indexes are deferred to Phase 3 (semantic archive search).
 - Similarity thresholds (`auto_merge_threshold`, `borderline_threshold`) are stored per embedding model in `app_settings.cluster_model_thresholds`. Switching embedding models uses `smartrss cluster re-embed` and the documented `.agents/skills/re-embed-and-recluster/SKILL.md` runbook.
 

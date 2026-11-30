@@ -18,6 +18,52 @@ FROM_DIST=""
 API_ORIGIN=""
 DO_ROLLBACK=0
 
+resolve_client_port() {
+  local port="4180"
+  if [[ -f "$CONFIG_DIR/config.env" ]]; then
+    local cfg_port
+    cfg_port="$(grep -E '^SMARTRSS_CLIENT_PORT=' "$CONFIG_DIR/config.env" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [[ -n "$cfg_port" ]]; then
+      port="$cfg_port"
+    fi
+  fi
+  printf '%s\n' "$port"
+}
+
+wait_for_client_runner() {
+  local port="$1"
+  local timeout="${SMARTRSS_READY_TIMEOUT_SECONDS:-5}"
+  if ! python3 - "$port" "$timeout" <<'PY'
+import sys
+import time
+import urllib.request
+
+port = int(sys.argv[1])
+timeout = float(sys.argv[2])
+url = f"http://127.0.0.1:{port}/"
+deadline = time.monotonic() + timeout
+last_err = None
+
+while True:
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            if 200 <= resp.status < 500:
+                sys.exit(0)
+    except Exception as exc:
+        last_err = exc
+    if time.monotonic() >= deadline:
+        sys.stderr.write(
+            f"ERROR: SmartRSS client runner did not become ready at http://localhost:{port}/ "
+            f"within {timeout:.1f}s ({last_err})\n"
+        )
+        sys.exit(1)
+    time.sleep(0.1)
+PY
+  then
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --from-dist)
@@ -72,7 +118,9 @@ if [[ "$DO_ROLLBACK" -eq 1 ]]; then
   mv "$SHARE_DIR/dist.prev" "$SHARE_DIR/dist"
   rm -rf "$SHARE_DIR/dist.bad"
   systemctl --user restart smartrss-client.service
-  echo "Rolled back SmartRSS client runner to previous bundle and restarted smartrss-client.service."
+  CLIENT_PORT="$(resolve_client_port)"
+  wait_for_client_runner "$CLIENT_PORT"
+  echo "Rolled back SmartRSS client runner to previous bundle and restarted smartrss-client.service (http://localhost:${CLIENT_PORT})."
   exit 0
 fi
 
@@ -168,7 +216,10 @@ install -m 0644 "$REPO_ROOT/deploy/systemd/smartrss-client.service" "$SYSTEMD_DI
 install -m 0644 "$REPO_ROOT/deploy/desktop/smartrss.desktop" "$APPS_DIR/smartrss.desktop"
 
 systemctl --user daemon-reload
-systemctl --user enable --now smartrss-client.service
+systemctl --user enable smartrss-client.service
 systemctl --user restart smartrss-client.service
 
-echo "SmartRSS client installed and running at http://localhost:4180"
+CLIENT_PORT="$(resolve_client_port)"
+wait_for_client_runner "$CLIENT_PORT"
+
+echo "SmartRSS client installed and running at http://localhost:${CLIENT_PORT}"

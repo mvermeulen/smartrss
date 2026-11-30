@@ -105,6 +105,27 @@ def compute_text_hash(title: str, body: str | None) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def compute_body_hash(body: str | None) -> str | None:
+    """Compute SHA-256 of whitespace-normalized body text (title excluded) for Y-05."""
+    if not body:
+        return None
+    norm_body = normalize_text(body)
+    if not norm_body:
+        return None
+    return hashlib.sha256(norm_body.encode()).hexdigest()
+
+
+def extract_url_host(url: str | None) -> str | None:
+    """Return normalized lowercased hostname from an HTTP(S) URL, or None."""
+    if not url:
+        return None
+    try:
+        host = urlsplit(url.strip()).hostname
+    except ValueError:
+        return None
+    return host.lower() if host else None
+
+
 def derive_fallback_guid(raw_url: str, title: str) -> str:
     """Derive a stable fallback GUID when a feed entry omits <guid>/<id>.
 

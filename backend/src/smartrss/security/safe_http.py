@@ -38,6 +38,9 @@ NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 NAT64_LOCAL_USE_PREFIX = ipaddress.ip_network("64:ff9b:1::/48")
 
 DEFAULT_USER_AGENT = "SmartRSS/0.1 (+https://github.com/smartrss)"
+DEFAULT_MAX_CONNECTIONS = 20
+DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 10
+DEFAULT_KEEPALIVE_EXPIRY_SECONDS = 5.0
 _FEED_ENTRY_DISALLOWED_CHARS = frozenset('<>"')
 _MARKDOWN_PASTE_SCHEME_RE = re.compile(r"(?:\]\(|\)\()https?://", re.IGNORECASE)
 
@@ -320,6 +323,16 @@ class _PinnedStream(httpx.AsyncByteStream):
             await self._core_response.aclose()
 
 
+def _is_retryable_stale_connection_error(exc: BaseException) -> bool:
+    """Return True if exc is a pre-response ReadError/WriteError/RemoteProtocolError (Y-06)."""
+    if isinstance(exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)):
+        return True
+    return isinstance(exc, SafeHttpError) and isinstance(
+        exc.__cause__,
+        (httpcore.ReadError, httpcore.WriteError, httpcore.RemoteProtocolError),
+    )
+
+
 class SafeTransport(httpx.AsyncBaseTransport):
     """httpx AsyncBaseTransport backed by httpcore.AsyncConnectionPool + SafeNetworkBackend."""
 
@@ -329,12 +342,17 @@ class SafeTransport(httpx.AsyncBaseTransport):
         *,
         network_backend: httpcore.AsyncNetworkBackend | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        max_keepalive_connections: int = DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
+        keepalive_expiry: float = DEFAULT_KEEPALIVE_EXPIRY_SECONDS,
     ) -> None:
         self.backend = SafeNetworkBackend(policy=policy, inner=network_backend)
+        self.keepalive_expiry = keepalive_expiry
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context or ssl.create_default_context(),
-            max_connections=20,
-            max_keepalive_connections=10,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+            keepalive_expiry=keepalive_expiry,
             network_backend=self.backend,
         )
 
@@ -567,12 +585,22 @@ class SafeHttpClient:
         current_url = url
         redirects_followed = 0
         all_permanent = True
+        hop_retried = False
 
         async with asyncio.timeout(effective_timeout):
             while True:
                 self.policy.validate_url(current_url)
 
-                async with self._client.stream("GET", current_url, headers=req_headers) as response:
+                stream_cm = self._client.stream("GET", current_url, headers=req_headers)
+                try:
+                    response = await stream_cm.__aenter__()
+                except (SafeHttpError, httpx.HTTPError) as exc:
+                    if not hop_retried and _is_retryable_stale_connection_error(exc):
+                        hop_retried = True
+                        continue
+                    raise
+
+                try:
                     status = response.status_code
                     if status in REDIRECT_STATUSES:
                         location = response.headers.get("location")
@@ -588,6 +616,7 @@ class SafeHttpClient:
                         if status not in PERMANENT_REDIRECT_STATUSES:
                             all_permanent = False
                         current_url = urljoin(current_url, location.strip())
+                        hop_retried = False
                         continue
 
                     encoding = _normalize_content_encoding(response.headers.get("content-encoding"))
@@ -608,6 +637,8 @@ class SafeHttpClient:
                         body_bytes=body_bytes,
                         content_type=norm_headers.get("content-type"),
                     )
+                finally:
+                    await stream_cm.__aexit__(None, None, None)
 
 
 class DomainRateLimiter:

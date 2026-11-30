@@ -205,15 +205,15 @@ make restore-drill
    ```bash
    docker compose stop api worker
    ```
-2. **Restore dump into a fresh database**:
+2. **Restore dump into a fresh database** (variables expand inside the `db` container so host-shell `.env` export is not required):
    ```bash
-   docker compose exec -T db dropdb -U "$POSTGRES_USER" --if-exists "$POSTGRES_DB"
-   docker compose exec -T db createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
-   docker compose exec -T db pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner < backups/smartrss-<timestamp>.dump
+   docker compose exec -T db sh -c 'dropdb -U "$POSTGRES_USER" --if-exists "$POSTGRES_DB"'
+   docker compose exec -T db sh -c 'createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+   docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner' < backups/smartrss-<timestamp>.dump
    ```
-3. **Rotate `instance_epoch` BEFORE serving traffic** (forces paired clients to re-bootstrap while keeping pending offline outbox mutations):
+3. **Rotate `instance_epoch` BEFORE serving traffic** (forces paired clients to re-bootstrap while keeping pending offline outbox mutations; `--database-url-env` reads `DATABASE_URL` inside the container):
    ```bash
-   docker compose run --rm api smartrss db rotate-epoch --database-url "$DATABASE_URL"
+   docker compose run --rm api smartrss db rotate-epoch --database-url-env DATABASE_URL
    ```
 4. **Review & re-apply post-backup device revocations**:
    ```bash
@@ -227,7 +227,12 @@ make restore-drill
 6. **Restart & verify**:
    ```bash
    docker compose start api worker   # omit worker in cron mode
-   curl http://localhost:8080/api/v1/health
+   curl -fsS http://localhost:8080/api/v1/health
+   ```
+7. **Post-upgrade backfills** (only needed when restoring a pre-`1d`/`1e` dump; run clustering first because `cluster backfill` does not chain enrichment):
+   ```bash
+   docker compose exec api smartrss cluster backfill --scope working-set
+   docker compose exec api smartrss llm backfill --state unread
    ```
 
 ## Ubuntu Laptop Client (Localhost Offline Shell — `1c`)

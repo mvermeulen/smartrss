@@ -239,7 +239,9 @@ async def _find_inheritance_primary(
             item_raw_summary=item_row.raw_summary,
             item_content_hash=item_row.content_hash,
             primary_raw_summary=peer_item.raw_summary,
-            primary_extracted_text=peer_item.extracted_text,
+            primary_extracted_text=(
+                peer_item.extracted_text if peer_item.extraction_status == "ok" else None
+            ),
             primary_content_hash=peer_item.content_hash,
         ):
             continue
@@ -444,7 +446,9 @@ async def _try_lazy_inherit_enrichment(
             title=locked_b.title,
             author=locked_b.author,
             raw_summary=locked_b.raw_summary,
-            extracted_text=locked_b.extracted_text,
+            extracted_text=(
+                locked_b.extracted_text if locked_b.extraction_status == "ok" else None
+            ),
             tldr=primary_enr.tldr,
             takeaways=list(primary_enr.takeaways) if primary_enr.takeaways else (),
             tags=copied_slugs,
@@ -889,7 +893,9 @@ async def run_enrich_item(
             title=locked_item.title,
             author=locked_item.author,
             raw_summary=locked_item.raw_summary,
-            extracted_text=locked_item.extracted_text,
+            extracted_text=(
+                locked_item.extracted_text if locked_item.extraction_status == "ok" else None
+            ),
             tldr=output.tldr,
             takeaways=output.takeaways,
             tags=saved_slugs,
@@ -966,7 +972,9 @@ async def run_enrich_item(
                     title=peer_item.title,
                     author=peer_item.author,
                     raw_summary=peer_item.raw_summary,
-                    extracted_text=peer_item.extracted_text,
+                    extracted_text=(
+                        peer_item.extracted_text if peer_item.extraction_status == "ok" else None
+                    ),
                     tldr=output.tldr,
                     takeaways=output.takeaways,
                     tags=peer_slugs,
