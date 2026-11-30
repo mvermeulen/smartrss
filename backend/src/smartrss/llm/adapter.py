@@ -24,6 +24,7 @@ from smartrss.llm.profiles import (
     is_thinking_unsupported_400,
     normalize_client_error_signature,
     normalize_ollama_model_tag,
+    parse_context_length_tokens,
 )
 from smartrss.llm.prompts import _escape_untrusted_text, estimate_tokens
 from smartrss.llm.schema import (
@@ -76,11 +77,35 @@ class LLMResponseTooLargeError(LLMAdapterError):
 
 
 class LLMContextLengthError(LLMAdapterError):
-    """Item-deterministic error: runtime returned HTTP 400 context-length overflow."""
+    """Runtime returned HTTP 400/500 context/batch length overflow (W-07, Y-10)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        actual_prompt_tokens: int | None = None,
+        context_limit_tokens: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.actual_prompt_tokens = actual_prompt_tokens
+        self.context_limit_tokens = context_limit_tokens
+        self.http_status = http_status
 
 
 class LLMContextTruncatedError(LLMAdapterError):
-    """Item-deterministic error: prompt_tokens indicates silent context truncation (W-07)."""
+    """Runtime prompt_tokens indicates silent context truncation (W-07, Y-10)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        actual_prompt_tokens: int | None = None,
+        context_limit_tokens: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.actual_prompt_tokens = actual_prompt_tokens
+        self.context_limit_tokens = context_limit_tokens
 
 
 class LLMClientError(LLMAdapterError):
@@ -505,11 +530,32 @@ class LLMAdapter:
         fallback_tps = float(tps_raw) if isinstance(tps_raw, (int, float)) else None
         return content, eval_prompt_int, total_prompt_int, usage_comp_int, p_ms, g_ms, fallback_tps
 
-    def _raise_for_http_error(self, status_code: int, body: bytes, *, label: str = "LLM") -> None:
+    def _raise_for_http_error(
+        self,
+        status_code: int,
+        body: bytes,
+        *,
+        label: str = "LLM",
+        estimated_prompt_tokens: int | None = None,
+    ) -> None:
         body_text = self._redact(body.decode("utf-8", errors="replace")[:500])
         if status_code in (400, 500) and is_context_length_400(body_text):
+            actual_tokens, limit_tokens = parse_context_length_tokens(body_text)
+            if estimated_prompt_tokens is not None and estimated_prompt_tokens > 0:
+                logger.warning(
+                    "llm_prompt_token_estimate_drift",
+                    extra={
+                        "estimated_prompt_tokens": estimated_prompt_tokens,
+                        "actual_prompt_tokens": actual_tokens,
+                        "context_limit_tokens": limit_tokens,
+                        "http_status": status_code,
+                    },
+                )
             raise LLMContextLengthError(
-                f"{label} context/batch length exceeded (HTTP {status_code}): {body_text}"
+                f"{label} context/batch length exceeded (HTTP {status_code}): {body_text}",
+                actual_prompt_tokens=actual_tokens,
+                context_limit_tokens=limit_tokens,
+                http_status=status_code,
             )
         if status_code in (429, 500, 502, 503, 504):
             raise LLMUnavailableError(f"{label} HTTP {status_code}: {body_text}")
@@ -532,6 +578,7 @@ class LLMAdapter:
         schema_name: str = "item_enrichment",
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        estimated_prompt_tokens: int | None = None,
     ) -> tuple[str, int | None, int | None, int | None, int | None, int | None, float | None]:
         include_think = self._supports_think_param
         payload = self._build_chat_payload(
@@ -576,7 +623,12 @@ class LLMAdapter:
         if status_code == 200:
             return self._parse_runtime_response(body)
 
-        self._raise_for_http_error(status_code, body, label="LLM")
+        self._raise_for_http_error(
+            status_code,
+            body,
+            label="LLM",
+            estimated_prompt_tokens=estimated_prompt_tokens,
+        )
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _verify_attempt0_prompt_tokens(
@@ -623,7 +675,9 @@ class LLMAdapter:
         if truncation_threshold > 0 and total_prompt_tokens >= truncation_threshold:
             raise LLMContextTruncatedError(
                 f"Prompt tokens ({total_prompt_tokens}) reached truncation threshold "
-                f"({truncation_threshold} for num_ctx={self.effective_num_ctx})"
+                f"({truncation_threshold} for num_ctx={self.effective_num_ctx})",
+                actual_prompt_tokens=total_prompt_tokens,
+                context_limit_tokens=self.effective_num_ctx,
             )
 
     async def enrich(
@@ -661,7 +715,11 @@ class LLMAdapter:
                 p_ms,
                 g_ms,
                 fallback_tps,
-            ) = await self._single_chat_turn(turn_messages, model=eff_model)
+            ) = await self._single_chat_turn(
+                turn_messages,
+                model=eff_model,
+                estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
+            )
 
             metrics.prompt_tokens = _sum_opt_int(metrics.prompt_tokens, eval_prompt_tokens)
             metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)

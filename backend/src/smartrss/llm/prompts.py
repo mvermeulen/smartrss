@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +53,12 @@ SAFETY_MARGIN_TOKENS = 256
 RETRY_BUDGET_TOKENS = 400
 MAX_ARTICLE_CONTENT_TOKENS = 3800
 MIN_ARTICLE_CONTENT_TOKENS = 512
+OVERFLOW_RETRY_HEADROOM = 0.90  # 10% headroom below scaled estimate on context overflow (Y-10)
+SUMMARY_FALLBACK_MAX_TOKENS = MIN_ARTICLE_CONTENT_TOKENS
+DENSE_RATIO_LOW = 0.15
+DENSE_RATIO_HIGH = 0.45
+PROSE_BYTES_PER_TOKEN = 3.5
+DENSE_BYTES_PER_TOKEN = 2.0
 
 REQUIRED_USER_PLACEHOLDERS: tuple[str, ...] = (
     "{{article_content}}",
@@ -139,13 +145,38 @@ class BuiltEnrichmentPrompt:
     prompt_truncated: bool
     article_truncated: bool
     feed_instructions_hash: str | None
+    article_budget_tokens: int = 0
+    article_estimated_tokens: int = 0
+    fallback_mode: Literal["full", "shrunk_retry", "summary_only", "metadata_only"] = "full"
+
+
+def estimate_bytes_per_token(text: str) -> float:
+    """Estimate UTF-8 bytes per token, lowering ratio for dense text (Y-10).
+
+    Normal English prose averages ~3.5 bytes/token; Markdown tables, advisory IDs,
+    digits, code/JSON, and non-ASCII text tokenize far more densely (~2.0 bytes/token).
+    """
+    if not text:
+        return PROSE_BYTES_PER_TOKEN
+    total_chars = len(text)
+    dense_chars = sum(1 for c in text if not (c == " " or ("a" <= c <= "z") or ("A" <= c <= "Z")))
+    ratio = dense_chars / total_chars
+    if ratio <= DENSE_RATIO_LOW:
+        return PROSE_BYTES_PER_TOKEN
+    if ratio >= DENSE_RATIO_HIGH:
+        return DENSE_BYTES_PER_TOKEN
+    span = DENSE_RATIO_HIGH - DENSE_RATIO_LOW
+    return PROSE_BYTES_PER_TOKEN - ((ratio - DENSE_RATIO_LOW) / span) * (
+        PROSE_BYTES_PER_TOKEN - DENSE_BYTES_PER_TOKEN
+    )
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast zero-download UTF-8 byte heuristic for prompt budgeting (§5.3)."""
+    """Fast zero-download density-aware UTF-8 byte heuristic for prompt budgeting (§5.3, Y-10)."""
     if not text:
         return 0
-    return math.ceil(len(text.encode("utf-8")) / 3.5)
+    bpt = estimate_bytes_per_token(text)
+    return math.ceil(len(text.encode("utf-8")) / bpt)
 
 
 def _slice_utf8_prefix(text: str, max_bytes: int) -> str:
@@ -171,9 +202,18 @@ def truncate_head_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
     if not text or estimate_tokens(text) <= max_tokens:
         return text, False
     marker = "\n[... truncated]"
-    max_bytes = max(0, int(max_tokens * 3.5) - len(marker.encode("utf-8")))
+    marker_bytes = len(marker.encode("utf-8"))
+    bpt = estimate_bytes_per_token(text)
+    max_bytes = max(0, int(max_tokens * bpt) - marker_bytes)
     prefix = _slice_utf8_prefix(text, max_bytes).rstrip()
-    return f"{prefix}{marker}", True
+    result = f"{prefix}{marker}"
+    # Tighten once if the kept prefix is denser than the full text
+    if estimate_tokens(result) > max_tokens and max_bytes > 0:
+        tighter_bpt = min(bpt, estimate_bytes_per_token(prefix))
+        max_bytes = max(0, int(max_tokens * tighter_bpt) - marker_bytes)
+        prefix = _slice_utf8_prefix(text, max_bytes).rstrip()
+        result = f"{prefix}{marker}"
+    return result, True
 
 
 def truncate_head_tail_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
@@ -182,12 +222,67 @@ def truncate_head_tail_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]
         return text, False
     marker = "\n\n[... middle truncated ...]\n\n"
     marker_bytes = len(marker.encode("utf-8"))
-    total_bytes = max(64, int(max_tokens * 3.5) - marker_bytes)
+    bpt = estimate_bytes_per_token(text)
+    total_bytes = max(64, int(max_tokens * bpt) - marker_bytes)
     head_bytes = int(total_bytes * 0.75)
     tail_bytes = max(16, total_bytes - head_bytes)
     head = _slice_utf8_prefix(text, head_bytes).rstrip()
     tail = _slice_utf8_suffix(text, tail_bytes).lstrip()
-    return f"{head}{marker}{tail}", True
+    result = f"{head}{marker}{tail}"
+    # Tighten once if kept head+tail is denser than the middle that was dropped
+    if estimate_tokens(result) > max_tokens:
+        tighter_bpt = min(bpt, estimate_bytes_per_token(head + tail))
+        total_bytes = max(64, int(max_tokens * tighter_bpt) - marker_bytes)
+        head_bytes = int(total_bytes * 0.75)
+        tail_bytes = max(16, total_bytes - head_bytes)
+        head = _slice_utf8_prefix(text, head_bytes).rstrip()
+        tail = _slice_utf8_suffix(text, tail_bytes).lstrip()
+        result = f"{head}{marker}{tail}"
+    return result, True
+
+
+def compute_overflow_retry_article_budget(
+    *,
+    previous_article_budget: int,
+    previous_article_estimated_tokens: int,
+    estimated_prompt_tokens: int,
+    actual_prompt_tokens: int | None,
+    effective_num_ctx: int | None = None,
+    max_output_tokens: int = 1024,
+    context_limit_tokens: int | None = None,
+) -> int:
+    """Compute a reduced article token budget after a context-length overflow (Y-10).
+
+    Uses ``estimated_prompt_tokens / actual_prompt_tokens`` less 10% headroom when the
+    runtime reports its actual token count, or halves the previous article budget otherwise.
+    Scales against ``min(previous_article_budget, previous_article_estimated_tokens)`` so
+    the retry strictly shrinks the prompt even when the first attempt did not hit the cap.
+    """
+    base_budget = min(previous_article_budget, previous_article_estimated_tokens)
+    if base_budget <= 0:
+        return 0
+
+    if (
+        actual_prompt_tokens is not None
+        and actual_prompt_tokens > 0
+        and estimated_prompt_tokens > 0
+    ):
+        target_tokens = float(estimated_prompt_tokens)
+        limit_ctx = (
+            context_limit_tokens
+            if context_limit_tokens and context_limit_tokens > 0
+            else effective_num_ctx
+        )
+        if limit_ctx is not None and limit_ctx > 0:
+            avail = limit_ctx - max_output_tokens - SAFETY_MARGIN_TOKENS - RETRY_BUDGET_TOKENS
+            if avail > 0:
+                target_tokens = min(target_tokens, float(avail))
+        scale = min(0.85, (target_tokens / float(actual_prompt_tokens)) * OVERFLOW_RETRY_HEADROOM)
+        scaled = int(base_budget * scale)
+    else:
+        scaled = base_budget // 2
+
+    return max(0, min(scaled, base_budget - 1))
 
 
 def compute_feed_instructions_hash(
@@ -272,6 +367,9 @@ def build_enrichment_prompt(
     max_output_tokens: int = 1024,
     calibration_examples: str = "",
     nonce: str | None = None,
+    article_budget_override: int | None = None,
+    summary_only: bool = False,
+    force_prompt_truncated: bool = False,
 ) -> BuiltEnrichmentPrompt:
     """Build injection-fenced, token-budgeted chat messages with code-enforced safety (W-14)."""
     fence_nonce = nonce or secrets.token_hex(4)
@@ -292,7 +390,7 @@ def build_enrichment_prompt(
         cleaned_profile, INTEREST_PROFILE_BUDGET_TOKENS
     )
     calib_text, _ = truncate_head_to_tokens(calibration_examples.strip(), CALIBRATION_BUDGET_TOKENS)
-    prompt_truncated = feed_instr_trunc or profile_trunc
+    prompt_truncated = feed_instr_trunc or profile_trunc or force_prompt_truncated or summary_only
 
     # Article metadata
     meta_lines = [
@@ -308,8 +406,13 @@ def build_enrichment_prompt(
     bounded_meta, _ = truncate_head_to_tokens(raw_meta, ARTICLE_METADATA_BUDGET_TOKENS)
     fenced_meta = f"<{meta_tag}>\n{_escape_untrusted_text(bounded_meta, meta_tag)}\n</{meta_tag}>"
 
-    # Select best available body text
-    if item_extraction_status == "ok" and item_extracted_text and item_extracted_text.strip():
+    # Select best available body text (summary_only ignores extracted_text, Y-10)
+    if (
+        not summary_only
+        and item_extraction_status == "ok"
+        and item_extracted_text
+        and item_extracted_text.strip()
+    ):
         raw_body = item_extracted_text.strip()
     else:
         raw_body = strip_html_to_plain_text(item_raw_summary)
@@ -337,8 +440,27 @@ def build_enrichment_prompt(
             f"max_output_tokens={max_output_tokens})"
         )
     article_budget = min(MAX_ARTICLE_CONTENT_TOKENS, remaining_for_article)
+    if summary_only:
+        article_budget = min(article_budget, SUMMARY_FALLBACK_MAX_TOKENS)
+    if article_budget_override is not None:
+        article_budget = min(article_budget, max(0, article_budget_override))
 
-    bounded_body, article_truncated = truncate_head_tail_to_tokens(raw_body, article_budget)
+    fallback_mode: Literal["full", "shrunk_retry", "summary_only", "metadata_only"] = "full"
+    if article_budget == 0:
+        bounded_body = "(article content omitted due to context length limit)"
+        article_truncated = True
+        prompt_truncated = True
+        article_estimated_tokens = 0
+        fallback_mode = "metadata_only"
+    else:
+        bounded_body, article_truncated = truncate_head_tail_to_tokens(raw_body, article_budget)
+        if summary_only:
+            article_truncated = True
+            fallback_mode = "summary_only"
+        elif article_budget_override is not None:
+            fallback_mode = "shrunk_retry"
+        article_estimated_tokens = estimate_tokens(bounded_body)
+
     fenced_body = (
         f"<{content_tag}>\n{_escape_untrusted_text(bounded_body, content_tag)}\n</{content_tag}>"
     )
@@ -369,6 +491,9 @@ def build_enrichment_prompt(
         prompt_truncated=prompt_truncated,
         article_truncated=article_truncated,
         feed_instructions_hash=feed_hash,
+        article_budget_tokens=article_budget,
+        article_estimated_tokens=article_estimated_tokens,
+        fallback_mode=fallback_mode,
     )
 
 

@@ -26,6 +26,7 @@ from smartrss.api.routes import (
 from smartrss.api.routes import settings as settings_routes
 from smartrss.config import Settings, get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
+from smartrss.db.schema_version import DEFAULT_SCHEMA_CACHE_SECONDS, SchemaVersionChecker
 from smartrss.llm.adapter import LLMAdapter
 from smartrss.logging import configure_logging
 from smartrss.security.auth import GlobalSlidingWindowRateLimiter
@@ -33,6 +34,7 @@ from smartrss.security.middleware import (
     HostAllowListMiddleware,
     JsonMutationGuardMiddleware,
     NoStoreResponseHeaderMiddleware,
+    SchemaVersionGuardMiddleware,
 )
 from smartrss.security.safe_http import SSRFPolicy
 
@@ -45,12 +47,14 @@ def create_app(
     ssrf_policy: SSRFPolicy | None = None,
     pair_rate_limiter: GlobalSlidingWindowRateLimiter | None = None,
     llm_adapter: LLMAdapter | None = None,
+    schema_checker: SchemaVersionChecker | None = None,
+    schema_cache_seconds: float = DEFAULT_SCHEMA_CACHE_SECONDS,
 ) -> FastAPI:
     """Build and configure the SmartRSS FastAPI application.
 
-    Note (W-06): API lifespan intentionally performs NO DB prompt seeding so
-    `scripts/setup-server.sh` can start `api` against a pre-migration schema before
-    running `smartrss db migrate`.
+    Note (W-06, Y-09): API lifespan performs NO DB prompt seeding and checks
+    Alembic schema status non-fatally; while behind, /health reports
+    `schema: "behind"` (503) and DB-backed routes return 503 Retry-After.
     """
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
@@ -66,9 +70,11 @@ def create_app(
     )
     owns_adapter = llm_adapter is None
     app_llm_adapter = llm_adapter or LLMAdapter(cfg)
+    app_schema_checker = schema_checker or SchemaVersionChecker(cache_seconds=schema_cache_seconds)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        await app.state.schema_checker.check(app.state.engine, force=True)
         try:
             yield
         finally:
@@ -89,9 +95,17 @@ def create_app(
     app.state.ssrf_policy = ssrf_policy or SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
     app.state.pair_rate_limiter = pair_rate_limiter or GlobalSlidingWindowRateLimiter()
     app.state.llm_adapter = app_llm_adapter
+    app.state.schema_checker = app_schema_checker
 
     # Middleware registration (LAST added runs FIRST on incoming requests):
-    # Execution order: HostAllowList -> CORS -> NoStoreResponseHeader -> JsonMutationGuard -> Router
+    # Execution order:
+    #   HostAllowList -> CORS -> NoStoreResponseHeader -> JsonMutationGuard
+    #   -> SchemaVersionGuard -> Router
+    app.add_middleware(
+        SchemaVersionGuardMiddleware,
+        engine=app_engine,
+        checker=app_schema_checker,
+    )
     app.add_middleware(JsonMutationGuardMiddleware)
     app.add_middleware(NoStoreResponseHeaderMiddleware)
     app.add_middleware(

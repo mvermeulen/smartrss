@@ -22,6 +22,7 @@ export interface ClientRuntimeConfig {
 export interface HealthResponse {
   status: "ok" | "degraded";
   db: "ok" | "error";
+  schema?: "ok" | "behind" | "ahead" | "error";
   version: string;
 }
 

@@ -22,6 +22,7 @@ from smartrss.config import get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
 from smartrss.db.models import AppSettings, Device, PromptConfig, SyncState
 from smartrss.db.recanonicalize import recanonicalize_all_items
+from smartrss.db.schema_version import find_alembic_ini as _find_alembic_ini
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.feeds.service import (
@@ -106,18 +107,6 @@ JSON_SETTING_KEYS: frozenset[str] = frozenset({"cluster_model_thresholds"})
 ALL_SETTING_KEYS: frozenset[str] = (
     frozenset(VALID_SETTINGS_MIN) | BOOL_SETTING_KEYS | STR_SETTING_KEYS | JSON_SETTING_KEYS
 )
-
-
-def _find_alembic_ini() -> Path:
-    candidates = [
-        Path.cwd() / "alembic.ini",
-        Path(__file__).resolve().parents[2] / "alembic.ini",
-        Path("/app/alembic.ini"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    raise FileNotFoundError("Could not locate alembic.ini")
 
 
 @pair_app.command("create")

@@ -98,6 +98,9 @@ setup:
 up:
 	./scripts/check-prereqs.sh --mode server
 	docker compose build api web
+	docker compose stop worker
+	docker compose up -d --wait db
+	docker compose run --rm -T api smartrss db migrate
 	docker compose up -d --wait
 
 down:
@@ -105,7 +108,8 @@ down:
 
 migrate:
 	./scripts/check-prereqs.sh --mode server
-	docker compose exec api smartrss db migrate
+	docker compose up -d --wait db
+	docker compose run --rm -T api smartrss db migrate
 
 backup:
 	./scripts/backup.sh

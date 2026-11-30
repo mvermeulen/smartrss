@@ -1,6 +1,6 @@
 # User-Test Review — Milestones `1a`–`1e` on a Live Deployment
 
-- **Date**: 2026-11-29 (opened 11:19 MST; live session in progress)
+- **Date**: 2026-11-29 (opened 11:19 MST); live test **closed 2026-11-30 08:30 MST**
 - **Scope**: `main` at `cd088ae` (Merge PR #6, `milestone/1e`), on a single Ubuntu 26.04 host (`loveland`, Ryzen AI Max+ PRO 495, LAN `10.0.0.64`, Docker 29.1.3 / Compose 2.40.3).
   - **Setup:** a fresh `make setup` in daemon mode.
   - **Data:** the 1a–1c soak backup (`smartrss-20261127T205831Z.dump`: 10 feeds, 1,164 items) restored with the production restore runbook, then upgraded through migrations `0003`–`0005`. This tests the real upgrade path from `1c` to `1e`.
@@ -11,9 +11,11 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4.
+- **Status**: `Verified (2026-11-30)` — all findings `Y-01`–`Y-10` and follow-ups resolved. `Y-01`–`Y-08` (with `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`) were **Approved by project owner 2026-11-29** and confirmed live. `Y-09` and `Y-10` (with `Y-09-F1`, `Y-10-F1`) were verified in passes 3 and 4 (2026-11-30, all revert-proven) and **Approved by project owner 2026-11-30**. Owner decisions 2026-11-30: `schema: ahead` stays warn-only; `make up` and `setup-server.sh` stop the worker before migrating. The live test closed 2026-11-30.
 
 ## Review outcome
+
+> **Close-out (2026-11-30):** the live test ended after about 21 hours of running time. `Y-01`–`Y-08` are fixed, approved, and confirmed on the live system; `Y-06` went from 23 failed polls in 141 to 0 in 282. Two Minor findings found after approval remain open for Antigravity: `Y-09` (upgrade order and schema guard) and `Y-10` (prompt overflow). Untested checklist items carry forward to the next live session. Details are in *Trial close-out* at the end.
 
 The `1c` → `1e` upgrade worked on real data, and the new milestones work end to end on a live deployment with 23 feeds, 3 clients and a real local model:
 
@@ -27,6 +29,8 @@ The findings:
 
 - **`Y-05` (Major):** boilerplate stored as extracted text. On The Register, 9 of 10 items got the same sidebar block, which gave wrong summaries and tiers and auto-merged 9 unrelated articles into one cluster that anti-snowball couldn't stop. The class is general: paywall, consent and bot-check pages behave the same way.
 - **`Y-06` (Minor):** in daemon mode about 1 poll in 6 fails with `ReadError` on a stale pooled connection, so Feed Health keeps flapping to `degraded`. It's still happening: 21 of 135 polls since the restore.
+- **`Y-09` (Minor, found after approval):** the documented upgrade order (`make up`, then `make migrate`) starts the new worker before the migration. Nothing checks the schema version, so 10 polls failed with `UndefinedColumn` and their feeds dropped to `degraded` for about a minute, until the job retry succeeded.
+- **`Y-10` (Minor, found live 2026-11-30):** the prompt-size estimate (UTF-8 bytes ÷ 3.5) undercounts dense text. An LWN security-update table came to 8,860 tokens against a 6,512-token estimate cap, the model rejected it, and context-length errors are dead-lettered on the first attempt. The item has no summary, and Re-enrich repeats the same prompt and fails the same way.
 - **`Y-01` (Minor):** the restore runbook's commands only work with `.env` loaded into the host shell.
 - **`Y-03` (Minor, owner-reported):** an existing feed's category can't be changed from the Feeds tab.
 - **`Y-02` (Nit):** `install-client` says "running" before the runner listens.
@@ -50,7 +54,7 @@ Every fix needs a regression test shown to fail with the fix reverted, and `make
 | :--- | :--- |
 | Blocker | — |
 | Major | `Y-05` (found live) |
-| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom) |
+| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom), `Y-09` (found live after approval), `Y-10` (owner-reported, 2026-11-30) |
 | Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement), `Y-08` (owner-requested) |
 
 ---
@@ -226,6 +230,27 @@ Times are MST.
   - the outbox survives a runner restart or browser reload while it waits. If andorra is rebooted first, that also tests IndexedDB persistence;
   - if the `Y-05` repair re-enriches or re-clusters any of those 7, their read state must not go back to `unread`.
 
+- **19:44:52–19:46 — Resumed after the fix pass (`main` at `37b2105`):** the owner re-enabled the Ollama relay, then ran `make up` (rebuilt `api` and `web`; all 4 containers healthy in 12 s), then `make migrate`: `0005 → 0006`, *"default prompts added: 0, boilerplate items repaired: 9"*.
+  - **`Y-05` repair on production:** as on the scratch copy. The 9 Register items are `fallback_rss` with `extracted_text` `NULL`; "Unkernel" is still `ok`; all 8 `cluster_exclusions` rows and every `read` state survived; the 9 `cluster_item` repair jobs are `done` and each item is still a singleton; the forced re-enrichment is running (1 done, 1 running, 7 queued at 19:46).
+  - **Offline replay on andorra's runner:** its 7 queued `item_set_state` mutations (client timestamps 18:48:49–18:49:05, just before the shutdown) were pushed at 19:45:31, 31 s after the server came back. All 7 were `applied`, with `effective_timestamp` equal to `client_timestamp`, and `read_at` and `read_state_updated_at` equal to the offline read times. No re-bootstrap (0 `bootstrap` requests in the `web` log). The checklist item is done; the runner wasn't rebooted while offline, so IndexedDB persistence across a restart wasn't exercised.
+  - **Pre-migration window, a new finding:** between the new worker starting (19:44:57) and the migration, 10 `poll_feed` jobs failed in 1.5 s (19:44:59–19:45:00) with `psycopg.errors.UndefinedColumn: column items.extracted_body_hash does not exist`. Their feeds became `degraded`, but the job queue retried all 10 a minute later (19:46:00–19:46:03, after the migration) and every retry succeeded, so the feeds were back to `healthy` with 0 errors within about a minute. The API logged no errors, because no client happened to call it in those 1.5 s. Karpathy's `ReadError` dates from 18:45, before the shutdown, under the old pool code. The owner's Poll Now at 19:48:45 succeeded. At 19:49 all 23 active feeds were `healthy`. **`Y-09`**.
+  - **`Y-06` measurement:** polls from 19:46 onwards are on the fixed pool; these 10 schema failures and the pre-shutdown `ReadError` must be excluded from the failure rate.
+- **About 19:53 — andorra's localhost runner updated in place:** the owner ran `git pull` (`cd088ae → 37b2105`), then `make install-client API_ORIGIN=http://10.0.0.64:8080`, on andorra. It built with npm and printed "installed and running" only once the runner was listening (`Y-02`, now on a second host). The runner kept its pairing, IndexedDB and cursor: pulls carried on at the same epoch with no re-bootstrap and no re-pairing (`last_seen_at` 19:54:31).
+  - **`npm audit` during the install:** 7 vulnerabilities (2 critical). All are in dev and test tooling (`vitest`, `tinypool`, `@vitest/mocker`, `@vitest/coverage-v8`, `glob`, `minimatch`, `test-exclude`); `npm audit --omit=dev` finds **0** in the runtime dependencies shipped in the client bundle. Not a finding; a `vitest` upgrade is routine maintenance (§3a).
+- **About 19:58 — Owner-verified UI fixes on the updated clients:**
+  - **`Y-04`:** the Unread / All filter in category and feed views works.
+  - **`Y-03`:** Edit Feed has a Category field.
+  - **`Y-07`:** the Last polled and Next poll columns appear, with the Deferred flag, in Feeds & OPML and in Feed Health.
+  - **loveland's runner:** reinstalled the same way (`make install-client`, from `main`). Its build is byte-identical to andorra's (`main-0sa-MFc-.js`, `main-Dzrfkmyf.css`), so the client build is reproducible across the two hosts. Its tab wasn't open at 19:59 (last seen 18:28); it should resume from its stored cursor without a re-bootstrap.
+- **2026-11-30 13:50 UTC — Enrichment failure on an overlong prompt (owner-reported):** the reader showed *"AI enrichment failed … LLM context/batch length exceeded (HTTP 400): request (8860 tokens) exceeds the available context size (8192 tokens)"* on LWN's "Security updates for Monday" (17,758 bytes of extracted text, mostly a Markdown table of advisory IDs, package names and dates). It's the only failed enrichment among 344 current ones. **`Y-10`**. The owner chose **not** to raise `LLM_NUM_CTX` as a workaround, so the item stays failed until the fix lands.
+- **2026-11-30 08:20–08:30 MST — Final checks and close-out:**
+  - **`Y-06`:** since 19:46 there were 282 `poll_feed` runs in daemon mode, and all 282 succeeded (163 `fetched`, 119 `not_modified`). No poll job has a `last_error`. Before the fix it was 23 failed of 141 (about 16%). All 25 feeds `healthy`.
+  - **Pipeline overnight:** 282 polls, 133 `extract_content`, 141 `cluster_item`, 146 `enrich_item` and 12 `expire_items` jobs `done`; the only failure is `Y-10`'s LWN item. 2,090 items (450 `ok`, 1,640 `fallback_rss`), 361 enrichments `completed` and 1 `failed`.
+  - **`Y-05` guard in production:** the two remaining groups of `ok` items with identical extracted text are BBC posting the same canonical URL twice, which the fix deliberately leaves alone. No new boilerplate groups appeared overnight.
+  - **Clustering:** 48 multi-item clusters. The largest has 12 members, all coverage of the Spanish election from the Guardian, BBC and NPR, so it's genuine.
+  - **Clients:** loveland's reinstalled runner ("Ubuntu Test") was seen again at 07:20 MST, and andorra's runner at 08:25. There were 948 `sync/pull` calls and 0 `sync/bootstrap` calls in the `web` log since the restart, so both runners resumed from their stored cursors.
+  - **Shutdown:** the `api`, `worker`, `web` and `db` containers were stopped and removed, keeping the database volume and `backups/`. `db-test` was left running for Antigravity's `make check`. The Ollama relay was stopped and disabled, and host Ollama was left alone.
+
 ---
 
 ## 1. Major
@@ -313,6 +338,60 @@ Times are MST.
   - **Unit:** the `SafeTransport` pool has a finite `keepalive_expiry`, and an idle connection older than the expiry is not reused. Use httpcore's `AsyncMockBackend` or a stub backend that counts `connect_tcp` calls, with a patched monotonic clock.
   - **Integration or contract:** a stub stream that raises `ReadError` on the first read of a reused connection. Assert that `fetch` succeeds on a new connection and that `poll_feed` records `ok` with `consecutive_errors` unchanged.
   - **Revert check:** both tests fail with `keepalive_expiry` removed or the retry disabled.
+
+### Y-09 — The documented upgrade starts new code before migrating, and nothing checks the schema version (found live after approval, 2026-11-29)
+
+- **Where:**
+  - `Makefile:98-101`: `up` builds and starts every service; it doesn't migrate.
+  - `README.md:39-40`: the manual path is `make up`, then `make migrate`.
+  - `scripts/setup-server.sh:349`: migrates through `docker compose exec api` after the stack is up.
+  - The worker (`worker/runner.py`) and the API check nothing against `alembic_version` at startup or while running.
+- **What happened (verified live, 19:44–19:46):** in the documented order, the rebuilt daemon worker started on the `0005` schema, while its ORM model already maps `items.extracted_body_hash` from `0006`. In the 1.5 s before `make migrate` finished, 10 `poll_feed` jobs failed with `UndefinedColumn` and marked 10 feeds `degraded`. The job retry about a minute later, after the migration, succeeded for all 10, so the visible effect lasted about a minute.
+- **Impact:**
+  - This time: 10 false `degraded` states for about a minute, which the job retry hid. It was harmless only because `make migrate` followed within seconds.
+  - It happens on every upgrade that adds a column the code maps. Until now, `0003`–`0005` didn't show it, because the earlier upgrades in this test were done with the worker stopped (production restore runbook).
+  - **If the migrate step is skipped, delayed or fails (inferred, not reproduced):** every job that loads `Item` fails. Polls count toward `BROKEN_ERROR_THRESHOLD`, so feeds go `broken` after 5. `extract_content` and `cluster_item` jobs use up their attempts and dead-letter. Every API route that loads `Item` (including `sync/pull`) returns `500`, so clients stop syncing.
+- **Suggested fix (invariant: no process running a new code version claims jobs or serves database-backed requests while the database schema is older than that code's Alembic head):**
+  1. **Make upgrading a single command that migrates first.** `make up` builds, starts `db`, runs `docker compose run --rm api smartrss db migrate`, and only then starts `api`, `worker` and `web`. `setup-server.sh` and the README follow the same order, and `make migrate` stays available for manual use.
+  2. **Add a guard in the worker and the API.** At startup and on each loop iteration (cached for a few seconds), compare `alembic_version` with the head the code ships with.
+     - **Worker:** when the schema is behind, log `schema_behind` (current and expected revisions), claim no jobs and don't count errors against feeds. Resume automatically once the migration lands.
+     - **API:** `/api/v1/health` reports `schema: behind`, and database-backed routes return `503` (the client's retry path) instead of `500`.
+     - When the database is *ahead* of the code (a rollback), say so in the log; whether that should also block is an owner decision.
+- **Tests:**
+  - an integration test: the database at `0005` with this code → the worker claims 0 jobs and `feeds.consecutive_errors` is unchanged; after `alembic upgrade head` it processes the queued jobs;
+  - an API test: `/health` and a sync route return `schema: behind` and `503` while behind;
+  - a script test: `make up` (or the `setup-server.sh` path) runs the migration before starting the worker, using the same stubbed-`docker` approach as `test_y01`.
+
+  Each needs the usual revert check.
+- **Workaround until fixed:** run `make migrate` straight after `make up`; the job retry covers a gap of a few seconds. For a slow or uncertain migration, stop the worker first: `docker compose stop worker && make up && make migrate`.
+
+### Y-10 — Enrichment fails permanently when the real prompt is longer than the estimate allows (owner-reported, 2026-11-30)
+
+- **Where:**
+  - `backend/src/smartrss/llm/prompts.py:143-147`: `estimate_tokens` counts UTF-8 bytes ÷ 3.5. `truncate_head_tail_to_tokens` (`:179-191`) sizes the article with the same ratio.
+  - `prompts.py:320-341`: the prompt budget is `effective_num_ctx − max_output_tokens − SAFETY_MARGIN_TOKENS (256) − RETRY_BUDGET_TOKENS (400)` = 6,512 estimated tokens at the default 8,192 / 1,024. The article gets whatever is left, up to `MAX_ARTICLE_CONTENT_TOKENS` (3,800).
+  - `backend/src/smartrss/worker/llm_slot.py:655-668`: `LLMContextLengthError` is item-deterministic (Class 2), so it's a permanent dead-letter after 1 attempt. That's the `1d` design ([§4.3](../design/1d-llm-adapter-and-enrichment.md), `W-09`, test `1d-T10`).
+  - `backend/src/smartrss/llm/adapter.py:589-627`: the estimate-drift check runs only on a successful response, so an overflow never logs `llm_prompt_token_estimate_drift` (0 in the last 24 h).
+- **What happened (verified live, 2026-11-30 13:50 UTC):** LWN's "Security updates for Monday" (item `1c7563c5…`) has 17,758 bytes of extracted text, almost all a Markdown table (`| Debian | DLA-4949-1 | LTS | chromium | 2026-11-28 |` …). Pipes, advisory IDs, version strings and dates average far fewer bytes per token than prose. The builder kept the prompt within its 6,512-token estimate, but Ollama counted **8,860** (at least 36% over), which is above the 8,192 context even before the 1,024 output reservation. It returned HTTP 400, and the job was dead-lettered on its first attempt: `item_enrichments.status = 'failed'`, with no TL;DR, tier or tags.
+- **Impact:**
+  - Any article dense in digits, symbols, code, tables or non-Latin script can overflow. Security advisories, release notes and changelogs are typical, and those are the `release-notes` depth type the enrichment is meant to handle.
+  - The failure is permanent and repeatable: **Re-enrich** rebuilds the identical prompt and fails the same way, so the user has no way to recover it short of raising `LLM_NUM_CTX` for every item.
+  - The 656-token margin can't absorb a 36% estimate error on a 6,500-token prompt. Only a ratio of at most about 1.10 is tolerated before the reply reservation is eaten into.
+  - Low rate so far: 1 of 344 current enrichments.
+- **Suggested fix (invariant: an article never ends with no enrichment just because its text is too long for the context; length problems shrink the input instead of failing the item):**
+  1. **Retry once with a smaller article, using the runtime's own count.** On `LLMContextLengthError`, parse the actual prompt size from the error body when present (`request (N tokens)` on Ollama and llama.cpp). Scale the article budget by `estimated ÷ actual`, less about 10% headroom, rebuild with the same head-and-tail truncation, and call again in the same job. If the body has no count, halve the article budget. Mark the result `prompt_truncated` or article-truncated as today, so the reader can show it.
+  2. **Fall back rather than fail.** If the retry still overflows, or the article budget drops below `MIN_ARTICLE_CONTENT_TOKENS` (512), enrich from the title, metadata and stripped RSS summary only, marked truncated. Only an overflow with no article content at all (fixed sections alone too big) stays a failure, and that's already `PromptConfigOverflowError`, a slot-level configuration error.
+  3. **Make the first estimate less optimistic for dense text.** For example, use fewer bytes per token when the share of digits, punctuation and non-ASCII characters is high, or ask the runtime to tokenise when it offers an endpoint (llama.cpp `/tokenize`). This reduces how often step 1 is needed; it's not a substitute for it.
+  4. **Log the drift on overflow too.** Emit `llm_prompt_token_estimate_drift` (estimated vs actual) from the 400 path, so the estimator can be tuned from live data.
+- **Design and docs:** this changes the `1d` error taxonomy. `LLMContextLengthError` becomes "shrink and retry, then fall back" for `enrich_item`, rather than an immediate permanent dead-letter. Update [`1d`](../design/1d-llm-adapter-and-enrichment.md) §4.3, §6.4 step 5 and the `1d-T10` row in the same commit. The borderline-cluster confirmation (`adapter.py:1172`) already falls back conservatively on the same error, and needs no change.
+- **Tests:**
+  - a unit test of the builder: with a recorded dense-table fixture (an LWN-style security table), a stubbed runtime that rejects with `request (N tokens)`, and the retry's article budget scaled down accordingly;
+  - an integration test of `enrich_item`: the first call raises `LLMContextLengthError` and the second succeeds → `status = 'completed'`, truncated flag set, job `done` in 1 attempt;
+  - an integration test: both calls overflow → a summary-only enrichment is stored (not `failed`), and the job isn't dead-lettered;
+  - a test that the drift warning is logged on the 400 path.
+
+  Each code path (retry, fallback, estimator if changed) needs its own revert check. `prompts.py`, `adapter.py` and `worker/llm_slot.py` are all in `CRITICAL_MODULES`, so the ≥ 90% gate applies.
+- **Workaround until fixed:** raising `LLM_NUM_CTX` (for example to 16384) makes overflows rarer, at the cost of GPU memory. The owner chose not to do this (2026-11-30). The affected item stays failed and can be re-enriched once the fix is deployed.
 
 ## 3. Nit
 
@@ -405,6 +484,8 @@ Times are MST.
   - **The cost:** "Linux 7.4-rc5 Released", published at 15:38, arrived at 17:20, 1 h 42 m later. Phoronix also sends an `Expires` header only about 2.5 minutes ahead, which contradicts its own `max-age`; per HTTP, `max-age` wins.
   - **Possible option:** none is needed. Respecting `max-age` is the polite default. If the owner wants fresher news from feeds like this, a per-feed "poll at least every N minutes regardless of `max-age`" override would be a requirements decision. The display gap this exposed is `Y-07`.
 
+- **`npm audit` warnings during `make install-client` (19:53).** These come from dev and test tooling only (`vitest` and friends); the client bundle's runtime dependencies have 0 known vulnerabilities (`npm audit --omit=dev`). The critical `vitest` advisories concern its dev or browser server (mock registration, path traversal), which `npm run build` and `vitest run` don't expose. Upgrading `vitest` is worth doing as maintenance, but it doesn't affect deployed clients.
+
 ## 3b. Possible future directions (owner ideas, not findings)
 
 ### FD-1 — Interest profiles and prompt templates per category (owner, 2026-11-29)
@@ -458,9 +539,18 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - **`make restore-drill`** (immediately after, using that dump): **PASS**, exit `0` in 4.1 s. Alembic head `0005_milestone_1e_clustering`; the drill database's epoch rotated `63a0ed15…` → `125efc90…` while production's stayed at `63a0ed15…`; counts `feeds=25 items=1970 devices=4` matched the source; the drill database was dropped. As in the 1a–1c test, the drill reused the newest dump, so its strict count check (fresh dumps only) was skipped, but the counts matched anyway.
 - **Extra check of the `1d`/`1e` tables, which the drill doesn't cover:** I restored the same dump into a second temporary database and compared exact row counts for all 21 tables against production. All matched, including `item_embeddings` 405, `clusters` 352, `cluster_exclusions` 8, `item_enrichments` 242, `item_tags` 1,080, `sync_changes` 3,752 and `sync_mutations` 409. The one exception was `jobs`, which had 1,689 against 1,690: a `cluster_item` job created at 18:35:37, 27 s after the dump. Every restored embedding has 768 dimensions, and a cosine nearest-neighbour query returns the same top 3 with identical similarities (to 4 decimals) in both databases. The temporary database was then dropped, leaving no `smartrss_*` databases besides production.
   - **Gap:** the drill itself checks only `feeds`, `items` and `devices`, so this extra check isn't automated. The owner asked for it to be added: **`Y-08`**.
-- **Not yet exercised:** the open checklist items below.
+- **Not exercised:** the open checklist items below, carried forward to the next live session.
 
 ### Live-test checklist
+- [x] **Fixes verified live after the merge (19:44–19:58):**
+  - `Y-05`: the migrate-time repair on production (9 items);
+  - `Y-02`: the install readiness wait on both hosts;
+  - `Y-03`, `Y-04` and `Y-07` in the UI (owner-verified);
+  - offline replay of 7 reads on andorra.
+
+  - `Y-06` (2026-11-30): 282 of 282 polls succeeded in daemon mode from 19:46 to 08:24 (163 `fetched`, 119 `not_modified`), with 0 `ReadError`. Before the fix it was 23 failed of 141. All 25 feeds `healthy`.
+
+  Not done: `Y-08`'s drill on `0006` (carried forward; the drill code itself was verified by the revert checks in pass 2).
 
 - [x] `make setup` in daemon mode from a moved-aside `.env`.
 - [x] Production restore of the 1a–1c dump, epoch rotation, and migrations `0003`–`0005` on real data.
@@ -471,7 +561,7 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - [ ] UI: enrichment cards, relevance sort, tag filter, the curation settings panel, LLM health in System Health.
   - **Done (owner-observed, about 17:05):** filtering by tag, filtering by tier, and sorting by relevance all work. This was tested after the Tech feeds arrived, which gave a real tier spread: 9 at T5, 66 at T4, 14 at T3, 10 at T2.
   - **Enrichment cards (owner-observed, about 17:10):** they look right.
-  - **Still to confirm:**
+  - **Not exercised; carried forward:**
     - the curation settings panel;
     - LLM and embedding health in System Health.
 - [ ] UI: the grouped cluster view, expand and collapse, "Mark cluster read", "Split from cluster", and `j`/`k` navigation over clusters. **Done so far:**
@@ -480,11 +570,11 @@ This is a live user test, not a code review: no code was changed, and `make chec
 
   - **`j`/`k` navigation (owner-observed, about 17:00):** it works as expected in both grouped and flat views. This is client-only, with no server trace.
 
-  Expand and collapse is still to be confirmed.
-- [ ] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass.
+  Expand and collapse: not exercised; carried forward.
+- [x] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass. **Done (19:45:31):** all 7 applied with their offline timestamps, no re-bootstrap (session log).
 - [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
 - [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
-- [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
+- [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery. **Not exercised; carried forward.**
 - [x] `make backup` + `make restore-drill` on the upgraded database (18:35, results in §4).
 
 ---
@@ -618,3 +708,214 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - The remaining §4 checklist items.
 
 **Owner decision (2026-11-29):** the project owner approved the `Y-01`–`Y-08` fixes (with follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`) after verification pass 2.
+
+---
+
+## Trial close-out (2026-11-30)
+
+- **Outcome:** the `1c` → `1e` upgrade and milestones `1a`–`1e` held up on a live deployment: 25 feeds, 3 clients, a local model, and a production restore.
+  - Ten findings in all: 1 Major (`Y-05`), 5 Minor, 4 Nit.
+  - `Y-01`–`Y-08` are fixed, verified (2 passes, revert-proven), approved by the owner and merged (PR #7, `37b2105`). They were then confirmed live: the `Y-05` repair (9 items), `Y-06` (0 of 282 polls failed), `Y-02`, `Y-03`, `Y-04` and `Y-07`.
+  - **Open, for Antigravity (`address-review-findings`):**
+    - **`Y-09`** (Minor): `make up` starts new code before migrating, and nothing checks the schema version.
+    - **`Y-10`** (Minor): a prompt that overflows the context is dead-lettered permanently, and Re-enrich can't recover it.
+
+    Both are on branch `fix/1a-1e-user-test-y09`. The `Y-10` fix changes the `1d` design, so it needs that design update in the same commit. When both are marked `Addressed`, Claude runs `verify-review-resolution`.
+- **Carried forward to the next live session (not exercised in this one):**
+  - expand and collapse in the grouped view;
+  - the curation settings panel;
+  - LLM and embedding health on System Health;
+  - pause and quiet hours (`llm_paused`, Ollama unload);
+  - an embedding outage (stop the relay) and recovery;
+  - `make restore-drill` on a `0006` database with the `Y-08` table checks;
+  - an IndexedDB restart while offline (andorra's runner wasn't rebooted while the server was down);
+  - after the fix, re-enrich LWN's "Security updates for Monday" (`1c7563c5…`), which should succeed (`Y-10`).
+- **Backend state at close:**
+  - **Stopped and removed:** the `api`, `worker`, `web` and `db` containers.
+  - **Kept:** the `smartrss_pgdata` database volume (2,090 items, migration `0006`), `backups/`, and `.env`.
+  - **Still running:** `db-test`, for Antigravity's `make check`.
+  - **Ollama relay:** stopped and disabled.
+  - **Client runners:** still installed on loveland and andorra. They will show offline until the server returns, and should resume without re-pairing.
+- **To bring the backend back after the fixes merge:**
+  1. `systemctl --user enable --now smartrss-ollama-relay.service`.
+  2. `make up`. With `Y-09` fixed, this migrates before starting the worker; before then, run `make migrate` straight after it.
+  3. Reinstall each runner from `main`.
+
+  For a completely fresh start instead (the owner's option from the earlier shutdown), restore from the newest dump with the production restore runbook. Don't remove the volume unless a fresh database is wanted.
+- **Next:** after `Y-09` and `Y-10` are fixed, verified and merged, the `1f` design starts.
+
+---
+
+## Resolutions (2026-11-30 — Y-09 & Y-10 — Antigravity)
+
+- **Y-09 (Minor)** — Fixed.
+  - **Ordered migration before starting services**:
+    - `Makefile:98-114`: `make up` now runs `docker compose build api web` → `docker compose up -d --wait db` → `docker compose run --rm -T api smartrss db migrate` → `docker compose up -d --wait`, so migrations always finish before `api`, `worker`, or `web` start. `make migrate` also runs `docker compose up -d --wait db` → `docker compose run --rm -T api smartrss db migrate` so standalone migrations work whether `api` is running or stopped.
+    - `scripts/setup-server.sh:340-366`: updated to the identical order (`build api web` → `up -d --wait db` → `run --rm -T api smartrss db migrate` → `up -d --wait api` → backfills → `up -d --wait`).
+  - **Runtime schema-version guard (API & worker)**:
+    - Added [`backend/src/smartrss/db/schema_version.py`](../../backend/src/smartrss/db/schema_version.py) (`SchemaVersionChecker`, `classify_schema_revisions`, `load_expected_alembic_revisions`, 5 s TTL cache) comparing PostgreSQL `alembic_version` against the shipped Alembic heads. Handles empty/missing `alembic_version` table (`42P01`) as `behind`, ancestor revisions as `behind`, unknown future revisions as `ahead`, and logs `schema_behind`, `schema_ahead`, and recovery `schema_ready`.
+    - **API**: `HealthResponse` (`backend/src/smartrss/api/schemas.py:17-26`, mirrored as optional `schema?` in `frontend/src/types/api.ts:22-27`) and `GET /api/v1/health` (`backend/src/smartrss/api/routes/health.py:16-55`) report `status: "degraded", db: "ok", schema: "behind"` with HTTP `503` when behind, and `schema: "ahead"` with HTTP `200` when ahead. Added `SchemaVersionGuardMiddleware` (`backend/src/smartrss/security/middleware.py:155-199`, wired in `backend/src/smartrss/api/app.py:97-105` after CORS/NoStore) so every DB-backed `/api/v1/*` route returns HTTP `503` with `Retry-After: 5` and `schema: "behind"` instead of `500` (exempting `GET/HEAD /api/v1/health` and non-`/api/v1/` paths).
+    - **Worker**: guarded `run_worker_once` (`backend/src/smartrss/worker/runner.py:475-486`), `run_worker_daemon` startup + `_scheduler_loop` + `_reaper_loop` + `_io_worker_loop` (`runner.py:798-908`), and `run_llm_daemon_loop` (`backend/src/smartrss/worker/llm_slot.py:777-790`). While `behind`, the worker logs `schema_behind`, claims 0 jobs, dispatches 0 schedules, reaps 0 jobs, records 0 feed errors, and automatically resumes once `alembic upgrade head` completes.
+  - **Owner decision needed (`schema: ahead` / rollback)**: when the database revision is *ahead* of the running code, `SchemaVersionChecker` logs `schema_ahead` and `/api/v1/health` reports `schema: "ahead"`, without blocking API requests or worker jobs. Please confirm whether `schema: ahead` should remain warn-only or also block traffic/jobs.
+  - **Tests**:
+    - Unit/script: `test_y09_classify_schema_revisions_ok_behind_ahead`, `test_y09_make_up_and_migrate_run_migration_before_starting_services` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py`), updated `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` (`backend/tests/unit/test_1d_ops_setup_and_backup.py`).
+    - Real-PG integration: `test_y09_worker_daemon_and_run_once_block_on_0005_schema_and_resume`, `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` (`backend/tests/integration/test_1a_1e_user_test_y_regressions.py`), updated `test_1d_t06b_app_boots_cleanly_against_0003_schema` (`backend/tests/integration/test_1d_enrichment_pipeline.py`).
+  - **Revert-proof evidence (all 10 paths verified independently and restored byte-identically)**:
+    1. Reverted `Makefile` `up` order → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`ValueError: 'compose up -d --wait db' is not in list`).
+    2. Reverted `Makefile` `migrate` to `exec` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`AssertionError`).
+    3. Reverted `scripts/setup-server.sh` to `up db api` + `exec migrate` → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` failed (`ValueError: 'compose up -d --wait db' is not in list`).
+    4. Disabled `health.py` `schema_res.status == "behind"` branch → `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` failed (`assert 200 == 503`).
+    5. Disabled `SchemaVersionGuardMiddleware` `status_res.is_behind` check → `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` failed (`assert 200 == 503`).
+    6. Disabled `run_worker_once` `schema_status.is_behind` guard → `test_y09_worker_daemon_and_run_once_block_on_0005_schema_and_resume` failed (`assert 'partial' == 'failed'`).
+    7. Disabled daemon `_scheduler_loop` guard → failed (`AssertionError: Scheduler dispatched poll_feed while behind; assert 1 == 0`).
+    8. Disabled daemon `_reaper_loop` guard → failed (`AssertionError: Reaper touched stale job while schema behind`).
+    9. Disabled daemon `_io_worker_loop` guard → failed (`AssertionError: HTTP poll executed while behind`).
+    10. Disabled `run_llm_daemon_loop` guard → failed (`AssertionError: enrich_item job claimed while behind`).
+    Restored all 10 paths; all tests pass and fixed lines are covered.
+  - **Docs & checklist synced**: `README.md`, `docs/design/1d-ops-setup-and-cli.md`, `docs/review-checklist.md` (added `D8`).
+
+- **Y-10 (Minor)** — Fixed.
+  - **Density-aware estimator & truncation**: `backend/src/smartrss/llm/prompts.py:151-242` adds `estimate_bytes_per_token(text)` keeping normal English prose at `3.5` bytes/token (dense-char share `<= 15%`) and smoothly lowering to `2.0` bytes/token (at `>= 45%` dense share for Markdown tables, advisory IDs, digits, punctuation, code/JSON, and non-ASCII text). Both `truncate_head_to_tokens` and `truncate_head_tail_to_tokens` size slices using the density-adjusted ratio and tighten once if the kept slices are denser than the dropped text.
+  - **Overflow count parsing & HTTP 400 drift logging**: `backend/src/smartrss/llm/profiles.py:105-123` adds `parse_context_length_tokens(body)` extracting `(actual_prompt_tokens, context_limit_tokens)` from Ollama/llama.cpp overflow strings (e.g. `request (8860 tokens) exceeds the available context size (8192 tokens)`). `backend/src/smartrss/llm/adapter.py:79-105, 533-570, 674-680, 710-720` attaches `(actual_prompt_tokens, context_limit_tokens, http_status)` to `LLMContextLengthError` and `LLMContextTruncatedError`, and emits structured warning `llm_prompt_token_estimate_drift` on HTTP 400 overflows when `estimated_prompt_tokens > 0`.
+  - **In-job shrink-retry & graceful fallback**: `backend/src/smartrss/llm/prompts.py:244-286, 360-505` adds `compute_overflow_retry_article_budget(...)` (`estimated / actual × 0.90`, or halved when count is absent) plus `article_budget_override`, `summary_only`, and `force_prompt_truncated` options on `build_enrichment_prompt`. `backend/src/smartrss/worker/stages/enrich_item.py:709-860` recovers inside a single job attempt on `LLMContextLengthError` and `LLMContextTruncatedError`: (1) shrinks article budget and retries once with head+tail truncation if `>= MIN_ARTICLE_CONTENT_TOKENS` (`512`); (2) falls back to `summary_only=True` (title + metadata + stripped RSS summary, capped and tightened below prior body size on `fallback_rss` items); (3) falls back to metadata-only (`article_budget_override=0`) if the summary itself overflows; always storing `status='completed', prompt_truncated=True` in 1 job attempt; (4) escalates to Class 1 `LLMConfigOverflowError` (slot-level config error, never dead-lettering) only if the runtime still overflows with zero article content. Updated `backend/src/smartrss/worker/llm_slot.py:655-660` accordingly.
+  - **Fixture & Tests**:
+    - Recorded LWN-style dense Markdown security table fixture: [`backend/tests/fixtures/llm/lwn_security_table.md`](../../backend/tests/fixtures/llm/lwn_security_table.md) (23,452 bytes, 250 advisory rows).
+    - Unit/boundary: `test_y10_dense_text_estimator_and_truncation`, `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture`, `test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py`).
+    - Real-PG integration: `test_y10_enrich_item_shrink_retry_recovers_on_400_and_silent_truncation`, `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` (`backend/tests/integration/test_1a_1e_user_test_y_regressions.py`), updated `test_1d_t10_fast_dead_letter_q2_preservation_and_readiness_lag` (`backend/tests/integration/test_1d_enrichment_pipeline.py`).
+  - **Revert-proof evidence (all 10 paths verified independently and restored byte-identically)**:
+    1. Disabled `parse_context_length_tokens` actual-token regex → `test_y10_dense_text_estimator_and_truncation` failed (`assert (None, 8192) == (8860, 8192)`).
+    2. Disabled `estimate_bytes_per_token` density reduction → `test_y10_dense_text_estimator_and_truncation` failed (`assert 3.5 == 2.0`).
+    3. Reverted `truncate_head_tail_to_tokens` to naive `3.5` bytes/token → `test_y10_dense_text_estimator_and_truncation` failed (`assert 6650 <= 3800`).
+    4. Disabled `compute_overflow_retry_article_budget` ratio scaling → `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture` failed (`assert 3762 == 1763`).
+    5. Disabled `summary_only` extraction bypass in `build_enrichment_prompt` → `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture` failed (`'DLA-4900-1'` leaked into summary-only prompt).
+    6. Disabled HTTP 400 `llm_prompt_token_estimate_drift` warning in `adapter.py` → `test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow` failed (`assert 0 == 1`).
+    7. Disabled `enrich_item.py` shrunk-article retry branch → `test_y10_enrich_item_shrink_retry_recovers_on_400_and_silent_truncation` failed (`'[... middle truncated ...]'` missing).
+    8. Disabled `enrich_item.py` summary-only fallback branch → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (RSS summary missing from fallback prompt).
+    9. Disabled `enrich_item.py` metadata-only fallback branch → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (`assert 'config_overflow' is None`).
+    10. Reverted fixed-section overflow escalation from `LLMConfigOverflowError` to raw `last_overflow` → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (`assert None == 'config_overflow'`).
+    Restored all 10 paths; all tests pass and fixed lines are covered.
+  - **Docs & checklist synced**: `docs/design/1d-llm-adapter-and-enrichment.md` (§4.2 step 5, §4.3 taxonomy, §5.3 estimator, §6.4 steps 3 & 5, `1d-T10`), `docs/review-checklist.md` (added `E5`).
+
+- **`make check` summary (2026-11-30)**:
+  - `ruff check` / `ruff format --check` / `mypy src`: all clean (70 source files, 125 formatted files).
+  - Backend: **323 passed**, 2 deselected (`live_llm`), total coverage **92.77%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`security/middleware.py` 92.47%, `llm/adapter.py` 92.73%, `llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.45%, `worker/stages/enrich_item.py` 94.62%). Zero leftover scratch databases on `db-test`.
+  - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
+  - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 3 (2026-11-30 — `Y-09`, `Y-10`)
+
+- **Scope:** `b6fcacc` on `fix/1a-1e-user-test-y09` (27 files, over `9ccfd75`).
+- **`make check`:** exit `0`.
+  - Backend: 323 passed, 2 deselected; total coverage 92.76% (the resolution says 92.77%); all critical modules ≥ 90%. `worker/llm_slot.py` measured 91.14% against the 91.45% claimed; the test count matches.
+  - Client runner: 32 passed, 94.87%. Frontend: 77 passed; gates passed.
+- **Revert checks:** each path was disabled on its own, the cited test was run, and the file was restored and confirmed byte-identical (SHA-256). The tree was clean afterwards.
+
+### Verdicts
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `Y-09` | ✅ resolved | 10 of 10 paths fail with the fix reverted (table below). New code never runs on an older schema: `make up` and `setup-server.sh` migrate before starting `api`/`worker`/`web`, and if code does start on an older schema, the API returns `503` and the worker (daemon loops and `run-once`) claims nothing. The client reads the `503` as "server reachable, sync failed, retry later", the same as the old `500` path, with no bisect and no data loss. |
+| `Y-10` | ⚠️ partially resolved (test gap only) | 11 of 12 paths fail with the fix reverted; the one that doesn't is `Y-10-F1`. **Live check against the real model:** the LWN-style fixture prompt, built by the new code, counted 5,918 tokens on `qwen3.5:35b-a3b` (Ollama 0.40.18) against an estimate of 5,104. That's 16% under, but within the 6,512 budget and well below the 7,168 limit, so the original failure now succeeds on the first attempt without needing the retry. The old builder put about 13,300 bytes of the same table in the prompt; the new one keeps about 7,600. |
+
+**`Y-09` revert results**
+
+| Path reverted | Result with the revert |
+| :--- | :--- |
+| `make up` back to "start everything, then migrate" | `test_y09_make_up_and_migrate_run_migration_before_starting_services` fails |
+| `setup-server.sh` starting `api` with `db` before the migration | `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` fails |
+| `/health` `behind` branch | `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` fails (`200 == 503`) |
+| `SchemaVersionGuardMiddleware` check | the same test fails (`200 == 503`) |
+| `run_worker_once` guard | `test_y09` worker test fails (`UndefinedColumn` reaches `poll_feed`) |
+| daemon scheduler guard | fails (`1 == 0`, a schedule was dispatched) |
+| daemon reaper guard | fails (a job's state was touched) |
+| daemon I/O loop guard | fails (`UndefinedColumn` reaches `poll_feed`) |
+| LLM slot daemon guard | fails (`UndefinedColumn`) |
+| classifier: an older revision counted as `behind` | `test_y09_classify_schema_revisions_ok_behind_ahead` fails (`'ahead' == 'behind'`); an extra check |
+
+**`Y-10` revert results**
+
+| Path reverted | Result with the revert |
+| :--- | :--- |
+| the whole in-job recovery (`except ZeroDivisionError`, which restores the old dead-letter behaviour) | `test_y10` integration tests fail (`LLMContextLengthError` escapes) |
+| shrunk-article retry branch | `test_y10_enrich_item_*` fails |
+| summary-only fallback | fails (RSS summary missing from the fallback prompt) |
+| metadata-only fallback | fails (`'config_overflow' is None`) |
+| escalation to `LLMConfigOverflowError` | fails (raw overflow escapes) |
+| density-aware estimator | `test_y10_dense_text_estimator_and_truncation` fails |
+| retry-budget ratio scaling | fails (`1900 == 1763`) |
+| summary-only ignores extracted text | fails (`DLA-4900-1` leaks into the prompt) |
+| parsing the actual token count | fails |
+| drift warning on the 400 path | fails (`0 == 1`) |
+| `truncate_head_to_tokens` "tighten once" step | `test_y10_dense_text_estimator_and_truncation` fails (full suite run) |
+| `truncate_head_tail_to_tokens` sizing with the density ratio, on its own | **passes**: the "tighten once" step compensates |
+| `truncate_head_tail_to_tokens` "tighten once" step, on its own | **full suite passes (323)**: `Y-10-F1` |
+| both head-and-tail changes together | fails (2 `test_y10` tests): the pair is covered, but the safety net alone isn't |
+
+### Follow-ups
+
+- **`Y-10-F1` (test-only):** the "tighten once" step in `truncate_head_tail_to_tokens` (`llm/prompts.py:232-241`) isn't covered by any test that fails without it. It's the safety net for an article whose kept head and tail are denser than the middle that was dropped: for example, prose in the middle with a version table at the start and a changelog at the end. The current fixture is uniformly dense, so the first sizing step already fits it. **Expected fix:** a unit test with a dense head and tail and a prose middle, asserting `estimate_tokens(result) <= max_tokens`. Show that it fails with only that step reverted (`tighter_bpt = bpt`).
+- **`Y-09-F1` (owner-requested, 2026-11-30):** in `make up` (and the matching step of `setup-server.sh` when it re-runs over a running stack), stop the `worker` before the migrate step, so old code never processes jobs on a schema that's changing under it. **Invariant:** no worker, old or new, claims jobs while a migration is running. **Expected test:** extend `test_y09_make_up_and_migrate_run_migration_before_starting_services` (and `1d-ops-T04` if `setup-server.sh` changes) to assert `compose stop worker` comes before `compose run --rm -T api smartrss db migrate`, with the usual revert check. Update `README.md` and `1d-ops` §4 to match.
+
+### Owner decisions
+
+**Decided by the project owner (2026-11-30):** (1) `schema: ahead` stays **warn-only**, as recommended; (2) **add the worker stop** to `make up`, recorded as follow-up `Y-09-F1` above.
+
+1. **When the database is *ahead* of the code (Antigravity's question):** today this is warn-only (`schema_ahead` in the log, `schema: "ahead"` on `/health`, and requests and jobs carry on).
+   - **Recommendation:** keep it warn-only. A rollback over an additive migration usually works, and blocking it would turn an awkward rollback into a full outage.
+2. **The old worker keeps running during the migration (new observation, found by code reading):**
+   - **What happens:** in an upgrade, `make up` builds the images and starts `db` while the old `api` and `worker` containers are still running. Then it runs the migration, and only `docker compose up -d --wait` replaces those containers. So for the length of the migration, the old code processes jobs on a schema that's changing under it.
+   - **Effect:** for additive migrations like `0006` this is harmless in practice, apart from a narrow race in the backfill: items the old worker extracts during the migration miss the `0006` backfill of `extracted_body_hash`. Once the old code also carries the guard, it will see the new revision as `ahead`, which is warn-only, so it carries on.
+   - **Invariant:** the finding's invariant (new code never on an older schema) holds. This is the reverse case.
+   - **Recommendation:** add `docker compose stop worker` before the migrate step in `make up`. That's a Nit, cheap, with no effect on a fresh install. Owner's call whether to include it with `Y-10-F1` or leave it.
+
+### Observations (no action required)
+
+- `db/schema_version.py` is at 89% coverage. The uncovered lines are the generic-exception branch, which returns `error` and doesn't block. It isn't in `CRITICAL_MODULES`, and none of the approved designs list it as critical, so the 80% overall gate applies.
+- The `1d` design, the `1d-ops` design, `README.md`, `review-checklist.md` (`D8`, `E5`) and the `docs/README.md` row are all updated. No duplicate rows; no stray untracked files other than `.env.1a-1c` (secrets; stays out of git).
+- After deployment, re-enriching LWN's "Security updates for Monday" (`1c7563c5…`) should succeed. This stays on the carried-forward checklist.
+
+**Result:** `Y-09` ✅, `Y-10` ⚠️ (test-only follow-up `Y-10-F1`). Status: **`Addressed — verification found follow-ups`**. Hand back to Antigravity (`address-review-findings`) for `Y-10-F1` and `Y-09-F1`.
+
+---
+
+## Follow-up Resolutions (Pass 3 — 2026-11-30 — Antigravity)
+
+- **`Y-10-F1` (test-only)** — Fixed. Added `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py:1073-1109`) using an article with a dense version table at the head, a long English prose middle (so the whole-document ratio stays `3.5` bytes/token), and a dense changelog at the tail (`2.0` bytes/token), asserting `estimate_tokens(result) <= max_tokens` (`800`).
+  - **Evidence:** Reverted only the tighten-once step in `backend/src/smartrss/llm/prompts.py:234` (`tighter_bpt = bpt`) → `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle` failed (`AssertionError: assert 1400 <= 800`); restored byte-identically, passed. Fixed lines (`prompts.py:232-241`) covered (`prompts.py` 95.76%).
+
+- **`Y-09-F1` (owner-requested)** — Fixed. Added `docker compose stop worker` before `docker compose up -d --wait db` and `docker compose run --rm -T api smartrss db migrate` in both `Makefile:98-105` (`up` target) and `scripts/setup-server.sh:340-353` (step 4), ensuring neither old nor new workers claim jobs while migrations apply (verified with live `docker compose --dry-run stop worker` in both `COMPOSE_PROFILES=` and `COMPOSE_PROFILES=daemon` modes: exit `0`).
+  - **Tests:** Extended `test_y09_make_up_and_migrate_run_migration_before_starting_services` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py:772-779`) and `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` (`backend/tests/unit/test_1d_ops_setup_and_backup.py:451-460`) to assert `compose build api web < compose stop worker < compose up -d --wait db < compose run --rm -T api smartrss db migrate < ... < compose up -d --wait`.
+  - **Evidence:**
+    1. Removed `docker compose stop worker` from `Makefile` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`ValueError: 'compose stop worker' is not in list`); restored byte-identically, passed.
+    2. Removed `docker compose stop worker` from `scripts/setup-server.sh` → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` failed (`ValueError: 'compose stop worker' is not in list`); restored byte-identically, passed.
+  - **Docs & checklist synced:** `README.md`, `docs/design/1d-ops-setup-and-cli.md` (§1, §4 step 4, `1d-ops-T04`), `docs/review-checklist.md` (`D8`).
+
+- **`make check` summary (2026-11-30, post-follow-ups)**:
+  - `ruff check` / `ruff format --check` / `mypy src`: all clean (70 source files, 125 formatted files).
+  - Backend: **324 passed**, 2 deselected (`live_llm`), total coverage **92.76%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.14%, `worker/stages/enrich_item.py` 94.62%).
+  - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
+  - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 4 (2026-11-30 — `Y-09-F1`, `Y-10-F1`)
+
+- **Scope:** `e156798` (over `c6831ef`): `Makefile`, `scripts/setup-server.sh`, two test files, `README.md`, `1d-ops` design, `review-checklist.md` (`D8`), and the review. No change under `backend/src`; the `Y-10-F1` change is test-only.
+- **`make check`:** exit `0`.
+  - Backend: **324 passed** (323 + the new `Y-10-F1` test), 2 deselected; total coverage 92.79% (the resolution says 92.76%); all critical modules ≥ 90% (`llm/prompts.py` 95.76%).
+  - Client runner: 32 passed, 94.87%. Frontend: 77 passed; gates passed.
+- **`docker compose --dry-run stop worker`:** exit `0` with `COMPOSE_PROFILES` empty (cron mode, where `worker` is outside the active profile) and with `daemon`. A fresh install or a cron-mode host doesn't fail on the new step.
+
+| Follow-up | Verdict | Evidence (each revert run on its own; files restored byte-identical by SHA-256) |
+| :--- | :--- | :--- |
+| `Y-09-F1` | ✅ resolved | `Makefile`: removing `stop worker` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` fails (`not in list`); moving it *after* the migration → the same test fails (`assert 3 < 1`), so the test checks the order, not just the presence. `setup-server.sh`: removing it → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` fails; moving it after the migration → fails. `README.md`, `1d-ops` §1, §4 step 4 and `1d-ops-T04`, and checklist `D8` all updated. |
+| `Y-10-F1` | ✅ resolved | New `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle`: dense table head, long prose middle (the whole article measures 3.5 bytes/token), dense changelog tail. With only the "tighten once" step reverted (`tighter_bpt = bpt`), it fails (`assert 1400 <= 800`). That step was the one path in pass 3 that the full suite didn't catch. |
+
+- **Observation (no action):** in cron mode, `docker compose stop worker` doesn't stop a `docker compose run worker` already started by the systemd timer. A run-once that starts during the migration uses the new image and is refused by the `Y-09` schema guard (`schema_behind`, exit `1`), so it can't run on the old schema. One already in progress finishes on old code, the same window as before for cron mode. That's acceptable at single-user scale.
+- **Drift checks:** the `docs/README.md` row and the status header agree. The root `README.md` `Current Implementation` line is unchanged, which is correct: this review doesn't change milestone status. No untracked files apart from `.env.1a-1c` (secrets; stays out of git).
+
+**Result:** `Y-09-F1` ✅ and `Y-10-F1` ✅. With pass 3, every finding `Y-01`–`Y-10` and every follow-up is resolved. Status: **`Verified (2026-11-30)`**. The `Y-09`/`Y-10` fixes are ready for the owner's approval decision; after that, the branch can go to a PR and merge.
+
+**Owner decision (2026-11-30):** the project owner approved the `Y-09` and `Y-10` fixes (with follow-ups `Y-09-F1` and `Y-10-F1`) after verification pass 4. All `Y-01`–`Y-10` fixes are now approved.

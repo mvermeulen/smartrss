@@ -448,13 +448,16 @@ exit 0
         assert "Existing SmartRSS crontab entry detected" in res1.stderr
         assert opml_received.read_text(encoding="utf-8") == opml_src.read_text(encoding="utf-8")
 
-        # Check ordered startup (O-01, O-10): build api web -> up db api -> migrate -> up
+        # Check ordered startup (O-01, O-10, Y-09, Y-09-F1):
+        # build -> stop worker -> up db -> migrate -> up api -> up all
         cmds1 = docker_log.read_text(encoding="utf-8").splitlines()
         idx_build = cmds1.index("compose build api web")
-        idx_up_core = cmds1.index("compose up -d --wait db api")
-        idx_migrate = cmds1.index("compose exec -T api smartrss db migrate")
+        idx_stop_worker = cmds1.index("compose stop worker")
+        idx_up_db = cmds1.index("compose up -d --wait db")
+        idx_migrate = cmds1.index("compose run --rm -T api smartrss db migrate")
+        idx_up_api = cmds1.index("compose up -d --wait api")
         idx_up_all = cmds1.index("compose up -d --wait")
-        assert idx_build < idx_up_core < idx_migrate < idx_up_all
+        assert idx_build < idx_stop_worker < idx_up_db < idx_migrate < idx_up_api < idx_up_all
 
         # Check rendered systemd user unit (O-06, O-10)
         svc_unit = (xdg_cfg / "systemd" / "user" / "smartrss-worker.service").read_text(

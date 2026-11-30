@@ -677,3 +677,431 @@ def test_y02_f1_install_client_rollback_waits_for_listener(tmp_path: Any) -> Non
     )
     assert proc_fail.returncode != 0
     assert "did not become ready" in proc_fail.stderr
+
+
+def test_y09_classify_schema_revisions_ok_behind_ahead() -> None:
+    """Y-09: classify_schema_revisions accurately classifies ok, behind, and ahead states."""
+    from smartrss.db.schema_version import (
+        classify_schema_revisions,
+        load_expected_alembic_revisions,
+    )
+
+    heads, known = load_expected_alembic_revisions()
+    assert "0006_extracted_body_hash" in heads
+    assert "0005_milestone_1e_clustering" in known
+
+    # Exact head -> ok
+    r_ok = classify_schema_revisions(heads, expected_heads=heads, known_revisions=known)
+    assert r_ok.status == "ok"
+    assert not r_ok.is_behind
+    assert not r_ok.is_ahead
+
+    # Empty alembic_version -> behind
+    r_empty = classify_schema_revisions([], expected_heads=heads, known_revisions=known)
+    assert r_empty.status == "behind"
+    assert r_empty.is_behind
+    assert r_empty.current_revisions == ()
+
+    # Ancestor revision -> behind
+    r_old = classify_schema_revisions(
+        ["0005_milestone_1e_clustering"], expected_heads=heads, known_revisions=known
+    )
+    assert r_old.status == "behind"
+    assert r_old.is_behind
+    assert r_old.current_revisions == ("0005_milestone_1e_clustering",)
+
+    # Unknown future revision (rollback) -> ahead
+    r_ahead = classify_schema_revisions(
+        ["9999_future_migration"], expected_heads=heads, known_revisions=known
+    )
+    assert r_ahead.status == "ahead"
+    assert r_ahead.is_ahead
+    assert not r_ahead.is_behind
+
+
+def test_y09_make_up_and_migrate_run_migration_before_starting_services(tmp_path: Any) -> None:
+    """Y-09: `make up` builds, starts db, runs `smartrss db migrate`, and only then starts
+    api/worker/web; `make migrate` starts db and runs `docker compose run --rm -T api`."""
+    import os
+    import pathlib
+    import stat
+    import subprocess
+
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker.log"
+
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{docker_log}"
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+  echo "Docker Compose version v2.30.0"
+  exit 0
+fi
+if [[ "$1" == "info" ]]; then
+  echo "Server Version: 29.0"
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(docker_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+    }
+
+    proc_up = subprocess.run(
+        ["make", "up"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_up.returncode == 0, f"make up failed:\n{proc_up.stderr}\n{proc_up.stdout}"
+    up_cmds = [
+        line
+        for line in docker_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("compose ") and not line.startswith("compose version")
+    ]
+    idx_build = up_cmds.index("compose build api web")
+    idx_stop_worker = up_cmds.index("compose stop worker")
+    idx_db = up_cmds.index("compose up -d --wait db")
+    idx_migrate = up_cmds.index("compose run --rm -T api smartrss db migrate")
+    idx_all = up_cmds.index("compose up -d --wait")
+    assert idx_build < idx_stop_worker < idx_db < idx_migrate < idx_all, (
+        f"Unexpected make up order: {up_cmds}"
+    )
+
+    # Verify `make migrate` also works standalone via `docker compose run --rm -T api`
+    docker_log.write_text("", encoding="utf-8")
+    proc_mig = subprocess.run(
+        ["make", "migrate"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mig.returncode == 0, f"make migrate failed:\n{proc_mig.stderr}\n{proc_mig.stdout}"
+    mig_cmds = [
+        line
+        for line in docker_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("compose ") and not line.startswith("compose version")
+    ]
+    assert mig_cmds == [
+        "compose up -d --wait db",
+        "compose run --rm -T api smartrss db migrate",
+    ]
+
+
+def test_y10_dense_text_estimator_and_truncation() -> None:
+    """Y-10: estimate_tokens and truncate_head_tail_to_tokens use lower bytes/token for
+    dense text (LWN security tables, JSON, CJK) while leaving normal English prose at 3.5."""
+    import math
+    import pathlib
+
+    from smartrss.llm.profiles import parse_context_length_tokens
+    from smartrss.llm.prompts import (
+        DENSE_BYTES_PER_TOKEN,
+        PROSE_BYTES_PER_TOKEN,
+        estimate_bytes_per_token,
+        estimate_tokens,
+        truncate_head_tail_to_tokens,
+    )
+
+    lwn_path = (
+        pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "llm" / "lwn_security_table.md"
+    )
+    lwn_table = lwn_path.read_text(encoding="utf-8")
+    prose = (
+        "The Linux kernel scheduler received an improvement today that reduces tail latency "
+        "on multi-socket servers while preserving throughput for batch workloads. "
+    ) * 20
+
+    # Prose stays at 3.5 bytes/token; dense Markdown table drops to ~2.0 bytes/token
+    assert estimate_bytes_per_token("") == pytest.approx(PROSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(prose) == pytest.approx(PROSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(lwn_table) == pytest.approx(DENSE_BYTES_PER_TOKEN)
+
+    naive_lwn_est = math.ceil(len(lwn_table.encode("utf-8")) / 3.5)
+    dense_lwn_est = estimate_tokens(lwn_table)
+    assert dense_lwn_est > int(naive_lwn_est * 1.5)
+
+    # Head truncation tightens when the kept prefix is denser than the full text
+    from smartrss.llm.prompts import truncate_head_to_tokens
+
+    mixed_dense_head = ("|A|1|2|3|4|5|6|7|8|9|" * 40) + (" normal english prose words " * 300)
+    head_trunc, was_head_trunc = truncate_head_to_tokens(mixed_dense_head, 200)
+    assert was_head_trunc is True
+    assert estimate_tokens(head_trunc) <= 200
+
+    # Head-tail truncation uses the density-adjusted ratio and stays within budget
+    truncated, was_trunc = truncate_head_tail_to_tokens(lwn_table, 3800)
+    assert was_trunc is True
+    assert "[... middle truncated ...]" in truncated
+    assert estimate_tokens(truncated) <= 3800
+    assert len(truncated.encode("utf-8")) < int(3800 * 2.3)
+
+    # Token count parser handles Ollama/llama.cpp overflow strings and count-less errors
+    assert parse_context_length_tokens(
+        '{"error":"request (8860 tokens) exceeds the available context size (8192 tokens)"}'
+    ) == (8860, 8192)
+    assert parse_context_length_tokens("input (1514 tokens) is too large to process") == (
+        1514,
+        None,
+    )
+    assert parse_context_length_tokens("context length exceeded") == (None, None)
+
+
+def test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture() -> None:
+    """Y-10: compute_overflow_retry_article_budget scales by estimated/actual less ~10%
+    headroom (or halves without a count), and build_enrichment_prompt supports shrunk retry,
+    summary-only, and metadata-only fallbacks."""
+    import pathlib
+
+    from smartrss.llm.prompts import (
+        compute_overflow_retry_article_budget,
+    )
+
+    lwn_path = (
+        pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "llm" / "lwn_security_table.md"
+    )
+    lwn_table = lwn_path.read_text(encoding="utf-8")
+    rss_summary = "<p>Security updates issued by Debian, Fedora, Red Hat, SUSE, and Ubuntu.</p>"
+
+    initial = build_enrichment_prompt(
+        system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+        user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
+        feed_title="LWN.net",
+        feed_curation_instructions="",
+        interest_profile_markdown="",
+        item_title="Security updates for Monday",
+        item_author="LWN Staff",
+        item_raw_url="https://lwn.net/Articles/999999/",
+        item_published_at=datetime.now(UTC),
+        item_extraction_status="ok",
+        item_extracted_text=lwn_table,
+        item_raw_summary=rss_summary,
+        effective_num_ctx=8192,
+        max_output_tokens=1024,
+    )
+    assert initial.fallback_mode == "full"
+    assert initial.article_budget_tokens == 3800
+    assert initial.article_estimated_tokens > 0
+
+    # Runtime rejects with `request (8860 tokens) exceeds the available context size (8192 tokens)`
+    retry_budget = compute_overflow_retry_article_budget(
+        previous_article_budget=initial.article_budget_tokens,
+        previous_article_estimated_tokens=initial.article_estimated_tokens,
+        estimated_prompt_tokens=initial.estimated_prompt_tokens,
+        actual_prompt_tokens=8860,
+        effective_num_ctx=8192,
+        max_output_tokens=1024,
+        context_limit_tokens=8192,
+    )
+    expected_approx = int(
+        min(initial.article_budget_tokens, initial.article_estimated_tokens)
+        * min(0.85, (initial.estimated_prompt_tokens / 8860.0) * 0.90)
+    )
+    assert retry_budget == expected_approx
+    assert 512 <= retry_budget < initial.article_budget_tokens
+
+    # Without an actual count in error body -> halves the article budget
+    halved_budget = compute_overflow_retry_article_budget(
+        previous_article_budget=initial.article_budget_tokens,
+        previous_article_estimated_tokens=initial.article_estimated_tokens,
+        estimated_prompt_tokens=initial.estimated_prompt_tokens,
+        actual_prompt_tokens=None,
+    )
+    assert (
+        halved_budget == min(initial.article_budget_tokens, initial.article_estimated_tokens) // 2
+    )
+    assert (
+        compute_overflow_retry_article_budget(
+            previous_article_budget=3800,
+            previous_article_estimated_tokens=0,
+            estimated_prompt_tokens=1000,
+            actual_prompt_tokens=9000,
+        )
+        == 0
+    )
+
+    # Shrunk retry rebuild uses head+tail truncation, smaller body, and sets prompt_truncated=True
+    shrunk = build_enrichment_prompt(
+        system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+        user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
+        feed_title="LWN.net",
+        feed_curation_instructions="",
+        interest_profile_markdown="",
+        item_title="Security updates for Monday",
+        item_author="LWN Staff",
+        item_raw_url="https://lwn.net/Articles/999999/",
+        item_published_at=datetime.now(UTC),
+        item_extraction_status="ok",
+        item_extracted_text=lwn_table,
+        item_raw_summary=rss_summary,
+        effective_num_ctx=8192,
+        max_output_tokens=1024,
+        article_budget_override=retry_budget,
+        force_prompt_truncated=True,
+    )
+    assert shrunk.fallback_mode == "shrunk_retry"
+    assert shrunk.prompt_truncated is True
+    assert shrunk.article_truncated is True
+    assert shrunk.article_budget_tokens == retry_budget
+    assert len(shrunk.messages[1]["content"]) < len(initial.messages[1]["content"])
+    assert "[... middle truncated ...]" in shrunk.messages[1]["content"]
+
+    # Summary-only fallback ignores extracted table and uses stripped RSS summary
+    summary_only = build_enrichment_prompt(
+        system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+        user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
+        feed_title="LWN.net",
+        feed_curation_instructions="",
+        interest_profile_markdown="",
+        item_title="Security updates for Monday",
+        item_author="LWN Staff",
+        item_raw_url="https://lwn.net/Articles/999999/",
+        item_published_at=datetime.now(UTC),
+        item_extraction_status="ok",
+        item_extracted_text=lwn_table,
+        item_raw_summary=rss_summary,
+        effective_num_ctx=8192,
+        max_output_tokens=1024,
+        summary_only=True,
+    )
+    assert summary_only.fallback_mode == "summary_only"
+    assert summary_only.prompt_truncated is True
+    assert "DLA-4900-1" not in summary_only.messages[1]["content"]
+    assert "Security updates issued by Debian" in summary_only.messages[1]["content"]
+
+    # Metadata-only fallback omits article content completely
+    meta_only = build_enrichment_prompt(
+        system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+        user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
+        feed_title="LWN.net",
+        feed_curation_instructions="",
+        interest_profile_markdown="",
+        item_title="Security updates for Monday",
+        item_author="LWN Staff",
+        item_raw_url="https://lwn.net/Articles/999999/",
+        item_published_at=datetime.now(UTC),
+        item_extraction_status="ok",
+        item_extracted_text=lwn_table,
+        item_raw_summary=rss_summary,
+        effective_num_ctx=8192,
+        max_output_tokens=1024,
+        summary_only=True,
+        article_budget_override=0,
+    )
+    assert meta_only.fallback_mode == "metadata_only"
+    assert meta_only.article_estimated_tokens == 0
+    assert meta_only.prompt_truncated is True
+    assert "omitted due to context length limit" in meta_only.messages[1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow() -> None:
+    """Y-10: LLMAdapter logs `llm_prompt_token_estimate_drift` and populates actual/limit
+    token counts on HTTP 400 context-length overflow (Ollama & llama.cpp)."""
+    import logging
+
+    from smartrss.config import Settings
+    from smartrss.llm.adapter import LLMAdapter, LLMContextLengthError
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    adapter_logger = logging.getLogger("smartrss.llm.adapter")
+    handler = _Capture(level=logging.WARNING)
+    adapter_logger.addHandler(handler)
+
+    try:
+        err_body = (
+            '{"error":"request (8860 tokens) exceeds the available context size (8192 tokens)"}'
+        )
+
+        def _mock_400(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                content=err_body.encode("utf-8"),
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+        cfg = Settings(
+            LLM_RUNTIME="ollama",
+            LLM_BASE_URL="http://127.0.0.1:11434",
+            LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
+        )
+        adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_mock_400))
+        try:
+            with pytest.raises(LLMContextLengthError) as exc_info:
+                await adapter.enrich(
+                    [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "dense table"},
+                    ],
+                    estimated_prompt_tokens=6512,
+                )
+        finally:
+            await adapter.aclose()
+
+        assert exc_info.value.actual_prompt_tokens == 8860
+        assert exc_info.value.context_limit_tokens == 8192
+        assert exc_info.value.http_status == 400
+
+        drift_recs = [r for r in records if r.getMessage() == "llm_prompt_token_estimate_drift"]
+        assert len(drift_recs) == 1
+        assert getattr(drift_recs[0], "estimated_prompt_tokens", None) == 6512
+        assert getattr(drift_recs[0], "actual_prompt_tokens", None) == 8860
+        assert getattr(drift_recs[0], "http_status", None) == 400
+    finally:
+        adapter_logger.removeHandler(handler)
+
+
+def test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle() -> None:
+    """Y-10-F1: When an article has a dense version table at the head and a dense changelog at
+    the tail around a long English prose middle, the whole-document bytes/token ratio stays near
+    3.5, so truncate_head_tail_to_tokens's second-pass tighten step is required to keep
+    estimate_tokens(result) <= max_tokens."""
+    from smartrss.llm.prompts import (
+        DENSE_BYTES_PER_TOKEN,
+        PROSE_BYTES_PER_TOKEN,
+        estimate_bytes_per_token,
+        estimate_tokens,
+        truncate_head_tail_to_tokens,
+    )
+
+    dense_head = "| pkg | ver | cve | date |\n" + (
+        "| openssl-3.2.1 | 3.2.1-4+deb12u2 | CVE-2026-10001 | 2026-11-30 |\n" * 60
+    )
+    prose_middle = (
+        "The release team published a detailed migration guide explaining how operators "
+        "should upgrade services safely across rolling clusters with zero downtime and "
+        "predictable latency during peak traffic hours. "
+    ) * 350
+    dense_tail = "\n## Changelog\n" + (
+        "| 2026-11-30 | commit:9a8b7c6d | fix #4821 | +142/-37 |\n" * 40
+    )
+    article = f"{dense_head}\n{prose_middle}\n{dense_tail}"
+
+    # Whole document is overwhelmingly prose (~3.5 bpt), while ends are dense (~2.0 bpt)
+    assert estimate_bytes_per_token(article) == pytest.approx(PROSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(dense_head) == pytest.approx(DENSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(dense_tail) == pytest.approx(DENSE_BYTES_PER_TOKEN)
+
+    max_tokens = 800
+    result, truncated = truncate_head_tail_to_tokens(article, max_tokens)
+    assert truncated is True
+    assert "[... middle truncated ...]" in result
+    assert estimate_tokens(result) <= max_tokens

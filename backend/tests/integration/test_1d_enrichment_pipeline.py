@@ -51,7 +51,6 @@ from smartrss.llm.adapter import (
     LLMAuthError,
     LLMCallMetrics,
     LLMClientError,
-    LLMContextLengthError,
     LLMHealthStatus,
     LLMModelNotFoundError,
     LLMResponseTooLargeError,
@@ -414,10 +413,23 @@ async def test_1d_t06b_app_boots_cleanly_against_0003_schema(
                 headers={"Host": "localhost:8080"},
             ) as client:
                 r = await client.get("/api/v1/health")
-                assert r.status_code == 200
-                assert r.json()["status"] == "ok"
+                assert r.status_code == 503
+                body = r.json()
+                assert body["status"] == "degraded"
+                assert body["db"] == "ok"
+                assert body["schema"] == "behind"
 
             alembic_command.upgrade(cfg, "head")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://localhost:8080",
+                headers={"Host": "localhost:8080"},
+            ) as client:
+                r_ok = await client.get("/api/v1/health")
+                assert r_ok.status_code == 200
+                body_ok = r_ok.json()
+                assert body_ok["status"] == "ok"
+                assert body_ok["schema"] == "ok"
             async with fac() as s:
                 await ensure_default_prompts(s)
                 await s.commit()
@@ -1363,7 +1375,10 @@ async def test_1d_t10_fast_dead_letter_q2_preservation_and_readiness_lag(
         failed_rows = [r for r in rows_b if r.status == "failed"]
         assert len(failed_rows) == 1 and failed_rows[0].is_current is False
 
-    for err in (LLMResponseTooLargeError("too large"), LLMContextLengthError("too long")):
+    # Item-deterministic LLMResponseTooLargeError dead-letters in 1 attempt (W-09).
+    # Note (Y-10): LLMContextLengthError now shrinks/falls back and escalates fixed-section
+    # overflow to Class 1 LLMConfigOverflowError rather than dead-lettering (tested in test_y10_*).
+    for err in (LLMResponseTooLargeError("too large"),):
         det_item = make_test_item(
             feed_id,
             guid=f"det-{uuid.uuid4().hex[:6]}",
