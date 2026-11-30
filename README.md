@@ -263,3 +263,9 @@ make runner-test         # localhost static runner unit & security tests (>= 90%
 make frontend-test-cov   # frontend Vitest unit tests + two-tier 90%/80% coverage gate
 make test-e2e            # Playwright E2E suite (1c-T09–1c-T15) against real API, PostgreSQL, localhost runner & Nginx web
 ```
+
+## License
+
+SmartRSS is released under the [MIT License](LICENSE).
+
+Third-party dependencies keep their own licences. In particular, the PDF extraction backend planned for milestone `1f`, [PyMuPDF](https://pymupdf.readthedocs.io/), is dual-licensed under the **GNU AGPL-3.0** or a commercial licence from Artifex. Running SmartRSS for yourself places no obligations on you. However, anyone who *distributes* SmartRSS together with PyMuPDF (for example a published Docker image or bundled package) must meet the AGPL-3.0 terms for that distribution.
