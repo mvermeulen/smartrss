@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Addressed (2026-11-29) — awaiting verification` (`Y-01`–`Y-08` and pass-1 test-gap follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1` addressed with 12 independent revert-proven regression tests and `make check` green). The live test continues for the remaining checklist items in §4.
+- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4.
 
 ## Review outcome
 
@@ -587,3 +587,34 @@ This is a live user test, not a code review: no code was changed, and `make chec
   Evidence: disabled `if [[ "$DRILL_EMBED_COUNT" -gt 0 ]]; then` in `scripts/restore-drill.sh` → drill printed `[restore-drill] PASS` and test failed (`assert 0 != 0`); restored, passed.
 
 - **`make check` summary**: **PASS** (`ruff` check + format clean; `mypy` 0 issues across 69 source files; backend `314 passed, 2 deselected`, total coverage **92.67%**, all 26 critical modules ≥ 90%; client-runner `32 passed`, **94.87%**; frontend `eslint` + `prettier` + `tsc` clean, `77 passed` across 9 test files, all critical ≥ 90% and core ≥ 80% gates passed).
+
+## Verification pass 2 (2026-11-29)
+
+- **Scope:** `7447886` (test-only follow-ups over `f2a729d`). `git diff f2a729d..7447886` touches no file under `backend/src`, `backend/alembic`, `scripts/`, the frontend source, or `README.md`, so the pass-1 revert results for the fixes themselves still hold.
+- **`make check`:** exit `0`. Backend: 314 passed, 2 deselected, total coverage 92.67%; all critical modules ≥ 90% (`cluster_item.py` 93.14%, `safe_http.py` 92.64%). `cli.py` lines 470–490 and 581–600 are now covered. Client runner: 32 passed, 94.87%. Frontend: 77 passed; gates passed. These match the resolution exactly.
+- **Revert checks:** each of the 13 paths was disabled on its own, the cited test was run, and the file was restored and confirmed byte-identical (SHA-256). All 13 now fail with the fix reverted:
+
+| Follow-up | Path reverted | Result with the revert |
+| :--- | :--- | :--- |
+| `Y-05-F1` | own-cluster detach (`cluster_item.py:833` → `elif True`) | `test_y05_f1_own_cluster_detach_below_auto_merge_threshold` fails (the item stays in the stale cluster) |
+| `Y-05-F1` | `enrich_item.py:243` commentary gate | `test_y05_f1_enrich_and_poll_update_fts_and_commentary_gates` fails (`True is False`) |
+| `Y-05-F1` | `enrich_item.py:450`, `:897`, `:976`; `poll_feed.py:837` FTS gates, each on its own | the same test fails each time (`1 == 0`: the sentinel reaches search) |
+| `Y-05-F1` | migration `0006` backfill (`if updates:` → `if False:`) | `test_y05_f1_migrate_0006_backfill_and_cli_repair_boilerplate` fails |
+| `Y-05-F1` | the repair called from `db migrate` (`cli.py:486`) | the same test fails (`boilerplate items repaired: 2` missing) |
+| `Y-05-F1` | the `db repair-boilerplate` command (result forced to zero) | the same test fails (JSON `recluster_enqueued` 0 ≠ 2); an extra check, not cited in the resolution |
+| `Y-06-F1` | `hop_retried = False` on redirect (`safe_http.py:619`) | `test_y06_f1_redirect_resets_stale_retry_budget_per_hop` fails (`ReadError: stale-hop2`) |
+| `Y-02-F1` | `--rollback` readiness wait (`install-client.sh:122`) | `test_y02_f1_install_client_rollback_waits_for_listener` fails (timing assertion) |
+| `Y-04-F1` | feed-scope Unread predicate (`itemFilter.ts`) | `test_y04_category_and_feed_read_state_filter_predicate_and_grouping` fails |
+| `Y-08-F1` | the `pgvector` usability block in `restore-drill.sh` | `test_y08_f1_restore_drill_fails_on_mismatched_pgvector_dims` fails (the drill printed `PASS`) |
+
+- **Hygiene:** the new migration and drill tests leave no scratch databases on `db-test` (only `smartrss_test` remains); the tree is clean apart from the untracked `.env.1a-1c` (secrets; keep it out of the repo). Antigravity changed only the status line of the pass-1 section.
+
+**Result:** all `Y-01`–`Y-08` and follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1` and `Y-08-F1` are ✅ resolved. Status: **`Verified (2026-11-29)`**. The fixes are ready for the owner's approval decision.
+
+**Carried to the next live session (not blocking verification):**
+- `Y-05`: the migrate-time repair on the production database. It should report `boilerplate items repaired: 9`, as on the scratch copy.
+- `Y-06`: the daemon-mode poll failure rate should drop from about 16% to about 0.
+- The 7 offline reads queued on andorra should replay.
+- The remaining §4 checklist items.
+
+**Owner decision (2026-11-29):** the project owner approved the `Y-01`–`Y-08` fixes (with follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`) after verification pass 2.
