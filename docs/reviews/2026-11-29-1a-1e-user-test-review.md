@@ -32,6 +32,7 @@ The findings:
 - **`Y-02` (Nit):** `install-client` says "running" before the runner listens.
 - **`Y-04` (Nit, owner-reported):** a category or feed view can't be narrowed to unread.
 - **`Y-07` (Nit, owner-reported):** the feed tables show the configured poll interval, not when a feed is actually polled (Phoronix's `max-age` turns "60" into about 3 h).
+- **`Y-08` (Nit, owner-requested):** the restore drill checks only `feeds`, `items` and `devices`, so a dump that lost the `1d`/`1e` tables would still pass.
 - **Not findings:** §3a records owner questions and observations (Google News feeds, the Spain split and its options, `Cache-Control` behaviour, the Ollama relay, the upgrade backfill commands, nginx buffering). §3b records two owner ideas for later phases, `FD-1` (per-category interest profiles) and `FD-2` (podcasts). Neither is for Antigravity to implement now.
 
 **Recommendation for the fix pass (Antigravity, `address-review-findings`):**
@@ -41,6 +42,8 @@ The findings:
 3. **`Y-01`, `Y-03`, `Y-02`.** Small script, doc and UI changes. It's worth adding the upgrade backfill commands from §3a to the restore runbook while `Y-01` is open.
 4. **`Y-04` and `Y-07` option 1.** UI-only, no schema change. **Owner decision (2026-11-29):** the `Y-04` read-state filter defaults to `All`. `Y-07` is limited to option 1, with no schema change (owner decision, 2026-11-29); options 2 and 3 are deferred.
 
+5. **`Y-08`.** A script change plus a test; it can go with `Y-01`, since both touch the restore path.
+
 Every fix needs a regression test shown to fail with the fix reverted, and `make check` green, before the review is marked `Addressed`. Claude then runs `verify-review-resolution`.
 
 | Severity | Findings |
@@ -48,7 +51,7 @@ Every fix needs a regression test shown to fail with the fix reverted, and `make
 | Blocker | — |
 | Major | `Y-05` (found live) |
 | Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom) |
-| Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement) |
+| Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement), `Y-08` (owner-requested) |
 
 ---
 
@@ -354,6 +357,18 @@ Times are MST.
   - a `vitest` case: a row whose `next_fetch_at` is 3 h after `last_fetched_at`, with a 60-minute interval, shows the deferred flag;
   - a `poll_feed` unit test for each reason value, if option 2 is adopted.
 
+### Y-08 — The restore drill doesn't check the `1d`/`1e` tables (owner-requested, 2026-11-29)
+
+- **Where:** `scripts/restore-drill.sh`. Both row checks use only `feeds`, `items` and `devices`: `COUNTS_SQL` (line 26), compared strictly only for a fresh dump (line 133), and the non-empty check (lines 139–146).
+- **What happens:** the drill passed on 2026-11-29 18:35, and a manual restore of the same dump showed that all 21 tables did survive (§4). But the drill itself would also pass on a dump where `item_embeddings`, `clusters`, `item_enrichments` or `cluster_exclusions` were lost or empty. That could happen if the `vector` extension or a `vector` column failed to restore, or if `pg_dump` was run with a table filter. Those tables hold the costly-to-rebuild LLM output: re-embedding and re-enriching the working set takes hours of GPU time, and the owner's splits (`cluster_exclusions`) can't be rebuilt at all.
+- **Impact:** the drill is the evidence that backups are usable (`NFR-OPS`). Since `1d` and `1e`, it no longer covers everything the milestones store.
+- **Suggested fix (invariant: the drill fails unless every table whose loss would lose data restores with its rows, and the restored embeddings are usable):**
+  1. Extend the counts to the `1d`/`1e` tables: at least `clusters`, `cluster_exclusions`, `item_embeddings`, `item_enrichments`, `item_tags`, `tags`, `interest_profiles` and `prompt_configs`, plus `categories` and `sync_changes`. Derive the list from one place rather than hard-coding it twice, for example a single SQL that returns `name=count` pairs for a fixed list, used for both the drill and the source.
+  2. Keep the current rule that strict equality applies only to a fresh dump. For a reused dump, check that every table that is non-empty in production is non-empty in the drill database, not only the sum of three tables.
+  3. Check that `vector` restored usably: `SELECT vector_dims(embedding) FROM item_embeddings LIMIT 1` returns the configured dimensions, and a `<=>` query runs, when `item_embeddings` is non-empty.
+  4. Leave out tables that change constantly or that the drill doesn't need to compare exactly (`jobs`, `stage_metrics`, `pipeline_runs`). A live worker adds rows between the dump and the comparison, as it did here (1,689 against 1,690 `jobs`).
+- **Tests:** no automated test of `restore-drill.sh` exists today (only manual drills). Add one, for example an integration test against the test PostgreSQL that runs the drill's verification step, so that a dump with an emptied `item_embeddings` (and, separately, `clusters`) fails the drill, and a full dump passes. The revert check: both cases pass again with the new checks removed.
+
 ## 3a. Owner questions / observations (not findings)
 
 - **Connecting host Ollama without sudo.** The README offers two options. Binding `OLLAMA_HOST=<docker-bridge-ip>` means `127.0.0.1:11434` stops working for local tools and for `pytest -m live_llm`, because Ollama binds only one address. Using `ufw` needs root and a firewall that is already active. For this test, the owner chose a user-level relay that listens only on `172.17.0.1:11434` and forwards to `127.0.0.1:11434`, so nothing listens on `0.0.0.0`. If that becomes a supported option, the relay could ship under `deploy/` with its unit file.
@@ -431,6 +446,10 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - `Y-05`: identical `md5` of `extracted_text` across 9 Register items, and a database-wide check for identical bodies across different URLs (no other feed affected).
   - `Y-06`: failure timing from `stage_metrics` against each feed's previous successful poll; the pool settings read from `safe_http.py` and httpcore 1.0.9. The stale-socket mechanism itself wasn't reproduced in isolation.
   - `check-prereqs.sh --mode client` with node, npm and docker hidden from `PATH` (exit `1`, nothing written).
+- **`make backup`** (18:35:10): exit `0` in 2.1 s. It wrote `backups/smartrss-20261130T013510Z.dump` (7.3 MB, against 2.6 MB for the `1c` dump) and `smartrss-feeds-20261130T013510Z.opml` (4 KB), both mode `0600` in a `0700` directory. `pg_restore --list` verified the dump.
+- **`make restore-drill`** (immediately after, using that dump): **PASS**, exit `0` in 4.1 s. Alembic head `0005_milestone_1e_clustering`; the drill database's epoch rotated `63a0ed15…` → `125efc90…` while production's stayed at `63a0ed15…`; counts `feeds=25 items=1970 devices=4` matched the source; the drill database was dropped. As in the 1a–1c test, the drill reused the newest dump, so its strict count check (fresh dumps only) was skipped, but the counts matched anyway.
+- **Extra check of the `1d`/`1e` tables, which the drill doesn't cover:** I restored the same dump into a second temporary database and compared exact row counts for all 21 tables against production. All matched, including `item_embeddings` 405, `clusters` 352, `cluster_exclusions` 8, `item_enrichments` 242, `item_tags` 1,080, `sync_changes` 3,752 and `sync_mutations` 409. The one exception was `jobs`, which had 1,689 against 1,690: a `cluster_item` job created at 18:35:37, 27 s after the dump. Every restored embedding has 768 dimensions, and a cosine nearest-neighbour query returns the same top 3 with identical similarities (to 4 decimals) in both databases. The temporary database was then dropped, leaving no `smartrss_*` databases besides production.
+  - **Gap:** the drill itself checks only `feeds`, `items` and `devices`, so this extra check isn't automated. The owner asked for it to be added: **`Y-08`**.
 - **Not yet exercised:** the open checklist items below.
 
 ### Live-test checklist
@@ -458,4 +477,4 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
 - [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
 - [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
-- [ ] `make backup` + `make restore-drill` on the upgraded database.
+- [x] `make backup` + `make restore-drill` on the upgraded database (18:35, results in §4).
