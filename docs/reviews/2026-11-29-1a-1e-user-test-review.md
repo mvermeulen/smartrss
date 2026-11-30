@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Addressed — verification found follow-ups` (2026-11-30, verification pass 3 for `Y-09`/`Y-10`): `Y-09` ✅ resolved; `Y-10` ⚠️ fix correct and confirmed against the live model, one test-only follow-up (`Y-10-F1`). Owner decisions (2026-11-30): `schema: ahead` stays warn-only; `make up` stops the worker before migrating (`Y-09-F1`). `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30.
+- **Status**: `Addressed (2026-11-30) — awaiting verification` (pass 3 follow-ups `Y-10-F1` and `Y-09-F1` addressed; `Y-09` ✅ resolved in pass 3, `Y-10` fix confirmed against the live model; owner decisions 2026-11-30: `schema: ahead` stays warn-only, `make up` / `setup-server.sh` stop the worker before migrating; `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30).
 
 ## Review outcome
 
@@ -877,3 +877,23 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - After deployment, re-enriching LWN's "Security updates for Monday" (`1c7563c5…`) should succeed. This stays on the carried-forward checklist.
 
 **Result:** `Y-09` ✅, `Y-10` ⚠️ (test-only follow-up `Y-10-F1`). Status: **`Addressed — verification found follow-ups`**. Hand back to Antigravity (`address-review-findings`) for `Y-10-F1` and `Y-09-F1`.
+
+---
+
+## Follow-up Resolutions (Pass 3 — 2026-11-30 — Antigravity)
+
+- **`Y-10-F1` (test-only)** — Fixed. Added `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py:1073-1109`) using an article with a dense version table at the head, a long English prose middle (so the whole-document ratio stays `3.5` bytes/token), and a dense changelog at the tail (`2.0` bytes/token), asserting `estimate_tokens(result) <= max_tokens` (`800`).
+  - **Evidence:** Reverted only the tighten-once step in `backend/src/smartrss/llm/prompts.py:234` (`tighter_bpt = bpt`) → `test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle` failed (`AssertionError: assert 1400 <= 800`); restored byte-identically, passed. Fixed lines (`prompts.py:232-241`) covered (`prompts.py` 95.76%).
+
+- **`Y-09-F1` (owner-requested)** — Fixed. Added `docker compose stop worker` before `docker compose up -d --wait db` and `docker compose run --rm -T api smartrss db migrate` in both `Makefile:98-105` (`up` target) and `scripts/setup-server.sh:340-353` (step 4), ensuring neither old nor new workers claim jobs while migrations apply (verified with live `docker compose --dry-run stop worker` in both `COMPOSE_PROFILES=` and `COMPOSE_PROFILES=daemon` modes: exit `0`).
+  - **Tests:** Extended `test_y09_make_up_and_migrate_run_migration_before_starting_services` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py:772-779`) and `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` (`backend/tests/unit/test_1d_ops_setup_and_backup.py:451-460`) to assert `compose build api web < compose stop worker < compose up -d --wait db < compose run --rm -T api smartrss db migrate < ... < compose up -d --wait`.
+  - **Evidence:**
+    1. Removed `docker compose stop worker` from `Makefile` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`ValueError: 'compose stop worker' is not in list`); restored byte-identically, passed.
+    2. Removed `docker compose stop worker` from `scripts/setup-server.sh` → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` failed (`ValueError: 'compose stop worker' is not in list`); restored byte-identically, passed.
+  - **Docs & checklist synced:** `README.md`, `docs/design/1d-ops-setup-and-cli.md` (§1, §4 step 4, `1d-ops-T04`), `docs/review-checklist.md` (`D8`).
+
+- **`make check` summary (2026-11-30, post-follow-ups)**:
+  - `ruff check` / `ruff format --check` / `mypy src`: all clean (70 source files, 125 formatted files).
+  - Backend: **324 passed**, 2 deselected (`live_llm`), total coverage **92.76%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.14%, `worker/stages/enrich_item.py` 94.62%).
+  - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
+  - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.

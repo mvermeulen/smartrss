@@ -15,7 +15,7 @@ make setup
 `make setup` (wrapping [`scripts/setup-server.sh`](scripts/setup-server.sh)) never invokes `sudo` and performs:
 1. Prerequisite checks (`docker`, `docker compose`, daemon access) with actionable hints on failure.
 2. Safe `.env` creation (mode `0600`, atomic `O_EXCL` + `os.link`) with a freshly generated `POSTGRES_PASSWORD`, auto-detected LAN IPv4 (and resolvable `.local` mDNS hostname if active) in `ALLOWED_HOSTS` / `CORS_ALLOW_ORIGINS`, and `WORKER_MODE` (`daemon` or `cron`). Re-running `make setup` preserves an existing `.env` byte-for-byte.
-3. Ordered startup (`Y-09`): builds the shared `smartrss-backend:local` image and `web` image (`docker compose build api web`), starts `db`, applies Alembic migrations (`docker compose run --rm -T api smartrss db migrate`) **before** starting `api`, `worker`, or `web`, starts `api` to enqueue idempotent backfills, starts the remaining services, and polls `/api/v1/health` through the `web` reverse proxy.
+3. Ordered startup (`Y-09`, `Y-09-F1`): builds the shared `smartrss-backend:local` image and `web` image (`docker compose build api web`), stops any running `worker` (`docker compose stop worker`), starts `db`, applies Alembic migrations (`docker compose run --rm -T api smartrss db migrate`) **before** starting `api`, `worker`, or `web`, starts `api` to enqueue idempotent backfills, starts the remaining services, and polls `/api/v1/health` through the `web` reverse proxy.
 4. Optional user `systemd` worker timer installation (`--worker-mode cron --install-worker-timer`), optional OPML seeding (`--opml feeds.opml`), and prints a fresh pairing code plus the exact `make install-client API_ORIGIN=...` command for your laptop.
 
 Non-interactive / flag-driven example:
@@ -34,7 +34,7 @@ make setup SETUP_ARGS="--non-interactive --worker-mode cron --install-worker-tim
    ```
    *(If your home router has port-forwards exposing services on your WAN IPv4 or your host has a global IPv6 address you want unreachable from feed/article fetches, add your home WAN IPv4 `/32` and host global IPv6 prefix to `SSRF_BLOCKED_CIDRS` in `.env`.)*
 
-2. Build, apply database migrations, and start the stack (migrates before starting `api`/`worker`/`web`; `make migrate` remains available for standalone migrations):
+2. Build, stop any running worker, apply database migrations, and start the stack (no worker runs while migrations apply; `make migrate` remains available for standalone migrations):
    ```bash
    make up
    ```

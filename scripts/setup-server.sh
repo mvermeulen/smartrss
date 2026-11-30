@@ -337,10 +337,13 @@ else
   fi
 fi
 
-# 4. Build shared backend + web images, start db, migrate BEFORE starting api/worker/web (O-01, O-10, Y-09)
+# 4. Build shared backend + web images, stop old worker, start db, migrate BEFORE starting api/worker/web (O-01, O-10, Y-09, Y-09-F1)
 cd "$REPO_ROOT"
 echo "[setup] Building backend (shared by api & worker) and web images..."
 docker compose build api web
+
+echo "[setup] Stopping any running worker before database migrations..."
+docker compose stop worker
 
 echo "[setup] Starting db..."
 docker compose up -d --wait db

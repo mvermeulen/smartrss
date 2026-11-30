@@ -770,10 +770,13 @@ exit 0
         if line.startswith("compose ") and not line.startswith("compose version")
     ]
     idx_build = up_cmds.index("compose build api web")
+    idx_stop_worker = up_cmds.index("compose stop worker")
     idx_db = up_cmds.index("compose up -d --wait db")
     idx_migrate = up_cmds.index("compose run --rm -T api smartrss db migrate")
     idx_all = up_cmds.index("compose up -d --wait")
-    assert idx_build < idx_db < idx_migrate < idx_all, f"Unexpected make up order: {up_cmds}"
+    assert idx_build < idx_stop_worker < idx_db < idx_migrate < idx_all, (
+        f"Unexpected make up order: {up_cmds}"
+    )
 
     # Verify `make migrate` also works standalone via `docker compose run --rm -T api`
     docker_log.write_text("", encoding="utf-8")
@@ -1064,3 +1067,41 @@ async def test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow(
         assert getattr(drift_recs[0], "http_status", None) == 400
     finally:
         adapter_logger.removeHandler(handler)
+
+
+def test_y10_f1_truncate_head_tail_tightens_dense_ends_around_prose_middle() -> None:
+    """Y-10-F1: When an article has a dense version table at the head and a dense changelog at
+    the tail around a long English prose middle, the whole-document bytes/token ratio stays near
+    3.5, so truncate_head_tail_to_tokens's second-pass tighten step is required to keep
+    estimate_tokens(result) <= max_tokens."""
+    from smartrss.llm.prompts import (
+        DENSE_BYTES_PER_TOKEN,
+        PROSE_BYTES_PER_TOKEN,
+        estimate_bytes_per_token,
+        estimate_tokens,
+        truncate_head_tail_to_tokens,
+    )
+
+    dense_head = "| pkg | ver | cve | date |\n" + (
+        "| openssl-3.2.1 | 3.2.1-4+deb12u2 | CVE-2026-10001 | 2026-11-30 |\n" * 60
+    )
+    prose_middle = (
+        "The release team published a detailed migration guide explaining how operators "
+        "should upgrade services safely across rolling clusters with zero downtime and "
+        "predictable latency during peak traffic hours. "
+    ) * 350
+    dense_tail = "\n## Changelog\n" + (
+        "| 2026-11-30 | commit:9a8b7c6d | fix #4821 | +142/-37 |\n" * 40
+    )
+    article = f"{dense_head}\n{prose_middle}\n{dense_tail}"
+
+    # Whole document is overwhelmingly prose (~3.5 bpt), while ends are dense (~2.0 bpt)
+    assert estimate_bytes_per_token(article) == pytest.approx(PROSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(dense_head) == pytest.approx(DENSE_BYTES_PER_TOKEN)
+    assert estimate_bytes_per_token(dense_tail) == pytest.approx(DENSE_BYTES_PER_TOKEN)
+
+    max_tokens = 800
+    result, truncated = truncate_head_tail_to_tokens(article, max_tokens)
+    assert truncated is True
+    assert "[... middle truncated ...]" in result
+    assert estimate_tokens(result) <= max_tokens
