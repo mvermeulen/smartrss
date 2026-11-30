@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4.
+- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved.
 
 ## Review outcome
 
@@ -27,6 +27,7 @@ The findings:
 
 - **`Y-05` (Major):** boilerplate stored as extracted text. On The Register, 9 of 10 items got the same sidebar block, which gave wrong summaries and tiers and auto-merged 9 unrelated articles into one cluster that anti-snowball couldn't stop. The class is general: paywall, consent and bot-check pages behave the same way.
 - **`Y-06` (Minor):** in daemon mode about 1 poll in 6 fails with `ReadError` on a stale pooled connection, so Feed Health keeps flapping to `degraded`. It's still happening: 21 of 135 polls since the restore.
+- **`Y-09` (Minor, found after approval):** the documented upgrade order (`make up`, then `make migrate`) starts the new worker before the migration. Nothing checks the schema version, so 10 polls failed with `UndefinedColumn` and their feeds dropped to `degraded` for about a minute, until the job retry succeeded.
 - **`Y-01` (Minor):** the restore runbook's commands only work with `.env` loaded into the host shell.
 - **`Y-03` (Minor, owner-reported):** an existing feed's category can't be changed from the Feeds tab.
 - **`Y-02` (Nit):** `install-client` says "running" before the runner listens.
@@ -50,7 +51,7 @@ Every fix needs a regression test shown to fail with the fix reverted, and `make
 | :--- | :--- |
 | Blocker | — |
 | Major | `Y-05` (found live) |
-| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom) |
+| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom), `Y-09` (found live after approval) |
 | Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement), `Y-08` (owner-requested) |
 
 ---
@@ -226,6 +227,11 @@ Times are MST.
   - the outbox survives a runner restart or browser reload while it waits. If andorra is rebooted first, that also tests IndexedDB persistence;
   - if the `Y-05` repair re-enriches or re-clusters any of those 7, their read state must not go back to `unread`.
 
+- **19:44:52–19:46 — Resumed after the fix pass (`main` at `37b2105`):** the owner re-enabled the Ollama relay, then ran `make up` (rebuilt `api` and `web`; all 4 containers healthy in 12 s), then `make migrate`: `0005 → 0006`, *"default prompts added: 0, boilerplate items repaired: 9"*.
+  - **`Y-05` repair on production:** as on the scratch copy. The 9 Register items are `fallback_rss` with `extracted_text` `NULL`; "Unkernel" is still `ok`; all 8 `cluster_exclusions` rows and every `read` state survived; the 9 `cluster_item` repair jobs are `done` and each item is still a singleton; the forced re-enrichment is running (1 done, 1 running, 7 queued at 19:46).
+  - **Offline replay on andorra's runner:** its 7 queued `item_set_state` mutations (client timestamps 18:48:49–18:49:05, just before the shutdown) were pushed at 19:45:31, 31 s after the server came back. All 7 were `applied`, with `effective_timestamp` equal to `client_timestamp`, and `read_at` and `read_state_updated_at` equal to the offline read times. No re-bootstrap (0 `bootstrap` requests in the `web` log). The checklist item is done; the runner wasn't rebooted while offline, so IndexedDB persistence across a restart wasn't exercised.
+  - **Pre-migration window, a new finding:** between the new worker starting (19:44:57) and the migration, 10 `poll_feed` jobs failed in 1.5 s (19:44:59–19:45:00) with `psycopg.errors.UndefinedColumn: column items.extracted_body_hash does not exist`. Their feeds became `degraded`, but the job queue retried all 10 a minute later (19:46:00–19:46:03, after the migration) and every retry succeeded, so the feeds were back to `healthy` with 0 errors within about a minute. The API logged no errors, because no client happened to call it in those 1.5 s. Karpathy's `ReadError` dates from 18:45, before the shutdown, under the old pool code. The owner's Poll Now at 19:48:45 succeeded. At 19:49 all 23 active feeds were `healthy`. **`Y-09`**.
+  - **`Y-06` measurement:** polls from 19:46 onwards are on the fixed pool; these 10 schema failures and the pre-shutdown `ReadError` must be excluded from the failure rate.
 ---
 
 ## 1. Major
@@ -313,6 +319,32 @@ Times are MST.
   - **Unit:** the `SafeTransport` pool has a finite `keepalive_expiry`, and an idle connection older than the expiry is not reused. Use httpcore's `AsyncMockBackend` or a stub backend that counts `connect_tcp` calls, with a patched monotonic clock.
   - **Integration or contract:** a stub stream that raises `ReadError` on the first read of a reused connection. Assert that `fetch` succeeds on a new connection and that `poll_feed` records `ok` with `consecutive_errors` unchanged.
   - **Revert check:** both tests fail with `keepalive_expiry` removed or the retry disabled.
+
+### Y-09 — The documented upgrade starts new code before migrating, and nothing checks the schema version (found live after approval, 2026-11-29)
+
+- **Where:**
+  - `Makefile:98-101`: `up` builds and starts every service; it doesn't migrate.
+  - `README.md:39-40`: the manual path is `make up`, then `make migrate`.
+  - `scripts/setup-server.sh:349`: migrates through `docker compose exec api` after the stack is up.
+  - The worker (`worker/runner.py`) and the API check nothing against `alembic_version` at startup or while running.
+- **What happened (verified live, 19:44–19:46):** in the documented order, the rebuilt daemon worker started on the `0005` schema, while its ORM model already maps `items.extracted_body_hash` from `0006`. In the 1.5 s before `make migrate` finished, 10 `poll_feed` jobs failed with `UndefinedColumn` and marked 10 feeds `degraded`. The job retry about a minute later, after the migration, succeeded for all 10, so the visible effect lasted about a minute.
+- **Impact:**
+  - This time: 10 false `degraded` states for about a minute, which the job retry hid. It was harmless only because `make migrate` followed within seconds.
+  - It happens on every upgrade that adds a column the code maps. Until now, `0003`–`0005` didn't show it, because the earlier upgrades in this test were done with the worker stopped (production restore runbook).
+  - **If the migrate step is skipped, delayed or fails (inferred, not reproduced):** every job that loads `Item` fails. Polls count toward `BROKEN_ERROR_THRESHOLD`, so feeds go `broken` after 5. `extract_content` and `cluster_item` jobs use up their attempts and dead-letter. Every API route that loads `Item` (including `sync/pull`) returns `500`, so clients stop syncing.
+- **Suggested fix (invariant: no process running a new code version claims jobs or serves database-backed requests while the database schema is older than that code's Alembic head):**
+  1. **Make upgrading a single command that migrates first.** `make up` builds, starts `db`, runs `docker compose run --rm api smartrss db migrate`, and only then starts `api`, `worker` and `web`. `setup-server.sh` and the README follow the same order, and `make migrate` stays available for manual use.
+  2. **Add a guard in the worker and the API.** At startup and on each loop iteration (cached for a few seconds), compare `alembic_version` with the head the code ships with.
+     - **Worker:** when the schema is behind, log `schema_behind` (current and expected revisions), claim no jobs and don't count errors against feeds. Resume automatically once the migration lands.
+     - **API:** `/api/v1/health` reports `schema: behind`, and database-backed routes return `503` (the client's retry path) instead of `500`.
+     - When the database is *ahead* of the code (a rollback), say so in the log; whether that should also block is an owner decision.
+- **Tests:**
+  - an integration test: the database at `0005` with this code → the worker claims 0 jobs and `feeds.consecutive_errors` is unchanged; after `alembic upgrade head` it processes the queued jobs;
+  - an API test: `/health` and a sync route return `schema: behind` and `503` while behind;
+  - a script test: `make up` (or the `setup-server.sh` path) runs the migration before starting the worker, using the same stubbed-`docker` approach as `test_y01`.
+
+  Each needs the usual revert check.
+- **Workaround until fixed:** run `make migrate` straight after `make up`; the job retry covers a gap of a few seconds. For a slow or uncertain migration, stop the worker first: `docker compose stop worker && make up && make migrate`.
 
 ## 3. Nit
 
@@ -481,7 +513,7 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - **`j`/`k` navigation (owner-observed, about 17:00):** it works as expected in both grouped and flat views. This is client-only, with no server trace.
 
   Expand and collapse is still to be confirmed.
-- [ ] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass.
+- [x] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass. **Done (19:45:31):** all 7 applied with their offline timestamps, no re-bootstrap (session log).
 - [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
 - [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
 - [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
