@@ -338,7 +338,24 @@ def test_1f_t04_container_memory_budget_formula_matches_docker_compose() -> None
     unit = match.group(2).lower()
     worker_mem_limit_mib = val * 1024 if unit == "g" else val
 
-    total_ceiling_mib = compute_worst_case_container_memory_mib()
+    # Z-06: Parse default WORKER_IO_CONCURRENCY from docker-compose.yml and verify explicit term
+    io_match = re.search(
+        r"WORKER_IO_CONCURRENCY:\s*\$\{WORKER_IO_CONCURRENCY:-(\d+)\}", worker_section
+    )
+    assert io_match is not None, "WORKER_IO_CONCURRENCY default missing from docker-compose.yml"
+    compose_io_concurrency = int(io_match.group(1))
+    max_pdf_mb_setting = 50
+
+    total_ceiling_mib = compute_worst_case_container_memory_mib(
+        io_concurrency=compose_io_concurrency,
+        max_pdf_mb=max_pdf_mb_setting,
+    )
+    assert total_ceiling_mib == (
+        184
+        + compose_io_concurrency * max_pdf_mb_setting
+        + MAX_CONCURRENT_HTML_SUBPROCESSES * HTML_RLIMIT_AS_MIB
+        + MAX_CONCURRENT_PDF_SUBPROCESSES * PDF_RLIMIT_AS_MIB
+    )
     assert total_ceiling_mib == (
         WORKER_OVERHEAD_MIB
         + MAX_CONCURRENT_HTML_SUBPROCESSES * HTML_RLIMIT_AS_MIB
@@ -348,9 +365,37 @@ def test_1f_t04_container_memory_budget_formula_matches_docker_compose() -> None
         f"Worst-case ceiling {total_ceiling_mib} MiB leaves < 128 MiB headroom "
         f"under docker-compose worker mem_limit {worker_mem_limit_mib} MiB"
     )
-    # Also verify overhead covers max research_max_pdf_mb (50 MiB) * 4 I/O tasks + daemon base
-    max_pdf_mb_setting = 50
-    assert 184 + max_pdf_mb_setting * 4 <= WORKER_OVERHEAD_MIB
+    # Verify formula flags higher WORKER_IO_CONCURRENCY exceeding the 2 GiB budget
+    assert (
+        compute_worst_case_container_memory_mib(io_concurrency=8, max_pdf_mb=max_pdf_mb_setting)
+        > worker_mem_limit_mib - 128
+    )
+
+
+@pytest.mark.boundary
+async def test_z05_pdf_subprocess_signal_and_nonzero_exit_mapping() -> None:
+    """Z-05 / F-01: Signal/OOM/non-zero/bad-JSON PDF child exits map cleanly in client.py."""
+    runner = "tests.boundary._extractor_test_runners"
+
+    res_sigkill = await extract_pdf_isolated(pdf_bytes=b"sigkill", runner_module=runner)
+    assert res_sigkill.ok is False and res_sigkill.status == "failed"
+    assert res_sigkill.error == "PDF exceeded memory limit"
+
+    res_sigsegv = await extract_pdf_isolated(pdf_bytes=b"sigsegv", runner_module=runner)
+    assert res_sigsegv.ok is False and res_sigsegv.status == "failed"
+    assert res_sigsegv.error == "PDF exceeded memory limit"
+
+    res_137 = await extract_pdf_isolated(pdf_bytes=b"crash", runner_module=runner)
+    assert res_137.ok is False and res_137.status == "failed"
+    assert res_137.error == "PDF exceeded memory limit"
+
+    res_42 = await extract_pdf_isolated(pdf_bytes=b"exit-42", runner_module=runner)
+    assert res_42.ok is False and res_42.status == "failed"
+    assert res_42.error == "PDF extractor subprocess exited with code 42"
+
+    res_bad_json = await extract_pdf_isolated(pdf_bytes=b"bad-json", runner_module=runner)
+    assert res_bad_json.ok is False and res_bad_json.status == "failed"
+    assert res_bad_json.error is not None and "Invalid JSON" in res_bad_json.error
 
 
 @pytest.mark.boundary

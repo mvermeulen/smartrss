@@ -29,9 +29,13 @@ DEFAULT_MAX_STDOUT_BYTES = 1_048_576  # 1 MiB
 _READ_CHUNK_SIZE = 65_536
 _WRITE_CHUNK_SIZE = 65_536
 
-# Authoritative container memory budget constants (1f §2.1, F-01):
-#   WORKER_OVERHEAD_MIB (384) + 2 * 512 (HTML) + 1 * 512 (PDF) = 1,920 MiB <= 2,048 MiB (2g)
-WORKER_OVERHEAD_MIB = 384
+# Authoritative container memory budget constants (1f §2.1, F-01, Z-06):
+#   base_overhead (184) + io_concurrency (4) * max_pdf_mb (50) = 384 MiB
+#   384 + 2 * 512 (HTML) + 1 * 512 (PDF) = 1,920 MiB <= 2,048 MiB (2g)
+WORKER_BASE_OVERHEAD_MIB = 184
+DEFAULT_WORKER_IO_CONCURRENCY = 4
+MAX_PDF_SETTING_MB = 50
+WORKER_OVERHEAD_MIB = WORKER_BASE_OVERHEAD_MIB + DEFAULT_WORKER_IO_CONCURRENCY * MAX_PDF_SETTING_MB
 MAX_CONCURRENT_HTML_SUBPROCESSES = 2
 MAX_CONCURRENT_PDF_SUBPROCESSES = 1
 
@@ -63,15 +67,23 @@ def _get_pdf_semaphore() -> asyncio.Semaphore:
 
 def compute_worst_case_container_memory_mib(
     *,
-    worker_overhead_mib: int = WORKER_OVERHEAD_MIB,
+    worker_base_overhead_mib: int = WORKER_BASE_OVERHEAD_MIB,
+    io_concurrency: int = DEFAULT_WORKER_IO_CONCURRENCY,
+    max_pdf_mb: int = MAX_PDF_SETTING_MB,
+    worker_overhead_mib: int | None = None,
     max_html_subprocesses: int = MAX_CONCURRENT_HTML_SUBPROCESSES,
     html_rlimit_as_mib: int = HTML_RLIMIT_AS_MIB,
     max_pdf_subprocesses: int = MAX_CONCURRENT_PDF_SUBPROCESSES,
     pdf_rlimit_as_mib: int = PDF_RLIMIT_AS_MIB,
 ) -> int:
-    """Compute worst-case worker container memory ceiling in MiB (1f §2.1, F-01)."""
-    return (
+    """Compute worst-case worker container memory ceiling in MiB (1f §2.1, F-01, Z-06)."""
+    overhead = (
         worker_overhead_mib
+        if worker_overhead_mib is not None
+        else worker_base_overhead_mib + io_concurrency * max_pdf_mb
+    )
+    return (
+        overhead
         + max_html_subprocesses * html_rlimit_as_mib
         + max_pdf_subprocesses * pdf_rlimit_as_mib
     )

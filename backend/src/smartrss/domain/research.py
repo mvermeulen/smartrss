@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -24,7 +25,8 @@ MAX_GUIDANCE_KEYWORDS = 32
 MAX_ERROR_MESSAGE_CHARS = 500
 
 _ARXIV_ID_RE = re.compile(
-    r"^/(?:abs|html|pdf)/([a-z\-]+/\d{7}|\d{4}\.\d{4,5})(?:v(\d+))?(?:\.pdf)?/?$", re.IGNORECASE
+    r"^/(?:abs|html|pdf)/([a-z\-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v(\d+))?(?:\.pdf)?/?$",
+    re.IGNORECASE,
 )
 _HF_PAPER_RE = re.compile(r"^/papers/(\d{4}\.\d{4,5})(?:v(\d+))?/?$", re.IGNORECASE)
 _ACL_PAPER_RE = re.compile(r"^/([A-Z]\d{2}-\d{4}|\d{4}\.[a-z0-9\-]+\.\d+)/?$", re.IGNORECASE)
@@ -615,7 +617,16 @@ def discover_candidates(
         candidates_by_canon.values(),
         key=lambda c: (-c.score, c.hop_depth, c.canonical_source_url),
     )
-    return ranked[: max(0, max_sources)]
+    limit = max(0, max_sources)
+    if effective_fetch_pdfs or limit == 0:
+        return ranked[:limit]
+    # Z-03 invariant: when PDFs are blocked by policy, record at most 1 top blocked PDF candidate
+    # without consuming any of the max_sources fetchable HTML/repo slots.
+    fetchable = [c for c in ranked if not c.is_pdf_target][:limit]
+    blocked_pdfs = [c for c in ranked if c.is_pdf_target][:1]
+    combined = [*fetchable, *blocked_pdfs]
+    combined.sort(key=lambda c: (-c.score, c.hop_depth, c.canonical_source_url))
+    return combined
 
 
 def discover_hop2_candidate(
@@ -707,6 +718,7 @@ def should_auto_research(
     research_enabled: bool,
     research_auto_heuristic_enabled: bool,
     research_max_hops_cap: int,
+    summary_links: Sequence[ExtractedLink] | None = None,
 ) -> tuple[bool, TriggerReason | None]:
     """Decide whether automated mini_research should run for an item (1f §5.2)."""
     if not research_enabled:
@@ -721,13 +733,17 @@ def should_auto_research(
         return True, "feed_policy"
 
     if research_auto_heuristic_enabled:
-        summary_links = extract_links_from_summary_html(raw_summary, base_url=item_raw_url)
+        resolved_summary_links = (
+            list(summary_links)
+            if summary_links is not None
+            else extract_links_from_summary_html(raw_summary, base_url=item_raw_url)
+        )
         max_hops = effective_max_hops_for(rp, global_max_hops_cap=research_max_hops_cap)
         cands = discover_candidates(
             item_raw_url=item_raw_url,
             item_canonical_url=item_canonical_url,
             extracted_links=extracted_links,
-            summary_links=summary_links,
+            summary_links=resolved_summary_links,
             feed_research_policy=rp,
             effective_fetch_pdfs=False,
             effective_max_hops=max_hops,
@@ -738,6 +754,52 @@ def should_auto_research(
             return True, "heuristic"
 
     return False, None
+
+
+async def should_auto_research_async(
+    *,
+    item_raw_url: str,
+    item_canonical_url: str,
+    extracted_links: Sequence[Mapping[str, Any]] | Sequence[ExtractedLink],
+    raw_summary: str | None,
+    feed_status: str,
+    feed_research_policy: Mapping[str, Any] | None,
+    research_enabled: bool,
+    research_auto_heuristic_enabled: bool,
+    research_max_hops_cap: int,
+    summary_links: Sequence[ExtractedLink] | None = None,
+) -> tuple[bool, TriggerReason | None]:
+    """Event-loop-safe wrapper around should_auto_research offloading HTML parsing (Z-04, F-12)."""
+    if not research_enabled or feed_status != "active":
+        return False, None
+    rp = feed_research_policy or {}
+    if bool(rp.get("enabled", False)) or bool(rp.get("fetch_pdfs", False)):
+        return True, "feed_policy"
+    if not research_auto_heuristic_enabled:
+        return False, None
+
+    resolved_links: Sequence[ExtractedLink]
+    if summary_links is not None:
+        resolved_links = summary_links
+    elif raw_summary:
+        resolved_links = await asyncio.to_thread(
+            extract_links_from_summary_html, raw_summary, base_url=item_raw_url
+        )
+    else:
+        resolved_links = ()
+
+    return should_auto_research(
+        item_raw_url=item_raw_url,
+        item_canonical_url=item_canonical_url,
+        extracted_links=extracted_links,
+        raw_summary=raw_summary,
+        feed_status=feed_status,
+        feed_research_policy=rp,
+        research_enabled=research_enabled,
+        research_auto_heuristic_enabled=research_auto_heuristic_enabled,
+        research_max_hops_cap=research_max_hops_cap,
+        summary_links=resolved_links,
+    )
 
 
 def compute_per_item_deadline_seconds(

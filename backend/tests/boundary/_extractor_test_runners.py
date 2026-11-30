@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -13,11 +14,22 @@ from pathlib import Path
 def main() -> int:
     header_line = sys.stdin.buffer.readline(65_536)
     payload = json.loads(header_line.decode("utf-8"))
-    if payload.get("mode") == "html":
+    if payload.get("mode") in ("html", "pdf"):
         mode = sys.stdin.buffer.read().decode("utf-8", errors="replace")
     else:
         mode = payload.get("html")
     url = payload.get("url", "")
+
+    if mode == "sigkill":
+        os.kill(os.getpid(), signal.SIGKILL)
+        return 1
+
+    if mode == "sigsegv":
+        os.kill(os.getpid(), signal.SIGSEGV)
+        return 1
+
+    if mode == "exit-42":
+        return 42
 
     if mode == "env-check":
         keys = sorted(os.environ.keys())

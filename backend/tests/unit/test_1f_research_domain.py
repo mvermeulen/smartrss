@@ -313,10 +313,70 @@ def test_1f_t06_property_discover_candidates_deduped_bounded_and_acyclic(
         max_sources=max_sources,
         trigger_reason="feed_policy",
     )
-    assert len(cands) <= max_sources
+    if fetch_pdfs:
+        assert len(cands) <= max_sources
+    else:
+        fetchable_cands = [c for c in cands if not c.is_pdf_target]
+        blocked_pdf_cands = [c for c in cands if c.is_pdf_target]
+        assert len(fetchable_cands) <= max_sources
+        assert len(blocked_pdf_cands) <= 1
     canons = [c.canonical_source_url for c in cands]
     assert len(canons) == len(set(canons))
     assert item_url not in canons
+
+
+def test_z03_blocked_pdfs_do_not_consume_fetch_slots() -> None:
+    """Z-03: With fetch_pdfs=False, record <=1 blocked PDF without consuming max_sources slots."""
+    cands = discover_candidates(
+        item_raw_url="https://blog.example.org/release",
+        item_canonical_url="https://blog.example.org/release",
+        extracted_links=[
+            {
+                "url": "https://papers.example.org/paper1.pdf",
+                "anchor_text": "paper 1",
+                "context_snippet": "primary paper",
+            },
+            {
+                "url": "https://papers.example.org/paper2.pdf",
+                "anchor_text": "paper 2",
+                "context_snippet": "appendix pdf",
+            },
+            {
+                "url": "https://github.com/acme/model",
+                "anchor_text": "source code repository",
+                "context_snippet": "official implementation",
+            },
+            {
+                "url": "https://docs.acme.example.org/benchmarks",
+                "anchor_text": "official benchmark report",
+                "context_snippet": "evaluation results",
+            },
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    blocked_pdfs = [c for c in cands if c.is_pdf_target]
+    fetchable = [c for c in cands if not c.is_pdf_target]
+    assert len(blocked_pdfs) == 1
+    assert len(fetchable) == 2
+    assert any(c.source_url == "https://github.com/acme/model" for c in fetchable)
+    assert any(c.source_url == "https://docs.acme.example.org/benchmarks" for c in fetchable)
+
+
+def test_z08_legacy_arxiv_subclass_rewrite() -> None:
+    """Z-08: Legacy arXiv IDs with subject subclass (e.g. math.GT/0309136) rewrite to PDF."""
+    assert rewrite_primary_source_url(
+        "https://arxiv.org/abs/math.GT/0309136", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/math.GT/0309136.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://arxiv.org/abs/cs.AI/0101001v2", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/cs.AI/0101001v2.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://arxiv.org/abs/math.GT/0309136", allow_pdf_rewrite=False
+    ) == ("https://arxiv.org/abs/math.GT/0309136", "arxiv", False)
 
 
 def test_1f_t06_domain_edge_cases_hop0_nav_links_rewrites_and_sanitization() -> None:

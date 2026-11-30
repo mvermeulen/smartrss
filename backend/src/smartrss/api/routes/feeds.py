@@ -354,10 +354,39 @@ async def re_enrich_feed_unread(
         .all()
     )
 
+    import asyncio
+
     from smartrss.db.models import AppSettings
+    from smartrss.domain.research import ExtractedLink, extract_links_from_summary_html
     from smartrss.worker.stages.mini_research import chain_research_or_enrich
 
     app_settings = await session.get(AppSettings, 1)
+    # Z-04 / F-12: Batch-parse raw_summary links off the event loop once per backfill request
+    # whenever global heuristic mode is active and the feed is not already opted in.
+    feed_rp = feed.research_policy or {}
+    need_heuristic_summary_parse = (
+        bool(items)
+        and feed.status == "active"
+        and (bool(app_settings.research_enabled) if app_settings is not None else True)
+        and (
+            bool(app_settings.research_auto_heuristic_enabled)
+            if app_settings is not None
+            else False
+        )
+        and not (bool(feed_rp.get("enabled", False)) or bool(feed_rp.get("fetch_pdfs", False)))
+    )
+    summary_links_by_item: dict[uuid.UUID, list[ExtractedLink]] = {}
+    if need_heuristic_summary_parse:
+        parse_inputs = [(it.id, it.raw_summary, it.raw_url) for it in items]
+
+        def _parse_batch() -> dict[uuid.UUID, list[ExtractedLink]]:
+            return {
+                iid: extract_links_from_summary_html(raw_sum, base_url=raw_url)
+                for iid, raw_sum, raw_url in parse_inputs
+            }
+
+        summary_links_by_item = await asyncio.to_thread(_parse_batch)
+
     enqueued_count = 0
     already_active_count = 0
     for item_row in items:
@@ -370,6 +399,9 @@ async def re_enrich_feed_unread(
             is_backfill=True,
             force_enrich=False,
             bump_existing=False,
+            summary_links=summary_links_by_item.get(item_row.id)
+            if need_heuristic_summary_parse
+            else None,
         )
         if job_id is not None:
             enqueued_count += 1

@@ -123,6 +123,8 @@ docker compose exec api smartrss settings set research_max_pdf_pages 50
 docker compose exec api smartrss settings set research_max_hops_cap 1
 docker compose exec api smartrss settings set research_timeout_seconds 30
 docker compose exec api smartrss research run <item_id> --force-refetch --include-pdfs
+# Worker-container-only immediate execution (`--execute` launches parser subprocesses; never pass on `api`)
+docker compose run --rm -T worker smartrss research run <item_id> --include-pdfs --execute
 docker compose run --rm -T worker smartrss worker run-once --stage research --json
 ```
 

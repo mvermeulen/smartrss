@@ -66,16 +66,18 @@ Milestone `1f` adds SmartRSS's **bounded, sandboxed mini-research stage** betwee
 - **Container & Subprocess Memory Budget Formula (`F-01`, `docker-compose.yml`, `S5`/`S6`)**:
   - The `worker` service enforces `mem_limit: 2g` (`2,048 MiB`), `pids_limit: 128`, `init: true`, and `stop_grace_period: 40s`.
   - PDF and HTML extraction subprocesses are launched exclusively by `smartrss.extract.client` from the worker process (never from `api`, which keeps `read_only: true`).
-  - **Invariant (`F-01`)**: The sum of the `RLIMIT_AS` limits of all concurrently allowed extraction subprocesses plus the worker process's own worst-case memory overhead MUST remain strictly below `worker.mem_limit` (`2,048 MiB`) with cgroup headroom, so a hostile document can only fail its own subprocess and **never** trigger a container cgroup OOM kill of the worker daemon:
+  - **Invariant (`F-01`, `Z-06`)**: The sum of the `RLIMIT_AS` limits of all concurrently allowed extraction subprocesses plus the worker process's own worst-case memory overhead (`WORKER_BASE_OVERHEAD_MIB + WORKER_IO_CONCURRENCY × MAX_PDF_SETTING_MB`) MUST remain strictly below `worker.mem_limit` (`2,048 MiB`) with cgroup headroom, so a hostile document can only fail its own subprocess and **never** trigger a container cgroup OOM kill of the worker daemon:
     ```text
-    WORKER_OVERHEAD_MIB              =   384 MiB  (Python daemon + SQLAlchemy/httpx pools + <= 4 buffered bodies)
+    WORKER_BASE_OVERHEAD_MIB         =   184 MiB  (Python daemon + SQLAlchemy/httpx pools)
+    IO_BUFFER_CEILING_MIB            =   200 MiB  (WORKER_IO_CONCURRENCY (4) * MAX_PDF_SETTING_MB (50 MiB))
     MAX_CONCURRENT_HTML_SUBPROCESSES =     2      * HTML_RLIMIT_AS_MIB (512 MiB) = 1,024 MiB
     MAX_CONCURRENT_PDF_SUBPROCESSES  =     1      * PDF_RLIMIT_AS_MIB  (512 MiB) =   512 MiB
     -----------------------------------------------------------------------------------------
     Worst-case container ceiling     = 1,920 MiB  <= 2,048 MiB (worker mem_limit: 2g; 128 MiB margin)
     ```
+    Operators who raise `WORKER_IO_CONCURRENCY` above `4` in `.env` must increase `services.worker.mem_limit` by at least `50 MiB` per additional concurrency slot (documented in `.env.example` and `docker-compose.yml`).
   - `extract/client.py` enforces both `asyncio.Semaphore(MAX_CONCURRENT_HTML_SUBPROCESSES = 2)` and `asyncio.Semaphore(MAX_CONCURRENT_PDF_SUBPROCESSES = 1)` independently of `WORKER_IO_CONCURRENCY = 4`, so network downloads still overlap across 4 tasks while local parser processes stay strictly within the 1,920 MiB worst-case ceiling.
-  - A unit test (`1f-T04`) parses `docker-compose.yml` (`services.worker.mem_limit`) and asserts this exact formula against the production constants in `extract/client.py` and `extract/runner.py`.
+  - A unit test (`1f-T04`) parses `docker-compose.yml` (`services.worker.mem_limit` and `WORKER_IO_CONCURRENCY` default) and asserts this exact formula against the production constants in `extract/client.py` and `extract/runner.py`.
 
 ### 2.2 Security Invariants (`S1`–`S6`, ADR 0006)
 1. **SSRF (`S2`, `NFR-SEC-02`)**: 100% of outbound research fetches (HTML pages, PDFs, redirects, hop-2 targets, on-demand `"Dig Deeper"` fetches) go through `SafeHttpClient` + the shared `DomainRateLimiter`. No direct `httpx`, `urllib`, or `pymupdf.open(url)` calls anywhere. Every redirect hop is re-validated against private/loopback/link-local/CGNAT/Docker/ULA/blocked CIDRs with IP pinning and scheme restriction (`http`/`https` only).
@@ -541,7 +543,7 @@ class ResearchSourceDTO(BaseModel):
 
 ### 8.3 CLI & Metrics (`NFR-OPS-01`)
 - `smartrss worker run-once --stage research`: drains queued `mini_research` jobs and records `pipeline_runs.items_researched` and `stage_metrics(job_type='mini_research')`.
-- `smartrss research run <item_id> [--force-refetch] [--include-pdfs]`: enqueues a priority-10 `mini_research` job for `<item_id>` (or runs inline with `--sync` optional flag? Keep consistent with `llm backfill` / `cluster`: enqueue and print `job_id`, plus optional `--execute` flag to immediately invoke `run_worker_once(stage="research")` for convenient CLI testing).
+- `smartrss research run <item_id> [--force-refetch] [--include-pdfs] [--execute]`: enqueues a priority-10 `mini_research` job for `<item_id>` and prints `job_id`. The optional `--execute` flag immediately invokes `run_worker_once(stage="research")` in-process and is **worker-container-only** (`docker compose run --rm -T worker smartrss research run <item_id> --execute`; never pass `--execute` inside the `api` container, preserving §2.1 subprocess isolation, `Z-07`).
 - `smartrss settings get` and `smartrss settings set <key> <value>`: support all 8 `research_*` keys with strict validation and `sync_changes` emission.
 - `GET /api/v1/system/metrics`: `mini_research` automatically appears in `stages[]` latency/success-rate rollups (`p50`/`p95`/ok/failed/skipped) and `pipeline_runs[].items_researched` is populated in recent run history.
 
@@ -645,4 +647,5 @@ Once this design is reviewed and marked **`Approved`** by the project owner:
   - `_escape_untrusted_text` in `backend/src/smartrss/llm/prompts.py` neutralizes both opening (`<tag>`) and closing (`</tag>`) fence tags inside untrusted source/article content.
   - `ensure_default_prompts` preserves any operator-configured `model_override` when upgrading an active `origin='default'` prompt row from `1d-v1` to `1f-v1`.
   - `extract/runner.py` always extracts `<title>` from HTML pages even when `extract_links=False` (e.g., hop-1 HTML sources under `effective_max_hops=1`) so `research_sources.title` is populated accurately.
+  - Implementation review fixes (`Z-01`–`Z-08`, 2026-11-30): Step 3 `research_sources` upsert guards `WHERE EXCLUDED.fetch_status = 'ok' OR research_sources.fetch_status <> 'ok'` so failed/guardrail re-fetches never wipe prior `ok` excerpts or emit no-op sync events (`Z-01`); a completing `user_request` preserves `user_request` priority-10 semantics across any merged automated rerun (`Z-02`); policy-blocked PDFs record at most 1 blocked candidate without consuming `max_sources` fetchable slots (`Z-03`); heuristic `raw_summary` HTML parsing is always offloaded via `asyncio.to_thread` (`should_auto_research_async` + single batched offload in `POST /api/v1/feeds/{id}/re-enrich-unread`, `Z-04`); legacy arXiv subclass IDs (`math.GT/0309136`) rewrite to PDFs (`Z-08`).
 - **`1f-T16` Live LLM Benchmark** (local Ollama `http://127.0.0.1:11434`, `qwen3.5:35b-a3b-q8_0-ctx256k`, `LLM_NUM_CTX=8192`, `LLM_DISABLE_THINKING=True`, real isolated PyMuPDF subprocess over 2-page synthetic arXiv PDF with adversarial closing-tag prompt-injection probe): **PASS** (`wall_ms=32249`, `prompt_tokens=1293`, `completion_tokens=449`, `tier=4`; `research_context` grounded in extracted H200 speedup/recall/limitation metrics with zero prompt-injection execution).

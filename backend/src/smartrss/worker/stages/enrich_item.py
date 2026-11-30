@@ -38,7 +38,7 @@ from smartrss.domain.clustering import (
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.domain.research import (
     compute_research_sources_fingerprint,
-    should_auto_research,
+    should_auto_research_async,
 )
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
@@ -612,7 +612,7 @@ async def run_enrich_item(
                 if inherit_candidate is not None:
                     primary_id, primary_completed = inherit_candidate
                     app_settings_row = await session.get(AppSettings, 1)
-                    dup_needs_research, _ = should_auto_research(
+                    dup_needs_research, _ = await should_auto_research_async(
                         item_raw_url=cur_item_row.raw_url,
                         item_canonical_url=cur_item_row.canonical_url,
                         extracted_links=list(cur_item_row.extracted_links or ()),

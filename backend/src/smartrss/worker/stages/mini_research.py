@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -33,6 +33,7 @@ from smartrss.db.models import (
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.clustering import ENRICHED_STATUSES, has_distinct_commentary
 from smartrss.domain.research import (
+    ExtractedLink,
     ResearchCandidate,
     TriggerReason,
     compute_per_item_deadline_seconds,
@@ -41,7 +42,7 @@ from smartrss.domain.research import (
     effective_max_hops_for,
     extract_links_from_summary_html,
     sanitize_research_error,
-    should_auto_research,
+    should_auto_research_async,
 )
 from smartrss.extract.client import extract_html_isolated, extract_pdf_isolated
 from smartrss.jobs.queue import (
@@ -261,11 +262,12 @@ async def chain_research_or_enrich(
     force_enrich: bool = False,
     bump_existing: bool = True,
     extra_enrich_payload: dict[str, Any] | None = None,
+    summary_links: Sequence[ExtractedLink] | None = None,
 ) -> tuple[str, int | None]:
     """Shared routing helper for ALL 4 automated enrichment entry points (1f §5.2, F-04, F-05).
 
-    Routes through mini_research whenever the item qualifies under should_auto_research, has no
-    existing ok research_sources, and is not covered by a policy-satisfying exact-URL primary.
+    Routes through mini_research whenever the item qualifies under should_auto_research_async, has
+    no existing ok research_sources, and is not covered by a policy-satisfying exact-URL primary.
     Returns (enqueued_job_type, job_id_or_none).
     """
     from smartrss.jobs.queue import enqueue_job
@@ -277,7 +279,7 @@ async def chain_research_or_enrich(
     )
     max_hops_cap = int(app_settings.research_max_hops_cap) if app_settings is not None else 1
 
-    should_run, trigger_reason = should_auto_research(
+    should_run, trigger_reason = await should_auto_research_async(
         item_raw_url=item.raw_url,
         item_canonical_url=item.canonical_url,
         extracted_links=list(item.extracted_links or ()),
@@ -287,6 +289,7 @@ async def chain_research_or_enrich(
         research_enabled=research_enabled,
         research_auto_heuristic_enabled=auto_heuristic,
         research_max_hops_cap=max_hops_cap,
+        summary_links=summary_links,
     )
 
     skip_inheritance = False
@@ -1025,6 +1028,7 @@ async def run_mini_research(
 
     outcomes: list[_FetchedSourceOutcome] = []
     cache_hits = 0
+    fetched_outcomes_count = 0
     visited_urls: set[str] = {item_canonical_url, *existing_fresh_urls}
 
     for cand in candidates:
@@ -1034,12 +1038,9 @@ async def run_mini_research(
         if remaining < 2.0:
             break
         visited_urls.add(cand.canonical_source_url)
+        is_policy_blocked_pdf = cand.is_pdf_target and not effective_fetch_pdfs
         cached_snap = cache_by_url.get(cand.canonical_source_url)
-        if (
-            cached_snap is not None
-            and not force_refetch
-            and not (cand.is_pdf_target and not effective_fetch_pdfs)
-        ):
+        if cached_snap is not None and not force_refetch and not is_policy_blocked_pdf:
             cache_hits += 1
         outcome = await _fetch_single_candidate(
             cand=cand,
@@ -1056,6 +1057,8 @@ async def run_mini_research(
             rate_limiter=rate_limiter,
         )
         outcomes.append(outcome)
+        if not is_policy_blocked_pdf:
+            fetched_outcomes_count += 1
         if outcome.fetch_status != "ok":
             logger.info(
                 "mini_research_candidate_non_ok",
@@ -1069,7 +1072,8 @@ async def run_mini_research(
             )
 
     # Hop-2 follow-up (at most 1 Tier-A paper/PDF/arXiv target from a succeeded hop-1 HTML page)
-    total_sources_after = len(existing_fresh_urls) + len(outcomes)
+    # Z-03: Policy-blocked PDF records do not consume fetch slots.
+    total_sources_after = len(existing_fresh_urls) + fetched_outcomes_count
     if (
         effective_max_hops == 2
         and total_sources_after < max_sources
@@ -1233,60 +1237,79 @@ async def run_mini_research(
                 outcomes_to_persist = outcomes
 
         # Upsert research_sources (locks research_sources strictly AFTER items, BEFORE jobs, C10)
+        # Z-01 invariant: only a successful fetch replaces a previously stored 'ok' source.
+        preserved_existing_ok = 0
         for out in outcomes_to_persist:
             row_content_fetched_at = (
                 out.preserved_content_fetched_at
                 if out.preserved_content_fetched_at is not None
                 else (db_now if out.fetch_status == "ok" else None)
             )
-            upsert_stmt = (
-                postgresql.insert(ResearchSource)
-                .values(
-                    id=uuid.uuid4(),
-                    item_id=item_id,
-                    source_url=out.source_url,
-                    canonical_source_url=out.canonical_source_url,
-                    source_type=out.source_type,
-                    title=out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
-                    trigger_reason=out.trigger_reason,
-                    fetch_status=out.fetch_status,
-                    hop_depth=out.hop_depth,
-                    extracted_excerpt=out.extracted_excerpt,
-                    truncated=out.truncated,
-                    page_count=out.page_count,
-                    content_bytes=out.content_bytes,
-                    error_message=out.error_message,
-                    content_fetched_at=row_content_fetched_at,
-                    fetched_at=db_now,
-                    created_at=db_now,
-                    updated_at=db_now,
-                )
-                .on_conflict_do_update(
-                    index_elements=[ResearchSource.item_id, ResearchSource.canonical_source_url],
-                    set_={
-                        "source_url": out.source_url,
-                        "source_type": out.source_type,
-                        "title": out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
-                        "trigger_reason": out.trigger_reason,
-                        "fetch_status": out.fetch_status,
-                        "hop_depth": out.hop_depth,
-                        "extracted_excerpt": out.extracted_excerpt,
-                        "truncated": out.truncated,
-                        "page_count": out.page_count,
-                        "content_bytes": out.content_bytes,
-                        "error_message": out.error_message,
-                        "content_fetched_at": row_content_fetched_at,
-                        "fetched_at": db_now,
-                        "updated_at": db_now,
-                    },
-                )
+            ins_stmt = postgresql.insert(ResearchSource).values(
+                id=uuid.uuid4(),
+                item_id=item_id,
+                source_url=out.source_url,
+                canonical_source_url=out.canonical_source_url,
+                source_type=out.source_type,
+                title=out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
+                trigger_reason=out.trigger_reason,
+                fetch_status=out.fetch_status,
+                hop_depth=out.hop_depth,
+                extracted_excerpt=out.extracted_excerpt,
+                truncated=out.truncated,
+                page_count=out.page_count,
+                content_bytes=out.content_bytes,
+                error_message=out.error_message,
+                content_fetched_at=row_content_fetched_at,
+                fetched_at=db_now,
+                created_at=db_now,
+                updated_at=db_now,
             )
-            await execute_synced(
+            upsert_stmt = ins_stmt.on_conflict_do_update(
+                index_elements=[ResearchSource.item_id, ResearchSource.canonical_source_url],
+                set_={
+                    "source_url": out.source_url,
+                    "source_type": out.source_type,
+                    "title": out.title[:MAX_SOURCE_TITLE_CHARS] if out.title else None,
+                    "trigger_reason": out.trigger_reason,
+                    "fetch_status": out.fetch_status,
+                    "hop_depth": out.hop_depth,
+                    "extracted_excerpt": out.extracted_excerpt,
+                    "truncated": out.truncated,
+                    "page_count": out.page_count,
+                    "content_bytes": out.content_bytes,
+                    "error_message": out.error_message,
+                    "content_fetched_at": row_content_fetched_at,
+                    "fetched_at": db_now,
+                    "updated_at": db_now,
+                },
+                where=sa.or_(
+                    ins_stmt.excluded.fetch_status == "ok",
+                    ResearchSource.fetch_status != "ok",
+                ),
+            ).returning(ResearchSource.id)
+            _res, evs = await execute_synced(
                 session,
                 upsert_stmt,
-                lambda _res: [SyncEvent("item", item_id, "upsert")],
+                lambda res: (
+                    [SyncEvent("item", item_id, "upsert")]
+                    if res.scalar_one_or_none() is not None
+                    else []
+                ),
             )
-            rows_written = True
+            if evs:
+                rows_written = True
+            else:
+                preserved_existing_ok += 1
+                logger.info(
+                    "mini_research_preserved_existing_ok_source",
+                    extra={
+                        "item_id": str(item_id),
+                        "canonical_source_url": out.canonical_source_url,
+                        "attempted_status": out.fetch_status,
+                        "reason": out.error_message,
+                    },
+                )
 
         # Rebuild search_vector for item + locked inherited peers (D7, F-06)
         if rows_written:
@@ -1327,14 +1350,24 @@ async def run_mini_research(
 
         # Downstream chaining (jobs lock tier, after fenced job completion)
         if rerun_requested or needs_rerun:
-            rerun_trigger = str(post_payload.get("rerun_trigger_reason") or trigger_reason)
-            if rerun_trigger not in ("feed_policy", "heuristic", "user_request"):
+            # Z-02 invariant: a completing user_request always preserves user_request priority-10
+            # semantics across any merged automated rerun so it ends with forced P10 enrichment.
+            raw_rerun_trigger = str(post_payload.get("rerun_trigger_reason") or trigger_reason)
+            if trigger_reason == "user_request" or raw_rerun_trigger == "user_request":
+                rerun_trigger = "user_request"
+            elif raw_rerun_trigger in ("feed_policy", "heuristic"):
+                rerun_trigger = raw_rerun_trigger
+            else:
                 rerun_trigger = trigger_reason
             rerun_force = bool(post_payload.get("rerun_force_refetch", False)) or (
                 force_refetch if not rerun_requested else False
             )
-            rerun_include_pdfs = bool(post_payload.get("rerun_include_pdfs_override", False)) or (
-                include_pdfs_override if not rerun_requested else False
+            rerun_include_pdfs = (
+                bool(post_payload.get("rerun_include_pdfs_override", False))
+                or include_pdfs_override
+            )
+            rerun_skip_inheritance = payload_skip_inheritance or bool(
+                post_payload.get("rerun_skip_inheritance", False)
             )
             raw_rerun_prio = post_payload.get("rerun_priority")
             rerun_prio = (
@@ -1342,6 +1375,8 @@ async def run_mini_research(
                 if isinstance(raw_rerun_prio, int)
                 else (10 if rerun_trigger == "user_request" else 50)
             )
+            if rerun_trigger == "user_request":
+                rerun_prio = min(rerun_prio, 10)
             await enqueue_or_merge_research_job(
                 session,
                 item_id=item_id,
@@ -1350,7 +1385,7 @@ async def run_mini_research(
                 force_refetch=rerun_force,
                 include_pdfs_override=rerun_include_pdfs,
                 is_backfill=False,
-                skip_inheritance=payload_skip_inheritance,
+                skip_inheritance=rerun_skip_inheritance,
                 run_id=run_id or job.run_id,
                 priority=rerun_prio,
                 max_attempts=DEFAULT_RESEARCH_MAX_ATTEMPTS,
@@ -1371,8 +1406,10 @@ async def run_mini_research(
                 bump_existing=True,
             )
         elif cur_feed is not None and cur_feed.status == "active":
-            any_ok_persisted = any(o.fetch_status == "ok" for o in outcomes_to_persist) or bool(
-                existing_fresh_urls
+            any_ok_persisted = (
+                any(o.fetch_status == "ok" for o in outcomes_to_persist)
+                or bool(existing_fresh_urls)
+                or preserved_existing_ok > 0
             )
             await enqueue_or_mark_rerun(
                 session,

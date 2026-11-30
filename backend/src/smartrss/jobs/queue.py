@@ -70,6 +70,7 @@ def _strip_rerun_payload_expr() -> Any:
                 WHEN payload ? 'rerun_trigger_reason'
                   OR payload ? 'rerun_force_refetch'
                   OR payload ? 'rerun_include_pdfs_override'
+                  OR payload ? 'rerun_skip_inheritance'
                 THEN jsonb_build_object(
                     'trigger_reason',
                     CASE
@@ -90,7 +91,10 @@ def _strip_rerun_payload_expr() -> Any:
                       OR COALESCE(CAST(payload->>'rerun_force_refetch' AS boolean), false),
                     'include_pdfs_override',
                     COALESCE(CAST(payload->>'include_pdfs_override' AS boolean), false)
-                      OR COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false),
+                    'skip_inheritance',
+                    COALESCE(CAST(payload->>'skip_inheritance' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
                 )
                 ELSE CAST('{}' AS jsonb)
             END
@@ -100,6 +104,7 @@ def _strip_rerun_payload_expr() -> Any:
         - 'rerun_trigger_reason'
         - 'rerun_force_refetch'
         - 'rerun_include_pdfs_override'
+        - 'rerun_skip_inheritance'
         """
     )
 
@@ -338,6 +343,7 @@ async def mark_running_research_job_rerun(
     trigger_reason: str,
     force_refetch: bool,
     include_pdfs_override: bool,
+    skip_inheritance: bool = False,
 ) -> int | None:
     """Atomically record merged rerun_* options on a running mini_research job (F-02)."""
     sql = sa.text(
@@ -364,7 +370,10 @@ async def mark_running_research_job_rerun(
                   OR CAST(:force_refetch AS boolean),
                 'rerun_include_pdfs_override',
                 COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false)
-                  OR CAST(:include_pdfs_override AS boolean)
+                  OR CAST(:include_pdfs_override AS boolean),
+                'rerun_skip_inheritance',
+                COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
+                  OR CAST(:skip_inheritance AS boolean)
             ),
             updated_at = now()
         WHERE job_type = 'mini_research'
@@ -381,6 +390,7 @@ async def mark_running_research_job_rerun(
             "trigger_reason": trigger_reason,
             "force_refetch": force_refetch,
             "include_pdfs_override": include_pdfs_override,
+            "skip_inheritance": skip_inheritance,
         },
     )
     return result.scalar_one_or_none()
@@ -429,6 +439,7 @@ async def enqueue_or_merge_research_job(
         trigger_reason=trigger_reason,
         force_refetch=force_refetch,
         include_pdfs_override=include_pdfs_override,
+        skip_inheritance=skip_inheritance,
     )
     if running_id is not None:
         return None, running_id

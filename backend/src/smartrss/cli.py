@@ -1193,11 +1193,14 @@ def research_run(
     execute: bool = typer.Option(
         False,
         "--execute",
-        help="Immediately drain the research stage via run-once after enqueueing",
+        help=(
+            "Worker-container-only: immediately drain the research stage via run-once "
+            "(run via `docker compose run --rm -T worker`, never inside the `api` container)"
+        ),
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output to stdout"),
 ) -> None:
-    """Enqueue (and optionally execute) priority-10 mini-research for one item (1f §8.3, F-02)."""
+    """Enqueue priority-10 mini-research for one item (1f §8.3, F-02; --execute is worker-only)."""
     from smartrss.db.models import Item
     from smartrss.jobs.queue import enqueue_or_merge_research_job
 
