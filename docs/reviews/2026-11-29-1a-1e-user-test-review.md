@@ -1,0 +1,461 @@
+# User-Test Review — Milestones `1a`–`1e` on a Live Deployment
+
+- **Date**: 2026-11-29 (opened 11:19 MST; live session in progress)
+- **Scope**: `main` at `cd088ae` (Merge PR #6, `milestone/1e`), on a single Ubuntu 26.04 host (`loveland`, Ryzen AI Max+ PRO 495, LAN `10.0.0.64`, Docker 29.1.3 / Compose 2.40.3).
+  - **Setup:** a fresh `make setup` in daemon mode.
+  - **Data:** the 1a–1c soak backup (`smartrss-20261127T205831Z.dump`: 10 feeds, 1,164 items) restored with the production restore runbook, then upgraded through migrations `0003`–`0005`. This tests the real upgrade path from `1c` to `1e`.
+  - **LLM:** host Ollama 0.40.18, with `qwen3.5:35b-a3b-q8_0-ctx256k` for chat and `nomic-embed-text:latest` for embeddings.
+  - **Clients:** the localhost runner (`make install-client`, `http://localhost:4180`) and the LAN `web` container (`http://10.0.0.64:8080`).
+
+  This review covers the running system, the setup, restore and upgrade runbooks, enrichment, and clustering. It is not a full code re-review.
+- **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
+- **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
+- **Finding prefix**: `Y-`
+- **Status**: `Open` — interim report (2026-11-29 18:31 MST), handed to Antigravity for `Y-01`–`Y-07`. The live test continues for the checklist items still open in §4; anything found later gets the next `Y-` ID and a new session-log entry.
+
+## Review outcome
+
+The `1c` → `1e` upgrade worked on real data, and the new milestones work end to end on a live deployment with 23 feeds, 3 clients and a real local model:
+
+- **Setup, restore and upgrade.** `make setup` in daemon mode took 41 s. The 1a–1c dump restored, the epoch rotated, and migrations `0003`–`0005` ran in 1.8 s. `E-12`'s re-canonicalization left 0 of 1,164 items with tracking parameters. The only friction was the runbook's host-shell variables (`Y-01`).
+- **Sync across a restore and across clients.** The pre-restore `1c` client re-bootstrapped on the new epoch with its old token, and its 48 post-backup reads were re-applied. A second host was paired from the UI (as a LAN `web` client and as a localhost runner), a stale device was revoked, and the `U-08` server-address guard worked. Category moves, the full-text toggle, 8 splits (including the `J-09` tombstone) and "Mark cluster read" reached every active client within 21–54 s. 308 mutations since 11:28, all `applied`; no re-bootstraps after the first.
+- **Pipeline.** 1,687 jobs, all `done`, with 0 failed or dead-lettered. The first-import cap held on 14 new feeds (566 overflow items stored as `expired`). Extraction, embedding, clustering and enrichment ran without errors; `llm health` stayed `ok` for chat and embeddings.
+- **Clustering.** About 13 cross-source joins today were the same story, including joins between new feeds and BBC items from before the restore. There was one borderline false split (Spain, §3a) and one false merge, which was caused by bad extraction, not by clustering (`Y-05`).
+- **UI.** Owner-confirmed: tag and tier filters, relevance sort, enrichment cards, Split, Mark cluster read, and `j`/`k` in grouped and flat views.
+
+The findings:
+
+- **`Y-05` (Major):** boilerplate stored as extracted text. On The Register, 9 of 10 items got the same sidebar block, which gave wrong summaries and tiers and auto-merged 9 unrelated articles into one cluster that anti-snowball couldn't stop. The class is general: paywall, consent and bot-check pages behave the same way.
+- **`Y-06` (Minor):** in daemon mode about 1 poll in 6 fails with `ReadError` on a stale pooled connection, so Feed Health keeps flapping to `degraded`. It's still happening: 21 of 135 polls since the restore.
+- **`Y-01` (Minor):** the restore runbook's commands only work with `.env` loaded into the host shell.
+- **`Y-03` (Minor, owner-reported):** an existing feed's category can't be changed from the Feeds tab.
+- **`Y-02` (Nit):** `install-client` says "running" before the runner listens.
+- **`Y-04` (Nit, owner-reported):** a category or feed view can't be narrowed to unread.
+- **`Y-07` (Nit, owner-reported):** the feed tables show the configured poll interval, not when a feed is actually polled (Phoronix's `max-age` turns "60" into about 3 h).
+- **Not findings:** §3a records owner questions and observations (Google News feeds, the Spain split and its options, `Cache-Control` behaviour, the Ollama relay, the upgrade backfill commands, nginx buffering). §3b records two owner ideas for later phases, `FD-1` (per-category interest profiles) and `FD-2` (podcasts). Neither is for Antigravity to implement now.
+
+**Recommendation for the fix pass (Antigravity, `address-review-findings`):**
+
+1. **`Y-05` first.** Ship the duplicate-body check and the embedding and prompt gate together, with the recorded Register-style fixture. Include the repair of items already affected: the 9 Register items still hold the sidebar text as `ok` and need downgrading to `fallback_rss`, re-embedding, re-clustering and re-enrichment. The owner's 8 splits must survive the repair, so the `cluster_exclusions` rows are respected. This changes the extraction contract, so update [`1a`](../design/1a-backend-ingestion-and-security.md) (the `extraction_status` rules for `extract_content`), [`1e`](../design/1e-deduplication-and-clustering.md) §5.1 (embedding input) and `data-model.md` (items) in the same commit.
+2. **`Y-06` next.** It's a one-line pool setting plus a test; the optional single retry is a separate path with its own revert check. Both are in the critical `SafeHttpClient` module, so the ≥ 90% gate applies.
+3. **`Y-01`, `Y-03`, `Y-02`.** Small script, doc and UI changes. It's worth adding the upgrade backfill commands from §3a to the restore runbook while `Y-01` is open.
+4. **`Y-04` and `Y-07` option 1.** UI-only, no schema change. **Owner decision (2026-11-29):** the `Y-04` read-state filter defaults to `All`. **Still open:** whether `Y-07` options 2 (store the deferral reason, a data-model change that needs a design note) and 3 (a per-feed minimum poll interval, a requirements change) are wanted at all.
+
+Every fix needs a regression test shown to fail with the fix reverted, and `make check` green, before the review is marked `Addressed`. Claude then runs `verify-review-resolution`.
+
+| Severity | Findings |
+| :--- | :--- |
+| Blocker | — |
+| Major | `Y-05` (found live) |
+| Minor | `Y-01`, `Y-03` (owner-reported), `Y-06` (owner-reported symptom) |
+| Nit | `Y-02`, `Y-04` (owner-reported enhancement), `Y-07` (owner-reported enhancement) |
+
+---
+
+## Session log
+
+Times are MST.
+
+- **11:19 — Owner decisions:**
+  - restore the Nov-27 backup to test the upgrade;
+  - run the worker in daemon mode, since the 1a–1c test already covered cron;
+  - link Ollama to the containers through a no-sudo relay on the Docker bridge (see §3a).
+- **11:23 — `make setup --non-interactive --worker-mode daemon --lan-host 10.0.0.64 --skip-pair`**: exit `0` in 41 s. The old 1a–1c `.env` was moved aside as `.env.1a-1c`. The new `.env` is mode `0600`; `ALLOWED_HOSTS` / `CORS_ALLOW_ORIGINS` include `10.0.0.64:8080`; `WORKER_MODE=daemon`, `COMPOSE_PROFILES=daemon`. The health check passed through `web`. The only warnings were from the build (`buildx` missing, pip running as root, the Vite chunk-size notice).
+- **11:24 — Ollama relay:** a user `systemd` unit, `smartrss-ollama-relay.service`, runs a Python TCP relay that listens on `172.17.0.1:11434` and forwards to `127.0.0.1:11434`. From the `api` container, `host.docker.internal` (`172.17.0.1`) returned `/api/version` → `0.40.18`.
+- **11:25 — Production restore runbook** (README "Production Restore Runbook"):
+  - `stop api worker`, then `dropdb` / `createdb`. `pg_restore` took 0.47 s, exit `0`. Restored: `alembic_version = 0002`, 10 feeds, 1,164 items, 2 devices, `instance_epoch` `9dfefb19…`. The runbook commands only worked with the variables expanded inside the containers (`Y-01`).
+  - `rotate-epoch`: `9dfefb19…` → `63a0ed15…`.
+  - `devices list`: the two 1a–1c devices (`setup-cli`, `Ubuntu Test`) are active. Neither was revoked.
+  - `db migrate`: `0002 → 0003 → 0004 → 0005` in 1.8 s. It printed "default prompts added: 0", which is expected: migration `0004` itself seeds the 2 `prompt_configs`, and 1 `interest_profiles` row exists.
+  - After `0003`'s re-canonicalization (`E-12`), **0 of 1,164** items still carry `at_medium` / `at_campaign`. Item states: 46 `unread`, 119 `read`, 999 `expired`. `pgvector` is 0.8.7.
+- **11:26 — LLM enabled:** `LLM_BASE_URL=http://host.docker.internal:11434`, then `make up`. `/api/v1/health` returned `ok`. `smartrss llm health` returned `ok` for chat and for embeddings. The worker's startup logs `llm_startup_health` and `embed_startup_health` both show `ok`.
+- **11:26 — Upgrade backfills:**
+  - `cluster backfill --scope working-set`: 167 eligible, 165 enqueued, 2 already active.
+  - `llm backfill --state unread`: 71 eligible, 50 enqueued, 21 already active.
+
+  Cluster backfill jobs carry `chain_enrich=False` (`cluster_item.py:1550`), so on an upgrade both commands are needed. Clustering was enqueued first so that duplicates could inherit an enrichment instead of being enriched separately.
+- **11:27 — Client:** `make install-client API_ORIGIN=http://localhost:8080` (an update over the Nov-26 `1c` install): exit `0` in 7.5 s, "installed and running". The first request immediately afterwards failed to connect; the second got `200` (`Y-02`).
+- **11:27 — Pipeline snapshot, 1 minute after start:** 9 `poll_feed`, 32 `extract_content` and 32 `cluster_item` jobs `done`; 6 `enrich_item` done and 1 running; 165 cluster backfill jobs queued. 32 `item_embeddings`; 29 clusters, 2 of them with more than one item. 0 `semantic_pending` items. No errors in the worker log.
+- **11:28 — The pre-restore `1c` client re-synced on its own** (`Ubuntu Test`, `b2ee5bc6…`, the same browser profile, now on the updated client build). Its old token was valid in the restored database, and the rotated epoch made it re-bootstrap (`GET /sync/bootstrap?limit=500` → `200`, 1.2 MB), with no re-pairing. In the same second, it pushed **48 `item_set_state` mutations whose `client_timestamp` is 2026-11-27 13:59–14:03 MST**, just after the 13:58 backup. All 48 were `applied`, with `effective_timestamp = client_timestamp`. So the user's reads after the backup were restored. The server alone can't show whether these were entries still waiting in the outbox or re-sends of mutations the old server had already acknowledged; the outcome is correct either way.
+- **11:29–11:35 — Live reading on this host:** 32 more `item_set_state` mutations, all `applied`.
+- **11:38:46 — Pairing a second host from the UI:** in Settings & Devices on the localhost client, `POST /auth/pairing-codes` → `201`, for device "andorra".
+- **11:42:52 — Second host paired:** andorra (`10.0.0.187`, a Chromium browser, the LAN `web` client at `http://10.0.0.64:8080`, `platform=web`): `POST /auth/pair` → `200`, then bootstrap → `200` (1.23 MB, a single page). The working set (unread, starred, and items read in the last 14 days) is under the 500-item page limit. Nginx logged one `[warn] an upstream response is buffered to a temporary file` for that bootstrap (§3a).
+- **11:44:56 — Both clients caught up:** the last `sync/pull` from each client (`10.0.0.187` and `172.18.0.1`, the localhost runner) used `since_seq=1984`, which equals `sync_state.current_seq`. No 5xx responses and no tracebacks in the `api` / `web` logs. The 3 `GET /devices` → `401` are the intended pre-pairing probe (`U-17-F1`).
+- **11:44:56 — Pipeline after 18 minutes:**
+  - Every `cluster_item` job (197) and `enrich_item` job (78) for this session is `done`, with 0 dead letters.
+  - **Clustering:** 167 live clusters, 20 of them with more than one item (largest: 5 items). 0 working-set items without a cluster, and 0 `semantic_pending`.
+  - **Enrichment:** 32 items `completed` and 46 `skipped`. The skips are the design rule at `enrich_item.py:620`: enrichment at priority `≥ 50` is skipped for items that are no longer `unread`. The replayed and live reads had already marked every item read.
+  - **Item states:** 0 `unread`, 197 `read`, 999 `expired`. The upgrade-plus-replay sequence left **no unread items**, so testing the reading UI needs fresh items (from the next polls) or items marked unread by hand.
+- **11:46:32 — The owner re-ran `make install-client API_ORIGIN=http://10.0.0.64:8080` on loveland.** This switched the paired localhost client from `http://localhost:8080` to the LAN address. The runner restarted with the new origin. The tab that was already open kept pulling from the *old* origin, the same server (`172.18.0.1`, at 18:47:05 and 18:48:05 UTC), until it was reloaded. That is correct: its token only goes to the origin it was paired with.
+- **11:49:00 — Server-address change confirmed (`U-08` guard):** after the reload, the client showed the "Server address changed … Sync paused; no token sent" banner, and the owner clicked **Confirm — Same Server**. The first request from the new origin (`10.0.0.64`) was the `GET /devices` probe, then `sync/pull?since_seq=1984` → `200`. The pairing, the cursor and the local database were all kept, with no re-bootstrap and no re-pairing. No Host-header or CORS rejections; `Ubuntu Test` `last_seen_at` is 11:49:00.
+  - **The startup probe still runs twice per page load:** 2 × `GET /devices` → `401` within 1 ms at 18:43:06 (andorra) and 18:49:00 (loveland). This is the 1a–1c §3a observation, still present.
+  - **andorra stopped pulling after 11:46:06** (its last `sync/pull` and its `last_seen_at`). The pulls before that ran every 60 s. To check with the owner whether the andorra tab was closed or hidden.
+- **11:50:06 — andorra's LAN tab reopened.** The owner had closed it at about 11:46, which explains the gap in pulls. After reopening, it went through the normal startup sequence (`client-config.json`, `health`, the double `devices` probe) and pulled at `since_seq=1984` every 60 s.
+- **About 11:55 — The owner asked how andorra works away from the LAN.** Only the localhost runner (`:4180`) works detached. The LAN `web` client is served by the server, and `127.0.0.1:4180` on loveland isn't reachable from other hosts by design.
+- **About 11:58 — The owner thought `make install-client` had run on andorra, but `localhost:4180` there showed nothing.** andorra didn't have `nodejs`/`npm` or `docker.io` installed. The 11:46:32 run that the owner remembered had actually run on loveland, and succeeded there. To check the installer's failure path, I ran the read-only `check-prereqs.sh --mode client` on loveland with node, npm and docker hidden from `PATH`. It exited `1` before writing anything, naming each missing command and its `apt` package. The `--from-docker` path checks for Docker the same way. The owner remembered the install as not obviously failing, but this test found no failure that goes unreported. Not raised as a finding.
+- **12:01:21 — andorra's localhost runner paired** as a separate device, "andorra (localhost runner)": `POST /auth/pair` → `200`, bootstrap → `200`. It has its own pairing, separate from andorra's LAN `web` pairing (each origin has its own IndexedDB).
+- **12:03 — Devices:** 3 active clients, plus 1 stale token:
+
+  | Device | Platform | Paired | Last seen | Client |
+  | :--- | :--- | :--- | :--- | :--- |
+  | `Ubuntu Test` | ubuntu | 11-26 02:26 | 11-29 12:03 | loveland, localhost runner (now via `10.0.0.64:8080`) |
+  | `andorra` | web | 11-29 11:42 | 11-29 12:02 | andorra, LAN `web` (`http://10.0.0.64:8080`) |
+  | `andorra (localhost runner)` | ubuntu | 11-29 12:01 | 11-29 12:01 | andorra, localhost runner |
+  | `setup-cli` | ubuntu | 11-26 02:15 | 11-26 04:31 | Stale: the token from the 1a–1c `curl` setup, unused for 3 days |
+- **12:04:52 — The owner revoked the stale `setup-cli` device from the UI** (Settings & Devices on loveland's runner): `POST /devices/61d5dae2…/revoke` → `200`, and `devices.revoked_at` is set to 12:04:52. The other 3 devices are unaffected and still syncing. Revoking writes no `sync_changes` row (`current_seq` stayed at 1984), as expected: devices aren't part of the sync surface.
+- **12:09–12:13 — Cross-client consistency (category change):**
+  - **12:09:16:** the owner created category "News" (`sync_changes` seq 1985, `category upsert`).
+  - **12:12:35:** from loveland's runner, through the reading-pane **Feed Actions ▾** menu (see `Y-03`), the owner moved "BBC News" into it. `feed_set_field(category_id)` → `applied`, with `field_updated_at.category_id` set to the client timestamp `19:12:35.818Z`. Seq 1986, `feed upsert`; `current_seq = 1986`.
+  - **Propagation** (from the `web` access log; the two andorra clients share `10.0.0.187`, and only the cross-origin runner sends CORS preflights):
+
+    | Client | Pulled the change | Request |
+    | :--- | :--- | :--- |
+    | loveland runner | 12:12:36 | Right after its push: `since=1985` → 1,014 B, then `since=1986` |
+    | andorra LAN `web` | 12:13:20 | Its next 60 s pull, 44 s later: `since=1985` → 1,014 B |
+    | andorra runner | 12:13:29 | `since=1984` → 1,285 B: the category and the feed in one page |
+
+    All three then pulled at `since=1986` with empty 208 B responses. None re-bootstrapped. andorra's runner hadn't pulled between about 12:01 and 12:13, so it was still at 1984; that fits a hidden or backgrounded tab, not yet confirmed with the owner.
+- **12:15–14:15 — New feeds, new items and clustering** (checked at 14:14):
+  - **New feeds:** from 12:15 to 12:17 the owner made 7 `feed_set_field` edits and added three News feeds: Reuters at 12:20:22, NPR at 12:21:20 and ProPublica at 12:22:21. Reuters is a Google News search feed: `news.google.com/rss/search?q=when:24h+site:reuters.com`.
+  - **Arrivals:** 169 items arrived, all in those three feeds except 1 from Ars Technica.
+
+    | Feed | Poll | Kept | Expired at insert |
+    | :--- | :--- | ---: | ---: |
+    | Reuters | 12:20:23 (first) | 10 | 90 |
+    | NPR | 12:21:20 (first) | 10 | 0 |
+    | ProPublica | 12:22:21 (first) | 10 | 10 |
+    | Ars Technica | 12:29:57 | 1 | 0 |
+    | Reuters | 13:20:28 | 38 | 0 |
+
+    The 100 expired at insert are the first-import cap working as designed: `backfill_cap` = 10 keeps the newest 10, and the overflow is stored as `expired` history with `expired_at = fetched_at`. The 38 Reuters items at 13:20 are new URLs, titles and content hashes (no duplicates), but 36 of them were published *before* the 12:20 first import, as far back as Nov 28 13:26 (see §3a).
+  - **Pipeline:** 69 `extract_content`, 69 `cluster_item` and 72 `enrich_item` jobs done, plus 24 `poll_feed` and 2 `expire_items`. There are no failed or dead-letter jobs. The 5 jobs queued or running belong to the poll in progress at 14:15.
+    - Extraction: `ok` for NPR, ProPublica and Ars. All 48 Reuters items fell back to `fallback_rss`, because their links are Google News redirects.
+    - Enrichment: all completed. Average latency was 4.5 s for Reuters, which had only RSS text, and 6–8 s for NPR and ProPublica. The one Ars long read took 27.6 s.
+    - Clustering: 60 singletons, 5 `embedding_auto` and 4 `embedding_llm_confirmed`. 0 working-set items are unclustered and 0 are `semantic_pending`. There are 236 active clusters, 27 with more than one item, and the largest has 5.
+  - **Clusters with new items** (similarity of the item that joined):
+
+    | Story | Members | How it joined |
+    | :--- | :--- | :--- |
+    | Mike Love dies | BBC (old) + NPR | auto, 0.974 |
+    | Spain's election | BBC (old) + NPR + Reuters | auto 0.891; LLM-confirmed 0.857 |
+    | Israel unity-government talks | BBC (old) + Reuters + NPR | LLM-confirmed 0.849; auto 0.922 |
+    | Migrants arriving in Crete | BBC (old) + Reuters | auto, 0.917 |
+    | Qatar Grand Prix (pole, then race) | Reuters + Reuters | auto, 0.924 |
+    | Smithsonian overhaul plan | ProPublica + ProPublica | LLM-confirmed, 0.846 |
+    | COP31 and carbon capture | ProPublica + ProPublica | LLM-confirmed, 0.878 |
+
+    Every group is the same story or event. Four of them link a new News feed with BBC items from before the restore. The two ProPublica pairs looked like false merges at first, but their summaries show each pair covers one story. I found no false merges.
+  - **Relevance:** every Reuters item scored tier 1 (48 of 48). NPR averaged 1.4 and ProPublica 2.7. The rationales say "off-topic for a profile focused on engineering, systems programming, and developer tools": that's the global Interest Profile working as designed, but it's the wrong lens for News (see `FD-1`).
+  - **Clients:** the loveland runner and andorra's runner (`10.0.0.187`) both pull every 60 s and both took the 14:15 changes (`since=2470`, about 17.7 KB each). `current_seq` is 2490. andorra's runner pushed 39 read marks from 12:31 to 14:09. The andorra LAN `web` device was last seen at 12:13:21, so that tab appears to be closed.
+- **14:29–14:31 — Replacing the Google News "Reuters" feed** (see §3a):
+  - **Feed choice:** I tested 14 candidate feeds from loveland. For each I checked that the feed loaded and that 3 articles extracted with `trafilatura`. The owner unsubscribed Reuters, whose 138 items stay as history, and added **The Guardian – World** (`theguardian.com/world/rss`) under News.
+  - **First import (14:29:59–14:30:00):** 45 items; the newest 10 were kept and 35 expired at insert (`backfill_cap`). All 10 kept items extracted `ok`, averaging 3,710 characters, against 0 of 48 for the Google News feed. At 14:31, 9 were enriched (average 6.7 s, tier 1.1) and 1 was in progress. There were no errors.
+  - **Clustering of the 10:** 4 joined items already on the server from other feeds:
+
+    | Story | Other source | Similarity |
+    | :--- | :--- | ---: |
+    | United Fidelity Bank failure | NPR | 0.971 |
+    | Swiss arms-export vote | BBC | 0.975 |
+    | Thames Water "golden share" | Reuters, before its unsubscribe | 0.939 |
+    | Spain election | the other Guardian Spain item | 0.889 |
+
+    The other 6 are singletons.
+  - **Spain election split into two groups.** The two Guardian Spain items formed their own cluster instead of joining the existing BBC + NPR + Reuters Spain cluster. The clustering logic did what it's designed to do; the LLM's yes/no check made the wrong call.
+    - **Live results item.** "Spanish general election 2026: live results" scored 0.874 against that cluster, and that score was against its representative, the BBC explainer "Why Spain's election is so important". 0.874 is in the borderline band (0.81–0.88), so the LLM was asked whether they were the same story. It said `same_story: false`: *"Article A reports on the 2026 Spanish general election, while Article B describes a snap election occurring during Pedro Sánchez's eight-year tenure"*. That's a false negative: the explainer is about this same snap election. The item became a singleton.
+    - **Rightwing-majority item.** "Spain's rightwing parties closing on parliamentary majority" scored 0.894 against the cluster's Reuters member, but only 0.856 against the BBC representative. Under anti-snowball's `min(sim_best, sim_rep)` rule (`J-11`) that cluster scored 0.856, while the new Guardian singleton scored 0.889. So the item auto-joined the Guardian item.
+    - **Outcome:** two groups for one story. The UI has no way to merge clusters; only Split exists. The other borderline decisions in the log were reasonable rejections:
+      - different Killington races;
+      - Israeli and Jordanian court cases;
+      - two Reuters headers with no details.
+  - **Relevance:** the 9 Guardian items averaged tier 1.1, again "off-topic for … engineering, systems programming" (`FD-1`).
+- **14:36–14:52 — Tech feeds added; first imports checked at 15:00:**
+  - **Feeds:** the owner added 10 feeds:
+    - Tech/AI: Nvidia blog, Ollama blog, Karpathy, Eugene Yan, ROCm blogs, MIT Tech Review AI, Interconnects.
+    - Tech/General: Phoronix, The Register, Chips and Cheese.
+  - **First imports:** every feed was `healthy`. Each kept 10 items, and 431 overflow items were stored as expired. All 100 kept items extracted `ok`. 99 were enriched, averaging 7–11 s each; the 100th, from Interconnects, was read before enrichment reached it, which is the expected skip. There are no failed jobs and the queue is empty.
+  - **Relevance:** tier 4 for 66 items, tier 5 for 9, tier 3 for 14 and tier 2 for 10. The tier-5 items include Chips and Cheese deep dives on Zen 6, Oryon 3 and NVIDIA Olympus, the ROCm FP4 GEMM kernel post, and Karpathy. Unlike the News feeds, these are judged in the profile's own field, so the spread looks plausible.
+  - **Clustering:** 87 singletons, 12 `embedding_auto` and 1 `embedding_llm_confirmed`. The reasonable groups are:
+    - MIT Tech Review + Interconnects on open-source AI and Jensen Huang (0.899);
+    - Eugene Yan's post + its conference version (0.899);
+    - the Chips and Cheese Qualcomm Oryon series (0.935, 0.897);
+    - the Chips and Cheese AMD Venice and Zen 6 interviews (LLM-confirmed, 0.846). They're borderline: one topic, two interviews.
+  - **False merge:** one 9-item Register cluster joins unrelated articles. It's caused by boilerplate extraction: **`Y-05`**.
+- **16:46:58 — `Y-05` workaround applied:**
+  - **The change:** the owner unticked **Fetch full text** for The Register in Edit Feed on loveland. It went out as an online diff-only `PATCH /api/v1/feeds/{id}` → `200` (972 B), with no `sync_mutations` row. The server set `fetch_full_text = false` and `field_updated_at.fetch_full_text = 23:46:58Z`, and wrote seq 3698 (`feed upsert`).
+  - **Propagation:** loveland pulled it in the same second (`since=3697` → 1,060 B), and andorra's runner 33 s later at 16:47:31 (1,060 B).
+  - **16:48:41 and 16:48:54 — "Split from cluster" from loveland's grouped view.** The owner split 2 items out of the 9-item Register cluster: "Europe's AI sovereignty push" and "BOFH".
+    - **Server:** both splits were `split_cluster` → `applied`, through `POST /sync/push` → `200`. For each split item the server:
+      - created a new singleton cluster with `cluster_match_reason = 'user_split'`;
+      - wrote one `cluster_exclusions` row pointing at the original cluster.
+    - **Original cluster:** it dropped from 9 to 7 members (`updated_at` 16:48:54). Its representative was re-selected, so its title changed from "Europe's AI sovereignty push…" to "AI boom leaves network operators waiting…".
+    - **Sync changes:** each split wrote exactly 2: an `item upsert` for the split item and a `cluster upsert` for the *original* cluster (seq 3699–3702). The new singletons wrote no `cluster` events, as `1e` §4 `Q-5`/`J-09` specifies: only multi-item clusters sync.
+    - **Propagation:** loveland pulled each change in the same second as its push (7,973 B and 9,837 B). andorra's runner caught up at 16:49:31 (`since=3698` → 17,201 B), 37 s after the second split.
+    - **Remaining:** 7 items are still in the false cluster.
+  - **16:50:59–16:51:38 — The rest split:** 6 more `split_cluster` mutations, all `applied`.
+    - **Each of the first 5:** wrote an `item upsert` plus a `cluster upsert` for the original cluster (seq 3704–3715).
+    - **The last one (16:51:38):** took the cluster from 2 members to 1 and wrote a **`cluster delete`** tombstone (seq 3717). That's the `J-09` "2+ → 1" rule.
+    - **Server end state:** the original cluster row is kept as a singleton holding "Smartphone shipments…" (`deleted_at` null, 1 member), which is consistent with `Q-5`. The other 8 items are `user_split` singletons, each with one `cluster_exclusions` row. All 10 Register items are now singletons.
+    - **Propagation:**
+      - **loveland:** pulled after every push (6.3–12.2 KB per pull) and was at `since=3717` by 16:51:49.
+      - **andorra's runner:** took 3703–3713 at 16:51:31 (37,842 B) and 3714–3717, including the tombstone, at 16:52:31 (16,275 B). It was caught up within 53 s of the last split.
+    - **No re-bootstrap**, and `current_seq` is 3717.
+- **16:56 — "Mark cluster read" on the Swiss arms-export cluster** (BBC + Guardian, loveland's grouped view):
+  - **Before:** the BBC item had been read since 11:32:56. The Guardian item had been read at 14:35:15.
+  - **16:56:02 (client 16:56:01):** an `item_set_state` on the Guardian item → `applied` (seq 3718). The next mutation counted it as unread, so this was probably the owner marking it unread to set up the test (not yet confirmed).
+  - **16:56:11 (client 16:56:10):** `item_mark_bulk_read` (`enqueueMarkClusterRead` → `scope: "items"` with the cluster's member IDs, `outbox.ts:246-257`) → `applied` with `affected_count = 1`.
+    - The Guardian item became `read`, with `read_at` and `read_state_updated_at` set to 16:56:10, the client timestamp (seq 3719).
+    - The BBC item was already read and was left alone: no new `sync_changes` row, and `read_at` is still 11:32:56. That's the bulk read correctly skipping members already read.
+  - **Propagation:**
+    - **loveland:** pulled in the same second (4,904 B).
+    - **andorra's runner:** at 16:56:31 it pulled `since=3717` → 4,904 B, with both changes in one page, 21 s after the action.
+- **The cluster:** it stays a 2-item cluster (membership is unchanged), now with every member read.
+    - **Caveat for `Y-05`:** split items are excluded only from the original cluster, and their bodies are still the shared boilerplate. If anything re-clusters them (a backfill, or re-extraction with the same text), they could auto-merge *with each other* into a new false cluster. The `Y-05` fix should therefore also repair items already affected, not only new ones.
+  - **Next check:** no Register items have arrived since the first import. The next poll is due at 17:45:41; new items from it should be `fallback_rss` and should cluster on their RSS text.
+- **17:07 — Feed Health shows 7 degraded feeds** (owner-reported). Each feed had exactly one `SSRFConnectionError: ReadError` and recovered on Poll Now. The cause is pooled connections in the daemon that never expire: **`Y-06`**.
+- **17:46:02 — First Register poll with full text off:** `302` to `api.theregister.com`, then `200`; `health_state` healthy, `consecutive_errors` 0, so this poll didn't hit `Y-06`. **No new items:** the feed's newest entry (Sun 10:13 UTC) is already stored, and the Register publishes little at weekends. All 50 stored items predate the toggle. The 10 kept items are unchanged: 9 still hold the identical 2,637-character sidebar text as `ok` (the toggle only affects future items, so `Y-05`'s repair step still applies). Next poll 18:48. **Still to check:** the first new Register item (likely Monday UK morning) should be `fallback_rss` and shouldn't auto-merge with other Register items.
+- **18:31 — Interim snapshot for the hand-off:** 1,687 jobs, all `done` (0 failed or dead-lettered). 352 clusters, 37 with more than one item; 0 `semantic_pending`. Items: 405 `read`, 1,565 `expired`, 0 `unread` (the owner has read everything). `current_seq` 3751. Since 11:28: 308 mutations, all `applied` (279 `item_set_state`, 10 `feed_set_field`, 8 `split_cluster`, 6 `item_set_starred`, 5 `item_mark_bulk_read`). 0 5xx responses or tracebacks in the `api` / `web` logs in the last 8 h. `Y-06` is still active: 21 of 135 polls failed since the restore (3 of 30 since 17:07), and The Guardian, Nvidia and NPR are `degraded` with one `ReadError` each.
+
+---
+
+## 1. Major
+
+### Y-05 — Boilerplate passed off as article text produces wrong summaries and merges unrelated articles into one cluster (found live, 2026-11-29)
+
+- **Where:**
+  - `backend/src/smartrss/worker/stages/extract_content.py:295`: the only success test is `len(text.strip()) >= MIN_EXTRACTED_CHARS` (100).
+  - `domain/clustering.py:144`: `build_embedding_input` uses the title plus the first 1,500 characters of the body.
+  - The `1e` §5.4 anti-snowball check: `min(sim_best, sim_rep)`.
+- **What happened (verified from live data, 14:38):**
+  - **Extraction:** for 9 of the 10 kept items from The Register (`theregister.com/headlines.atom`), extraction returned the *same* 2,637-character block, identical by `md5`. It's a sidebar list of headlines ("AI - UK government rejects national consultation on AI datacenters …"), not the article. The tenth item ("Unkernel and Trynix…", 10,472 characters) extracted correctly. All 9 were stored as `extraction_status = 'ok'`. Their `content_hash` values differ only because the hash includes the title.
+  - **Enrichment:** the summaries describe the sidebar, not the article. For example, "BOFH: I've started, so I'll blame someone else" got the TL;DR *"The Register's latest roundup covers UK AI policy rejection, a critical SQL injection in India's e-gov platform…"*. Its relevance tier and tags come from the same wrong text.
+  - **Clustering:** 8 of the 9 auto-merged (`embedding_auto`, 0.889–0.950) into **one cluster**, with the 9th as its seed. The topics have nothing in common: smartphone shipments, BOFH, a bus display, Europe's AI sovereignty, a network-operator backlog, Birmingham's Oracle bill, UK AI datacentres, a Lloyds app outage and quantum computing.
+  - **Why anti-snowball didn't stop it:** every member's body is identical, so `sim_rep` is as high as `sim_best`.
+  - **What the reader sees:** in grouped view, 9 unrelated articles hide behind one header. "Mark cluster read" would mark all 9 read. The only way back is 8 separate Splits.
+  - **Scope:** a database-wide check found no other feed with identical extracted text across different URLs. My earlier feed-selection probe had already shown the symptom without my spotting it: two Register articles both extracted to 2,637 characters.
+- **Why Major:**
+  - The failure is silent and corrupts three outputs at once: the summary, the relevance and the cluster membership.
+  - The cluster defence designed for this case (`J-11`) can't detect it.
+  - The class is general, not specific to one site. Any page where the extractor picks up a shared block instead of the article triggers it: related-headline rails, consent or cookie walls, paywall prompts ("Subscribe to continue reading"), or bot-challenge pages. A paywall prompt is common across news sites, and the owner can't see the problem without opening each article.
+- **Suggested fix (invariant: extracted text that isn't specific to the item must never be treated as the item's content, for enrichment or for clustering):**
+  1. **Detect cross-item duplicate bodies on extraction.** Hash the normalised extracted text (title excluded). If the same body hash already exists for a *different* `canonical_url` in the same feed (or on the same site) within the cluster window, store this item as `fallback_rss`, not `ok`, and also downgrade the earlier holder of that hash. Fall back to the RSS summary, which for The Register is about 1.8k characters of real per-article text (§3a probe).
+  2. **Keep it out of the pipeline even if it slips through.** `build_embedding_input` and the enrichment prompt should only use the body for items whose extraction passed the check. Re-run cluster assignment and enrichment for items that are downgraded after the fact. The cluster stage already has single-item move and repair paths for this.
+  3. **Optional, cheaper first step:** add a per-feed or per-domain counter of "identical extraction". It would show up in Feed Health so the owner can switch that feed to `fetch_full_text = false`.
+- **Tests:**
+  - **Integration:** two items from one feed with different URLs, where recorded HTML fixtures extract to the same sidebar text. Assert that both end up `fallback_rss`, that neither embeds the shared body, and that they don't auto-merge into one cluster.
+  - **Unit:** the body hash ignores the title and normalises whitespace.
+  - **Regression fixture:** a recorded Register-style page with the headline rail.
+- **Workaround for now:** untick **Fetch full text** for The Register in Edit Feed (`FeedManagerView.tsx:494`). Its RSS summaries are substantive. That only affects new items: the 9 already merged stay merged with wrong summaries until they're split one by one in the UI or re-extracted and re-enriched.
+
+## 2. Minor
+
+### Y-01 — The production restore runbook only works if `.env` is loaded into the host shell
+
+- **Where:** `README.md`, "Production Restore Runbook", steps 2 and 3.
+- **What happens:** The steps use `"$POSTGRES_USER"`, `"$POSTGRES_DB"` and `"$DATABASE_URL"`, which the host shell expands. `.env` is read by Docker Compose, not by the shell, and the guided `make setup` doesn't export it. So pasting the steps does the following:
+  - `docker compose exec -T db psql -U "" -d ""` → `FATAL: role "root" does not exist`, and the same for `dropdb`, `createdb` and `pg_restore`;
+  - `smartrss db rotate-epoch --database-url ""` → `Either --database-url or --database-url-env is required`.
+- **Impact:** During a real restore the operator has to work around this under pressure, and step 3, rotating the epoch before serving traffic, is the one most likely to be skipped. Nothing is damaged: every command fails safely, and `dropdb` fails before dropping anything.
+- **Reproduced:** 2026-11-29 11:25. Both commands were run literally, with harmless arguments.
+- **Suggested fix:** expand the variables inside the containers:
+  - `docker compose exec -T db sh -c 'dropdb -U "$POSTGRES_USER" --if-exists "$POSTGRES_DB"'`, and the same for the other `db` commands;
+  - `docker compose run --rm api smartrss db rotate-epoch --database-url-env DATABASE_URL`.
+
+  Alternatively, add a `make restore DUMP=…` target. Either way, add a docs test that runs the runbook commands with `set -u` in a clean environment.
+
+### Y-03 — An existing feed's category can't be changed from the Feeds tab (owner-reported, 2026-11-29)
+
+- **Where:** `frontend/src/components/feeds/FeedManagerView.tsx:39-134`, the Edit Feed dialog (`openEdit` / `submitEditPatch`). It edits only `title`, `feed_url`, `poll_interval_minutes`, `fetch_full_text` and `curation_instructions`.
+- **What happens:** The owner opened the Feeds & OPML tab, chose "BBC News" → Edit, and found no category field. "Add feed" and "Import OPML" both have a category picker. The only way to change an existing feed's category is the **Feed Actions ▾** menu in the reading pane (`ReadingPane.tsx:243-256`, `quick-feed-category-select`), which appears only while one of that feed's items is open. The CLI has no command for it either: `smartrss feeds` offers only `list` / `add` / `import-opml` / `export-opml`.
+- **Impact:** `FR-FEED-01` ("organize feeds into categories") is met, but the control is hard to find. A user re-filing feeds after an OPML import has to open one item per feed. The backend already supports the change: `PATCH /api/v1/feeds/{id}` takes `category_id` (`api/routes/feeds.py:183-262`, with validation and LWW stamping), and the offline `feed_set_field` mutation handles `category_id` too.
+- **Suggested fix:**
+  - Add a Category `<select>` to the Edit Feed dialog, including "Uncategorized". Keep `U-21`'s rule that a `PATCH` sends only the fields the user changed, so `category_id` is sent only when edited. Show the current category in the feed list.
+  - Optionally, add `smartrss feeds set-category <feed> <category|--none>`, which would also suit headless re-filing.
+  - **Test:** a `vitest`/RTL case where editing only the category sends `{category_id}` and nothing else, and editing the title doesn't send `category_id`.
+
+### Y-06 — In daemon mode about 1 in 5 feed polls fails with `ReadError`, flapping feeds to `degraded` (owner-reported symptom, 2026-11-29)
+
+- **Where:**
+  - `backend/src/smartrss/security/safe_http.py:334-339`: `SafeTransport` builds `httpcore.AsyncConnectionPool(max_connections=20, max_keepalive_connections=10, …)` with **no `keepalive_expiry`**. httpcore 1.0.9 defaults that to `None`, so idle connections never expire. httpx's own default transport uses 5 s.
+  - `cli.py:257`: the daemon holds one `SafeHttpClient` for its whole life.
+  - `poll_feed`: no in-poll retry for a transport error.
+- **What happens (found from live data and code reading; the stale-socket mechanism wasn't reproduced in isolation):**
+  - **Symptom:** the owner saw "half a dozen degraded feeds" in Feed Health that recovered on "Poll Now". At 17:07, 7 feeds were `degraded`: BBC, NPR, Nvidia, Eugene Yan, Karpathy, Ollama and ROCm. Each had `consecutive_errors = 1` and `last_error = "SSRFConnectionError: ReadError: "`.
+  - **Failure rate since the restore:** `stage_metrics` shows **18 of 105 polls failed (17%)**, against **2 of 287 (0.7%)** in the 1a–1c period, which used cron mode (a new process and client each run).
+  - **The pattern fits a reused stale connection, not the remote sites:**
+    - The failures fall on 11 different feeds.
+    - 15 of the 18 failed in **39–225 ms**, too fast for a server-side problem on a new connection.
+    - The other 3 were all TLDR, each hitting the 20 s read timeout (about 20,045 ms). That's probably the same stale socket hanging instead of being reset.
+    - **Every** failure came right after a successful poll of the same feed, **55–66 minutes** earlier: one poll interval of idle keep-alive.
+    - Each failed feed succeeded on its next poll or on "Poll Now". The failed connection is dropped from the pool, so the next request opens a new one.
+    - Other feeds polled successfully in the same minutes.
+  - **Likely mechanism:** a connection kept for an hour is silently dropped by a NAT or a server idle timeout without a FIN, so httpcore's idle check still thinks it's usable. The reused socket then fails on its first read.
+- **Impact:**
+  - Feed Health flaps and is misleading; the owner is prompted to "fix" feeds that aren't broken.
+  - New items from a failed feed are delayed by one poll interval (60 min). That works against the "raw items within 2 minutes" spirit for anything published just before a poll.
+  - With bad luck, a feed whose consecutive polls each hit a stale connection would count toward `BROKEN_ERROR_THRESHOLD = 5`.
+  - `extract_content` uses the same client, but it re-queues on transient errors (`TransientExtractionError`). No full-text feed shows a `fallback_rss` item since the restore, so the visible damage so far is limited to polling.
+- **Why Minor:** no data is lost, and it recovers by itself. But it affects every daemon-mode deployment, which `make setup` recommends by default.
+- **Suggested fix (invariant: a long-lived worker never sends a request on a pooled connection that has been idle longer than a short, bounded expiry, and one stale-connection failure on an idempotent GET doesn't count as a feed error):**
+  1. Pass `keepalive_expiry` to the `AsyncConnectionPool` in `SafeTransport`, using httpx's 5 s default or at most about 30 s. Name it as a constant next to the pool limits.
+  2. Optionally, in `SafeHttpClient.fetch`, retry a GET **once** on a new connection when it fails with `ReadError`, `WriteError` or `RemoteProtocolError` before any response bytes arrive. Every hop of the retry must still go through the same SSRF policy and pinning. Only a failure that persists should count toward the feed's health.
+- **Tests:**
+  - **Unit:** the `SafeTransport` pool has a finite `keepalive_expiry`, and an idle connection older than the expiry is not reused. Use httpcore's `AsyncMockBackend` or a stub backend that counts `connect_tcp` calls, with a patched monotonic clock.
+  - **Integration or contract:** a stub stream that raises `ReadError` on the first read of a reused connection. Assert that `fetch` succeeds on a new connection and that `poll_feed` records `ok` with `consecutive_errors` unchanged.
+  - **Revert check:** both tests fail with `keepalive_expiry` removed or the retry disabled.
+
+## 3. Nit
+
+### Y-02 — `install-client` reports "running" before the runner is listening
+
+- **Where:** `scripts/install-client.sh`, the end of the install.
+- **What happens:** The journal shows `Started → Stopping → Stopped → Started` within the same second, which is consistent with `enable --now` followed by `restart`. The script then prints "installed and running at http://localhost:4180" right away, and the first connection is refused.
+- **Suggested fix:** start or restart the service once, then poll `http://localhost:<port>/` for up to about 5 s before printing the success message.
+
+### Y-04 — A category or feed view can't be limited to unread items (owner-reported enhancement, 2026-11-29)
+
+- **Where:**
+  - `frontend/src/App.tsx:443-457`, the item-list scope filter.
+  - `frontend/src/components/reader/ItemList.tsx:235-262`, the filter bar.
+  - `frontend/src/types/ui.ts:29-34`, `ReaderScope`.
+- **What happens:**
+  - The read state is part of the *scope*, not a filter. Only the smart scopes apply it: Unread, Starred, All and Expired. A `category` or `feed` scope shows every non-unsubscribed working-set item, read and unread (`App.tsx:453-456`).
+  - The filter bar offers only tier and depth, and appears only once enriched items exist (`hasEnrichedItems && !isSearchMode`).
+  - So you can see "unread across everything" or "everything in News", but not "unread in News". That's also the view the sidebar's category unread badge (`Sidebar.tsx:118-148`) suggests you'll get when you click it.
+  - With News at about 40–50 items a day, the list fills with items already read on another client; this was found during the live test.
+- **Impact:** it's a workflow gap, with no data risk. It forces scrolling past read items, or using the global Unread view and scanning for the category.
+- **Suggested fix (invariant: any category or feed view can be narrowed to unread, and that choice persists across sessions):**
+  - Add a read-state filter to the filter bar: `Unread` / `All` / `Starred`. Apply it in the same `filtered` predicate for `category` and `feed` scopes, and hide it for the smart scopes, which already fix the state.
+  - Keep it visible even before any item is enriched; it shouldn't depend on `hasEnrichedItems`.
+  - Persist it in `UiPrefs`, as `smartrss_tag_filter` already does. **Default: `All`** (owner decision, 2026-11-29), so a category or feed view looks as it does today until the user narrows it; once changed, the persisted choice wins. Add a test that a fresh profile with no stored preference starts at `All`.
+  - Check that the grouped cluster view counts and hides clusters the same way. A cluster with any unread member stays visible and shows only its unread members, or follows whatever rule the `1e` grouped view uses for the Unread smart scope.
+  - The bulk "Mark all read" for a category already exists (`App.tsx:649-655`) and is unaffected.
+- **Tests:** a `vitest` test for the list predicate (category scope plus Unread → only unread items from that category's subscribed feeds) and a component test that the filter persists and stays visible with no enriched items.
+
+### Y-07 — The feed tables show the configured poll interval, not when a feed is actually polled (owner-reported enhancement, 2026-11-29)
+
+- **Where:**
+  - `frontend/src/components/feeds/FeedManagerView.tsx:394-410`, Feeds & OPML. Its columns are Title, Status, Health, Poll (min), Version and Actions.
+  - `frontend/src/components/health/SystemHealthView.tsx`, Feed Health. Its columns are Feed, User Intent, Server Health, Errors, Last Error and Action.
+- **What happens:**
+  - **"Poll (min)" shows `poll_interval_minutes`, and Phoronix shows "60".** In fact the server polls it every 2 h 44 m to 3 h 12 m, because `domain/backoff.py:71-79` raises the interval to the site's `Cache-Control: max-age` (10,800 s). The owner noticed only because one feed updated while another didn't (§3a).
+  - **Neither table shows the schedule fields `FeedOut` already returns** (`api/schemas.py:118-121`): `last_fetched_at`, `last_success_at` and `next_fetch_at`.
+  - **The server doesn't store why a poll was deferred**, whether a `max-age` floor, a `429`/`Retry-After` backoff, or error backoff. The UI couldn't explain it even if it showed the time.
+  - **Scope today, from a live check of all 23 active feeds at 17:25:**
+    - Only Phoronix has a `max-age` above its interval (10,800 s, against a 60-minute interval).
+    - Eugene Yan sends exactly 3,600 s.
+    - The rest send none, `no-cache`, or short values: BBC 4 s, Nvidia 60 s, Latent Space, ProPublica and MIT Tech Review 300 s, NPR 530 s, LWN 900 s, ROCm 1,200 s.
+    - Karpathy's `s-maxage=43200` is a shared-cache directive and is correctly ignored.
+- **Impact:** a misleading display only; scheduling itself is correct and polite. But it hides real freshness costs: a Phoronix article published at 15:38 arrived at 17:20. It also leaves the owner unable to tell "deferred by the site" from "stuck" or from "backing off after errors" (compare `Y-06`).
+- **Suggested fix (invariant: for every feed the UI shows when it was last polled, when it will next be polled, and why the next poll is later than the configured interval, whenever it is):**
+  1. **No schema change:** add **Last polled** and **Next poll** columns (relative times, e.g. "12 min ago" / "in 2 h 51 m") to Feed Health and to Feeds & OPML, from the fields already in `FeedOut`. Flag a row when `next_fetch_at − last_fetched_at` is clearly larger than `poll_interval_minutes`, by more than the jitter ratio.
+  2. **Small schema addition:** record the reason for the deferral on each poll, e.g. `feeds.next_fetch_reason ∈ {interval, cache_control, retry_after, error_backoff}`, plus the `max-age` value that applied. Show it as a badge or tooltip such as "Site asks ≤ 1 poll / 3 h". This touches the data model and `poll_feed`, so it needs a design note.
+  3. **Optional, as a requirements decision:** a per-feed setting that polls at least every N minutes even when the site's `max-age` asks for less often.
+- **Tests:**
+  - a `vitest` case: a row whose `next_fetch_at` is 3 h after `last_fetched_at`, with a 60-minute interval, shows the deferred flag;
+  - a `poll_feed` unit test for each reason value, if option 2 is adopted.
+
+## 3a. Owner questions / observations (not findings)
+
+- **Connecting host Ollama without sudo.** The README offers two options. Binding `OLLAMA_HOST=<docker-bridge-ip>` means `127.0.0.1:11434` stops working for local tools and for `pytest -m live_llm`, because Ollama binds only one address. Using `ufw` needs root and a firewall that is already active. For this test, the owner chose a user-level relay that listens only on `172.17.0.1:11434` and forwards to `127.0.0.1:11434`, so nothing listens on `0.0.0.0`. If that becomes a supported option, the relay could ship under `deploy/` with its unit file.
+- **The upgrade path isn't documented after a restore.** Restoring a pre-`1d`/`1e` dump and migrating leaves existing items unclustered and unenriched. The `1e` Q-4 working-set backfill runs from `scripts/setup-server.sh`, but on an empty database, before the restore. The restore runbook could end with `smartrss cluster backfill --scope working-set` followed by `smartrss llm backfill --state unread`, noting that cluster backfill doesn't chain enrichment.
+
+- **Nginx spills each bootstrap to a temporary file.** A working-set bootstrap is about 1.2 MB, which is larger than nginx's default proxy buffers, so every bootstrap logs `[warn] … buffered to a temporary file`. It's harmless and only noise in the `web` log. Raising `proxy_buffers` / `proxy_buffer_size` for `/api/v1/sync/`, or lowering the bootstrap page size, would remove it.
+
+- **Google News search feeds are a poor fit for the pipeline.** The Reuters feed (`news.google.com/rss/search?q=when:24h+site:reuters.com`) shows three problems, none of them a defect in SmartRSS:
+  - **Older stories arrive as new.** Each fetch returns a rolling top-100 from the last 24 hours. Later polls therefore bring in stories that were published before the first import but weren't in its top 100. They arrive as unread, after the first-import cap has stopped applying: 36 of the 38 at 13:20.
+  - **No full text.** Links are `news.google.com/rss/articles/…` redirects, so extraction falls back to the RSS text (48 of 48). That text is only an anchor tag and the source name, so enrichment works from the title alone.
+  - **Cross-source dedup can't use the URL.** `canonical_url` is the redirect, not the reuters.com URL, so only embedding similarity can match these items with other sources. In this test it did.
+
+  Possible follow-ups: document that a direct publisher feed is better, or resolve Google News redirect URLs on ingest. Resolving them would need the redirect to go through `SafeHttpClient`.
+
+- **A borderline LLM false negative splits a story, and there's no way to merge it back.** This is a model-quality observation, not a defect; the 14:30 Spain election case is in the session log.
+  - **What happened:** the borderline check compares the new item with the cluster's *representative*. Here that was a pre-election explainer, a weak stand-in for a story that later moved to live results. The LLM's rejection then led to a second cluster for the same story. Because `J-11` allows only single-item moves, the two clusters never merge.
+  - **How rare:** this is the only false split among about 13 multi-source joins today.
+  - **Options for the owner** to raise with the implementer if it keeps happening:
+    - (a) Choose a representative that favours the most recent or most substantive member. Today `select_cluster_representative` (`domain/clustering.py:401`) ranks by highest relevance tier, then enrichment status, then extraction `ok`, then *earliest* `fetched_at`. With every News item at tier 1 (`FD-1`), the tie falls to the oldest member, which here was the pre-election explainer.
+    - (b) For borderline cases, give the LLM 2–3 cluster members instead of only the representative.
+    - (c) A Phase 2 "merge clusters" or "move to cluster" action that mirrors Split.
+
+- **Why one feed updated while another waited (owner question, 17:21).** A Phoronix article appeared at 17:20 while The Register stayed on its 17:45 schedule. Both are working as designed:
+  - **The Register:** it sends no `Cache-Control`, so it follows the 60-minute `poll_interval_minutes` with jitter: 14:38 → 15:43 → 16:45 → 17:45.
+  - **Phoronix:** it sends `Cache-Control: max-age=10800` (3 h). `domain/backoff.py:71-79` treats `max-age` as a *floor* on the poll interval, then adds jitter. So Phoronix was polled at 14:36 → 17:20 (2 h 44 m), and its next poll is due at 20:32 (3 h 12 m).
+  - **The cost:** "Linux 7.4-rc5 Released", published at 15:38, arrived at 17:20, 1 h 42 m later. Phoronix also sends an `Expires` header only about 2.5 minutes ahead, which contradicts its own `max-age`; per HTTP, `max-age` wins.
+  - **Possible option:** none is needed. Respecting `max-age` is the polite default. If the owner wants fresher news from feeds like this, a per-feed "poll at least every N minutes regardless of `max-age`" override would be a requirements decision. The display gap this exposed is `Y-07`.
+
+## 3b. Possible future directions (owner ideas, not findings)
+
+### FD-1 — Interest profiles and prompt templates per category (owner, 2026-11-29)
+
+- **Idea:** let a category carry its own curation lens. For example, News could weigh relevance and impact, rank sports lower than other topics, and favour local-area stories. Other categories would keep different prompt styles and relevance tiers.
+- **Where things stand today:**
+  - Curation has two scopes: the global Interest Profile and prompt templates (`FR-LLM-04`), and per-feed `curation_instructions` plus written feedback notes (`FR-FB-02`).
+  - Category is a natural middle scope, but nothing attaches curation configuration to it. Categories are currently organisational only.
+- **Open questions for a requirements pass:**
+  - Should a category profile replace the global profile or layer between it and the feed? The precedence today is global, then feed.
+  - Does it change only the profile text, or also the task template and the relevance rubric? If the tiers mean different things in different categories, a relevance-sorted view across all feeds compares unlike scores.
+  - How does it interact with versioning and seeding (`FR-LLM-04`)?
+  - How do feeds without a category, and feeds moved between categories, behave? Do existing items get re-scored when a feed moves (cost under the 200 items/day budget)?
+  - Should calibration examples (`FR-FB-02`) be drawn from the same category?
+  - How would the offline evaluation (`US-04`) report results per category?
+- **Suggested next step:** none for `1f`–`1g`. Record it as a candidate in `docs/requirements.md` (Phase 2+ list) and explore it in a requirements discussion before any design.
+
+### FD-2 — Podcasts: download, transcribe, enrich, segment, and play (owner, 2026-11-29)
+
+- **Idea, in three parts:**
+  - **(a) Ingest.** The backend polls a separate list of podcast feeds and downloads the episode audio. Podcast feeds are RSS with `<enclosure>`, but they'd be kept in their own category or kind.
+  - **(b) Transcribe and enrich.** The backend transcribes each episode and runs the usual enrichment: TL;DR, takeaways, tags, relevance. It could also split a multi-part episode into segments, each with a title, summary and time range.
+  - **(c) Play.** The client, especially an Android one, gets a podcast player that uses the downloaded audio and can jump to a segment.
+- **Timing (owner):** probably after Phase 2 Android, since playback and offline listening matter most on a phone.
+- **Where it touches today's design:**
+  - **Client cache (ADR 0005).** Clients cache only records and metadata, and open content over the internet. Downloaded audio on the client is a deliberate exception: either a separate, quota-aware media cache, or streaming from the server over the LAN with an optional "download for offline". Offline listening means planning for storage and eviction, including `navigator.storage.persist()` and Android storage.
+  - **Server storage and backups.** Audio is hundreds of MB per week. It needs retention rules, such as deleting audio after the episode is played or after N days while keeping the transcript, so the permanent history keeps the text and not the bytes. It also needs a decision on whether `make backup` includes audio.
+  - **Ingest safety (ADR 0006).** Enclosure downloads must go through `SafeHttpClient` with size and time caps, and podcast CDNs redirect a lot. Transcription parses untrusted media, so it belongs in the isolated, resource-bounded subprocess model, like the HTML and PDF extraction.
+  - **Compute budget.** Speech-to-text (for example `whisper.cpp` or `faster-whisper` on the host) is a new host-native runtime next to the `LLMAdapter`. It competes for the same GPU. It needs a policy under the global concurrency-1 rule and quiet hours, and throughput numbers like the `1d` enrichment benchmark. Transcripts of an hour or more are large prompts: enrichment and segmentation need chunking or a map-reduce step within the context budget.
+  - **Data model.** Media assets with their size and status, transcripts (stored, searchable with full-text search, and embedded for clustering), segments with `start_ms`/`end_ms`, and probably playback position as a synced, last-writer-wins field. Clustering could relate an episode to news items about the same story.
+  - **Android wrapper choice (open question 2).** Background playback, media-session controls, and downloads on Wi-Fi only (`WorkManager`) favour a native Kotlin client, or Capacitor with native media plugins. Podcasts should be part of that decision.
+  - **Link to FD-1.** A Podcasts category would want its own enrichment prompt, such as segment-level summaries and a "worth listening?" rating.
+- **Suggested next step:** add it to `docs/requirements.md` as a Phase 3+ candidate that depends on Phase 2 Android. Use it as an input when choosing the Android wrapper.
+
+## 4. Verification performed
+
+This is a live user test, not a code review: no code was changed, and `make check` was not re-run, since `main` is unchanged since `cd088ae`, the commit the `1e` implementation review verified.
+
+- **Deployment:** `make setup --worker-mode daemon` on `cd088ae`; production restore of `smartrss-20261127T205831Z.dump`; migrations `0003`–`0005`; host Ollama through the bridge relay (§3a).
+- **Evidence sources:** `jobs`, `stage_metrics`, `items`, `clusters`, `cluster_exclusions`, `item_embeddings`, `feeds`, `devices`, `sync_changes`, `sync_mutations` and `sync_state`; the `api`, `web` and `worker` container logs; `smartrss llm health`.
+- **Probes run from loveland:**
+  - 14 candidate News feeds and 10 Tech feeds, each fetched and 3 articles extracted with the backend venv's `trafilatura` (scratchpad scripts, not committed);
+  - `Cache-Control` headers of all 23 active feeds (`Y-07`);
+  - the live Register feed at 18:20, compared with the stored items.
+- **Reproductions:**
+  - `Y-01`: the runbook commands run literally, with harmless arguments.
+  - `Y-05`: identical `md5` of `extracted_text` across 9 Register items, and a database-wide check for identical bodies across different URLs (no other feed affected).
+  - `Y-06`: failure timing from `stage_metrics` against each feed's previous successful poll; the pool settings read from `safe_http.py` and httpcore 1.0.9. The stale-socket mechanism itself wasn't reproduced in isolation.
+  - `check-prereqs.sh --mode client` with node, npm and docker hidden from `PATH` (exit `1`, nothing written).
+- **Not yet exercised:** the open checklist items below.
+
+### Live-test checklist
+
+- [x] `make setup` in daemon mode from a moved-aside `.env`.
+- [x] Production restore of the 1a–1c dump, epoch rotation, and migrations `0003`–`0005` on real data.
+- [x] `llm health` passes for chat and for embeddings through the bridge.
+- [x] Cluster and enrichment backfills drain: no dead letters, every item in a cluster, no lingering `semantic_pending`. Checked at 14:14: 1,186 jobs done, 0 failed or dead-lettered, 0 working-set items unclustered, 0 `semantic_pending`.
+- [x] Live ingest of new feeds: the first-import cap held, and new items were extracted, embedded, clustered (including across sources, with items from before the restore) and enriched, with no errors.
+- [x] Client: the pre-restore `1c` client re-bootstrapped after the epoch rotation with its old token, and the 48 post-backup reads were re-applied. A second host (andorra) was paired from the UI, and both clients are at `current_seq`.
+- [ ] UI: enrichment cards, relevance sort, tag filter, the curation settings panel, LLM health in System Health.
+  - **Done (owner-observed, about 17:05):** filtering by tag, filtering by tier, and sorting by relevance all work. This was tested after the Tech feeds arrived, which gave a real tier spread: 9 at T5, 66 at T4, 14 at T3, 10 at T2.
+  - **Enrichment cards (owner-observed, about 17:10):** they look right.
+  - **Still to confirm:**
+    - the curation settings panel;
+    - LLM and embedding health in System Health.
+- [ ] UI: the grouped cluster view, expand and collapse, "Mark cluster read", "Split from cluster", and `j`/`k` navigation over clusters. **Done so far:**
+  - **Split from cluster:** 8 splits from 9 down to 1, the final tombstone, and propagation to both active clients within 53 s.
+  - **Mark cluster read:** a bounded `scope: "items"` bulk read; `affected_count` 1 skipped the member already read; it reached andorra within 21 s.
+
+  - **`j`/`k` navigation (owner-observed, about 17:00):** it works as expected in both grouped and flat views. This is client-only, with no server trace.
+
+  Expand and collapse is still to be confirmed.
+- [ ] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN.
+- [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
+- [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
+- [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
+- [ ] `make backup` + `make restore-drill` on the upgraded database.
