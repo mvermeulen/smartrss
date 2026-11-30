@@ -833,7 +833,9 @@ async def _poll_after_precheck(
                     title=entry.title,
                     author=existing_item.author,
                     raw_summary=entry.raw_summary,
-                    extracted_text=existing_item.extracted_text,
+                    extracted_text=(
+                        existing_item.extracted_text if next_extract_status == "ok" else None
+                    ),
                     tldr=cur_tldr,
                     takeaways=cur_takeaways,
                     tags=tuple(upd_tags_map.get(existing_item.id, ())),

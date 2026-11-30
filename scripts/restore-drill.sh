@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SmartRSS automated restore drill (NFR-OPS-01)
+# SmartRSS automated restore drill (NFR-OPS-01, Y-08)
 # Restores latest (or newly taken) dump into a temporary database, rotates
 # instance_epoch strictly against the drill DB (passing URL via env var, I-18),
-# verifies production is untouched, verifies Alembic head and row counts,
-# and drops the temporary DB.
+# verifies production is untouched, verifies Alembic head, durable 1a-1e table
+# row counts, and pgvector usability, and drops the temporary DB.
 
-if [[ -f .env ]]; then
+if [[ "${DRILL_SKIP_DOTENV:-0}" != "1" && -f .env ]]; then
   set -a
   # shellcheck disable=SC1091
   source .env
@@ -23,7 +23,48 @@ DRILL_DB="${DRILL_DB_NAME:-smartrss_restore_drill}"
 DUMP_FILE="${1:-}"
 FRESH_DUMP=0
 
-COUNTS_SQL="SELECT 'feeds=' || (SELECT count(*) FROM feeds) || ' items=' || (SELECT count(*) FROM items) || ' devices=' || (SELECT count(*) FROM devices);"
+COMPOSE_CMD=(docker compose)
+if [[ -n "${DRILL_COMPOSE_PROFILE:-}" ]]; then
+  COMPOSE_CMD+=(--profile "$DRILL_COMPOSE_PROFILE")
+fi
+
+# Single authoritative list of durable tables whose loss would lose data (1a-1e, Y-08).
+# Excludes volatile worker tables (jobs, stage_metrics, pipeline_runs) that mutate concurrently.
+DRILL_TABLES=(
+  categories
+  feeds
+  items
+  devices
+  clusters
+  cluster_exclusions
+  item_embeddings
+  item_enrichments
+  item_tags
+  tags
+  interest_profiles
+  prompt_configs
+  sync_changes
+)
+
+build_counts_sql() {
+  local parts=()
+  local tbl
+  for tbl in "${DRILL_TABLES[@]}"; do
+    parts+=("SELECT '${tbl}=' || (SELECT count(*) FROM ${tbl})")
+  done
+  local IFS=$'\n'
+  local joined=""
+  local i
+  for ((i = 0; i < ${#parts[@]}; i++)); do
+    if [[ $i -gt 0 ]]; then
+      joined+=" UNION ALL "
+    fi
+    joined+="${parts[$i]}"
+  done
+  printf '%s;' "$joined"
+}
+
+COUNTS_SQL="$(build_counts_sql)"
 
 if [[ -z "$DUMP_FILE" ]]; then
   DUMP_FILE="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'smartrss-*.dump' -size +0c 2>/dev/null | sort | tail -n 1 || true)"
@@ -40,30 +81,30 @@ echo "[restore-drill] Using dump: ${DUMP_FILE}"
 
 cleanup() {
   echo "[restore-drill] Dropping temporary database '${DRILL_DB}'..."
-  docker compose exec -T "$DB_SERVICE" \
+  "${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
     psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 \
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DRILL_DB}' AND pid <> pg_backend_pid();" \
     > /dev/null 2>&1 || true
-  docker compose exec -T "$DB_SERVICE" \
+  "${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
     dropdb -U "$POSTGRES_USER" --if-exists "$DRILL_DB" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 # Record production instance_epoch and counts before drill
-PROD_EPOCH_BEFORE="$(docker compose exec -T "$DB_SERVICE" \
+PROD_EPOCH_BEFORE="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT instance_epoch FROM sync_state WHERE id = 1;")"
-PROD_COUNTS="$(docker compose exec -T "$DB_SERVICE" \
+PROD_COUNTS="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$COUNTS_SQL")"
 
 echo "[restore-drill] Creating fresh drill database '${DRILL_DB}'..."
-docker compose exec -T "$DB_SERVICE" dropdb -U "$POSTGRES_USER" --if-exists "$DRILL_DB"
-docker compose exec -T "$DB_SERVICE" createdb -U "$POSTGRES_USER" "$DRILL_DB"
+"${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" dropdb -U "$POSTGRES_USER" --if-exists "$DRILL_DB"
+"${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" createdb -U "$POSTGRES_USER" "$DRILL_DB"
 
 echo "[restore-drill] Restoring archive into '${DRILL_DB}'..."
-docker compose exec -T "$DB_SERVICE" \
+"${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   pg_restore -U "$POSTGRES_USER" -d "$DRILL_DB" --no-owner --clean --if-exists < "$DUMP_FILE"
 
-OLD_EPOCH="$(docker compose exec -T "$DB_SERVICE" \
+OLD_EPOCH="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$DRILL_DB" -tAc "SELECT instance_epoch FROM sync_state WHERE id = 1;")"
 
 if [[ -z "$OLD_EPOCH" ]]; then
@@ -90,13 +131,13 @@ if [[ "${DRILL_USE_LOCAL_CLI:-0}" == "1" ]]; then
   uv run --directory backend smartrss db rotate-epoch --database-url-env SMARTRSS_DRILL_DATABASE_URL
   EXPECTED_HEAD="$(uv run --directory backend alembic heads | awk '{print $1}' | head -n 1)"
 else
-  docker compose run --rm --no-deps \
+  "${COMPOSE_CMD[@]}" run --rm --no-deps \
     -e SMARTRSS_DRILL_DATABASE_URL \
     api smartrss db rotate-epoch --database-url-env SMARTRSS_DRILL_DATABASE_URL
-  EXPECTED_HEAD="$(docker compose run --rm --no-deps api alembic heads | awk '{print $1}' | head -n 1)"
+  EXPECTED_HEAD="$("${COMPOSE_CMD[@]}" run --rm --no-deps api alembic heads | awk '{print $1}' | head -n 1)"
 fi
 
-NEW_EPOCH="$(docker compose exec -T "$DB_SERVICE" \
+NEW_EPOCH="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$DRILL_DB" -tAc "SELECT instance_epoch FROM sync_state WHERE id = 1;")"
 
 echo "[restore-drill] Drill DB new instance_epoch: ${NEW_EPOCH}"
@@ -106,7 +147,7 @@ if [[ "$NEW_EPOCH" == "$OLD_EPOCH" || -z "$NEW_EPOCH" ]]; then
   exit 1
 fi
 
-PROD_EPOCH_AFTER="$(docker compose exec -T "$DB_SERVICE" \
+PROD_EPOCH_AFTER="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT instance_epoch FROM sync_state WHERE id = 1;")"
 
 if [[ "$PROD_EPOCH_BEFORE" != "$PROD_EPOCH_AFTER" ]]; then
@@ -114,7 +155,7 @@ if [[ "$PROD_EPOCH_BEFORE" != "$PROD_EPOCH_AFTER" ]]; then
   exit 1
 fi
 
-DRILL_HEAD="$(docker compose exec -T "$DB_SERVICE" \
+DRILL_HEAD="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$DRILL_DB" -tAc "SELECT version_num FROM alembic_version;")"
 
 if [[ "$DRILL_HEAD" != "$EXPECTED_HEAD" ]]; then
@@ -122,7 +163,7 @@ if [[ "$DRILL_HEAD" != "$EXPECTED_HEAD" ]]; then
   exit 1
 fi
 
-DRILL_COUNTS="$(docker compose exec -T "$DB_SERVICE" \
+DRILL_COUNTS="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
   psql -U "$POSTGRES_USER" -d "$DRILL_DB" -tAc "$COUNTS_SQL")"
 
 if [[ -z "$DRILL_COUNTS" ]]; then
@@ -130,20 +171,51 @@ if [[ -z "$DRILL_COUNTS" ]]; then
   exit 1
 fi
 
+PROD_COUNTS_INLINE="$(printf '%s\n' "$PROD_COUNTS" | tr '\n' ' ' | sed 's/ $//')"
+DRILL_COUNTS_INLINE="$(printf '%s\n' "$DRILL_COUNTS" | tr '\n' ' ' | sed 's/ $//')"
+
 if [[ "$FRESH_DUMP" -eq 1 && "$DRILL_COUNTS" != "$PROD_COUNTS" ]]; then
-  echo "[restore-drill] ERROR: Row count mismatch (drill='${DRILL_COUNTS}' vs source='${PROD_COUNTS}')." >&2
+  echo "[restore-drill] ERROR: Row count mismatch (drill='${DRILL_COUNTS_INLINE}' vs source='${PROD_COUNTS_INLINE}')." >&2
   exit 1
 fi
 
-# Even on a pre-existing dump, verify non-empty source DB didn't restore as an empty DB
-DRILL_TOTAL_ROWS="$(docker compose exec -T "$DB_SERVICE" \
-  psql -U "$POSTGRES_USER" -d "$DRILL_DB" -tAc "SELECT (SELECT count(*) FROM feeds) + (SELECT count(*) FROM items) + (SELECT count(*) FROM devices);")"
-PROD_TOTAL_ROWS="$(docker compose exec -T "$DB_SERVICE" \
-  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT (SELECT count(*) FROM feeds) + (SELECT count(*) FROM items) + (SELECT count(*) FROM devices);")"
-if [[ "$PROD_TOTAL_ROWS" -gt 0 && "$DRILL_TOTAL_ROWS" -eq 0 ]]; then
-  echo "[restore-drill] ERROR: Source DB has ${PROD_TOTAL_ROWS} rows but drill DB restored empty!" >&2
-  exit 1
+# Verify every table that is non-empty in production restored with >0 rows in the drill DB (Y-08)
+declare -A PROD_MAP=()
+declare -A DRILL_MAP=()
+while IFS='=' read -r tbl cnt; do
+  [[ -n "$tbl" ]] && PROD_MAP["$tbl"]="$cnt"
+done <<< "$PROD_COUNTS"
+while IFS='=' read -r tbl cnt; do
+  [[ -n "$tbl" ]] && DRILL_MAP["$tbl"]="$cnt"
+done <<< "$DRILL_COUNTS"
+
+for tbl in "${DRILL_TABLES[@]}"; do
+  p_cnt="${PROD_MAP[$tbl]:-0}"
+  d_cnt="${DRILL_MAP[$tbl]:-0}"
+  if [[ "$p_cnt" -gt 0 && "$d_cnt" -eq 0 ]]; then
+    echo "[restore-drill] ERROR: Table '${tbl}' has ${p_cnt} row(s) in source DB but restored empty in drill DB!" >&2
+    exit 1
+  fi
+done
+
+# Verify pgvector extension & embedding usability when item_embeddings is non-empty (Y-08)
+DRILL_EMBED_COUNT="${DRILL_MAP[item_embeddings]:-0}"
+if [[ "$DRILL_EMBED_COUNT" -gt 0 ]]; then
+  BAD_DIMS="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
+    psql -U "$POSTGRES_USER" -d "$DRILL_DB" -v ON_ERROR_STOP=1 -tAc \
+    "SELECT count(*) FROM item_embeddings WHERE vector_dims(embedding) IS NULL OR vector_dims(embedding) <= 0 OR vector_dims(embedding) <> dimensions;")"
+  if [[ "${BAD_DIMS:-1}" -ne 0 ]]; then
+    echo "[restore-drill] ERROR: ${BAD_DIMS} restored item_embeddings row(s) have invalid or mismatched vector_dims!" >&2
+    exit 1
+  fi
+  KNN_HIT="$("${COMPOSE_CMD[@]}" exec -T "$DB_SERVICE" \
+    psql -U "$POSTGRES_USER" -d "$DRILL_DB" -v ON_ERROR_STOP=1 -tAc \
+    "SELECT item_id FROM item_embeddings ORDER BY embedding <=> (SELECT embedding FROM item_embeddings ORDER BY item_id ASC LIMIT 1) LIMIT 1;")"
+  if [[ -z "$KNN_HIT" ]]; then
+    echo "[restore-drill] ERROR: pgvector cosine (<=>) query returned no rows on non-empty item_embeddings!" >&2
+    exit 1
+  fi
 fi
 
-echo "[restore-drill] Verified Alembic head (${DRILL_HEAD}), epoch rotation, untouched production DB, and row counts: ${DRILL_COUNTS} (source: ${PROD_COUNTS})"
+echo "[restore-drill] Verified Alembic head (${DRILL_HEAD}), epoch rotation, untouched production DB, pgvector usability, and row counts: ${DRILL_COUNTS_INLINE} (source: ${PROD_COUNTS_INLINE})"
 echo "[restore-drill] PASS"

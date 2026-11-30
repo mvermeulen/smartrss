@@ -24,10 +24,9 @@ import { useStoragePersistence } from "./hooks/useStoragePersistence";
 import {
   buildGroupedEntries,
   flattenVisibleItemIds,
-  getEffectiveDepthType,
-  getEffectiveRelevanceTier,
   isItemEnriched,
 } from "./reader/clusterGrouping";
+import { filterItemsForScope } from "./reader/itemFilter";
 import { LocalSearchIndex } from "./search/localSearch";
 import { NegationOnlyQueryError } from "./search/queryParser";
 import { safeExternalHref } from "./security/urlSafety";
@@ -440,36 +439,15 @@ export function App() {
       });
     }
 
-    const filtered = items.filter((item) => {
-      const isUnsub = unsubscribedFeedIds.has(item.feed_id);
-      if (scope.kind === "smart") {
-        if (scope.smart === "unread") {
-          if (isUnsub || item.state !== "unread") return false;
-        } else if (scope.smart === "starred") {
-          if (!item.is_starred) return false;
-        } else if (scope.smart === "all") {
-          if (isUnsub) return false;
-        }
-      } else if (scope.kind === "category") {
-        if (isUnsub || feedCategoryMap.get(item.feed_id) !== scope.categoryId) return false;
-      } else if (scope.kind === "feed") {
-        if (item.feed_id !== scope.feedId) return false;
-      }
-
-      const effTier = getEffectiveRelevanceTier(item);
-      if (tierFilter !== null && (effTier ?? 0) < tierFilter) {
-        return false;
-      }
-      if (depthFilter && getEffectiveDepthType(item) !== depthFilter) {
-        return false;
-      }
-      if (
-        tagFilter &&
-        !(item.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase())
-      ) {
-        return false;
-      }
-      return true;
+    const filtered = filterItemsForScope({
+      items,
+      scope,
+      scopeReadFilter: uiPrefs.scope_read_filter,
+      tierFilter,
+      depthFilter,
+      tagFilter,
+      feedCategoryMap,
+      unsubscribedFeedIds,
     });
 
     const groupedEntries = buildGroupedEntries({
@@ -505,6 +483,7 @@ export function App() {
     tagFilter,
     tierFilter,
     uiPrefs.groupClusters,
+    uiPrefs.scope_read_filter,
     unsubscribedFeedIds,
   ]);
 
@@ -897,6 +876,11 @@ export function App() {
             tagFilter={tagFilter}
             onTagFilterChange={handleTagFilterChange}
             hasEnrichedItems={hasEnrichedItems}
+            showReadStateFilter={scope.kind === "category" || scope.kind === "feed"}
+            readStateFilter={uiPrefs.scope_read_filter}
+            onReadStateFilterChange={(next) =>
+              void setUiPrefs(db, { ...uiPrefs, scope_read_filter: next })
+            }
           />
 
           <ReadingPane

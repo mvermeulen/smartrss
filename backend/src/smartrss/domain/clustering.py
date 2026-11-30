@@ -146,15 +146,17 @@ def build_embedding_input(
     extracted_text: str | None,
     raw_summary: str | None,
     model_name: str,
+    *,
+    extraction_status: str = "ok",
 ) -> tuple[str, str, str]:
-    """Build deterministic (embed_text, input_kind, input_hash) for an item (1e §5.1, X-01)."""
+    """Build deterministic (embed_text, input_kind, input_hash) (1e §5.1, X-01, Y-05)."""
     tmpl = resolve_embedding_template(model_name)
     clean_title = _truncate_utf8_bytes(
         _collapse_whitespace(title)[:EMBED_TITLE_MAX_CHARS].strip(),
         EMBED_TITLE_MAX_BYTES,
     )
 
-    clean_extracted = _collapse_whitespace(extracted_text)
+    clean_extracted = _collapse_whitespace(extracted_text) if extraction_status == "ok" else ""
     if clean_extracted:
         raw_body = clean_extracted[:EMBED_BODY_MAX_CHARS].strip()
     else:

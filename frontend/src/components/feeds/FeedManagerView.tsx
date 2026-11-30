@@ -1,8 +1,9 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
 import { estimateTokens } from "../../api/normalize";
-import type { FeedUpdateRequest, OpmlImportResponse } from "../../types/api";
+import type { FeedResponse, FeedUpdateRequest, OpmlImportResponse } from "../../types/api";
 import type { SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
+import { describeDeferredPoll, formatRelativePollTime } from "./feedSchedule";
 import { cleanPastedFeedUrl } from "./feedUrlInput";
 
 const FEED_INSTRUCTIONS_BUDGET = 450;
@@ -36,25 +37,62 @@ export function FeedManagerView({
   const [opmlResult, setOpmlResult] = useState<OpmlImportResponse | null>(null);
   const [opmlError, setOpmlError] = useState<string | null>(null);
 
-  // Edit feed modal + 409 curation_instructions conflict diff state (U-21 diff-only PATCH)
+  // Edit feed modal + 409 curation_instructions conflict diff state (U-21 diff-only PATCH, Y-03)
   const [editingFeed, setEditingFeed] = useState<SyncFeedDTO | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editUrl, setEditUrl] = useState("");
+  const [editCategoryId, setEditCategoryId] = useState("");
   const [editPoll, setEditPoll] = useState(60);
   const [editFullText, setEditFullText] = useState(true);
   const [editInstructions, setEditInstructions] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const [reEnrichStatus, setReEnrichStatus] = useState<string | null>(null);
+  const [feedScheduleById, setFeedScheduleById] = useState<Map<string, FeedResponse>>(
+    () => new Map(),
+  );
   const [conflictState, setConflictState] = useState<{
     serverVersion: number;
     serverInstructions: string;
     draftInstructions: string;
   } | null>(null);
 
+  const categoryNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) {
+      map.set(c.id, c.name);
+    }
+    return map;
+  }, [categories]);
+
+  useEffect(() => {
+    if (!isOnline || !apiClient) {
+      setFeedScheduleById(new Map());
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .listFeeds()
+      .then((rows) => {
+        if (cancelled) return;
+        const map = new Map<string, FeedResponse>();
+        for (const r of rows) {
+          map.set(r.id, r);
+        }
+        setFeedScheduleById(map);
+      })
+      .catch(() => {
+        // Non-fatal: table falls back to "—" for online-only schedule columns
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiClient, isOnline, feeds]);
+
   const openEdit = (feed: SyncFeedDTO) => {
     setEditingFeed(feed);
     setEditTitle(feed.title);
     setEditUrl(feed.feed_url);
+    setEditCategoryId(feed.category_id ?? "");
     setEditPoll(feed.poll_interval_minutes);
     setEditFullText(feed.fetch_full_text);
     setEditInstructions(feed.curation_instructions);
@@ -121,6 +159,10 @@ export function FeedManagerView({
     }
     if (editTitle.trim() !== editingFeed.title) patch.title = editTitle.trim();
     if (cleanedEditUrl !== editingFeed.feed_url) patch.feed_url = cleanedEditUrl;
+    const targetCategoryId = editCategoryId || null;
+    if (targetCategoryId !== (editingFeed.category_id ?? null)) {
+      patch.category_id = targetCategoryId;
+    }
     if (editPoll !== editingFeed.poll_interval_minutes) patch.poll_interval_minutes = editPoll;
     if (editFullText !== editingFeed.fetch_full_text) patch.fetch_full_text = editFullText;
 
@@ -394,50 +436,99 @@ export function FeedManagerView({
               <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
                 <tr>
                   <th className="py-1.5 pr-3">Title</th>
+                  <th className="py-1.5 pr-3">Category</th>
                   <th className="py-1.5 pr-3">Status</th>
                   <th className="py-1.5 pr-3">Health</th>
                   <th className="py-1.5 pr-3">Poll (min)</th>
+                  <th className="py-1.5 pr-3">Last polled</th>
+                  <th className="py-1.5 pr-3">Next poll</th>
                   <th className="py-1.5 pr-3">Version</th>
                   <th className="py-1.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {feeds.map((feed) => (
-                  <tr key={feed.id}>
-                    <td className="py-2 pr-3 font-medium">{feed.title}</td>
-                    <td className="py-2 pr-3 capitalize">{feed.status}</td>
-                    <td className="py-2 pr-3 capitalize">{feed.health_state}</td>
-                    <td className="py-2 pr-3">{feed.poll_interval_minutes}</td>
-                    <td className="py-2 pr-3 font-mono">v{feed.config_version}</td>
-                    <td className="py-2 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          data-testid={`re-enrich-feed-btn-${feed.id}`}
-                          disabled={!isOnline}
-                          title={
-                            isOnline
-                              ? "Queue backfill re-enrichment for newest unread items in this feed"
-                              : "Connect to home LAN to trigger re-enrichment"
-                          }
-                          onClick={() => void handleReEnrichUnread(feed)}
-                          className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-                        >
-                          Re-enrich Unread
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`edit-feed-btn-${feed.id}`}
-                          disabled={!isOnline}
-                          onClick={() => openEdit(feed)}
-                          className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-                        >
-                          Edit
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {feeds.map((feed) => {
+                  const sched = feedScheduleById.get(feed.id);
+                  const deferredNote = sched
+                    ? describeDeferredPoll(
+                        sched.last_fetched_at,
+                        sched.next_fetch_at,
+                        feed.poll_interval_minutes,
+                      )
+                    : null;
+                  const categoryLabel = feed.category_id
+                    ? (categoryNameById.get(feed.category_id) ?? "Uncategorized")
+                    : "Uncategorized";
+                  return (
+                    <tr key={feed.id}>
+                      <td className="py-2 pr-3 font-medium">{feed.title}</td>
+                      <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">
+                        {categoryLabel}
+                      </td>
+                      <td className="py-2 pr-3 capitalize">{feed.status}</td>
+                      <td className="py-2 pr-3 capitalize">{feed.health_state}</td>
+                      <td className="py-2 pr-3">{feed.poll_interval_minutes}</td>
+                      <td
+                        className="py-2 pr-3 text-slate-600 dark:text-slate-300"
+                        title={
+                          sched?.last_fetched_at
+                            ? new Date(sched.last_fetched_at).toLocaleString()
+                            : undefined
+                        }
+                      >
+                        {formatRelativePollTime(sched?.last_fetched_at)}
+                      </td>
+                      <td
+                        className="py-2 pr-3 text-slate-600 dark:text-slate-300"
+                        title={
+                          deferredNote ??
+                          (sched?.next_fetch_at
+                            ? new Date(sched.next_fetch_at).toLocaleString()
+                            : undefined)
+                        }
+                      >
+                        <span>{formatRelativePollTime(sched?.next_fetch_at)}</span>
+                        {deferredNote && (
+                          <span
+                            data-testid={`feed-manager-deferred-badge-${feed.id}`}
+                            title={deferredNote}
+                            className="ml-1.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                          >
+                            Deferred
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 font-mono">v{feed.config_version}</td>
+                      <td className="py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`re-enrich-feed-btn-${feed.id}`}
+                            disabled={!isOnline}
+                            title={
+                              isOnline
+                                ? "Queue backfill re-enrichment for newest unread items in this feed"
+                                : "Connect to home LAN to trigger re-enrichment"
+                            }
+                            onClick={() => void handleReEnrichUnread(feed)}
+                            className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                          >
+                            Re-enrich Unread
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`edit-feed-btn-${feed.id}`}
+                            disabled={!isOnline}
+                            onClick={() => openEdit(feed)}
+                            className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                          >
+                            Edit
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -456,13 +547,37 @@ export function FeedManagerView({
             <h2 className="text-base font-semibold">Edit Feed: {editingFeed.title}</h2>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block font-medium">Title</label>
+                <label htmlFor="edit-feed-title-input" className="block font-medium">
+                  Title
+                </label>
                 <input
+                  id="edit-feed-title-input"
+                  data-testid="edit-feed-title-input"
                   type="text"
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
                   className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
                 />
+              </div>
+              <div>
+                <label htmlFor="edit-feed-category-select" className="block font-medium">
+                  Category
+                </label>
+                <select
+                  id="edit-feed-category-select"
+                  data-testid="edit-feed-category-select"
+                  aria-label="Category"
+                  value={editCategoryId}
+                  onChange={(e) => setEditCategoryId(e.target.value)}
+                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="">Uncategorized</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="block font-medium">Feed URL</label>

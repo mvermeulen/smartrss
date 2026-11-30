@@ -125,7 +125,7 @@ def _row_to_sync_item_dto(
 ) -> SyncItemDTO:
     capped_summary, truncated = cap_raw_summary(row.raw_summary_slice)
     lead_excerpt = derive_lead_excerpt(
-        extracted_text=row.extracted_text_slice,
+        extracted_text=row.extracted_text_slice if row.extraction_status == "ok" else None,
         raw_summary=row.raw_summary_slice,
     )
     return SyncItemDTO(

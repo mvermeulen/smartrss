@@ -543,8 +543,13 @@ async def _is_cluster_exclusion_clear(
     return not bool(excluded)
 
 
-def _item_excerpt_for_borderline(extracted_text: str | None, raw_summary: str | None) -> str:
-    if extracted_text and extracted_text.strip():
+def _item_excerpt_for_borderline(
+    extracted_text: str | None,
+    raw_summary: str | None,
+    *,
+    extraction_status: str = "ok",
+) -> str:
+    if extraction_status == "ok" and extracted_text and extracted_text.strip():
         return extracted_text.strip()[:1200]
     return strip_html_to_plain_text(raw_summary)[:1200]
 
@@ -578,6 +583,8 @@ async def run_cluster_item(
     payload = job.payload or {}
     is_backfill = bool(payload.get("is_backfill", False))
     chain_enrich = bool(payload.get("chain_enrich", True))
+    force_enrich = bool(payload.get("force_enrich", False))
+    detach_stale_cluster = bool(payload.get("detach_stale_cluster", False))
     embed_model = cfg.llm_embed_model.strip()
     active_embed_breaker = embed_breaker if embed_breaker is not None else LLMCircuitBreaker()
     active_chat_breaker = chat_breaker if chat_breaker is not None else LLMCircuitBreaker()
@@ -632,6 +639,7 @@ async def run_cluster_item(
             item_row.extracted_text,
             item_row.raw_summary,
             embed_model,
+            extraction_status=item_row.extraction_status,
         )
         step1_fingerprint = ClusterInputFingerprint(
             canonical_url=item_row.canonical_url,
@@ -655,6 +663,7 @@ async def run_cluster_item(
 
         item_title = item_row.title
         item_extracted_text = item_row.extracted_text
+        item_extraction_status = item_row.extraction_status
         item_raw_summary = item_row.raw_summary
         item_fetched_at = item_row.fetched_at
         item_current_cluster_id = item_row.cluster_id
@@ -811,15 +820,18 @@ async def run_cluster_item(
                 if best_cand.cluster_id == item_current_cluster_id:
                     # X-09 / X-09-F1: Best candidate is already the item's own cluster; never
                     # confirm against self under LOCK_LLM_SLOT. Preserve existing provenance when
-                    # below auto_merge_threshold or when the item was explicitly user_split.
-                    target_cluster_id = item_current_cluster_id
+                    # below auto_merge_threshold or when the item was explicitly user_split,
+                    # UNLESS detach_stale_cluster is set (Y-05 boilerplate repair: low similarity
+                    # must detach from a stale multi-item cluster).
                     if (
                         eff_sim >= thresholds.auto_merge_threshold
                         and item_current_match_reason != "user_split"
                     ):
+                        target_cluster_id = item_current_cluster_id
                         match_reason = "embedding_auto"
                         match_similarity = round(eff_sim, 6)
-                    else:
+                    elif not detach_stale_cluster:
+                        target_cluster_id = item_current_cluster_id
                         preserve_provenance = True
                         match_reason = item_current_match_reason or "singleton"
                         match_similarity = item_current_match_similarity
@@ -847,11 +859,15 @@ async def run_cluster_item(
                                 confirm_res = await llm_adapter.confirm_same_story(
                                     title_a=item_title,
                                     excerpt_a=_item_excerpt_for_borderline(
-                                        item_extracted_text, item_raw_summary
+                                        item_extracted_text,
+                                        item_raw_summary,
+                                        extraction_status=item_extraction_status,
                                     ),
                                     title_b=rep_item.title,
                                     excerpt_b=_item_excerpt_for_borderline(
-                                        rep_item.extracted_text, rep_item.raw_summary
+                                        rep_item.extracted_text,
+                                        rep_item.raw_summary,
+                                        extraction_status=rep_item.extraction_status,
                                     ),
                                     model=chat_model,
                                 )
@@ -1088,8 +1104,16 @@ async def run_cluster_item(
                     sync_events.append(tgt_ev)
                 final_cluster_id = effective_target_id
         else:
-            # No match: create singleton cluster if item currently has no cluster
-            if old_cluster_id is None:
+            # No match: create singleton cluster if item currently has no cluster, OR detach from
+            # a multi-item cluster when detach_stale_cluster is set (Y-05 boilerplate repair).
+            old_cluster_row = locked_clusters.get(old_cluster_id) if old_cluster_id else None
+            should_detach = (
+                detach_stale_cluster
+                and old_cluster_id is not None
+                and old_cluster_row is not None
+                and old_cluster_row.item_count >= 2
+            )
+            if old_cluster_id is None or should_detach:
                 cur_enr = (
                     await session.execute(
                         sa.select(ItemEnrichment.relevance_tier).where(
@@ -1116,6 +1140,16 @@ async def run_cluster_item(
                 locked_item.cluster_id = new_cid
                 locked_item.updated_at = db_now
                 sync_events.append(SyncEvent("item", item_id, "upsert"))
+                if should_detach and old_cluster_id is not None:
+                    await session.flush()
+                    old_ev = await recompute_cluster_metadata(
+                        session,
+                        old_cluster_id,
+                        db_now,
+                        cluster_row=old_cluster_row,
+                    )
+                    if old_ev is not None:
+                        sync_events.append(old_ev)
                 final_cluster_id = new_cid
             else:
                 final_cluster_id = old_cluster_id
@@ -1138,14 +1172,15 @@ async def run_cluster_item(
             else ("chat_outage" if borderline_deferred else None)
         )
 
-        # Chain enrich_item for active feeds & unread items (J-01, J-02)
+        # Chain enrich_item for active feeds & unread items (or explicit repair force_enrich, Y-05)
         cur_feed = await session.get(Feed, locked_item.feed_id)
         if (
             chain_enrich
-            and locked_item.state == "unread"
             and cur_feed is not None
             and cur_feed.status == "active"
+            and (locked_item.state == "unread" or force_enrich)
         ):
+            enrich_prio = 30 if force_enrich else (90 if is_backfill else 50)
             await enqueue_or_mark_rerun(
                 session,
                 job_type="enrich_item",
@@ -1153,10 +1188,10 @@ async def run_cluster_item(
                 feed_id=locked_item.feed_id,
                 item_id=item_id,
                 run_id=job.run_id,
-                priority=90 if is_backfill else 50,
+                priority=enrich_prio,
                 max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                payload={"is_backfill": is_backfill},
-                bump_existing=not is_backfill,
+                payload={"is_backfill": is_backfill and not force_enrich},
+                bump_existing=force_enrich or (not is_backfill),
             )
 
         # Stale-input / rerun_requested check (W-02, C1)
@@ -1165,6 +1200,7 @@ async def run_cluster_item(
             locked_item.extracted_text,
             locked_item.raw_summary,
             embed_model,
+            extraction_status=locked_item.extraction_status,
         )
         fingerprint_changed = (
             locked_item.canonical_url != step1_fingerprint.canonical_url
@@ -1177,6 +1213,11 @@ async def run_cluster_item(
         if fingerprint_changed or rerun_requested:
             raw_rerun_prio = (completed_payload or {}).get("rerun_priority")
             rerun_prio = min(int(raw_rerun_prio), 50) if isinstance(raw_rerun_prio, int) else 50
+            rerun_payload: dict[str, Any] = {"is_backfill": False, "chain_enrich": chain_enrich}
+            if force_enrich:
+                rerun_payload["force_enrich"] = True
+            if detach_stale_cluster:
+                rerun_payload["detach_stale_cluster"] = True
             await enqueue_job(
                 session,
                 job_type="cluster_item",
@@ -1186,7 +1227,7 @@ async def run_cluster_item(
                 run_id=job.run_id,
                 priority=rerun_prio,
                 max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
-                payload={"is_backfill": False, "chain_enrich": chain_enrich},
+                payload=rerun_payload,
                 bump_existing=True,
             )
             rerun_enqueued = True
@@ -1628,6 +1669,7 @@ async def re_embed_items(
                         Item.fetched_at,
                         Item.title,
                         Item.extracted_text,
+                        Item.extraction_status,
                         Item.raw_summary,
                         ItemEmbedding.input_kind,
                         ItemEmbedding.input_hash,
@@ -1655,7 +1697,11 @@ async def re_embed_items(
             scanned_count += 1
             chunk_item_pairs.append((row.id, row.feed_id))
             embed_text, input_kind, input_hash = build_embedding_input(
-                row.title, row.extracted_text, row.raw_summary, target_model
+                row.title,
+                row.extracted_text,
+                row.raw_summary,
+                target_model,
+                extraction_status=row.extraction_status,
             )
             if row.input_kind == input_kind and row.input_hash == input_hash:
                 skipped_fresh_count += 1

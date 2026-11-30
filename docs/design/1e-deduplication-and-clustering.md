@@ -294,14 +294,15 @@ class EmbeddingTemplate:
 | `qwen3-embedding` | `"qwen3_story_v1"` | `"Instruct: Identify news articles covering the same underlying event, release, or paper\nQuery: "` |
 | All other models | `"plain_v1"` | `""` |
 
-`build_embedding_input(title: str, extracted_text: str | None, raw_summary: str | None, model_name: str) -> tuple[str, str, str]`:
+`build_embedding_input(title: str, extracted_text: str | None, raw_summary: str | None, model_name: str, *, extraction_status: str = "ok") -> tuple[str, str, str]`:
 1. Resolve `tmpl = resolve_embedding_template(model_name)`.
 2. Strip HTML from `raw_summary` using existing `domain.fts_text.strip_html_to_plain_text` (`S1`).
-3. Select body source: `extracted_text` if non-empty after whitespace collapse, else plain-text `raw_summary`.
+3. Select body source (`Y-05`): `extracted_text` **only if `extraction_status == "ok"`** and non-empty after whitespace collapse, else plain-text `raw_summary`. (`_item_excerpt_for_borderline` and `re_embed_items` apply the same `extraction_status == "ok"` gate.)
 4. Collapse consecutive whitespace (`" ".join(text.split())`), slice `title` to `300` chars / `300` UTF-8 bytes and body to `1,500` chars / `1,200` UTF-8 bytes (`_truncate_utf8_bytes` ensures non-ASCII / CJK text stays within `512`-token embedding batch limits without splitting codepoints, `X-01`). Also recommend `-b 2048 -ub 2048` on `llama-server --embedding`, and map HTTP `500` `"input (N tokens) is too large to process"` responses to Class-2 `LLMContextLengthError` so oversized inputs never trip `embed_breaker`.
 5. Build `body_text = f"{clean_title}\n\n{clean_body}" if clean_body else clean_title`, and `embed_text = f"{tmpl.prefix}{body_text}"`.
 6. Compute `input_hash = hashlib.sha256(f"{tmpl.input_kind}\0{embed_text}".encode("utf-8")).hexdigest()`.
 7. Return `(embed_text, tmpl.input_kind, input_hash)`. Any change to a model's prefix or `input_kind` automatically invalidates `input_hash` and triggers re-embedding cleanly.
+   - *(Boilerplate repair note, `Y-05`)*: When `extract_content` or `smartrss db repair-boilerplate` downgrades an `ok` item whose extracted body matched shared boilerplate, it deletes stale `item_embeddings` and enqueues `cluster_item` with `detach_stale_cluster=True` and `force_enrich=True` (priority `30`). If the item no longer matches its old multi-item cluster (`item_count >= 2`), Step 3 detaches it into a fresh singleton cluster and recomputes the old cluster (emitting a `cluster delete` tombstone if `2 → 1`), while already-singleton `user_split` clusters and all `cluster_exclusions` rows are preserved untouched.
 
 ### 5.2 Exact Cross-Feed Canonical-URL Deduplication & Distinct Commentary (`FR-LLM-03`)
 1. **Eligibility guard (`is_dedupable_canonical_url(canonical_url)`)**:

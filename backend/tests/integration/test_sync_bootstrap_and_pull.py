@@ -559,13 +559,13 @@ async def test_1b_t12_alembic_0002_backfill_and_downgrade_round_trip(
                         """
                         INSERT INTO items (
                             id, feed_id, guid, raw_url, canonical_url, title,
-                            fetched_at, raw_summary, extracted_text,
+                            fetched_at, raw_summary, extracted_text, extraction_status,
                             read_state_updated_at, starred_updated_at
                         ) VALUES (
                             :id, :fid, 'g1', 'https://mig.example.com/1',
                             'https://mig.example.com/1', 'Quantum Computing',
                             now(), '<p>Alpha &amp; Beta</p><script>secretjsword</script>',
-                            'Detailed body text', now(), now()
+                            'Detailed body text', 'ok', now(), now()
                         )
                         """
                     ),

@@ -8,7 +8,7 @@ import {
 } from "../../reader/clusterGrouping";
 import type { SearchItemDTO, SnippetFragmentDTO } from "../../types/api";
 import type { SyncFeedDTO } from "../../types/sync";
-import type { SortDir, SortKey } from "../../types/ui";
+import type { ScopeReadFilter, SortDir, SortKey } from "../../types/ui";
 import { SnippetText } from "./SnippetText";
 
 export interface DisplayListEntry {
@@ -75,6 +75,9 @@ export function ItemList({
   tagFilter,
   onTagFilterChange,
   hasEnrichedItems,
+  showReadStateFilter = false,
+  readStateFilter = "all",
+  onReadStateFilterChange,
 }: {
   scopeLabel: string;
   entries: readonly DisplayListEntry[];
@@ -102,6 +105,9 @@ export function ItemList({
   tagFilter: string | null;
   onTagFilterChange: (tag: string | null) => void;
   hasEnrichedItems: boolean;
+  showReadStateFilter?: boolean;
+  readStateFilter?: ScopeReadFilter;
+  onReadStateFilterChange?: (next: ScopeReadFilter) => void;
 }) {
   const [visibleLimit, setVisibleLimit] = useState(80);
   const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
@@ -232,33 +238,52 @@ export function ItemList({
           })}
         </div>
 
-        {hasEnrichedItems && !isSearchMode && (
+        {!isSearchMode && (showReadStateFilter || hasEnrichedItems) && (
           <div className="flex items-center gap-1">
-            <select
-              aria-label="Filter by relevance tier"
-              value={tierFilter ?? ""}
-              onChange={(e) => onTierFilterChange(e.target.value ? Number(e.target.value) : null)}
-              className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
-            >
-              <option value="">All tiers</option>
-              <option value="5">T5 Must</option>
-              <option value="4">T4+</option>
-              <option value="3">T3+</option>
-            </select>
-            <select
-              aria-label="Filter by depth"
-              value={depthFilter ?? ""}
-              onChange={(e) => onDepthFilterChange(e.target.value || null)}
-              className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
-            >
-              <option value="">All depth</option>
-              <option value="deep-dive">Deep Dive</option>
-              <option value="paper-report">Paper/Report</option>
-              <option value="news-brief">News Brief</option>
-              <option value="opinion">Opinion</option>
-              <option value="release-notes">Release Notes</option>
-              <option value="discussion">Discussion</option>
-            </select>
+            {showReadStateFilter && onReadStateFilterChange && (
+              <select
+                aria-label="Filter by read state"
+                data-testid="scope-read-filter-select"
+                value={readStateFilter}
+                onChange={(e) => onReadStateFilterChange(e.target.value as ScopeReadFilter)}
+                className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+              >
+                <option value="all">All</option>
+                <option value="unread">Unread</option>
+                <option value="starred">Starred</option>
+              </select>
+            )}
+            {hasEnrichedItems && (
+              <>
+                <select
+                  aria-label="Filter by relevance tier"
+                  value={tierFilter ?? ""}
+                  onChange={(e) =>
+                    onTierFilterChange(e.target.value ? Number(e.target.value) : null)
+                  }
+                  className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <option value="">All tiers</option>
+                  <option value="5">T5 Must</option>
+                  <option value="4">T4+</option>
+                  <option value="3">T3+</option>
+                </select>
+                <select
+                  aria-label="Filter by depth"
+                  value={depthFilter ?? ""}
+                  onChange={(e) => onDepthFilterChange(e.target.value || null)}
+                  className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <option value="">All depth</option>
+                  <option value="deep-dive">Deep Dive</option>
+                  <option value="paper-report">Paper/Report</option>
+                  <option value="news-brief">News Brief</option>
+                  <option value="opinion">Opinion</option>
+                  <option value="release-notes">Release Notes</option>
+                  <option value="discussion">Discussion</option>
+                </select>
+              </>
+            )}
           </div>
         )}
       </div>

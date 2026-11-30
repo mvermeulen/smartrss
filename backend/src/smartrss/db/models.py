@@ -264,6 +264,7 @@ class Item(Base):
     fetched_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
     raw_summary: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_text: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    extracted_body_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extraction_status: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="pending")
     entry_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     content_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)

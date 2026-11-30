@@ -46,6 +46,7 @@ from smartrss.worker.llm_slot import load_effective_model
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.cluster_item import backfill_unclustered_items, re_embed_items
 from smartrss.worker.stages.enrich_item import backfill_unenriched_items
+from smartrss.worker.stages.extract_content import repair_duplicate_extracted_bodies
 
 app = typer.Typer(name="smartrss", no_args_is_help=True)
 pair_app = typer.Typer(help="Device pairing commands", no_args_is_help=True)
@@ -473,19 +474,23 @@ def db_migrate(
     alembic_cfg.set_main_option("sqlalchemy.url", url)
     alembic_command.upgrade(alembic_cfg, "head")
 
-    async def _seed_prompts() -> int:
+    async def _post_migrate() -> tuple[int, int]:
         engine = build_engine(url)
         factory = build_sessionmaker(engine)
         try:
             async with factory() as session:
                 inserted = await ensure_default_prompts(session)
                 await session.commit()
-                return inserted
+            repair_res = await repair_duplicate_extracted_bodies(factory)
+            return inserted, repair_res.items_downgraded
         finally:
             await engine.dispose()
 
-    seeded = asyncio.run(_seed_prompts())
-    typer.echo(f"Database migrated to head (default prompts added: {seeded}).")
+    seeded, repaired = asyncio.run(_post_migrate())
+    typer.echo(
+        f"Database migrated to head (default prompts added: {seeded}, "
+        f"boilerplate items repaired: {repaired})."
+    )
 
 
 @db_app.command("rotate-epoch")
@@ -559,6 +564,44 @@ def db_recanonicalize(
 
     updated = asyncio.run(_run())
     typer.echo(f"Recanonicalized {updated} items.")
+
+
+@db_app.command("repair-boilerplate")
+def db_repair_boilerplate(
+    window_hours: int | None = typer.Option(
+        None,
+        "--window-hours",
+        min=1,
+        max=720,
+        help="Override cluster_window_hours for duplicate-body matching",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Downgrade stored duplicate-body boilerplate items and enqueue repair jobs (Y-05)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, int]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            res = await repair_duplicate_extracted_bodies(factory, window_hours=window_hours)
+            return {
+                "duplicate_hashes_found": res.duplicate_hashes_found,
+                "items_downgraded": res.items_downgraded,
+                "recluster_enqueued": res.recluster_enqueued,
+            }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload))
+    else:
+        typer.echo(
+            f"duplicate_hashes={payload['duplicate_hashes_found']} "
+            f"downgraded={payload['items_downgraded']} "
+            f"recluster_enqueued={payload['recluster_enqueued']}"
+        )
 
 
 @search_app.command("reindex")
