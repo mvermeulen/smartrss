@@ -218,6 +218,13 @@ Times are MST.
 - **17:46:02 — First Register poll with full text off:** `302` to `api.theregister.com`, then `200`; `health_state` healthy, `consecutive_errors` 0, so this poll didn't hit `Y-06`. **No new items:** the feed's newest entry (Sun 10:13 UTC) is already stored, and the Register publishes little at weekends. All 50 stored items predate the toggle. The 10 kept items are unchanged: 9 still hold the identical 2,637-character sidebar text as `ok` (the toggle only affects future items, so `Y-05`'s repair step still applies). Next poll 18:48. **Still to check:** the first new Register item (likely Monday UK morning) should be `fallback_rss` and shouldn't auto-merge with other Register items.
 - **18:31 — Interim snapshot for the hand-off:** 1,687 jobs, all `done` (0 failed or dead-lettered). 352 clusters, 37 with more than one item; 0 `semantic_pending`. Items: 405 `read`, 1,565 `expired`, 0 `unread` (the owner has read everything). `current_seq` 3751. Since 11:28: 308 mutations, all `applied` (279 `item_set_state`, 10 `feed_set_field`, 8 `split_cluster`, 6 `item_set_starred`, 5 `item_mark_bulk_read`). 0 5xx responses or tracebacks in the `api` / `web` logs in the last 8 h. `Y-06` is still active: 21 of 135 polls failed since the restore (3 of 30 since 17:07), and The Guardian, Nvidia and NPR are `degraded` with one `ReadError` each.
 - **18:50 — Session paused for the fix pass:** `docker compose stop worker web api db` (exit `0`; no job was running). `db-test` was left running for Antigravity's `make check`. The Ollama relay unit was stopped and then disabled at the owner's request, so nothing listens on the Docker bridge until the next session (`systemctl --user enable --now smartrss-ollama-relay.service`). Kept for the next session: the `smartrss_pgdata` volume, `.env`, and the verified 18:35 dump. The next session rebuilds with the fixes and migrates this database (`0005` → `0006`), so the `Y-05` repair can be checked on the 9 affected Register items. The clients on loveland and andorra stay installed; they'll show the server as unreachable until then.
+- **After 18:50 — Offline reads queued on andorra (owner-reported):** after the server stopped, the owner read 7 items on andorra's localhost runner; they had synced to it before the stop. So the runner holds 7 offline `item_set_state` mutations in its outbox, which gives a real detached-client test across a server upgrade. **To check when the server comes back** (after the rebuild and the `0006` migration):
+  - the 7 mutations push once, each `applied`, with `effective_timestamp` equal to its `client_timestamp`. The rule allows timestamps up to 90 days old (`domain/sync_merge.py:68-78`), so the gap is fine;
+  - each item becomes `read` with `read_at` and `read_state_updated_at` equal to when the owner read it offline, not when the server received it;
+  - loveland pulls the 7 read changes;
+  - no re-bootstrap, because the epoch is unchanged (stopping isn't a restore) and the runner resumes from its stored cursor;
+  - the outbox survives a runner restart or browser reload while it waits. If andorra is rebooted first, that also tests IndexedDB persistence;
+  - if the `Y-05` repair re-enriches or re-clusters any of those 7, their read state must not go back to `unread`.
 
 ---
 
@@ -474,7 +481,7 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - **`j`/`k` navigation (owner-observed, about 17:00):** it works as expected in both grouped and flat views. This is client-only, with no server trace.
 
   Expand and collapse is still to be confirmed.
-- [ ] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN.
+- [ ] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass.
 - [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
 - [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
 - [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
