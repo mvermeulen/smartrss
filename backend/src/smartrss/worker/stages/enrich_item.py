@@ -34,6 +34,7 @@ from smartrss.domain.clustering import (
     has_distinct_commentary,
     is_dedupable_canonical_url,
 )
+from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
     complete_job_with_payload,
@@ -41,10 +42,21 @@ from smartrss.jobs.queue import (
     enqueue_job,
     release_job_without_attempt,
 )
-from smartrss.llm.adapter import LLMAdapter, LLMCallMetrics, LLMConfigOverflowError
+from smartrss.llm.adapter import (
+    EnrichmentCallResult,
+    LLMAdapter,
+    LLMCallMetrics,
+    LLMConfigOverflowError,
+    LLMContextLengthError,
+    LLMContextTruncatedError,
+)
 from smartrss.llm.prompts import (
+    MIN_ARTICLE_CONTENT_TOKENS,
+    SUMMARY_FALLBACK_MAX_TOKENS,
+    BuiltEnrichmentPrompt,
     PromptConfigOverflowError,
     build_enrichment_prompt,
+    compute_overflow_retry_article_budget,
     resolve_effective_model,
 )
 from smartrss.llm.schema import NormalizedTag
@@ -694,44 +706,156 @@ async def run_enrich_item(
         user_prompt_id=usr_prompt.id,
     )
 
-    # Step 3: Prompt assembly & lock-free LLM HTTP I/O
+    # Step 3: Prompt assembly & lock-free LLM HTTP I/O with context-overflow recovery (Y-10)
+    effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
+
+    def _build_prompt(
+        *,
+        article_budget_override: int | None = None,
+        summary_only: bool = False,
+        force_prompt_truncated: bool = False,
+    ) -> BuiltEnrichmentPrompt:
+        try:
+            return build_enrichment_prompt(
+                system_template=sys_prompt.template_text,
+                user_template=usr_prompt.template_text,
+                feed_title=feed_row.title,
+                feed_curation_instructions=feed_row.curation_instructions,
+                interest_profile_markdown=profile_md,
+                item_title=item_row.title,
+                item_author=item_row.author,
+                item_raw_url=item_row.raw_url,
+                item_published_at=item_row.published_at,
+                item_extraction_status=item_row.extraction_status,
+                item_extracted_text=item_row.extracted_text,
+                item_raw_summary=item_row.raw_summary,
+                effective_num_ctx=llm_adapter.effective_num_ctx,
+                max_output_tokens=cfg.llm_max_output_tokens,
+                article_budget_override=article_budget_override,
+                summary_only=summary_only,
+                force_prompt_truncated=force_prompt_truncated,
+            )
+        except PromptConfigOverflowError as exc:
+            raise LLMConfigOverflowError(str(exc)) from exc
+
+    def _update_ctx(prompt_obj: BuiltEnrichmentPrompt) -> EnrichContextMetadata:
+        meta = EnrichContextMetadata(
+            model_name=effective_model,
+            prompt_config_id=sys_prompt.id,
+            user_prompt_config_id=usr_prompt.id,
+            interest_profile_version=profile_version,
+            prompt_truncated=prompt_obj.prompt_truncated,
+        )
+        if context_holder is not None:
+            context_holder.clear()
+            context_holder.append(meta)
+        return meta
+
+    built = _build_prompt()
+    ctx_meta = _update_ctx(built)
+
+    call_result: EnrichmentCallResult | None = None
     try:
-        built = build_enrichment_prompt(
-            system_template=sys_prompt.template_text,
-            user_template=usr_prompt.template_text,
-            feed_title=feed_row.title,
-            feed_curation_instructions=feed_row.curation_instructions,
-            interest_profile_markdown=profile_md,
-            item_title=item_row.title,
-            item_author=item_row.author,
-            item_raw_url=item_row.raw_url,
-            item_published_at=item_row.published_at,
-            item_extraction_status=item_row.extraction_status,
-            item_extracted_text=item_row.extracted_text,
-            item_raw_summary=item_row.raw_summary,
+        call_result = await llm_adapter.enrich(
+            built.messages,
+            model=effective_model,
+            estimated_prompt_tokens=built.estimated_prompt_tokens,
+            estimated_system_tokens=built.estimated_system_tokens,
+        )
+    except (LLMContextLengthError, LLMContextTruncatedError) as overflow_exc:
+        last_overflow: LLMContextLengthError | LLMContextTruncatedError = overflow_exc
+        retry_budget = compute_overflow_retry_article_budget(
+            previous_article_budget=built.article_budget_tokens,
+            previous_article_estimated_tokens=built.article_estimated_tokens,
+            estimated_prompt_tokens=built.estimated_prompt_tokens,
+            actual_prompt_tokens=last_overflow.actual_prompt_tokens,
             effective_num_ctx=llm_adapter.effective_num_ctx,
             max_output_tokens=cfg.llm_max_output_tokens,
+            context_limit_tokens=last_overflow.context_limit_tokens,
         )
-    except PromptConfigOverflowError as exc:
-        raise LLMConfigOverflowError(str(exc)) from exc
-    effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
-    ctx_meta = EnrichContextMetadata(
-        model_name=effective_model,
-        prompt_config_id=sys_prompt.id,
-        user_prompt_config_id=usr_prompt.id,
-        interest_profile_version=profile_version,
-        prompt_truncated=built.prompt_truncated,
-    )
-    if context_holder is not None:
-        context_holder.clear()
-        context_holder.append(ctx_meta)
+        logger.warning(
+            "enrich_prompt_context_overflow_recovering",
+            extra={
+                "item_id": str(item_id),
+                "estimated_prompt_tokens": built.estimated_prompt_tokens,
+                "actual_prompt_tokens": last_overflow.actual_prompt_tokens,
+                "previous_article_budget": built.article_budget_tokens,
+                "retry_article_budget": retry_budget,
+            },
+        )
 
-    call_result = await llm_adapter.enrich(
-        built.messages,
-        model=effective_model,
-        estimated_prompt_tokens=built.estimated_prompt_tokens,
-        estimated_system_tokens=built.estimated_system_tokens,
-    )
+        # 1. Shrunk-article retry scaled by runtime's actual token count (or half budget)
+        if retry_budget >= MIN_ARTICLE_CONTENT_TOKENS and built.article_estimated_tokens > 0:
+            built = _build_prompt(
+                article_budget_override=retry_budget,
+                force_prompt_truncated=True,
+            )
+            ctx_meta = _update_ctx(built)
+            try:
+                call_result = await llm_adapter.enrich(
+                    built.messages,
+                    model=effective_model,
+                    estimated_prompt_tokens=built.estimated_prompt_tokens,
+                    estimated_system_tokens=built.estimated_system_tokens,
+                )
+            except (LLMContextLengthError, LLMContextTruncatedError) as retry_exc:
+                last_overflow = retry_exc
+
+        # 2. Summary-only fallback (title + metadata + stripped RSS summary, marked truncated)
+        if call_result is None:
+            used_extracted = item_row.extraction_status == "ok" and bool(
+                item_row.extracted_text and item_row.extracted_text.strip()
+            )
+            summary_plain = strip_html_to_plain_text(item_row.raw_summary)
+            if summary_plain:
+                summary_cap = SUMMARY_FALLBACK_MAX_TOKENS
+                if not used_extracted and built.article_estimated_tokens > 0:
+                    summary_cap = min(
+                        SUMMARY_FALLBACK_MAX_TOKENS,
+                        max(0, min(retry_budget, built.article_estimated_tokens - 1)),
+                    )
+                if summary_cap >= 64:
+                    built = _build_prompt(
+                        summary_only=True,
+                        article_budget_override=summary_cap,
+                        force_prompt_truncated=True,
+                    )
+                    ctx_meta = _update_ctx(built)
+                    try:
+                        call_result = await llm_adapter.enrich(
+                            built.messages,
+                            model=effective_model,
+                            estimated_prompt_tokens=built.estimated_prompt_tokens,
+                            estimated_system_tokens=built.estimated_system_tokens,
+                        )
+                    except (LLMContextLengthError, LLMContextTruncatedError) as sum_exc:
+                        last_overflow = sum_exc
+
+        # 3. Metadata-only fallback when summary also overflowed or was absent
+        if call_result is None and built.article_estimated_tokens > 0:
+            built = _build_prompt(
+                summary_only=True,
+                article_budget_override=0,
+                force_prompt_truncated=True,
+            )
+            ctx_meta = _update_ctx(built)
+            try:
+                call_result = await llm_adapter.enrich(
+                    built.messages,
+                    model=effective_model,
+                    estimated_prompt_tokens=built.estimated_prompt_tokens,
+                    estimated_system_tokens=built.estimated_system_tokens,
+                )
+            except (LLMContextLengthError, LLMContextTruncatedError) as meta_exc:
+                last_overflow = meta_exc
+
+        # 4. Overflow even with no article content -> fixed prompt sections exceed server context
+        if call_result is None:
+            raise LLMConfigOverflowError(
+                "Fixed prompt sections overflow runtime context even without article content: "
+                f"{last_overflow}"
+            ) from last_overflow
+
     metrics: LLMCallMetrics = call_result.metrics
     output = call_result.output
     duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))

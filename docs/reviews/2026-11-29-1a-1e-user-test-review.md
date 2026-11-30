@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved. **`Y-10` added 2026-11-30** (enrichment fails permanently when the prompt overflows the context). **Live test closed 2026-11-30** and the backend stopped (see *Trial close-out* at the end). Open for Antigravity: **`Y-09`, `Y-10`**.
+- **Status**: `Addressed (2026-11-30) — awaiting verification` (for `Y-09`, `Y-10`; `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30). Pass 1/2 verified `Y-01`–`Y-08` and follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`. Reopened 2026-11-29 19:50 for `Y-09` and extended 2026-11-30 for `Y-10`; both `Y-09` and `Y-10` are now addressed with revert-proven tests and synced docs, ready for Claude Code's verification pass.
 
 ## Review outcome
 
@@ -743,3 +743,61 @@ This is a live user test, not a code review: no code was changed, and `make chec
 
   For a completely fresh start instead (the owner's option from the earlier shutdown), restore from the newest dump with the production restore runbook. Don't remove the volume unless a fresh database is wanted.
 - **Next:** after `Y-09` and `Y-10` are fixed, verified and merged, the `1f` design starts.
+
+---
+
+## Resolutions (2026-11-30 — Y-09 & Y-10 — Antigravity)
+
+- **Y-09 (Minor)** — Fixed.
+  - **Ordered migration before starting services**:
+    - `Makefile:98-114`: `make up` now runs `docker compose build api web` → `docker compose up -d --wait db` → `docker compose run --rm -T api smartrss db migrate` → `docker compose up -d --wait`, so migrations always finish before `api`, `worker`, or `web` start. `make migrate` also runs `docker compose up -d --wait db` → `docker compose run --rm -T api smartrss db migrate` so standalone migrations work whether `api` is running or stopped.
+    - `scripts/setup-server.sh:340-366`: updated to the identical order (`build api web` → `up -d --wait db` → `run --rm -T api smartrss db migrate` → `up -d --wait api` → backfills → `up -d --wait`).
+  - **Runtime schema-version guard (API & worker)**:
+    - Added [`backend/src/smartrss/db/schema_version.py`](../../backend/src/smartrss/db/schema_version.py) (`SchemaVersionChecker`, `classify_schema_revisions`, `load_expected_alembic_revisions`, 5 s TTL cache) comparing PostgreSQL `alembic_version` against the shipped Alembic heads. Handles empty/missing `alembic_version` table (`42P01`) as `behind`, ancestor revisions as `behind`, unknown future revisions as `ahead`, and logs `schema_behind`, `schema_ahead`, and recovery `schema_ready`.
+    - **API**: `HealthResponse` (`backend/src/smartrss/api/schemas.py:17-26`, mirrored as optional `schema?` in `frontend/src/types/api.ts:22-27`) and `GET /api/v1/health` (`backend/src/smartrss/api/routes/health.py:16-55`) report `status: "degraded", db: "ok", schema: "behind"` with HTTP `503` when behind, and `schema: "ahead"` with HTTP `200` when ahead. Added `SchemaVersionGuardMiddleware` (`backend/src/smartrss/security/middleware.py:155-199`, wired in `backend/src/smartrss/api/app.py:97-105` after CORS/NoStore) so every DB-backed `/api/v1/*` route returns HTTP `503` with `Retry-After: 5` and `schema: "behind"` instead of `500` (exempting `GET/HEAD /api/v1/health` and non-`/api/v1/` paths).
+    - **Worker**: guarded `run_worker_once` (`backend/src/smartrss/worker/runner.py:475-486`), `run_worker_daemon` startup + `_scheduler_loop` + `_reaper_loop` + `_io_worker_loop` (`runner.py:798-908`), and `run_llm_daemon_loop` (`backend/src/smartrss/worker/llm_slot.py:777-790`). While `behind`, the worker logs `schema_behind`, claims 0 jobs, dispatches 0 schedules, reaps 0 jobs, records 0 feed errors, and automatically resumes once `alembic upgrade head` completes.
+  - **Owner decision needed (`schema: ahead` / rollback)**: when the database revision is *ahead* of the running code, `SchemaVersionChecker` logs `schema_ahead` and `/api/v1/health` reports `schema: "ahead"`, without blocking API requests or worker jobs. Please confirm whether `schema: ahead` should remain warn-only or also block traffic/jobs.
+  - **Tests**:
+    - Unit/script: `test_y09_classify_schema_revisions_ok_behind_ahead`, `test_y09_make_up_and_migrate_run_migration_before_starting_services` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py`), updated `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` (`backend/tests/unit/test_1d_ops_setup_and_backup.py`).
+    - Real-PG integration: `test_y09_worker_daemon_and_run_once_block_on_0005_schema_and_resume`, `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` (`backend/tests/integration/test_1a_1e_user_test_y_regressions.py`), updated `test_1d_t06b_app_boots_cleanly_against_0003_schema` (`backend/tests/integration/test_1d_enrichment_pipeline.py`).
+  - **Revert-proof evidence (all 10 paths verified independently and restored byte-identically)**:
+    1. Reverted `Makefile` `up` order → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`ValueError: 'compose up -d --wait db' is not in list`).
+    2. Reverted `Makefile` `migrate` to `exec` → `test_y09_make_up_and_migrate_run_migration_before_starting_services` failed (`AssertionError`).
+    3. Reverted `scripts/setup-server.sh` to `up db api` + `exec migrate` → `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` failed (`ValueError: 'compose up -d --wait db' is not in list`).
+    4. Disabled `health.py` `schema_res.status == "behind"` branch → `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` failed (`assert 200 == 503`).
+    5. Disabled `SchemaVersionGuardMiddleware` `status_res.is_behind` check → `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` failed (`assert 200 == 503`).
+    6. Disabled `run_worker_once` `schema_status.is_behind` guard → `test_y09_worker_daemon_and_run_once_block_on_0005_schema_and_resume` failed (`assert 'partial' == 'failed'`).
+    7. Disabled daemon `_scheduler_loop` guard → failed (`AssertionError: Scheduler dispatched poll_feed while behind; assert 1 == 0`).
+    8. Disabled daemon `_reaper_loop` guard → failed (`AssertionError: Reaper touched stale job while schema behind`).
+    9. Disabled daemon `_io_worker_loop` guard → failed (`AssertionError: HTTP poll executed while behind`).
+    10. Disabled `run_llm_daemon_loop` guard → failed (`AssertionError: enrich_item job claimed while behind`).
+    Restored all 10 paths; all tests pass and fixed lines are covered.
+  - **Docs & checklist synced**: `README.md`, `docs/design/1d-ops-setup-and-cli.md`, `docs/review-checklist.md` (added `D8`).
+
+- **Y-10 (Minor)** — Fixed.
+  - **Density-aware estimator & truncation**: `backend/src/smartrss/llm/prompts.py:151-242` adds `estimate_bytes_per_token(text)` keeping normal English prose at `3.5` bytes/token (dense-char share `<= 15%`) and smoothly lowering to `2.0` bytes/token (at `>= 45%` dense share for Markdown tables, advisory IDs, digits, punctuation, code/JSON, and non-ASCII text). Both `truncate_head_to_tokens` and `truncate_head_tail_to_tokens` size slices using the density-adjusted ratio and tighten once if the kept slices are denser than the dropped text.
+  - **Overflow count parsing & HTTP 400 drift logging**: `backend/src/smartrss/llm/profiles.py:105-123` adds `parse_context_length_tokens(body)` extracting `(actual_prompt_tokens, context_limit_tokens)` from Ollama/llama.cpp overflow strings (e.g. `request (8860 tokens) exceeds the available context size (8192 tokens)`). `backend/src/smartrss/llm/adapter.py:79-105, 533-570, 674-680, 710-720` attaches `(actual_prompt_tokens, context_limit_tokens, http_status)` to `LLMContextLengthError` and `LLMContextTruncatedError`, and emits structured warning `llm_prompt_token_estimate_drift` on HTTP 400 overflows when `estimated_prompt_tokens > 0`.
+  - **In-job shrink-retry & graceful fallback**: `backend/src/smartrss/llm/prompts.py:244-286, 360-505` adds `compute_overflow_retry_article_budget(...)` (`estimated / actual × 0.90`, or halved when count is absent) plus `article_budget_override`, `summary_only`, and `force_prompt_truncated` options on `build_enrichment_prompt`. `backend/src/smartrss/worker/stages/enrich_item.py:709-860` recovers inside a single job attempt on `LLMContextLengthError` and `LLMContextTruncatedError`: (1) shrinks article budget and retries once with head+tail truncation if `>= MIN_ARTICLE_CONTENT_TOKENS` (`512`); (2) falls back to `summary_only=True` (title + metadata + stripped RSS summary, capped and tightened below prior body size on `fallback_rss` items); (3) falls back to metadata-only (`article_budget_override=0`) if the summary itself overflows; always storing `status='completed', prompt_truncated=True` in 1 job attempt; (4) escalates to Class 1 `LLMConfigOverflowError` (slot-level config error, never dead-lettering) only if the runtime still overflows with zero article content. Updated `backend/src/smartrss/worker/llm_slot.py:655-660` accordingly.
+  - **Fixture & Tests**:
+    - Recorded LWN-style dense Markdown security table fixture: [`backend/tests/fixtures/llm/lwn_security_table.md`](../../backend/tests/fixtures/llm/lwn_security_table.md) (23,452 bytes, 250 advisory rows).
+    - Unit/boundary: `test_y10_dense_text_estimator_and_truncation`, `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture`, `test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow` (`backend/tests/unit/test_1a_1e_user_test_y_findings.py`).
+    - Real-PG integration: `test_y10_enrich_item_shrink_retry_recovers_on_400_and_silent_truncation`, `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` (`backend/tests/integration/test_1a_1e_user_test_y_regressions.py`), updated `test_1d_t10_fast_dead_letter_q2_preservation_and_readiness_lag` (`backend/tests/integration/test_1d_enrichment_pipeline.py`).
+  - **Revert-proof evidence (all 10 paths verified independently and restored byte-identically)**:
+    1. Disabled `parse_context_length_tokens` actual-token regex → `test_y10_dense_text_estimator_and_truncation` failed (`assert (None, 8192) == (8860, 8192)`).
+    2. Disabled `estimate_bytes_per_token` density reduction → `test_y10_dense_text_estimator_and_truncation` failed (`assert 3.5 == 2.0`).
+    3. Reverted `truncate_head_tail_to_tokens` to naive `3.5` bytes/token → `test_y10_dense_text_estimator_and_truncation` failed (`assert 6650 <= 3800`).
+    4. Disabled `compute_overflow_retry_article_budget` ratio scaling → `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture` failed (`assert 3762 == 1763`).
+    5. Disabled `summary_only` extraction bypass in `build_enrichment_prompt` → `test_y10_overflow_retry_budget_scaling_and_builder_with_lwn_fixture` failed (`'DLA-4900-1'` leaked into summary-only prompt).
+    6. Disabled HTTP 400 `llm_prompt_token_estimate_drift` warning in `adapter.py` → `test_y10_adapter_logs_drift_warning_and_parses_counts_on_400_overflow` failed (`assert 0 == 1`).
+    7. Disabled `enrich_item.py` shrunk-article retry branch → `test_y10_enrich_item_shrink_retry_recovers_on_400_and_silent_truncation` failed (`'[... middle truncated ...]'` missing).
+    8. Disabled `enrich_item.py` summary-only fallback branch → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (RSS summary missing from fallback prompt).
+    9. Disabled `enrich_item.py` metadata-only fallback branch → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (`assert 'config_overflow' is None`).
+    10. Reverted fixed-section overflow escalation from `LLMConfigOverflowError` to raw `last_overflow` → `test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow` failed (`assert None == 'config_overflow'`).
+    Restored all 10 paths; all tests pass and fixed lines are covered.
+  - **Docs & checklist synced**: `docs/design/1d-llm-adapter-and-enrichment.md` (§4.2 step 5, §4.3 taxonomy, §5.3 estimator, §6.4 steps 3 & 5, `1d-T10`), `docs/review-checklist.md` (added `E5`).
+
+- **`make check` summary (2026-11-30)**:
+  - `ruff check` / `ruff format --check` / `mypy src`: all clean (70 source files, 125 formatted files).
+  - Backend: **323 passed**, 2 deselected (`live_llm`), total coverage **92.77%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`security/middleware.py` 92.47%, `llm/adapter.py` 92.73%, `llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.45%, `worker/stages/enrich_item.py` 94.62%). Zero leftover scratch databases on `db-test`.
+  - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
+  - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.

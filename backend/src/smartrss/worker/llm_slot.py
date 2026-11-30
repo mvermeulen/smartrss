@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from smartrss.config import Settings, get_settings
 from smartrss.db.models import AppSettings, Item, Job, PromptConfig
+from smartrss.db.schema_version import SchemaVersionChecker
 from smartrss.db.sync_log import execute_synced
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.jobs.queue import (
@@ -39,7 +40,6 @@ from smartrss.llm.adapter import (
     LLMClientError,
     LLMConfigOverflowError,
     LLMContextLengthError,
-    LLMContextTruncatedError,
     LLMModelNotFoundError,
     LLMResponseTooLargeError,
     LLMUnavailableError,
@@ -654,10 +654,10 @@ async def execute_enrich_job_with_breaker(
     except (
         EnrichmentParseError,
         LLMResponseTooLargeError,
-        LLMContextLengthError,
-        LLMContextTruncatedError,
     ) as exc:
-        # Class 2: Item-deterministic -> permanent=True fast dead-letter in 1 attempt (W-09)
+        # Class 2: Item-deterministic -> permanent=True fast dead-letter in 1 attempt (W-09).
+        # Note (Y-10): LLMContextLengthError & LLMContextTruncatedError are recovered inside
+        # run_enrich_item (shrink-retry -> summary-only -> metadata-only -> LLMConfigOverflowError).
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
         ctx = ctx_holder[0] if ctx_holder else EnrichContextMetadata()
         err_metrics = exc.metrics if isinstance(exc, EnrichmentParseError) else None
@@ -761,18 +761,28 @@ async def run_llm_daemon_loop(
     idle_poll_seconds: float = 1.0,
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+    schema_checker: SchemaVersionChecker | None = None,
 ) -> None:
     """Dedicated single-concurrency daemon loop for cluster_item + enrich_item (1e §6.2)."""
     cfg = settings or get_settings()
     chat_breaker = breaker or LLMCircuitBreaker()
     slot_embed_breaker = embed_breaker or LLMCircuitBreaker()
-
-    if not cfg.embed_configured:
-        # X-11: Clear any stale worker-owned embed outage marker when embeddings are disabled
-        await clear_worker_embed_outage(session_factory)
+    checker = schema_checker or SchemaVersionChecker()
+    embed_outage_cleared = cfg.embed_configured
 
     while not stop.is_set():
         try:
+            schema_status = await checker.check(engine)
+            if schema_status.is_behind:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                continue
+
+            if not embed_outage_cleared:
+                # X-11: Clear any stale worker-owned embed outage marker when embeddings disabled
+                await clear_worker_embed_outage(session_factory)
+                embed_outage_cleared = True
+
             now_mono = time.monotonic()
 
             # 1. Independent breaker probes (embed & chat never block each other, J-04)

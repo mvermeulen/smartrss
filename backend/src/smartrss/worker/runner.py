@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from smartrss.config import Settings, get_settings
 from smartrss.db.models import Job
+from smartrss.db.schema_version import DEFAULT_SCHEMA_CACHE_SECONDS, SchemaVersionChecker
 from smartrss.jobs.locks import LOCK_RUN_ONCE, advisory_session_lock
 from smartrss.jobs.metrics import create_pipeline_run, finalize_pipeline_run
 from smartrss.jobs.queue import (
@@ -450,6 +451,7 @@ async def run_worker_once(
     llm_adapter: LLMAdapter | None = None,
     settings: Settings | None = None,
     install_signals: bool = True,
+    schema_checker: SchemaVersionChecker | None = None,
 ) -> RunOnceSummary:
     """Execute a single cron-friendly batch run under LOCK_RUN_ONCE (§8.3, 1d §6.1, §6.5)."""
     if stage not in STAGE_TO_JOB_TYPES:
@@ -464,12 +466,25 @@ async def run_worker_once(
     limiter = rate_limiter or DomainRateLimiter()
     owns_adapter = llm_adapter is None
     active_adapter = llm_adapter or LLMAdapter(cfg)
+    checker = schema_checker or SchemaVersionChecker()
 
     try:
         async with advisory_session_lock(engine, LOCK_RUN_ONCE) as acquired:
             if not acquired:
                 logger.info("worker_run_once_skipped_locked")
                 return RunOnceSummary(status="skipped_locked", exit_code=0, stages=list(job_types))
+
+            schema_status = await checker.check(engine, force=True)
+            if schema_status.is_behind:
+                return RunOnceSummary(
+                    status="failed",
+                    exit_code=1,
+                    stages=list(job_types),
+                    notes=(
+                        f"schema_behind: current={list(schema_status.current_revisions)}, "
+                        f"expected={list(schema_status.expected_revisions)}"
+                    ),
+                )
 
             started = time.monotonic()
 
@@ -762,6 +777,8 @@ async def run_worker_daemon(
     idle_poll_seconds: float = 1.0,
     llm_adapter: LLMAdapter | None = None,
     settings: Settings | None = None,
+    schema_checker: SchemaVersionChecker | None = None,
+    schema_cache_seconds: float = DEFAULT_SCHEMA_CACHE_SECONDS,
 ) -> None:
     """Run continuous daemon supervisor: scheduler, reaper, I/O pool + 1 LLM slot."""
     cfg = settings or get_settings()
@@ -770,24 +787,39 @@ async def run_worker_daemon(
     rate_limiter = DomainRateLimiter()
     in_flight: dict[str, tuple[int, int]] = {}  # slot_worker_id -> (job_id, attempt)
 
-    # Best-effort prompt seeding on worker startup (never crashes on pre-migration schema, W-06)
-    try:
-        async with session_factory() as session:
-            await ensure_default_prompts(session)
-            await session.commit()
-    except ProgrammingError:
-        logger.warning("prompt_seed_skipped_schema_not_ready")
-    except Exception:
-        logger.exception("Best-effort prompt seeding failed on worker startup")
+    resolved_engine = engine
+    if resolved_engine is None:
+        bound = session_factory.kw.get("bind")
+        if isinstance(bound, AsyncEngine):
+            resolved_engine = bound
+    if resolved_engine is None:
+        raise RuntimeError(
+            "run_worker_daemon requires an AsyncEngine via engine= or session_factory bind"
+        )
+
+    checker = schema_checker or SchemaVersionChecker(cache_seconds=schema_cache_seconds)
+    startup_schema = await checker.check(resolved_engine, force=True)
+
+    # Best-effort prompt seeding on worker startup (skipped when schema is behind, W-06, Y-09)
+    if not startup_schema.is_behind:
+        try:
+            async with session_factory() as session:
+                await ensure_default_prompts(session)
+                await session.commit()
+        except ProgrammingError:
+            logger.warning("prompt_seed_skipped_schema_not_ready")
+        except Exception:
+            logger.exception("Best-effort prompt seeding failed on worker startup")
 
     owns_adapter = llm_adapter is None
     active_adapter = llm_adapter or LLMAdapter(cfg)
     effective_model = cfg.llm_chat_model
-    try:
-        async with session_factory() as session:
-            effective_model = await load_effective_model(session, cfg)
-    except Exception as exc:
-        logger.debug("Using default LLM_CHAT_MODEL for startup health check: %s", exc)
+    if not startup_schema.is_behind:
+        try:
+            async with session_factory() as session:
+                effective_model = await load_effective_model(session, cfg)
+        except Exception as exc:
+            logger.debug("Using default LLM_CHAT_MODEL for startup health check: %s", exc)
     startup_health = await active_adapter.check_llm_health(force=True, model=effective_model)
     logger.info(
         "llm_startup_health",
@@ -813,16 +845,6 @@ async def run_worker_daemon(
         },
     )
 
-    resolved_engine = engine
-    if resolved_engine is None:
-        bound = session_factory.kw.get("bind")
-        if isinstance(bound, AsyncEngine):
-            resolved_engine = bound
-    if resolved_engine is None:
-        raise RuntimeError(
-            "run_worker_daemon requires an AsyncEngine via engine= or session_factory bind"
-        )
-
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
     if shutdown_event is None:
@@ -834,6 +856,14 @@ async def run_worker_daemon(
     async def _scheduler_loop() -> None:
         last_expire_dispatch = 0.0
         while not stop.is_set():
+            schema_res = await checker.check(resolved_engine)
+            if schema_res.is_behind:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=min(poll_interval_seconds, max(idle_poll_seconds, 0.2)),
+                    )
+                continue
             now_mono = time.monotonic()
             include_expire = (now_mono - last_expire_dispatch) >= EXPIRE_DISPATCH_INTERVAL_SECONDS
             try:
@@ -849,6 +879,14 @@ async def run_worker_daemon(
 
     async def _reaper_loop() -> None:
         while not stop.is_set():
+            schema_res = await checker.check(resolved_engine)
+            if schema_res.is_behind:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=min(REAPER_INTERVAL_SECONDS, max(idle_poll_seconds, 0.2)),
+                    )
+                continue
             try:
                 await _reap_stale_leases_with_handlers(session_factory)
             except Exception:
@@ -859,6 +897,11 @@ async def run_worker_daemon(
     async def _io_worker_loop(slot_idx: int) -> None:
         slot_worker_id = f"{worker_prefix}:io:{slot_idx}"
         while not stop.is_set():
+            schema_res = await checker.check(resolved_engine)
+            if schema_res.is_behind:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                continue
             job: Job | None = None
             try:
                 async with session_factory() as session:
@@ -926,6 +969,7 @@ async def run_worker_daemon(
             embed_breaker=LLMCircuitBreaker(),
             idle_poll_seconds=idle_poll_seconds,
             heartbeat_interval_seconds=heartbeat_interval_seconds,
+            schema_checker=checker,
         )
     )
     stop_task = asyncio.create_task(stop.wait())

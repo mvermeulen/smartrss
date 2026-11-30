@@ -16,6 +16,17 @@ _CONTEXT_LENGTH_RE = re.compile(
     r"too\s+large\s+to\s+process.*batch\s+size)",
     re.IGNORECASE,
 )
+_ACTUAL_TOKENS_RE = re.compile(
+    r"(?:(?:request|input|prompt)\s*\(\s*(\d+)\s*tokens?\s*\)|"
+    r"(?:resulted\s+in|too\s+long[:\s]+)\s*(\d+)\s*tokens?)",
+    re.IGNORECASE,
+)
+_CONTEXT_LIMIT_RE = re.compile(
+    r"(?:(?:available\s+|maximum\s+)?context\s+(?:size|length|window)\s*"
+    r"(?:\(\s*(\d+)\s*tokens?\s*\)|is\s+(\d+)\s*tokens?)|"
+    r"n_ctx\s*[=:]\s*(\d+))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +101,25 @@ def is_thinking_unsupported_400(runtime: LLMRuntimeName, body: str) -> bool:
 def is_context_length_400(body: str) -> bool:
     """Return True iff HTTP 400 body indicates prompt/context length overflow (W-07, W-09)."""
     return bool(_CONTEXT_LENGTH_RE.search(body))
+
+
+def parse_context_length_tokens(body: str) -> tuple[int | None, int | None]:
+    """Extract (actual_prompt_tokens, context_limit_tokens) from runtime overflow body (Y-10)."""
+    actual: int | None = None
+    m_actual = _ACTUAL_TOKENS_RE.search(body)
+    if m_actual is not None:
+        raw = m_actual.group(1) or m_actual.group(2)
+        if raw:
+            actual = int(raw)
+
+    limit: int | None = None
+    m_limit = _CONTEXT_LIMIT_RE.search(body)
+    if m_limit is not None:
+        raw_lim = m_limit.group(1) or m_limit.group(2) or m_limit.group(3)
+        if raw_lim:
+            limit = int(raw_lim)
+
+    return actual, limit
 
 
 def normalize_client_error_signature(status_code: int, body: str) -> tuple[int, str]:

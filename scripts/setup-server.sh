@@ -337,16 +337,19 @@ else
   fi
 fi
 
-# 4. Build shared backend + web images, start db+api, migrate, then start remaining services (O-01, O-10)
+# 4. Build shared backend + web images, start db, migrate BEFORE starting api/worker/web (O-01, O-10, Y-09)
 cd "$REPO_ROOT"
 echo "[setup] Building backend (shared by api & worker) and web images..."
 docker compose build api web
 
-echo "[setup] Starting db and api..."
-docker compose up -d --wait db api
+echo "[setup] Starting db..."
+docker compose up -d --wait db
 
 echo "[setup] Running database migrations..."
-docker compose exec -T api smartrss db migrate
+docker compose run --rm -T api smartrss db migrate
+
+echo "[setup] Starting api..."
+docker compose up -d --wait api
 
 echo "[setup] Enqueuing idempotent story-clustering backfill for unclustered working-set items..."
 docker compose exec -T api smartrss cluster backfill --scope working-set

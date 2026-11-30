@@ -15,8 +15,14 @@ from smartrss.sync.schemas import ItemEnrichmentDTO, SyncClusterDTO, SyncItemDTO
 
 
 class HealthResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     status: Literal["ok", "degraded"]
     db: Literal["ok", "error"]
+    schema_status: Literal["ok", "behind", "ahead", "error"] = Field(
+        default="ok",
+        alias="schema",
+    )
     version: str
 
 

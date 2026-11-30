@@ -5,21 +5,37 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
+from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from smartrss.db.schema_version import SchemaVersionChecker
 
 MUTATION_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-async def _send_json_error(send: Send, status: int, detail: str) -> None:
-    body = json.dumps({"detail": detail}).encode("utf-8")
+async def _send_json_error(
+    send: Send,
+    status: int,
+    detail: str,
+    *,
+    extra_body: dict[str, object] | None = None,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
+    payload: dict[str, object] = {"detail": detail}
+    if extra_body:
+        payload.update(extra_body)
+    body = json.dumps(payload).encode("utf-8")
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
     await send(
         {
             "type": "http.response.start",
             "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
+            "headers": headers,
         }
     )
     await send({"type": "http.response.body", "body": body})
@@ -133,6 +149,54 @@ class JsonMutationGuardMiddleware:
                 send,
                 415,
                 "Unsupported Media Type: Content-Type application/json is required",
+            )
+            return
+
+        await self.app(scope, receive, send)
+
+
+class SchemaVersionGuardMiddleware:
+    """Reject DB-backed API routes with 503 Retry-After when alembic_version is behind head (Y-09).
+
+    Exempts GET/HEAD /api/v1/health so operators and Docker healthchecks see `schema: "behind"`.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        engine: AsyncEngine,
+        checker: SchemaVersionChecker,
+    ) -> None:
+        self.app = app
+        self.engine = engine
+        self.checker = checker
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "").upper()
+        path = scope.get("path", "")
+        if not path.startswith("/api/v1/") or (
+            method in ("GET", "HEAD") and path == "/api/v1/health"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        status_res = await self.checker.check(self.engine)
+        if status_res.is_behind:
+            await _send_json_error(
+                send,
+                503,
+                "Database schema is behind application version; run smartrss db migrate.",
+                extra_body={
+                    "schema": "behind",
+                    "current_revisions": list(status_res.current_revisions),
+                    "expected_revisions": list(status_res.expected_revisions),
+                },
+                extra_headers=[(b"retry-after", b"5")],
             )
             return
 

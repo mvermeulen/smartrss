@@ -1708,3 +1708,899 @@ async def test_y08_f1_restore_drill_fails_on_mismatched_pgvector_dims(
             )
             conn.execute(sa.text(f'DROP DATABASE IF EXISTS "{src_db}"'))
         admin_engine.dispose()
+
+
+async def test_y09_worker_daemon_and_run_once_block_on_0005_schema_and_resume(
+    test_db_url: str,
+    db_engine: AsyncEngine,
+) -> None:
+    """Y-09: With DB at 0005 (missing items.extracted_body_hash), run_worker_once,
+    run_worker_daemon (scheduler/reaper/IO/LLM), and run_llm_daemon_loop log `schema_behind`,
+    claim 0 jobs, leave feeds.consecutive_errors == 0, and automatically resume after
+    `alembic upgrade head`."""
+    import asyncio
+    import logging
+
+    from alembic import command as alembic_command
+    from tests.conftest import make_alembic_config, make_rss_xml
+
+    from smartrss.db.engine import build_engine, build_sessionmaker
+    from smartrss.db.schema_version import SchemaVersionChecker
+    from smartrss.worker.llm_slot import run_llm_daemon_loop
+    from smartrss.worker.runner import run_worker_daemon, run_worker_once
+
+    logged_messages: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            logged_messages.append(record.getMessage())
+
+    schema_logger = logging.getLogger("smartrss.db.schema_version")
+    list_handler = _ListHandler(level=logging.INFO)
+
+    scratch_db = f"smartrss_y09_wrk_{uuid.uuid4().hex[:8]}"
+    base_url = test_db_url.rsplit("/", 1)[0]
+    admin_url = f"{base_url}/postgres"
+    scratch_url = f"{base_url}/{scratch_db}"
+
+    admin_engine = sa.create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(sa.text(f'CREATE DATABASE "{scratch_db}"'))
+        cfg = make_alembic_config(scratch_url)
+        alembic_command.upgrade(cfg, "0005_milestone_1e_clustering")
+
+        eng = build_engine(scratch_url, strict_sync_guard=False)
+        fac = build_sessionmaker(eng, strict_sync_guard=False)
+        try:
+            feed_id = uuid.uuid4()
+            due_feed_id = uuid.uuid4()
+            item_id = uuid.uuid4()
+            # Seed a feed with a queued poll_feed job, a second due feed with NO queued job
+            # (proving _scheduler_loop stays blocked), a stale running job (proving _reaper_loop
+            # stays blocked), and a queued enrich_item job (proving LLM loop stays blocked).
+            async with eng.begin() as conn:
+                await conn.execute(
+                    sa.text(
+                        "INSERT INTO feeds (id, feed_url, title, status, health_state, "
+                        "poll_interval_minutes, consecutive_errors, fetch_full_text, "
+                        "curation_instructions, next_fetch_at, created_at, updated_at) "
+                        "VALUES (:fid, 'https://y09.example.com/rss.xml', 'Y09 Feed', 'active', "
+                        "'healthy', 60, 0, false, '', now() - interval '10 minutes', "
+                        "now(), now()), "
+                        "(:fid2, 'https://y09-due.example.com/rss.xml', 'Y09 Due Feed', 'active', "
+                        "'healthy', 60, 0, false, '', now() - interval '10 minutes', "
+                        "now(), now())"
+                    ),
+                    {"fid": feed_id, "fid2": due_feed_id},
+                )
+                await conn.execute(
+                    sa.text(
+                        "INSERT INTO items (id, feed_id, guid, canonical_url, raw_url, title, "
+                        "raw_summary, extraction_status, state, is_starred, entry_hash, "
+                        "read_state_updated_at, starred_updated_at, fetched_at, updated_at) "
+                        "VALUES (:iid, :fid, 'y09-item-1', 'https://y09.example.com/1', "
+                        "'https://y09.example.com/1', 'Y09 Article', '<p>Summary</p>', "
+                        "'fallback_rss', 'unread', false, 'ehash-y09', "
+                        "now(), now(), now(), now())"
+                    ),
+                    {"iid": item_id, "fid": feed_id},
+                )
+                poll_job_id = (
+                    await conn.execute(
+                        sa.text(
+                            "INSERT INTO jobs (job_type, status, priority, dedupe_key, feed_id, "
+                            "attempts, max_attempts, run_after, payload, created_at, updated_at) "
+                            "VALUES ('poll_feed', 'queued', 20, :dk, :fid, 0, 5, now(), "
+                            "'{}'::jsonb, now(), now()) RETURNING id"
+                        ),
+                        {"dk": f"feed:{feed_id}", "fid": feed_id},
+                    )
+                ).scalar_one()
+                stale_job_id = (
+                    await conn.execute(
+                        sa.text(
+                            "INSERT INTO jobs (job_type, status, priority, dedupe_key, feed_id, "
+                            "attempts, max_attempts, run_after, locked_by, lease_expires_at, "
+                            "payload, created_at, updated_at) "
+                            "VALUES ('expire_items', 'running', 50, 'expire:y09-stale', NULL, "
+                            "1, 3, now() - interval '20 minutes', 'dead-worker', "
+                            "now() - interval '10 minutes', '{}'::jsonb, now(), now()) RETURNING id"
+                        )
+                    )
+                ).scalar_one()
+                enrich_job_id = (
+                    await conn.execute(
+                        sa.text(
+                            "INSERT INTO jobs (job_type, status, priority, dedupe_key, feed_id, "
+                            "item_id, attempts, max_attempts, run_after, payload, created_at, "
+                            "updated_at) VALUES ('enrich_item', 'queued', 50, :dk, :fid, :iid, "
+                            "0, 3, now(), '{}'::jsonb, now(), now()) RETURNING id"
+                        ),
+                        {"dk": f"item:{item_id}", "fid": feed_id, "iid": item_id},
+                    )
+                ).scalar_one()
+
+            rss_bytes = make_rss_xml(
+                "Y09 Feed",
+                [
+                    {
+                        "title": "Y09 Fresh Entry",
+                        "link": "https://y09.example.com/fresh",
+                        "guid": "y09-fresh",
+                        "summary": "Fresh summary after upgrade.",
+                    }
+                ],
+            )
+            http_stub = StubSafeHttpClient(
+                lambda _u, _h: FetchResult(
+                    status_code=200,
+                    final_url="https://y09.example.com/rss.xml",
+                    permanent_redirect_url=None,
+                    content_type="application/rss+xml",
+                    headers={"content-type": "application/rss+xml"},
+                    body_bytes=rss_bytes,
+                )
+            )
+            llm_stub = ScriptedClusterAdapter(embed_fn=_orthogonal_embed_fn)
+            worker_settings = Settings(
+                DATABASE_URL=scratch_url,
+                LLM_BASE_URL="http://stub-llm.local",
+                LLM_CHAT_MODEL="stub-chat",
+                LLM_EMBED_MODEL="",
+            )
+
+            # 1. Cron mode (run_worker_once) refuses to claim jobs on 0005 schema
+            schema_logger.addHandler(list_handler)
+            prev_level = schema_logger.level
+            schema_logger.setLevel(logging.INFO)
+            try:
+                logged_messages.clear()
+                once_res = await run_worker_once(
+                    eng,
+                    fac,
+                    http_stub,
+                    stage="all",
+                    llm_adapter=llm_stub,
+                    settings=worker_settings,
+                    install_signals=False,
+                )
+                assert once_res.status == "failed"
+                assert once_res.exit_code == 1
+                assert once_res.notes is not None and "schema_behind" in once_res.notes
+                assert any("schema_behind" in m for m in logged_messages)
+                assert http_stub.calls == []
+
+                # 2. Direct run_llm_daemon_loop refuses to claim enrich_item on 0005 schema
+                llm_stop = asyncio.Event()
+                llm_task = asyncio.create_task(
+                    run_llm_daemon_loop(
+                        eng,
+                        fac,
+                        llm_stub,
+                        worker_id="y09-llm-test",
+                        stop=llm_stop,
+                        settings=worker_settings,
+                        idle_poll_seconds=0.05,
+                        schema_checker=SchemaVersionChecker(cache_seconds=0.05),
+                    )
+                )
+                await asyncio.sleep(0.2)
+                llm_stop.set()
+                await llm_task
+                async with eng.connect() as conn:
+                    enr_row = (
+                        await conn.execute(
+                            sa.text("SELECT status, attempts FROM jobs WHERE id = :jid"),
+                            {"jid": enrich_job_id},
+                        )
+                    ).one()
+                    assert enr_row[0] == "queued" and enr_row[1] == 0
+
+                # 3. Full daemon (scheduler + reaper + IO + LLM) claims 0 jobs on 0005, then
+                # automatically resumes once `alembic upgrade head` completes!
+                logged_messages.clear()
+                stop_ev = asyncio.Event()
+                checker = SchemaVersionChecker(cache_seconds=0.05)
+                daemon_task = asyncio.create_task(
+                    run_worker_daemon(
+                        fac,
+                        http_stub,
+                        engine=eng,
+                        concurrency=1,
+                        poll_interval_seconds=0.05,
+                        shutdown_event=stop_ev,
+                        idle_poll_seconds=0.05,
+                        llm_adapter=llm_stub,
+                        settings=worker_settings,
+                        schema_checker=checker,
+                    )
+                )
+                try:
+                    await asyncio.sleep(0.35)
+                    # While still on 0005: 0 jobs claimed, 0 scheduled, 0 reaped, 0 HTTP polls
+                    assert http_stub.calls == []
+                    async with eng.connect() as conn:
+                        p_row = (
+                            await conn.execute(
+                                sa.text("SELECT status, attempts FROM jobs WHERE id = :jid"),
+                                {"jid": poll_job_id},
+                            )
+                        ).one()
+                        due_jobs_cnt = (
+                            await conn.execute(
+                                sa.text(
+                                    "SELECT count(*) FROM jobs WHERE feed_id = :fid2 "
+                                    "AND job_type = 'poll_feed'"
+                                ),
+                                {"fid2": due_feed_id},
+                            )
+                        ).scalar_one()
+                        stale_row = (
+                            await conn.execute(
+                                sa.text("SELECT status, locked_by FROM jobs WHERE id = :jid"),
+                                {"jid": stale_job_id},
+                            )
+                        ).one()
+                        f_row = (
+                            await conn.execute(
+                                sa.text(
+                                    "SELECT consecutive_errors, health_state "
+                                    "FROM feeds WHERE id = :fid"
+                                ),
+                                {"fid": feed_id},
+                            )
+                        ).one()
+                        assert p_row[0] == "queued" and p_row[1] == 0
+                        assert due_jobs_cnt == 0, "Scheduler dispatched poll_feed while behind"
+                        assert stale_row[0] == "running" and stale_row[1] == "dead-worker", (
+                            "Reaper touched stale job while schema behind"
+                        )
+                        assert f_row[0] == 0 and f_row[1] == "healthy"
+                    assert any("schema_behind" in m for m in logged_messages)
+
+                    # Apply migration while daemon is running -> must resume automatically
+                    await asyncio.to_thread(alembic_command.upgrade, cfg, "head")
+
+                    deadline = time.monotonic() + 5.0
+                    poll_done = False
+                    while time.monotonic() < deadline:
+                        async with eng.connect() as conn:
+                            p_status = (
+                                await conn.execute(
+                                    sa.text("SELECT status FROM jobs WHERE id = :jid"),
+                                    {"jid": poll_job_id},
+                                )
+                            ).scalar_one()
+                        if p_status == "done":
+                            poll_done = True
+                            break
+                        await asyncio.sleep(0.05)
+                    assert poll_done, "Daemon did not resume queued poll_feed after migration"
+                    assert len(http_stub.calls) >= 1
+                    assert any("schema_ready" in m for m in logged_messages)
+                    async with eng.connect() as conn:
+                        f_after = (
+                            await conn.execute(
+                                sa.text(
+                                    "SELECT consecutive_errors, health_state "
+                                    "FROM feeds WHERE id = :fid"
+                                ),
+                                {"fid": feed_id},
+                            )
+                        ).one()
+                        assert f_after[0] == 0 and f_after[1] == "healthy"
+                finally:
+                    stop_ev.set()
+                    await daemon_task
+            finally:
+                schema_logger.removeHandler(list_handler)
+                schema_logger.setLevel(prev_level)
+        finally:
+            await eng.dispose()
+    finally:
+        with admin_engine.connect() as conn:
+            conn.execute(
+                sa.text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": scratch_db},
+            )
+            conn.execute(sa.text(f'DROP DATABASE IF EXISTS "{scratch_db}"'))
+        admin_engine.dispose()
+
+
+async def test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead(
+    test_db_url: str,
+    db_engine: AsyncEngine,
+) -> None:
+    """Y-09: API /health reports `schema: behind` (503) and DB-backed routes (/sync/pull,
+    /sync/push) return 503 Retry-After instead of 500 when DB is at 0005; recovers after
+    migration; logs `schema_ahead` when DB revision is ahead of code."""
+    import logging
+
+    import httpx
+    from alembic import command as alembic_command
+    from tests.conftest import make_alembic_config
+
+    from smartrss.api.app import create_app
+    from smartrss.db.engine import build_engine, build_sessionmaker
+    from smartrss.db.schema_version import SchemaVersionChecker
+    from smartrss.security.auth import create_pairing_code, redeem_pairing_code
+
+    logged_messages: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            logged_messages.append(record.getMessage())
+
+    schema_logger = logging.getLogger("smartrss.db.schema_version")
+    list_handler = _ListHandler(level=logging.INFO)
+
+    scratch_db = f"smartrss_y09_api_{uuid.uuid4().hex[:8]}"
+    base_url = test_db_url.rsplit("/", 1)[0]
+    admin_url = f"{base_url}/postgres"
+    scratch_url = f"{base_url}/{scratch_db}"
+
+    admin_engine = sa.create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(sa.text(f'CREATE DATABASE "{scratch_db}"'))
+        cfg = make_alembic_config(scratch_url)
+        alembic_command.upgrade(cfg, "0005_milestone_1e_clustering")
+
+        eng = build_engine(scratch_url, strict_sync_guard=False)
+        fac = build_sessionmaker(eng, strict_sync_guard=False)
+        try:
+            async with fac() as s:
+                created = await create_pairing_code(s, device_name="Y09Client", platform="ubuntu")
+                paired = await redeem_pairing_code(s, raw_code=created.code)
+                epoch = (
+                    await s.execute(sa.text("SELECT instance_epoch FROM sync_state WHERE id = 1"))
+                ).scalar_one()
+                await s.commit()
+                token = paired.bearer_token
+                epoch_str = str(epoch)
+
+            checker = SchemaVersionChecker(cache_seconds=0.05)
+            app = create_app(
+                settings=Settings(
+                    DATABASE_URL=scratch_url,
+                    ALLOWED_HOSTS="localhost,localhost:8080",
+                    CORS_ALLOW_ORIGINS="http://localhost:8080",
+                    SYNCLOG_STRICT_GUARD=False,
+                ),
+                engine=eng,
+                session_factory=fac,
+                schema_checker=checker,
+            )
+            schema_logger.addHandler(list_handler)
+            try:
+                headers = {
+                    "Host": "localhost:8080",
+                    "Origin": "http://localhost:8080",
+                    "Authorization": f"Bearer {token}",
+                }
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://localhost:8080",
+                    headers=headers,
+                ) as client:
+                    # 1. While DB is at 0005: /health -> 503 schema=behind, sync routes -> 503
+                    logged_messages.clear()
+                    r_health = await client.get("/api/v1/health")
+                    assert r_health.status_code == 503
+                    h_body = r_health.json()
+                    assert h_body["status"] == "degraded"
+                    assert h_body["db"] == "ok"
+                    assert h_body["schema"] == "behind"
+
+                    r_pull = await client.get(
+                        "/api/v1/sync/pull",
+                        params={"since_seq": 0, "epoch": epoch_str},
+                    )
+                    assert r_pull.status_code == 503
+                    assert r_pull.headers.get("retry-after") == "5"
+                    assert r_pull.headers.get("cache-control") == "no-store"
+                    assert (
+                        r_pull.headers.get("access-control-allow-origin") == "http://localhost:8080"
+                    )
+                    pull_body = r_pull.json()
+                    assert pull_body["schema"] == "behind"
+                    assert pull_body["current_revisions"] == ["0005_milestone_1e_clustering"]
+
+                    r_push = await client.post(
+                        "/api/v1/sync/push",
+                        headers={"Content-Type": "application/json"},
+                        json={"mutations": []},
+                    )
+                    assert r_push.status_code == 503
+                    assert r_push.json()["schema"] == "behind"
+
+                    # Non-/api/v1/ path still served
+                    r_openapi = await client.get("/openapi.json")
+                    assert r_openapi.status_code == 200
+                    assert any("schema_behind" in m for m in logged_messages)
+
+                    # 2. Migrate to head -> /health returns 200 schema=ok and /sync/pull returns 200
+                    alembic_command.upgrade(cfg, "head")
+                    r_health_ok = await client.get("/api/v1/health")
+                    assert r_health_ok.status_code == 200
+                    assert r_health_ok.json()["status"] == "ok"
+                    assert r_health_ok.json()["schema"] == "ok"
+
+                    r_pull_ok = await client.get(
+                        "/api/v1/sync/pull",
+                        params={"since_seq": 0, "epoch": epoch_str},
+                    )
+                    assert r_pull_ok.status_code == 200
+
+                    # 3. DB ahead of code (rollback) -> logs schema_ahead, /health reports ahead
+                    async with eng.begin() as conn:
+                        await conn.execute(
+                            sa.text(
+                                "UPDATE alembic_version SET version_num = '9999_future_rollback'"
+                            )
+                        )
+                    logged_messages.clear()
+                    r_ahead = await client.get("/api/v1/health")
+                    assert r_ahead.status_code == 200
+                    assert r_ahead.json()["status"] == "ok"
+                    assert r_ahead.json()["schema"] == "ahead"
+                    r_pull_ahead = await client.get(
+                        "/api/v1/sync/pull",
+                        params={"since_seq": 0, "epoch": epoch_str},
+                    )
+                    assert r_pull_ahead.status_code == 200
+                    assert any("schema_ahead" in m for m in logged_messages)
+
+                    # 4. Missing alembic_version table -> treated as behind (503)
+                    async with eng.begin() as conn:
+                        await conn.execute(sa.text("DROP TABLE alembic_version"))
+                    r_missing = await client.get("/api/v1/health")
+                    assert r_missing.status_code == 503
+                    assert r_missing.json()["schema"] == "behind"
+                    r_pull_missing = await client.get(
+                        "/api/v1/sync/pull",
+                        params={"since_seq": 0, "epoch": epoch_str},
+                    )
+                    assert r_pull_missing.status_code == 503
+            finally:
+                schema_logger.removeHandler(list_handler)
+        finally:
+            await eng.dispose()
+    finally:
+        with admin_engine.connect() as conn:
+            conn.execute(
+                sa.text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": scratch_db},
+            )
+            conn.execute(sa.text(f'DROP DATABASE IF EXISTS "{scratch_db}"'))
+        admin_engine.dispose()
+
+
+async def test_y10_enrich_item_shrink_retry_recovers_on_400_and_silent_truncation(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Y-10: On LLMContextLengthError (HTTP 400) or LLMContextTruncatedError, enrich_item
+    shrinks the article budget and retries in the same job: status='completed',
+    prompt_truncated=True, job done in 1 attempt."""
+    from tests.integration.test_1d_enrichment_pipeline import FakeLLMAdapter
+
+    from smartrss.db.models import Job
+    from smartrss.jobs.queue import enqueue_job
+    from smartrss.llm.adapter import LLMContextLengthError, LLMContextTruncatedError
+    from smartrss.worker.llm_slot import LLMCircuitBreaker, execute_enrich_job_with_breaker
+
+    lwn_table = (_FIXTURES_DIR / "llm" / "lwn_security_table.md").read_text(encoding="utf-8")
+    rss_summary = "<p>Weekly Linux distribution security advisory roundup.</p>"
+
+    async with session_factory() as s:
+        feed = Feed(
+            id=uuid.uuid4(),
+            feed_url="https://lwn.example.com/headlines/rss",
+            title="LWN.net",
+            status="active",
+            health_state="healthy",
+            fetch_full_text=True,
+        )
+        s.add(feed)
+        await s.flush()
+
+        item_400 = _make_item(
+            feed,
+            guid="lwn-y10-400",
+            url="https://lwn.example.com/Articles/1001/",
+            title="Security updates for Monday",
+            raw_summary=rss_summary,
+            extracted_text=lwn_table,
+            extraction_status="ok",
+        )
+        item_trunc = _make_item(
+            feed,
+            guid="lwn-y10-trunc",
+            url="https://lwn.example.com/Articles/1002/",
+            title="Security updates for Tuesday",
+            raw_summary=rss_summary,
+            extracted_text=lwn_table,
+            extraction_status="ok",
+        )
+        s.add_all([item_400, item_trunc])
+        await s.flush()
+        await sync_log.record(
+            s,
+            [
+                SyncEvent("feed", feed.id, "upsert"),
+                SyncEvent("item", item_400.id, "upsert"),
+                SyncEvent("item", item_trunc.id, "upsert"),
+            ],
+        )
+        j400_id = await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_400.id}",
+            feed_id=feed.id,
+            item_id=item_400.id,
+        )
+        jtrunc_id = await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_trunc.id}",
+            feed_id=feed.id,
+            item_id=item_trunc.id,
+        )
+        await s.commit()
+
+    # Case 1: First call raises HTTP 400 LLMContextLengthError (8860 tokens), 2nd succeeds
+    seen_prompts_400: list[str] = []
+
+    def _handler_400(messages: list[dict[str, str]], _model: str | None) -> object:
+        seen_prompts_400.append(messages[1]["content"])
+        if len(seen_prompts_400) == 1:
+            return LLMContextLengthError(
+                "LLM context/batch length exceeded (HTTP 400): "
+                "request (8860 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=8860,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        return _fake_call_result(tldr="Monday security advisory roundup across distros.", tier=3)
+
+    breaker = LLMCircuitBreaker()
+    async with session_factory() as s:
+        job_400 = await claim_next_job(s, worker_id="w-y10", job_types=["enrich_item"])
+        await s.commit()
+    assert job_400 is not None and job_400.id == j400_id
+
+    outage = await execute_enrich_job_with_breaker(
+        session_factory,
+        FakeLLMAdapter(handler=_handler_400),
+        job=job_400,
+        worker_id="w-y10",
+        breaker=breaker,
+    )
+    assert outage is None
+    assert not breaker.is_open
+    assert len(seen_prompts_400) == 2
+    assert len(seen_prompts_400[1]) < len(seen_prompts_400[0])
+    assert "[... middle truncated ...]" in seen_prompts_400[1]
+
+    async with session_factory() as s:
+        j_after = await s.get(Job, j400_id)
+        assert j_after is not None and j_after.status == "done" and j_after.attempts == 1
+        enr = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == item_400.id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr.status == "completed"
+        assert enr.prompt_truncated is True
+        assert "Monday security advisory" in (enr.tldr or "")
+
+    # Case 2: First call raises silent LLMContextTruncatedError, 2nd succeeds
+    seen_prompts_trunc: list[str] = []
+
+    def _handler_trunc(messages: list[dict[str, str]], _model: str | None) -> object:
+        seen_prompts_trunc.append(messages[1]["content"])
+        if len(seen_prompts_trunc) == 1:
+            return LLMContextTruncatedError(
+                "Prompt tokens (7400) reached truncation threshold (7168)",
+                actual_prompt_tokens=7400,
+                context_limit_tokens=8192,
+            )
+        return _fake_call_result(tldr="Tuesday security advisory roundup.", tier=3)
+
+    async with session_factory() as s:
+        job_trunc = await claim_next_job(s, worker_id="w-y10", job_types=["enrich_item"])
+        await s.commit()
+    assert job_trunc is not None and job_trunc.id == jtrunc_id
+
+    outage2 = await execute_enrich_job_with_breaker(
+        session_factory,
+        FakeLLMAdapter(handler=_handler_trunc),
+        job=job_trunc,
+        worker_id="w-y10",
+        breaker=breaker,
+    )
+    assert outage2 is None
+    assert len(seen_prompts_trunc) == 2
+    assert len(seen_prompts_trunc[1]) < len(seen_prompts_trunc[0])
+
+    async with session_factory() as s:
+        j2_after = await s.get(Job, jtrunc_id)
+        assert j2_after is not None and j2_after.status == "done" and j2_after.attempts == 1
+        enr2 = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == item_trunc.id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr2.status == "completed"
+        assert enr2.prompt_truncated is True
+
+
+async def test_y10_enrich_item_fallbacks_summary_metadata_and_fixed_config_overflow(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Y-10: (1) Both full and shrunk retry overflow -> summary-only enrichment succeeds;
+    (2) retry budget < MIN_ARTICLE_CONTENT_TOKENS -> jumps directly to summary-only;
+    (3) summary-only also overflows -> metadata-only succeeds;
+    (4) fixed sections alone overflow -> escalates to Class 1 LLMConfigOverflowError (never
+    dead-letters the item)."""
+    from tests.integration.test_1d_enrichment_pipeline import FakeLLMAdapter
+
+    from smartrss.db.models import Job
+    from smartrss.jobs.queue import enqueue_job
+    from smartrss.llm.adapter import LLMContextLengthError
+    from smartrss.worker.llm_slot import LLMCircuitBreaker, execute_enrich_job_with_breaker
+
+    lwn_table = (_FIXTURES_DIR / "llm" / "lwn_security_table.md").read_text(encoding="utf-8")
+    rss_summary = "<p>Compact RSS summary for LWN Monday security updates.</p>"
+
+    async with session_factory() as s:
+        feed = Feed(
+            id=uuid.uuid4(),
+            feed_url="https://lwn-fb.example.com/rss",
+            title="LWN Fallback",
+            status="active",
+            health_state="healthy",
+            fetch_full_text=True,
+        )
+        s.add(feed)
+        await s.flush()
+
+        items = [
+            _make_item(
+                feed,
+                guid=f"lwn-fb-{i}",
+                url=f"https://lwn-fb.example.com/Articles/{i}",
+                title=f"LWN Fallback Case {i}",
+                raw_summary=rss_summary,
+                extracted_text=lwn_table,
+                extraction_status="ok",
+            )
+            for i in range(4)
+        ]
+        # Case 5: fallback_rss item whose raw_summary itself is a dense table that overflows
+        items.append(
+            _make_item(
+                feed,
+                guid="lwn-fb-rss-table",
+                url="https://lwn-fb.example.com/Articles/rss-table",
+                title="LWN Fallback RSS Table",
+                raw_summary=lwn_table,
+                extracted_text=None,
+                extraction_status="fallback_rss",
+            )
+        )
+        s.add_all(items)
+        await s.flush()
+        await sync_log.record(
+            s,
+            [SyncEvent("feed", feed.id, "upsert")]
+            + [SyncEvent("item", it.id, "upsert") for it in items],
+        )
+        job_ids: list[int] = []
+        for idx, it in enumerate(items):
+            jid = await enqueue_job(
+                s,
+                job_type="enrich_item",
+                dedupe_key=f"item:{it.id}",
+                feed_id=feed.id,
+                item_id=it.id,
+                priority=10 + idx,
+            )
+            job_ids.append(jid)
+        await s.commit()
+
+    # 1. Both full and shrunk retry overflow -> 3rd call is summary-only and succeeds
+    calls_1: list[str] = []
+
+    def _h_double_overflow(messages: list[dict[str, str]], _model: str | None) -> object:
+        calls_1.append(messages[1]["content"])
+        if len(calls_1) <= 2:
+            return LLMContextLengthError(
+                "request (9000 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=9000,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        return _fake_call_result(tldr="Summary-only enrichment succeeded.", tier=3)
+
+    breaker = LLMCircuitBreaker()
+    async with session_factory() as s:
+        j1 = await claim_next_job(s, worker_id="w-fb", job_types=["enrich_item"])
+        await s.commit()
+    assert j1 is not None and j1.id == job_ids[0]
+    assert (
+        await execute_enrich_job_with_breaker(
+            session_factory,
+            FakeLLMAdapter(handler=_h_double_overflow),
+            job=j1,
+            worker_id="w-fb",
+            breaker=breaker,
+        )
+        is None
+    )
+    assert len(calls_1) == 3
+    assert "DLA-4900-1" not in calls_1[2]
+    assert "Compact RSS summary for LWN Monday security updates." in calls_1[2]
+    async with session_factory() as s:
+        row1 = await s.get(Job, job_ids[0])
+        assert row1 is not None and row1.status == "done" and row1.attempts == 1
+        enr1 = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == items[0].id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr1.status == "completed" and enr1.prompt_truncated is True
+
+    # 2. Extreme overflow pushes retry_budget < 512 -> skips shrunk retry straight to summary-only
+    calls_2: list[str] = []
+
+    def _h_below_min(messages: list[dict[str, str]], _model: str | None) -> object:
+        calls_2.append(messages[1]["content"])
+        if len(calls_2) == 1:
+            return LLMContextLengthError(
+                "request (80000 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=80000,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        return _fake_call_result(tldr="Direct summary-only succeeded.", tier=3)
+
+    async with session_factory() as s:
+        j2 = await claim_next_job(s, worker_id="w-fb", job_types=["enrich_item"])
+        await s.commit()
+    assert j2 is not None and j2.id == job_ids[1]
+    assert (
+        await execute_enrich_job_with_breaker(
+            session_factory,
+            FakeLLMAdapter(handler=_h_below_min),
+            job=j2,
+            worker_id="w-fb",
+            breaker=breaker,
+        )
+        is None
+    )
+    assert len(calls_2) == 2
+    assert "DLA-4900-1" not in calls_2[1]
+    assert "Compact RSS summary for LWN Monday security updates." in calls_2[1]
+
+    # 3. Full, shrunk, AND summary-only overflow -> 4th call is metadata-only and succeeds
+    calls_3: list[str] = []
+
+    def _h_meta_fallback(messages: list[dict[str, str]], _model: str | None) -> object:
+        calls_3.append(messages[1]["content"])
+        if len(calls_3) <= 3:
+            return LLMContextLengthError(
+                "request (9000 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=9000,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        return _fake_call_result(tldr="Metadata-only enrichment succeeded.", tier=2)
+
+    async with session_factory() as s:
+        j3 = await claim_next_job(s, worker_id="w-fb", job_types=["enrich_item"])
+        await s.commit()
+    assert j3 is not None and j3.id == job_ids[2]
+    assert (
+        await execute_enrich_job_with_breaker(
+            session_factory,
+            FakeLLMAdapter(handler=_h_meta_fallback),
+            job=j3,
+            worker_id="w-fb",
+            breaker=breaker,
+        )
+        is None
+    )
+    assert len(calls_3) == 4
+    assert "omitted due to context length limit" in calls_3[3]
+    async with session_factory() as s:
+        row3 = await s.get(Job, job_ids[2])
+        assert row3 is not None and row3.status == "done" and row3.attempts == 1
+        enr3 = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == items[2].id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr3.status == "completed" and enr3.prompt_truncated is True
+
+    # 4. Even metadata-only (zero article content) overflows -> Class 1 config_overflow
+    async with session_factory() as s:
+        j4 = await claim_next_job(s, worker_id="w-fb", job_types=["enrich_item"])
+        await s.commit()
+    assert j4 is not None and j4.id == job_ids[3]
+    reason = await execute_enrich_job_with_breaker(
+        session_factory,
+        FakeLLMAdapter(
+            handler=lambda _m, _mod: LLMContextLengthError(
+                "request (9000 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=9000,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        ),
+        job=j4,
+        worker_id="w-fb",
+        breaker=breaker,
+    )
+    assert reason == "config_overflow"
+    assert breaker.is_open and breaker.reason == "config_overflow"
+    async with session_factory() as s:
+        row4 = await s.get(Job, job_ids[3])
+        # Released without consuming an attempt (NOT dead-lettered!)
+        assert row4 is not None and row4.status == "queued" and row4.attempts == 0
+        enr4 = (
+            await s.execute(sa.select(ItemEnrichment).where(ItemEnrichment.item_id == items[3].id))
+        ).scalar_one_or_none()
+        assert enr4 is None
+
+    # 5. fallback_rss item whose raw_summary itself is huge/dense -> summary_cap tightens below
+    # previous body size on double overflow and completes cleanly
+    calls_5: list[str] = []
+
+    def _h_rss_table(messages: list[dict[str, str]], _model: str | None) -> object:
+        calls_5.append(messages[1]["content"])
+        if len(calls_5) <= 2:
+            return LLMContextLengthError(
+                "request (9000 tokens) exceeds the available context size (8192 tokens)",
+                actual_prompt_tokens=9000,
+                context_limit_tokens=8192,
+                http_status=400,
+            )
+        return _fake_call_result(tldr="Compact fallback from dense RSS table.", tier=3)
+
+    breaker_5 = LLMCircuitBreaker()
+    async with session_factory() as s:
+        j5 = await claim_next_job(s, worker_id="w-fb", job_types=["enrich_item"])
+        await s.commit()
+    assert j5 is not None and j5.id == job_ids[4]
+    assert (
+        await execute_enrich_job_with_breaker(
+            session_factory,
+            FakeLLMAdapter(handler=_h_rss_table),
+            job=j5,
+            worker_id="w-fb",
+            breaker=breaker_5,
+        )
+        is None
+    )
+    assert len(calls_5) == 3
+    assert len(calls_5[2]) < len(calls_5[1]) < len(calls_5[0])
