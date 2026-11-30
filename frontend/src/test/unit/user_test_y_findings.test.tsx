@@ -253,6 +253,19 @@ describe("Y-04: Read-state filter in Category & Feed views", () => {
     });
     expect(catAll.map((i) => i.id)).toEqual(["it-unread", "it-read", "it-read-only"]);
 
+    // Feed scope + Unread (Y-04-F1): shows only unread items in that feed
+    const feedUnread = filterItemsForScope({
+      items: allItems,
+      scope: { kind: "feed", feedId: feedNews1.id },
+      scopeReadFilter: "unread",
+      tierFilter: null,
+      depthFilter: null,
+      tagFilter: null,
+      feedCategoryMap,
+      unsubscribedFeedIds,
+    });
+    expect(feedUnread.map((i) => i.id)).toEqual(["it-unread"]);
+
     // Feed scope + Starred: shows only starred items in that feed
     const feedStarred = filterItemsForScope({
       items: allItems,

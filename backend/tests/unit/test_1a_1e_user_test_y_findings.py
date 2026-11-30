@@ -513,3 +513,167 @@ def test_y02_install_client_single_restart_and_waits_for_listener(tmp_path: Any)
     )
     assert proc_fail.returncode != 0
     assert "did not become ready" in proc_fail.stderr
+
+
+@pytest.mark.asyncio
+async def test_y06_f1_redirect_resets_stale_retry_budget_per_hop() -> None:
+    """Y-06-F1: A redirect chain where hop 1 uses its stale-connection retry and hop 2 then
+    also hits a stale-connection error succeeds because hop_retried resets on redirect."""
+
+    async def _resolver(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    redirect_302 = (
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: http://api.theregister.com/headlines.atom\r\n"
+        b"Connection: keep-alive\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+
+    # Pre-warm two pooled connections (hop 1 host & hop 2 host), both of which then go stale
+    # on their next request; fresh replacement connections succeed for each hop.
+    def _stream_factory(idx: int) -> _KeepAliveStubStream:
+        if idx == 0:
+            # Warmup for www.theregister.com -> next request on reused socket fails with ReadError
+            return _KeepAliveStubStream([_http11_ok(b"warm-www"), httpcore.ReadError("stale-hop1")])
+        if idx == 1:
+            # Warmup for api.theregister.com -> next request on reused socket fails with ReadError
+            return _KeepAliveStubStream([_http11_ok(b"warm-api"), httpcore.ReadError("stale-hop2")])
+        if idx == 2:
+            # Retry for hop 1 -> returns 302 redirect to api.theregister.com
+            return _KeepAliveStubStream([redirect_302])
+        # Retry for hop 2 -> returns 200 OK final payload
+        return _KeepAliveStubStream([_http11_ok(b"register-atom-ok")])
+
+    backend = _CountingNetworkBackend(_stream_factory)
+    policy = SSRFPolicy(resolver=_resolver)
+    transport = SafeTransport(policy, network_backend=backend, keepalive_expiry=60.0)
+
+    async with SafeHttpClient(policy=policy, transport=transport) as client:
+        # Warm up both hosts so both pools hold a reusable socket
+        assert (await client.fetch("http://www.theregister.com/warm")).body_bytes == b"warm-www"
+        assert (await client.fetch("http://api.theregister.com/warm")).body_bytes == b"warm-api"
+        assert len(backend.connect_calls) == 2
+
+        # Redirected fetch hits stale ReadError on hop 1 AND stale ReadError on hop 2
+        res = await client.fetch("http://www.theregister.com/headlines.atom")
+        assert res.status_code == 200
+        assert res.final_url == "http://api.theregister.com/headlines.atom"
+        assert res.body_bytes == b"register-atom-ok"
+        assert len(backend.connect_calls) == 4
+
+
+def test_y02_f1_install_client_rollback_waits_for_listener(tmp_path: Any) -> None:
+    """Y-02-F1: install-client.sh --rollback waits until the localhost listener responds
+    before reporting success, and exits non-zero if it never binds."""
+    import http.server
+    import pathlib
+    import socket
+    import stat
+    import subprocess
+    import threading
+    import time
+
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    script_path = repo_root / "scripts" / "install-client.sh"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    share_dir = tmp_path / "xdg_data" / "smartrss"
+    (share_dir / "dist").mkdir(parents=True)
+    (share_dir / "dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
+    (share_dir / "dist.prev").mkdir(parents=True)
+    (share_dir / "dist.prev" / "index.html").write_text("<html>prev</html>", encoding="utf-8")
+
+    cfg_dir = tmp_path / "xdg_config" / "smartrss-client"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.env").write_text(
+        f"SMARTRSS_CLIENT_PORT={port}\nSMARTRSS_API_ORIGIN=http://localhost:8080\n",
+        encoding="utf-8",
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    trigger_file = tmp_path / "rollback_restart.triggered"
+    systemctl_stub = bin_dir / "systemctl"
+    systemctl_stub.write_text(
+        f'#!/bin/sh\nif echo "$*" | grep -q "restart"; then touch {trigger_file}; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    systemctl_stub.chmod(systemctl_stub.stat().st_mode | stat.S_IXUSR)
+
+    server_holder: list[http.server.HTTPServer] = []
+    ready_at: list[float] = []
+
+    class _QuietHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return None
+
+    def _delayed_server() -> None:
+        deadline = time.monotonic() + 5.0
+        while not trigger_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not trigger_file.exists():
+            return
+        time.sleep(0.35)
+        srv = http.server.HTTPServer(("127.0.0.1", port), _QuietHandler)
+        server_holder.append(srv)
+        ready_at.append(time.monotonic())
+        srv.serve_forever(poll_interval=0.05)
+
+    t = threading.Thread(target=_delayed_server, daemon=True)
+    t.start()
+
+    env = {
+        "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_DATA_HOME": str(tmp_path / "xdg_data"),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg_config"),
+        "SMARTRSS_READY_TIMEOUT_SECONDS": "3",
+    }
+    try:
+        proc = subprocess.run(
+            ["bash", str(script_path), "--rollback"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        finished_at = time.monotonic()
+    finally:
+        for srv in server_holder:
+            srv.shutdown()
+            srv.server_close()
+        t.join(timeout=2.0)
+
+    assert proc.returncode == 0, f"rollback failed:\n{proc.stderr}\n{proc.stdout}"
+    assert ready_at, "Delayed rollback server never started"
+    assert finished_at >= ready_at[0]
+    assert (share_dir / "dist" / "index.html").read_text(encoding="utf-8") == "<html>prev</html>"
+
+    # Failure path: rollback fails non-zero when runner never listens
+    (share_dir / "dist.prev").mkdir(parents=True)
+    (share_dir / "dist.prev" / "index.html").write_text("<html>prev2</html>", encoding="utf-8")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+    (cfg_dir / "config.env").write_text(
+        f"SMARTRSS_CLIENT_PORT={dead_port}\nSMARTRSS_API_ORIGIN=http://localhost:8080\n",
+        encoding="utf-8",
+    )
+    proc_fail = subprocess.run(
+        ["bash", str(script_path), "--rollback"],
+        env={**env, "SMARTRSS_READY_TIMEOUT_SECONDS": "0.3"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_fail.returncode != 0
+    assert "did not become ready" in proc_fail.stderr
