@@ -11,7 +11,7 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Addressed (2026-11-30) — awaiting verification` (for `Y-09`, `Y-10`; `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30). Pass 1/2 verified `Y-01`–`Y-08` and follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`. Reopened 2026-11-29 19:50 for `Y-09` and extended 2026-11-30 for `Y-10`; both `Y-09` and `Y-10` are now addressed with revert-proven tests and synced docs, ready for Claude Code's verification pass.
+- **Status**: `Addressed — verification found follow-ups` (2026-11-30, verification pass 3 for `Y-09`/`Y-10`): `Y-09` ✅ resolved; `Y-10` ⚠️ fix correct and confirmed against the live model, one test-only follow-up (`Y-10-F1`). Owner decisions (2026-11-30): `schema: ahead` stays warn-only; `make up` stops the worker before migrating (`Y-09-F1`). `Y-01`–`Y-08` remain `Verified (2026-11-29)` and **Approved by project owner 2026-11-29**, confirmed live before trial close-out 2026-11-30.
 
 ## Review outcome
 
@@ -801,3 +801,79 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - Backend: **323 passed**, 2 deselected (`live_llm`), total coverage **92.77%** (gate ≥ 80%); all 26 critical modules ≥ 90% (`security/middleware.py` 92.47%, `llm/adapter.py` 92.73%, `llm/prompts.py` 95.76%, `worker/llm_slot.py` 91.45%, `worker/stages/enrich_item.py` 94.62%). Zero leftover scratch databases on `db-test`.
   - Client runner: **32 passed**, coverage **94.87%** (gate ≥ 90%).
   - Frontend: eslint, prettier, `tsc --noEmit` clean; **77 passed** (9 files), lines **92.29%**, branches **89.04%**; all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 3 (2026-11-30 — `Y-09`, `Y-10`)
+
+- **Scope:** `b6fcacc` on `fix/1a-1e-user-test-y09` (27 files, over `9ccfd75`).
+- **`make check`:** exit `0`.
+  - Backend: 323 passed, 2 deselected; total coverage 92.76% (the resolution says 92.77%); all critical modules ≥ 90%. `worker/llm_slot.py` measured 91.14% against the 91.45% claimed; the test count matches.
+  - Client runner: 32 passed, 94.87%. Frontend: 77 passed; gates passed.
+- **Revert checks:** each path was disabled on its own, the cited test was run, and the file was restored and confirmed byte-identical (SHA-256). The tree was clean afterwards.
+
+### Verdicts
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `Y-09` | ✅ resolved | 10 of 10 paths fail with the fix reverted (table below). New code never runs on an older schema: `make up` and `setup-server.sh` migrate before starting `api`/`worker`/`web`, and if code does start on an older schema, the API returns `503` and the worker (daemon loops and `run-once`) claims nothing. The client reads the `503` as "server reachable, sync failed, retry later", the same as the old `500` path, with no bisect and no data loss. |
+| `Y-10` | ⚠️ partially resolved (test gap only) | 11 of 12 paths fail with the fix reverted; the one that doesn't is `Y-10-F1`. **Live check against the real model:** the LWN-style fixture prompt, built by the new code, counted 5,918 tokens on `qwen3.5:35b-a3b` (Ollama 0.40.18) against an estimate of 5,104. That's 16% under, but within the 6,512 budget and well below the 7,168 limit, so the original failure now succeeds on the first attempt without needing the retry. The old builder put about 13,300 bytes of the same table in the prompt; the new one keeps about 7,600. |
+
+**`Y-09` revert results**
+
+| Path reverted | Result with the revert |
+| :--- | :--- |
+| `make up` back to "start everything, then migrate" | `test_y09_make_up_and_migrate_run_migration_before_starting_services` fails |
+| `setup-server.sh` starting `api` with `db` before the migration | `test_1d_ops_t04_compose_shared_image_and_setup_server_flows` fails |
+| `/health` `behind` branch | `test_y09_api_health_and_sync_routes_return_503_when_behind_and_log_ahead` fails (`200 == 503`) |
+| `SchemaVersionGuardMiddleware` check | the same test fails (`200 == 503`) |
+| `run_worker_once` guard | `test_y09` worker test fails (`UndefinedColumn` reaches `poll_feed`) |
+| daemon scheduler guard | fails (`1 == 0`, a schedule was dispatched) |
+| daemon reaper guard | fails (a job's state was touched) |
+| daemon I/O loop guard | fails (`UndefinedColumn` reaches `poll_feed`) |
+| LLM slot daemon guard | fails (`UndefinedColumn`) |
+| classifier: an older revision counted as `behind` | `test_y09_classify_schema_revisions_ok_behind_ahead` fails (`'ahead' == 'behind'`); an extra check |
+
+**`Y-10` revert results**
+
+| Path reverted | Result with the revert |
+| :--- | :--- |
+| the whole in-job recovery (`except ZeroDivisionError`, which restores the old dead-letter behaviour) | `test_y10` integration tests fail (`LLMContextLengthError` escapes) |
+| shrunk-article retry branch | `test_y10_enrich_item_*` fails |
+| summary-only fallback | fails (RSS summary missing from the fallback prompt) |
+| metadata-only fallback | fails (`'config_overflow' is None`) |
+| escalation to `LLMConfigOverflowError` | fails (raw overflow escapes) |
+| density-aware estimator | `test_y10_dense_text_estimator_and_truncation` fails |
+| retry-budget ratio scaling | fails (`1900 == 1763`) |
+| summary-only ignores extracted text | fails (`DLA-4900-1` leaks into the prompt) |
+| parsing the actual token count | fails |
+| drift warning on the 400 path | fails (`0 == 1`) |
+| `truncate_head_to_tokens` "tighten once" step | `test_y10_dense_text_estimator_and_truncation` fails (full suite run) |
+| `truncate_head_tail_to_tokens` sizing with the density ratio, on its own | **passes**: the "tighten once" step compensates |
+| `truncate_head_tail_to_tokens` "tighten once" step, on its own | **full suite passes (323)**: `Y-10-F1` |
+| both head-and-tail changes together | fails (2 `test_y10` tests): the pair is covered, but the safety net alone isn't |
+
+### Follow-ups
+
+- **`Y-10-F1` (test-only):** the "tighten once" step in `truncate_head_tail_to_tokens` (`llm/prompts.py:232-241`) isn't covered by any test that fails without it. It's the safety net for an article whose kept head and tail are denser than the middle that was dropped: for example, prose in the middle with a version table at the start and a changelog at the end. The current fixture is uniformly dense, so the first sizing step already fits it. **Expected fix:** a unit test with a dense head and tail and a prose middle, asserting `estimate_tokens(result) <= max_tokens`. Show that it fails with only that step reverted (`tighter_bpt = bpt`).
+- **`Y-09-F1` (owner-requested, 2026-11-30):** in `make up` (and the matching step of `setup-server.sh` when it re-runs over a running stack), stop the `worker` before the migrate step, so old code never processes jobs on a schema that's changing under it. **Invariant:** no worker, old or new, claims jobs while a migration is running. **Expected test:** extend `test_y09_make_up_and_migrate_run_migration_before_starting_services` (and `1d-ops-T04` if `setup-server.sh` changes) to assert `compose stop worker` comes before `compose run --rm -T api smartrss db migrate`, with the usual revert check. Update `README.md` and `1d-ops` §4 to match.
+
+### Owner decisions
+
+**Decided by the project owner (2026-11-30):** (1) `schema: ahead` stays **warn-only**, as recommended; (2) **add the worker stop** to `make up`, recorded as follow-up `Y-09-F1` above.
+
+1. **When the database is *ahead* of the code (Antigravity's question):** today this is warn-only (`schema_ahead` in the log, `schema: "ahead"` on `/health`, and requests and jobs carry on).
+   - **Recommendation:** keep it warn-only. A rollback over an additive migration usually works, and blocking it would turn an awkward rollback into a full outage.
+2. **The old worker keeps running during the migration (new observation, found by code reading):**
+   - **What happens:** in an upgrade, `make up` builds the images and starts `db` while the old `api` and `worker` containers are still running. Then it runs the migration, and only `docker compose up -d --wait` replaces those containers. So for the length of the migration, the old code processes jobs on a schema that's changing under it.
+   - **Effect:** for additive migrations like `0006` this is harmless in practice, apart from a narrow race in the backfill: items the old worker extracts during the migration miss the `0006` backfill of `extracted_body_hash`. Once the old code also carries the guard, it will see the new revision as `ahead`, which is warn-only, so it carries on.
+   - **Invariant:** the finding's invariant (new code never on an older schema) holds. This is the reverse case.
+   - **Recommendation:** add `docker compose stop worker` before the migrate step in `make up`. That's a Nit, cheap, with no effect on a fresh install. Owner's call whether to include it with `Y-10-F1` or leave it.
+
+### Observations (no action required)
+
+- `db/schema_version.py` is at 89% coverage. The uncovered lines are the generic-exception branch, which returns `error` and doesn't block. It isn't in `CRITICAL_MODULES`, and none of the approved designs list it as critical, so the 80% overall gate applies.
+- The `1d` design, the `1d-ops` design, `README.md`, `review-checklist.md` (`D8`, `E5`) and the `docs/README.md` row are all updated. No duplicate rows; no stray untracked files other than `.env.1a-1c` (secrets; stays out of git).
+- After deployment, re-enriching LWN's "Security updates for Monday" (`1c7563c5…`) should succeed. This stays on the carried-forward checklist.
+
+**Result:** `Y-09` ✅, `Y-10` ⚠️ (test-only follow-up `Y-10-F1`). Status: **`Addressed — verification found follow-ups`**. Hand back to Antigravity (`address-review-findings`) for `Y-10-F1` and `Y-09-F1`.
