@@ -4,7 +4,7 @@
 - **Scope**: [`docs/design/1f-mini-research-and-pdfs.md`](../design/1f-mini-research-and-pdfs.md) (`In Design Review`, commit `4f971b1`), checked against [`requirements.md`](../requirements.md) (`FR-RES-01`–`03`, `FR-FEED-06`, `US-03`, `NFR-SEC-02`/`03`), [`architecture.md`](../architecture.md) §3–§5, [`data-model.md`](../data-model.md) §4.8, [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), the `1d` and `1e` designs, the code on `main` it builds on (`jobs/queue.py`, `worker/runner.py`, `worker/stages/{cluster_item,enrich_item,extract_content}.py`, `extract/{client,runner}.py`, `security/safe_http.py`, `frontend/src/reader/clusterGrouping.ts`), and [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `F-`
-- **Status**: `Open` (owner decisions recorded 2026-11-30: `Q-1`–`Q-3` Option A; `Q-4` AGPL accepted, pin 1.28.x; `Q-5` open)
+- **Status**: `Open` (owner decisions recorded 2026-11-30: `Q-1`–`Q-3` Option A; `Q-4` AGPL accepted, pin 1.28.x; `Q-5` Re-enrich reuses existing sources)
 
 ## Review outcome
 
@@ -34,7 +34,7 @@ The main risks are in two places: the resource budget for the PDF parser, and ho
 | Blocker | — |
 | Major | `F-01`, `F-02` |
 | Minor | `F-03`, `F-04`, `F-05`, `F-06`, `F-07`, `F-08` |
-| Nit | `F-09`, `F-10`, `F-11`, `F-12`, `F-13` |
+| Nit | `F-09`, `F-10`, `F-11`, `F-12`, `F-13`, `F-14` (owner-requested) |
 
 **Recommendation:** fix `F-01` and `F-02` in the design before approval. Both change contracts that the implementation and its tests will be built around: the subprocess memory budget, and the queue API for merging requests. The Minors are small edits to the spec. The owner's answers to `Q-1`–`Q-3` and the two new questions (§5) can be given at the same time.
 
@@ -197,6 +197,16 @@ Pick one formula, and say how it interacts with the I/O lease (`DEFAULT_LEASE_SE
 
 ---
 
+### F-14 — Record the AGPL dependency and the planned MIT project licence (owner-requested, 2026-11-30)
+
+- **Where:** §2.1 (Dependency & Container Footprint); also `README.md`, when the licence is added.
+- **What to add:**
+  - PyMuPDF is dual-licensed **AGPL-3.0 / Artifex commercial**. The owner accepted AGPL for this single-user, self-hosted, non-distributed system (`Q-4`).
+  - The owner plans to license SmartRSS itself under **MIT**. SmartRSS's own files can be MIT-licensed, because MIT can be combined with AGPL. But anyone who *distributes* SmartRSS together with PyMuPDF, such as a published Docker image or a bundled package, distributes an AGPL component and must meet AGPL terms for the combined work: offer the source, and keep the licence compatible.
+  - `extract/runner.py` imports PyMuPDF directly, so running it in a separate process doesn't change this.
+  - **When to revisit:** if prebuilt images or packages are ever published, or if a fully permissive distribution is wanted, swap the PDF backend for **`pypdfium2`** (Apache-2.0/BSD). The isolated `extract_pdf` subprocess interface (§4.2) keeps that swap contained.
+- **Docs:** when the MIT `LICENSE` is added, the README should state that the PDF backend (PyMuPDF) is AGPL-3.0, so the effective terms of a full distribution are clear.
+
 ## 4. Claims checked
 
 | Claim | How checked | Result |
@@ -219,7 +229,8 @@ Pick one formula, and say how it interacts with the I/O lease (`DEFAULT_LEASE_SE
 **Decided by the project owner (2026-11-30):**
 - `Q-1`, `Q-2` and `Q-3`: **Option A** for all three. For `Q-2` this depends on the `F-01` memory fix; for `Q-3`, on the `F-10` cache-age fix.
 - `Q-4`: the **AGPL-3.0 licence is accepted**, and PyMuPDF is **pinned to the 1.28.x line** (2.x deferred).
-- `Q-5`: still open.
+- **Project licence (owner, 2026-11-30):** the owner expects to add an **MIT licence** to the project as a whole. The design must record the AGPL dependency and what MIT licensing implies for it (`F-14`).
+- `Q-5`: **Re-enrich reuses the item's existing `research_sources`** and does not refetch; "Dig Deeper" stays the way to re-run research (as assumed in `F-04`; state it in the design).
 
 Decisions the design already asks for:
 - **`Q-1` (heuristic research on by default?):** I agree with **Option A** (off by default). Feed opt-in plus "Dig Deeper" covers `US-03` without unexpected outbound traffic.
@@ -232,4 +243,4 @@ New questions:
 
 ## Next step
 
-Antigravity runs `address-review-findings` on `F-01`–`F-13`. The design moves to `Approved` only after Claude verifies the changes and the owner approves.
+Antigravity runs `address-review-findings` on `F-01`–`F-14`. The design moves to `Approved` only after Claude verifies the changes and the owner approves.
