@@ -9,7 +9,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-30) — awaiting verification (pass 2)`
+- **Status:** `Verified (2026-11-30)` — all `Z-01`–`Z-08` and follow-ups `Z-01-F1`, `Z-02-F1`, `Z-03-F1` resolved over 2 verification passes; `1f` **Implementation Approved** by project owner 2026-11-30
 
 ## Review outcome
 
@@ -373,3 +373,41 @@ All 3 pass-1 follow-ups (`Z-02-F1`, `Z-03-F1`, `Z-01-F1`) have been addressed wi
 - **Backend:** `ruff check` + `ruff format --check` (136 files clean), `mypy src` (0 issues across 72 files), `pytest` **377 passed** (3 `live_llm` deselected), **93.00% total coverage**, **28/28 critical modules ≥ 90%** (`worker/stages/mini_research.py` **96.22%**, `domain/research.py` **95.89%**, `extract/client.py` **94.74%**, `jobs/queue.py` **92.51%**).
 - **Client runner:** **32 passed**, **94.87% coverage**.
 - **Frontend:** `eslint` + `prettier` + `tsc --noEmit` clean, Vitest **10 files / 88 passed**, **92.44% coverage**, all critical/core gates passed.
+
+## Verification pass 2 (2026-11-30)
+
+**Scope:** `milestone/1f` at `b3bdf54`, the follow-up fix on top of `4804c80`.
+
+**`make check`:** exit 0.
+- Backend: **377 passed**, 3 deselected; the count matches the resolution (375 plus the two new tests). Total coverage **93.02%**.
+- All 28 critical modules are ≥ 90%; `worker/stages/mini_research.py` is at 96.22%.
+- Client runner: 32 passed, 94.87%. Frontend: 88 passed; all gates pass.
+
+**Revert checks.** I disabled one piece at a time, ran the named test with `-k`, then restored the file and confirmed the restore by SHA-256. The tree is clean afterwards.
+
+| Follow-up | Fixed piece | Revert result |
+| :--- | :--- | :--- |
+| `Z-01-F1` | preserved `ok` rows counted in `persisted_ok` | `test_z01_…` fails 4/4 ✅ |
+| `Z-01-F1` | preserved rows excluded from `persisted_failed` | `test_z01_…` fails for `404` and `503`. It passes for `403` and `policy_blocked_pdf`, as expected: those outcomes are `skipped_guardrail`, not `failed` ✅ |
+| `Z-02-F1` | `rerun_skip_inheritance` OR in `mark_running_research_job_rerun` | `test_z02_f1_…` fails (part A, `:1168`) ✅ |
+| `Z-02-F1` | Step 3 rerun carry | `test_z02_f1_…` fails (part A, `:1168`) ✅ |
+| `Z-02-F1` | promotion in `_strip_rerun_payload_expr` on transient requeue | `test_z02_f1_…` fails (part B, `:1251`) ✅ |
+| `Z-03-F1` | hop-2 slot count excludes policy-blocked PDFs | `test_z03_f1_hop2_slot_count_excludes_policy_blocked_pdf` fails (no hop-2 fetch) ✅ |
+
+**Verdicts:**
+- `Z-01-F1` ✅ resolved.
+- `Z-02-F1` ✅ resolved, so `Z-02` is now ✅.
+- `Z-03-F1` ✅ resolved, so `Z-03` is now ✅.
+- Together with pass 1, all of `Z-01`–`Z-08` are resolved.
+
+**Drift checks:**
+- One `docs/README.md` row for this review.
+- The status headers agree ("Implemented — In Implementation Review") in the design header, `docs/design/README.md`, `AGENTS.md` and the root `README.md`.
+- `CRITICAL_MODULES` is unchanged at 28.
+- The only untracked file is `.env.1a-1c`.
+
+**Residual risks:** none need owner acceptance.
+
+**Status:** `Verified (2026-11-30)`. `1f` is ready for the project owner's implementation-approval decision.
+
+**Owner decision (2026-11-30):** the project owner approved the `1f` implementation after verification pass 2 (`1f` **Implementation Approved**).
