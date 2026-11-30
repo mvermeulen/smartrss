@@ -25,6 +25,7 @@ from smartrss.db.models import (
     ItemEnrichment,
     Job,
     ResearchSource,
+    StageMetric,
     SyncChange,
 )
 from smartrss.db.sync_log import SyncEvent, bypass_sync_guard, sync_log
@@ -298,6 +299,7 @@ async def test_z01_failed_refetch_preserves_ok_source_and_research_context(
             claimed_attempt=j2.attempts,
             queue_wait_ms=0,
         )
+        final_out = out2
         if failure_mode == "503":
             assert out2.metric_status == "released"
             async with session_factory() as s:
@@ -311,7 +313,7 @@ async def test_z01_failed_refetch_preserves_ok_source_and_research_context(
                 j2b = await claim_next_job(s, worker_id="w-z01-2b", job_types=("mini_research",))
                 await s.commit()
             assert j2b is not None and j2b.attempts == 2
-            await run_mini_research(
+            final_out = await run_mini_research(
                 session_factory,
                 http_client,
                 limiter,
@@ -321,8 +323,23 @@ async def test_z01_failed_refetch_preserves_ok_source_and_research_context(
                 queue_wait_ms=0,
             )
 
+    # Z-01-F1: Preserved existing 'ok' source counts as ok for outcome & StageMetric (not failed)
+    assert final_out.metric_status == "ok"
+    assert final_out.sources_ok == 1
+    assert final_out.sources_failed == 0
+    assert final_out.sources_skipped == 0
+
     # 3. Verify ok row is completely preserved and no redundant item sync_change was emitted
     async with session_factory() as s:
+        latest_metric = (
+            await s.execute(
+                sa.select(StageMetric)
+                .where(StageMetric.item_id == iid, StageMetric.job_type == "mini_research")
+                .order_by(StageMetric.id.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+        assert latest_metric.status == "ok"
         after_src = (
             await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid))
         ).scalar_one()
@@ -1060,3 +1077,324 @@ async def test_z05_fenced_lease_loss_rollback_and_edge_paths(
             )
         ).scalar_one_or_none()
         assert enr_d is None
+
+
+# ---------------------------------------------------------------------------
+# Z-02-F1: rerun_skip_inheritance carry (Step 3 merge + transient requeue promotion)
+# ---------------------------------------------------------------------------
+
+
+async def test_z02_f1_rerun_skip_inheritance_carry_and_transient_requeue_promotion(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Z-02-F1: Merged skip_inheritance=True survives both Step 3 rerun & transient requeue."""
+    status_code_to_return = 404
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code_to_return,
+            headers={"Content-Type": "text/html"},
+            stream=_BytesStream(b"Unavailable"),
+        )
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0, per_host_min_intervals={"arxiv.org": 0.0})
+
+    # Part A: Running automated job (skip_inheritance=False, 0 ok sources) receives
+    # skip_inheritance=True merge -> Step 3 rerun carries skip_inheritance=True ->
+    # follow-up run (also 0 ok sources) chains enrich_item with skip_inheritance=True.
+    async with session_factory() as s:
+        fid_a, iid_a = await _seed_feed_and_item(
+            s,
+            feed_url="https://z02f1-a.example.org/rss",
+            item_url="https://z02f1-a.example.org/post",
+            guid="z02f1-a",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_links=[
+                {
+                    "url": "https://missing-z02f1.example.org/paper-notes",
+                    "anchor_text": "paper",
+                    "context_snippet": "benchmark",
+                }
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s,
+            item_id=iid_a,
+            feed_id=fid_a,
+            trigger_reason="feed_policy",
+            skip_inheritance=False,
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        ja1 = await claim_next_job(s, worker_id="w-z02f1-a1", job_types=("mini_research",))
+        await s.commit()
+    assert ja1 is not None and ja1.payload.get("skip_inheritance") is False
+
+    async def _merge_skip_inherit_a() -> None:
+        async with session_factory() as s_in:
+            _, rerun_id = await enqueue_or_merge_research_job(
+                s_in,
+                item_id=iid_a,
+                feed_id=fid_a,
+                trigger_reason="feed_policy",
+                skip_inheritance=True,
+                priority=50,
+            )
+            assert rerun_id == ja1.id
+            await s_in.commit()
+
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out_a1 = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=ja1,
+            worker_id="w-z02f1-a1",
+            claimed_attempt=ja1.attempts,
+            queue_wait_ms=0,
+            on_after_step2_io=_merge_skip_inherit_a,
+        )
+        assert out_a1.rerun_enqueued is True
+
+        async with session_factory() as s:
+            ja2 = await claim_next_job(s, worker_id="w-z02f1-a2", job_types=("mini_research",))
+            await s.commit()
+        assert ja2 is not None
+        assert ja2.payload.get("skip_inheritance") is True
+
+        out_a2 = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=ja2,
+            worker_id="w-z02f1-a2",
+            claimed_attempt=ja2.attempts,
+            queue_wait_ms=0,
+        )
+        assert out_a2.sources_ok == 0
+
+    async with session_factory() as s:
+        enr_a = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == iid_a)
+            )
+        ).scalar_one()
+        assert enr_a.payload.get("skip_inheritance") is True
+
+    # Part B: Transient 503 release on attempt 1 promotes rerun_skip_inheritance via
+    # _strip_rerun_payload_expr onto the requeued job -> attempt 2 chains skip_inheritance=True.
+    async with session_factory() as s:
+        fid_b, iid_b = await _seed_feed_and_item(
+            s,
+            feed_url="https://z02f1-b.example.org/rss",
+            item_url="https://z02f1-b.example.org/post",
+            guid="z02f1-b",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_links=[
+                {
+                    "url": "https://flaky-z02f1.example.org/paper-notes",
+                    "anchor_text": "paper",
+                    "context_snippet": "benchmark",
+                }
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s,
+            item_id=iid_b,
+            feed_id=fid_b,
+            trigger_reason="feed_policy",
+            skip_inheritance=False,
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        jb1 = await claim_next_job(s, worker_id="w-z02f1-b1", job_types=("mini_research",))
+        await s.commit()
+    assert jb1 is not None and jb1.attempts == 1 and jb1.payload.get("skip_inheritance") is False
+
+    async def _merge_skip_inherit_b() -> None:
+        async with session_factory() as s_in:
+            _, rerun_id = await enqueue_or_merge_research_job(
+                s_in,
+                item_id=iid_b,
+                feed_id=fid_b,
+                trigger_reason="feed_policy",
+                skip_inheritance=True,
+                priority=50,
+            )
+            assert rerun_id == jb1.id
+            await s_in.commit()
+
+    status_code_to_return = 503
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out_b1 = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=jb1,
+            worker_id="w-z02f1-b1",
+            claimed_attempt=jb1.attempts,
+            queue_wait_ms=0,
+            on_after_step2_io=_merge_skip_inherit_b,
+        )
+        assert out_b1.metric_status == "released"
+
+        # Verify _strip_rerun_payload_expr promoted skip_inheritance=True & stripped rerun_* key
+        async with session_factory() as s:
+            requeued = await s.get(Job, jb1.id)
+            assert requeued is not None and requeued.status == "queued"
+            assert requeued.payload.get("skip_inheritance") is True
+            assert "rerun_skip_inheritance" not in requeued.payload
+            requeued.run_after = datetime.now(UTC) - timedelta(seconds=1)
+            await s.commit()
+
+        status_code_to_return = 404
+        async with session_factory() as s:
+            jb2 = await claim_next_job(s, worker_id="w-z02f1-b2", job_types=("mini_research",))
+            await s.commit()
+        assert jb2 is not None and jb2.attempts == 2
+        out_b2 = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=jb2,
+            worker_id="w-z02f1-b2",
+            claimed_attempt=jb2.attempts,
+            queue_wait_ms=0,
+        )
+        assert out_b2.sources_ok == 0
+
+    async with session_factory() as s:
+        enr_b = (
+            await s.execute(
+                sa.select(Job).where(Job.job_type == "enrich_item", Job.item_id == iid_b)
+            )
+        ).scalar_one()
+        assert enr_b.payload.get("skip_inheritance") is True
+
+
+# ---------------------------------------------------------------------------
+# Z-03-F1: Hop-2 slot accounting excludes policy-blocked PDF records
+# ---------------------------------------------------------------------------
+
+
+async def test_z03_f1_hop2_slot_count_excludes_policy_blocked_pdf(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Z-03-F1: fetch_pdfs=False, max_hops=2, max_sources=2 -> blocked PDF + hop-1 HTML + hop-2."""
+    hop1_html = (
+        "<html><head><title>Project Z03F1 Landing Page</title></head><body><main><article>"
+        "<p>This official project release page links directly to the primary arXiv abstract "
+        "containing full evaluation methodology and GPU benchmark details.</p>"
+        "<p><a href='https://arxiv.org/abs/2510.88888'>Read the arXiv paper abstract</a></p>"
+        "</article></main></body></html>"
+    )
+    arxiv_abs_html = (
+        "<html><head><title>arXiv:2510.88888 Sparse Attention Paper</title></head><body><main>"
+        "<article><p>Abstract: We introduce a block-sparse kernel achieving 3.4x decode speedup "
+        "across 128K context lengths on H200 GPUs while preserving dense accuracy.</p></article>"
+        "</main></body></html>"
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "project-z03f1.example.org" in url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(hop1_html.encode("utf-8")),
+            )
+        if "arxiv.org/abs/2510.88888" in url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(arxiv_abs_html.encode("utf-8")),
+            )
+        raise AssertionError(f"Unexpected fetch URL: {url}")
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0, per_host_min_intervals={"arxiv.org": 0.0})
+
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_hops_cap = 2
+        settings_row.research_max_sources_per_item = 2
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        fid, iid = await _seed_feed_and_item(
+            s,
+            feed_url="https://z03f1.example.org/rss",
+            item_url="https://z03f1.example.org/post",
+            guid="z03f1-1",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 2},
+            extracted_links=[
+                {
+                    "url": "https://papers.example.org/blocked-z03f1.pdf",
+                    "anchor_text": "direct paper pdf",
+                    "context_snippet": "full paper",
+                },
+                {
+                    "url": "https://project-z03f1.example.org/home",
+                    "anchor_text": "official project page",
+                    "context_snippet": "benchmark release",
+                },
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s, item_id=iid, feed_id=fid, trigger_reason="feed_policy"
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        job = await claim_next_job(s, worker_id="w-z03f1", job_types=("mini_research",))
+        await s.commit()
+    assert job is not None
+
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=job,
+            worker_id="w-z03f1",
+            claimed_attempt=job.attempts,
+            queue_wait_ms=0,
+        )
+
+    assert out.metric_status == "ok"
+    assert out.sources_ok == 2
+    assert out.sources_skipped == 1
+
+    async with session_factory() as s:
+        rows = (
+            (
+                await s.execute(
+                    sa.select(ResearchSource)
+                    .where(ResearchSource.item_id == iid)
+                    .order_by(ResearchSource.hop_depth.asc(), ResearchSource.fetch_status.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == 3
+    hop2_rows = [r for r in rows if r.hop_depth == 2]
+    assert len(hop2_rows) == 1
+    assert hop2_rows[0].fetch_status == "ok"
+    assert hop2_rows[0].source_type == "arxiv"
+    assert "2510.88888" in hop2_rows[0].source_url

@@ -1239,6 +1239,7 @@ async def run_mini_research(
         # Upsert research_sources (locks research_sources strictly AFTER items, BEFORE jobs, C10)
         # Z-01 invariant: only a successful fetch replaces a previously stored 'ok' source.
         preserved_existing_ok = 0
+        written_outcomes: list[_FetchedSourceOutcome] = []
         for out in outcomes_to_persist:
             row_content_fetched_at = (
                 out.preserved_content_fetched_at
@@ -1299,6 +1300,7 @@ async def run_mini_research(
             )
             if evs:
                 rows_written = True
+                written_outcomes.append(out)
             else:
                 preserved_existing_ok += 1
                 logger.info(
@@ -1427,9 +1429,15 @@ async def run_mini_research(
                 bump_existing=not is_backfill,
             )
 
-        # Determine metric_status (E2)
-        persisted_ok = sum(1 for o in outcomes_to_persist if o.fetch_status == "ok")
-        persisted_failed = sum(1 for o in outcomes_to_persist if o.fetch_status == "failed")
+        # Determine metric_status (E2, Z-01-F1): preserved existing 'ok' rows count as ok
+        # and are excluded from persisted_failed / persisted_skipped.
+        persisted_ok = (
+            sum(1 for o in written_outcomes if o.fetch_status == "ok") + preserved_existing_ok
+        )
+        persisted_skipped = sum(
+            1 for o in written_outcomes if o.fetch_status == "skipped_guardrail"
+        )
+        persisted_failed = sum(1 for o in written_outcomes if o.fetch_status == "failed")
         if not cur_research_enabled:
             metric_status = "skipped"
         elif persisted_ok > 0:
@@ -1463,9 +1471,7 @@ async def run_mini_research(
         completed_atomically=True,
         lease_lost=False,
         sources_ok=persisted_ok,
-        sources_skipped=sum(
-            1 for o in outcomes_to_persist if o.fetch_status == "skipped_guardrail"
-        ),
+        sources_skipped=persisted_skipped,
         sources_failed=persisted_failed,
         rerun_enqueued=rerun_enqueued,
         cache_hits=cache_hits,

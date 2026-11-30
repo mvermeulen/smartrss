@@ -9,7 +9,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-11-30) — awaiting verification`
+- **Status:** `Addressed (2026-11-30) — awaiting verification (pass 2)`
 
 ## Review outcome
 
@@ -288,3 +288,88 @@ All 8 findings (`Z-01`–`Z-08`) have been fixed on `milestone/1f` with revert-p
 - **Backend:** `ruff check` + `ruff format --check` (136 files clean), `mypy src` (0 issues across 72 files), `pytest` **375 passed** (3 `live_llm` deselected), **93.02% total coverage**, **28/28 critical modules ≥ 90%** (`extract/client.py` **94.74%**, `domain/research.py` **95.89%**, `worker/stages/mini_research.py` **96.03%**).
 - **Client runner:** **32 passed**, **94.87% coverage** (≥ 90% gate).
 - **Frontend:** `eslint` + `prettier` + `tsc --noEmit` clean, Vitest **10 files / 88 passed**, **92.44% coverage**, all critical (≥ 90%) and core (≥ 80%) gates passed.
+
+## Verification pass (2026-11-30)
+
+**Scope:** `milestone/1f` at `4804c80` (fix commit `4804c80` on top of `7d141a8`).
+
+**`make check`:** exit 0.
+- Backend: **375 passed**, 3 deselected (`live_llm`), matching the resolution's count; total coverage **93.01%** (the resolution says 93.02%, which is within run-to-run variation).
+- All 28 critical modules are ≥ 90%: `extract/client.py` 94.74%, `domain/research.py` 95.89%, `worker/stages/mini_research.py` 96.03%, `jobs/queue.py` 92.51%, `worker/stages/enrich_item.py` 94.17%.
+- Client runner: 32 passed, 94.87%. Frontend: 88 passed; all gates pass.
+
+**Revert checks.** For each fixed path I disabled the fix with a minimal edit, ran the cited test with `-k`, then restored the file and confirmed the restore by SHA-256. The tree is clean afterwards (only the untracked `.env.1a-1c`).
+
+| Finding | Fixed path | Revert result |
+| :--- | :--- | :--- |
+| `Z-01` | `ON CONFLICT … DO UPDATE … WHERE EXCLUDED.fetch_status = 'ok' OR research_sources.fetch_status <> 'ok'` (`mini_research.py`) | `test_z01_…` fails 4/4 (`403`, `404`, `503`, `policy_blocked_pdf`) ✅ |
+| `Z-02` | `user_request` trigger promotion on a merged rerun | `test_z02_…` fails (`assert 50 == 10`) ✅ |
+| `Z-02` | `rerun_prio = min(rerun_prio, 10)` | `test_z02_…` fails (`assert 50 == 10`) ✅ |
+| `Z-02` | carry `include_pdfs_override` into the rerun | `test_z02_…` fails (`assert False is True`) ✅ |
+| `Z-02` | carry `rerun_skip_inheritance` into the rerun (`mini_research.py`; `queue.py` merge and requeue promotion) | **full suite stays green (375 passed)**: untested ⚠️ |
+| `Z-03` | `discover_candidates` keeps fetchable slots plus ≤ 1 blocked PDF | unit and integration `test_z03_…` both fail (`assert 2 == 1`) ✅ |
+| `Z-03` | hop-2 slot count excludes policy-blocked PDFs (`fetched_outcomes_count`) | **full suite stays green (375 passed)**: untested ⚠️ |
+| `Z-04` | `asyncio.to_thread` in `should_auto_research_async` | `test_z04_…` fails at the `chain_research_or_enrich` assertion ✅ |
+| `Z-04` | `asyncio.to_thread(_parse_batch)` in the feed backfill route | `test_z04_…` fails at the feed-route assertion ✅ |
+| `Z-04` | `enrich_item` lazy-inheritance check uses the async wrapper | `test_z04_…` fails at the `enrich_item` assertion ✅ |
+| `Z-05` | fenced Step 3 completion (`locked_by` / `attempts`) | `test_z05_fenced_lease_loss_rollback_and_edge_paths` fails (the run reports `ok` instead of `lease_lost`) ✅ |
+| `Z-05` | client signal/OOM mapping to "PDF exceeded memory limit" | `test_z05_pdf_subprocess_signal_and_nonzero_exit_mapping` fails ✅ |
+| `Z-08` | `_ARXIV_ID_RE` subclass group | `test_z08_legacy_arxiv_subclass_rewrite` fails ✅ |
+
+**Verdicts:**
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `Z-01` (Major) | ✅ resolved | The guard reverts as shown above. The test also asserts that the excerpt and `content_fetched_at` are kept, that no `sync_changes` are emitted, and that the priority-10 enrichment receives the research block. `research_sources` has no other writer. The transient path persists only on attempt 2, so it goes through the same guard. The `needs_rerun` path already persists only `ok` outcomes. One telemetry side effect is recorded as `Z-01-F1` (Nit). |
+| `Z-02` (Minor) | ⚠️ partially resolved | The trigger, priority and `include_pdfs` carries are each proven. The `rerun_skip_inheritance` carry is untested (`Z-02-F1`). The release path keeps `user_request` through `_strip_rerun_payload_expr`, and `_requeue_priority_expr` takes `LEAST(priority, rerun_priority)`; both read correctly. |
+| `Z-03` (Minor) | ⚠️ partially resolved | The candidate-selection fix is proven by unit and integration tests. The hop-2 accounting change is untested (`Z-03-F1`). |
+| `Z-04` (Minor) | ✅ resolved | All three paths are proven. No synchronous `extract_links_from_summary_html` call remains on an async path: the only callers left are inside `asyncio.to_thread` and the synchronous `should_auto_research`, which every async caller now reaches with pre-parsed links. |
+| `Z-05` (Minor) | ✅ resolved | `extract/client.py:318-329` is covered. The fenced-completion rollback test fails when the fence is removed. The `Missing` column no longer lists `mini_research.py:851-852`, `1186-1187` or `1321-1322`. |
+| `Z-06` (Nit) | ✅ resolved | `WORKER_BASE_OVERHEAD_MIB (184) + WORKER_IO_CONCURRENCY × 50` is in the formula. The `1f-T04` test reads `WORKER_IO_CONCURRENCY` from `docker-compose.yml`. Sizing is documented in `.env.example`, `docker-compose.yml` and design §2.1. The measured baseline (77 MiB) is well under 184. |
+| `Z-07` (Nit) | ✅ resolved | `--execute` is documented as worker-container-only in the CLI help, the README (`docker compose run --rm -T worker …`) and design §8.3. |
+| `Z-08` (Nit) | ✅ resolved | Revert-proven, as shown above. |
+
+### Follow-ups
+
+- **`Z-02-F1` (Minor, test gap):** the `rerun_skip_inheritance` carry has no test. It covers `mark_running_research_job_rerun`, the requeue promotion in `_strip_rerun_payload_expr`, and the Step 3 merge.
+  - The case it protects: a `chain_research_or_enrich` request with `skip_inheritance = true` (an opted-in duplicate `B` whose primary does not meet `B`'s policy, `F-05`) is merged into a running automated job for `B` that has `skip_inheritance = false`.
+  - **Expected test:** inject that merge with `on_after_step2_io` and drain the follow-up with no `ok` source. Assert that the rerun payload, and the `enrich_item` it chains, carry `skip_inheritance = true`. Then repeat through a transient release to cover the promotion SQL.
+  - Each piece must fail when reverted on its own.
+- **`Z-03-F1` (Minor, test gap):** hop-2 slot accounting (`total_sources_after = … + fetched_outcomes_count`) has no test.
+  - **Expected test:** `fetch_pdfs = false`, `max_hops = 2` (cap 2), `max_sources = 2`. The item links one blocked PDF and one HTML landing page whose harvested links include a Tier-A target. Assert that the hop-2 fetch happens, which it would not if the blocked PDF counted against the slots.
+- **`Z-01-F1` (Nit, introduced by the fix):** a failed re-fetch that preserves an existing `ok` row is still counted in `persisted_failed` (`mini_research.py:1431-1438`).
+  - Effect: the run records `stage_metrics.status = 'failed'`, reports `sources_failed`, and does not increment `items_researched`, although the item ends with an `ok` source. Design §6.2 `E2` defines `ok` as *"at least one source ended with `fetch_status == 'ok'`"*.
+  - **Expected fix:** count preserved rows as `ok` for the metric (or exclude them from `persisted_failed`), and assert the metric in `test_z01_…`.
+
+**Drift checks:**
+- One `docs/README.md` row for this review.
+- The status headers agree: the design header, `docs/design/README.md`, `AGENTS.md` and the root `README.md` all say "Implemented — In Implementation Review".
+- `CRITICAL_MODULES` is unchanged at 28 and matches design §11.1.
+- `docs/review-checklist.md` gained `D9`.
+- No new untracked files.
+
+**Residual risks:** none need owner acceptance. All three follow-ups are test gaps or telemetry; behaviour, as I read it, is correct.
+
+**Status:** `Addressed — verification found follow-ups` (`Z-02-F1`, `Z-03-F1`, `Z-01-F1`).
+
+---
+
+## Follow-up Resolutions (2026-11-30)
+
+All 3 pass-1 follow-ups (`Z-02-F1`, `Z-03-F1`, `Z-01-F1`) have been addressed with 5 independent revert-proven checks:
+
+- **`Z-01-F1` (Nit)** — Fixed. Tracked actually written rows (`written_outcomes`) separately from `preserved_existing_ok` in Step 3 of `run_mini_research` (`backend/src/smartrss/worker/stages/mini_research.py:1242,1303,1434-1474`), counting `preserved_existing_ok` in `persisted_ok` (`sources_ok`) and excluding preserved rows from `persisted_failed`/`persisted_skipped` so `StageMetric.status == 'ok'` and `items_researched` increments per Design §6.2 `E2`.
+  - Test: `test_z01_failed_refetch_preserves_ok_source_and_research_context` (`backend/tests/integration/test_1f_review_regressions.py`, parametrized over `403`, `404`, `503` ×2, `policy_blocked_pdf`), asserting `final_out.metric_status == "ok"`, `sources_ok == 1`, `sources_failed == 0`, `sources_skipped == 0`, and latest `StageMetric.status == "ok"`.
+  - Evidence: Reverted `persisted_ok`/`persisted_failed` to count over raw `outcomes_to_persist` → all 4 parametrized cases failed (`assert 'skipped' == 'ok'` / `assert 'failed' == 'ok'`); restored → 4/4 passed. Fixed lines covered (`mini_research.py` 96.22%).
+- **`Z-02-F1` (Minor, test gap)** — Fixed. Added `test_z02_f1_rerun_skip_inheritance_carry_and_transient_requeue_promotion` (`backend/tests/integration/test_1f_review_regressions.py`) covering both Step 3 rerun carry (Part A) and transient 503 release/requeue promotion via `_strip_rerun_payload_expr` (Part B), draining with 0 `ok` sources and asserting `skip_inheritance is True` on both the rerun/requeued `mini_research` job and the chained `enrich_item` job.
+  - Evidence (3 independent revert checks):
+    1. Reverted `rerun_skip_inheritance` write in `mark_running_research_job_rerun` (`jobs/queue.py`) → `test_z02_f1` failed at line 1168 (`assert False is True`); restored → passed.
+    2. Reverted `post_payload.get("rerun_skip_inheritance", False)` read in Step 3 (`mini_research.py`) → `test_z02_f1` failed at line 1168 (`assert False is True`); restored → passed.
+    3. Reverted `rerun_skip_inheritance` promotion/strip in `_strip_rerun_payload_expr` (`jobs/queue.py`) → `test_z02_f1` failed at line 1251 (`assert False is True`); restored → passed.
+- **`Z-03-F1` (Minor, test gap)** — Fixed. Added `test_z03_f1_hop2_slot_count_excludes_policy_blocked_pdf` (`backend/tests/integration/test_1f_review_regressions.py`) with `fetch_pdfs=False`, `max_hops=2` (cap 2), `max_sources=2`, 1 blocked PDF + 1 HTML project landing page linking a Tier-A arXiv abstract page, asserting all 3 rows persist (1 `skipped_guardrail` hop-1 PDF + 1 `ok` hop-1 HTML + 1 `ok` hop-2 arXiv).
+  - Evidence: Reverted `fetched_outcomes_count` → `len(outcomes)` at `mini_research.py:1076` → `test_z03_f1` failed at line 1380 (`assert 1 == 2`, hop-2 skipped); restored → passed. Fixed lines covered.
+
+### Pass-2 Verification Summary (`make check`)
+- **Backend:** `ruff check` + `ruff format --check` (136 files clean), `mypy src` (0 issues across 72 files), `pytest` **377 passed** (3 `live_llm` deselected), **93.00% total coverage**, **28/28 critical modules ≥ 90%** (`worker/stages/mini_research.py` **96.22%**, `domain/research.py` **95.89%**, `extract/client.py` **94.74%**, `jobs/queue.py` **92.51%**).
+- **Client runner:** **32 passed**, **94.87% coverage**.
+- **Frontend:** `eslint` + `prettier` + `tsc --noEmit` clean, Vitest **10 files / 88 passed**, **92.44% coverage**, all critical/core gates passed.
