@@ -1,6 +1,6 @@
 # User-Test Review — Milestones `1a`–`1e` on a Live Deployment
 
-- **Date**: 2026-11-29 (opened 11:19 MST; live session in progress)
+- **Date**: 2026-11-29 (opened 11:19 MST); live test **closed 2026-11-30 08:30 MST**
 - **Scope**: `main` at `cd088ae` (Merge PR #6, `milestone/1e`), on a single Ubuntu 26.04 host (`loveland`, Ryzen AI Max+ PRO 495, LAN `10.0.0.64`, Docker 29.1.3 / Compose 2.40.3).
   - **Setup:** a fresh `make setup` in daemon mode.
   - **Data:** the 1a–1c soak backup (`smartrss-20261127T205831Z.dump`: 10 feeds, 1,164 items) restored with the production restore runbook, then upgraded through migrations `0003`–`0005`. This tests the real upgrade path from `1c` to `1e`.
@@ -11,9 +11,11 @@
 - **Checked against**: [`1d-ops`](../design/1d-ops-setup-and-cli.md), [`1d`](../design/1d-llm-adapter-and-enrichment.md), [`1e`](../design/1e-deduplication-and-clustering.md), [`README.md`](../../README.md), the [`1a`–`1c` user-test review](2026-11-26-1a-1c-user-test-implementation-review.md) (items carried forward), [`review-checklist.md`](../review-checklist.md)
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `Y-`
-- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved. **`Y-10` added 2026-11-30** (enrichment fails permanently when the prompt overflows the context).
+- **Status**: `Verified (2026-11-29)` — user-test fixes **Approved by project owner 2026-11-29**: pass 1 found 3 resolved and 5 test gaps (`Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`); pass 2 verified all 5 (revert-proven). The `Y-05` repair was verified end to end on a copy of the live database. The live test continues for the remaining checklist items in §4. **Reopened 2026-11-29 19:50 for `Y-09`**, found in the resumed live session after approval; `Y-01`–`Y-08` stay approved. **`Y-10` added 2026-11-30** (enrichment fails permanently when the prompt overflows the context). **Live test closed 2026-11-30** and the backend stopped (see *Trial close-out* at the end). Open for Antigravity: **`Y-09`, `Y-10`**.
 
 ## Review outcome
+
+> **Close-out (2026-11-30):** the live test ended after about 21 hours of running time. `Y-01`–`Y-08` are fixed, approved, and confirmed on the live system; `Y-06` went from 23 failed polls in 141 to 0 in 282. Two Minor findings found after approval remain open for Antigravity: `Y-09` (upgrade order and schema guard) and `Y-10` (prompt overflow). Untested checklist items carry forward to the next live session. Details are in *Trial close-out* at the end.
 
 The `1c` → `1e` upgrade worked on real data, and the new milestones work end to end on a live deployment with 23 feeds, 3 clients and a real local model:
 
@@ -241,6 +243,14 @@ Times are MST.
   - **`Y-07`:** the Last polled and Next poll columns appear, with the Deferred flag, in Feeds & OPML and in Feed Health.
   - **loveland's runner:** reinstalled the same way (`make install-client`, from `main`). Its build is byte-identical to andorra's (`main-0sa-MFc-.js`, `main-Dzrfkmyf.css`), so the client build is reproducible across the two hosts. Its tab wasn't open at 19:59 (last seen 18:28); it should resume from its stored cursor without a re-bootstrap.
 - **2026-11-30 13:50 UTC — Enrichment failure on an overlong prompt (owner-reported):** the reader showed *"AI enrichment failed … LLM context/batch length exceeded (HTTP 400): request (8860 tokens) exceeds the available context size (8192 tokens)"* on LWN's "Security updates for Monday" (17,758 bytes of extracted text, mostly a Markdown table of advisory IDs, package names and dates). It's the only failed enrichment among 344 current ones. **`Y-10`**. The owner chose **not** to raise `LLM_NUM_CTX` as a workaround, so the item stays failed until the fix lands.
+- **2026-11-30 08:20–08:30 MST — Final checks and close-out:**
+  - **`Y-06`:** since 19:46 there were 282 `poll_feed` runs in daemon mode, and all 282 succeeded (163 `fetched`, 119 `not_modified`). No poll job has a `last_error`. Before the fix it was 23 failed of 141 (about 16%). All 25 feeds `healthy`.
+  - **Pipeline overnight:** 282 polls, 133 `extract_content`, 141 `cluster_item`, 146 `enrich_item` and 12 `expire_items` jobs `done`; the only failure is `Y-10`'s LWN item. 2,090 items (450 `ok`, 1,640 `fallback_rss`), 361 enrichments `completed` and 1 `failed`.
+  - **`Y-05` guard in production:** the two remaining groups of `ok` items with identical extracted text are BBC posting the same canonical URL twice, which the fix deliberately leaves alone. No new boilerplate groups appeared overnight.
+  - **Clustering:** 48 multi-item clusters. The largest has 12 members, all coverage of the Spanish election from the Guardian, BBC and NPR, so it's genuine.
+  - **Clients:** loveland's reinstalled runner ("Ubuntu Test") was seen again at 07:20 MST, and andorra's runner at 08:25. There were 948 `sync/pull` calls and 0 `sync/bootstrap` calls in the `web` log since the restart, so both runners resumed from their stored cursors.
+  - **Shutdown:** the `api`, `worker`, `web` and `db` containers were stopped and removed, keeping the database volume and `backups/`. `db-test` was left running for Antigravity's `make check`. The Ollama relay was stopped and disabled, and host Ollama was left alone.
+
 ---
 
 ## 1. Major
@@ -529,7 +539,7 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - **`make restore-drill`** (immediately after, using that dump): **PASS**, exit `0` in 4.1 s. Alembic head `0005_milestone_1e_clustering`; the drill database's epoch rotated `63a0ed15…` → `125efc90…` while production's stayed at `63a0ed15…`; counts `feeds=25 items=1970 devices=4` matched the source; the drill database was dropped. As in the 1a–1c test, the drill reused the newest dump, so its strict count check (fresh dumps only) was skipped, but the counts matched anyway.
 - **Extra check of the `1d`/`1e` tables, which the drill doesn't cover:** I restored the same dump into a second temporary database and compared exact row counts for all 21 tables against production. All matched, including `item_embeddings` 405, `clusters` 352, `cluster_exclusions` 8, `item_enrichments` 242, `item_tags` 1,080, `sync_changes` 3,752 and `sync_mutations` 409. The one exception was `jobs`, which had 1,689 against 1,690: a `cluster_item` job created at 18:35:37, 27 s after the dump. Every restored embedding has 768 dimensions, and a cosine nearest-neighbour query returns the same top 3 with identical similarities (to 4 decimals) in both databases. The temporary database was then dropped, leaving no `smartrss_*` databases besides production.
   - **Gap:** the drill itself checks only `feeds`, `items` and `devices`, so this extra check isn't automated. The owner asked for it to be added: **`Y-08`**.
-- **Not yet exercised:** the open checklist items below.
+- **Not exercised:** the open checklist items below, carried forward to the next live session.
 
 ### Live-test checklist
 - [x] **Fixes verified live after the merge (19:44–19:58):**
@@ -538,7 +548,9 @@ This is a live user test, not a code review: no code was changed, and `make chec
   - `Y-03`, `Y-04` and `Y-07` in the UI (owner-verified);
   - offline replay of 7 reads on andorra.
 
-  Still to check: `Y-06` (the poll failure rate under the fixed pool) and `Y-08` (a drill on `0006`).
+  - `Y-06` (2026-11-30): 282 of 282 polls succeeded in daemon mode from 19:46 to 08:24 (163 `fetched`, 119 `not_modified`), with 0 `ReadError`. Before the fix it was 23 failed of 141. All 25 feeds `healthy`.
+
+  Not done: `Y-08`'s drill on `0006` (carried forward; the drill code itself was verified by the revert checks in pass 2).
 
 - [x] `make setup` in daemon mode from a moved-aside `.env`.
 - [x] Production restore of the 1a–1c dump, epoch rotation, and migrations `0003`–`0005` on real data.
@@ -549,7 +561,7 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - [ ] UI: enrichment cards, relevance sort, tag filter, the curation settings panel, LLM health in System Health.
   - **Done (owner-observed, about 17:05):** filtering by tag, filtering by tier, and sorting by relevance all work. This was tested after the Tech feeds arrived, which gave a real tier spread: 9 at T5, 66 at T4, 14 at T3, 10 at T2.
   - **Enrichment cards (owner-observed, about 17:10):** they look right.
-  - **Still to confirm:**
+  - **Not exercised; carried forward:**
     - the curation settings panel;
     - LLM and embedding health in System Health.
 - [ ] UI: the grouped cluster view, expand and collapse, "Mark cluster read", "Split from cluster", and `j`/`k` navigation over clusters. **Done so far:**
@@ -558,11 +570,11 @@ This is a live user test, not a code review: no code was changed, and `make chec
 
   - **`j`/`k` navigation (owner-observed, about 17:00):** it works as expected in both grouped and flat views. This is client-only, with no server trace.
 
-  Expand and collapse is still to be confirmed.
+  Expand and collapse: not exercised; carried forward.
 - [x] Carried forward from 1a–1c: offline reload and reconnect, now possible on andorra's localhost runner off the LAN. **Set up:** 7 offline reads are queued on andorra's runner while the server is stopped (session log, after 18:50). Check them on reconnect after the fix pass. **Done (19:45:31):** all 7 applied with their offline timestamps, no re-bootstrap (session log).
 - [x] Cross-client consistency across the 3 clients (loveland runner, andorra `web`, andorra runner): the BBC category move reached all three within 54 s, with no re-bootstrap.
 - [x] Changing the server address on a paired localhost client (`localhost:8080` → `10.0.0.64:8080`) through the `U-08` confirm banner.
-- [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery.
+- [ ] Pause and quiet hours (`llm_paused`, Ollama unload); an embed outage (stop the relay) and recovery. **Not exercised; carried forward.**
 - [x] `make backup` + `make restore-drill` on the upgraded database (18:35, results in §4).
 
 ---
@@ -696,3 +708,38 @@ This is a live user test, not a code review: no code was changed, and `make chec
 - The remaining §4 checklist items.
 
 **Owner decision (2026-11-29):** the project owner approved the `Y-01`–`Y-08` fixes (with follow-ups `Y-05-F1`, `Y-06-F1`, `Y-02-F1`, `Y-04-F1`, `Y-08-F1`) after verification pass 2.
+
+---
+
+## Trial close-out (2026-11-30)
+
+- **Outcome:** the `1c` → `1e` upgrade and milestones `1a`–`1e` held up on a live deployment: 25 feeds, 3 clients, a local model, and a production restore.
+  - Ten findings in all: 1 Major (`Y-05`), 5 Minor, 4 Nit.
+  - `Y-01`–`Y-08` are fixed, verified (2 passes, revert-proven), approved by the owner and merged (PR #7, `37b2105`). They were then confirmed live: the `Y-05` repair (9 items), `Y-06` (0 of 282 polls failed), `Y-02`, `Y-03`, `Y-04` and `Y-07`.
+  - **Open, for Antigravity (`address-review-findings`):**
+    - **`Y-09`** (Minor): `make up` starts new code before migrating, and nothing checks the schema version.
+    - **`Y-10`** (Minor): a prompt that overflows the context is dead-lettered permanently, and Re-enrich can't recover it.
+
+    Both are on branch `fix/1a-1e-user-test-y09`. The `Y-10` fix changes the `1d` design, so it needs that design update in the same commit. When both are marked `Addressed`, Claude runs `verify-review-resolution`.
+- **Carried forward to the next live session (not exercised in this one):**
+  - expand and collapse in the grouped view;
+  - the curation settings panel;
+  - LLM and embedding health on System Health;
+  - pause and quiet hours (`llm_paused`, Ollama unload);
+  - an embedding outage (stop the relay) and recovery;
+  - `make restore-drill` on a `0006` database with the `Y-08` table checks;
+  - an IndexedDB restart while offline (andorra's runner wasn't rebooted while the server was down);
+  - after the fix, re-enrich LWN's "Security updates for Monday" (`1c7563c5…`), which should succeed (`Y-10`).
+- **Backend state at close:**
+  - **Stopped and removed:** the `api`, `worker`, `web` and `db` containers.
+  - **Kept:** the `smartrss_pgdata` database volume (2,090 items, migration `0006`), `backups/`, and `.env`.
+  - **Still running:** `db-test`, for Antigravity's `make check`.
+  - **Ollama relay:** stopped and disabled.
+  - **Client runners:** still installed on loveland and andorra. They will show offline until the server returns, and should resume without re-pairing.
+- **To bring the backend back after the fixes merge:**
+  1. `systemctl --user enable --now smartrss-ollama-relay.service`.
+  2. `make up`. With `Y-09` fixed, this migrates before starting the worker; before then, run `make migrate` straight after it.
+  3. Reinstall each runner from `main`.
+
+  For a completely fresh start instead (the owner's option from the earlier shutdown), restore from the newest dump with the production restore runbook. Don't remove the volume unless a fresh database is wanted.
+- **Next:** after `Y-09` and `Y-10` are fixed, verified and merged, the `1f` design starts.
