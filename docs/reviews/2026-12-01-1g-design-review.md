@@ -15,7 +15,7 @@
   - **Also checked against:** the live `1f` trial findings ([`2026-11-30-1f-user-trial-review.md`](2026-11-30-1f-user-trial-review.md), branch `review/1f-user-trial`) and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `GD-`
-- **Status**: `Addressed (2026-12-01, pass 2) — awaiting verification` (verification pass 1 resolved 12 of 14; follow-ups `GD-01-F1`, `GD-15`, `GD-03-F1`, `GD-16`, `GD-17` addressed 2026-12-01; owner decisions recorded 2026-12-01: `Q-1`–`Q-5` Option A; `OQ-1` keep `calibration_enabled = TRUE`; `OQ-2` fold the `1f` trial findings into `1g`; `TR-04` Option B)
+- **Status**: `Verified (2026-12-01)` — pass 1 resolved 12 of `GD-01`–`GD-14`; pass 2 resolved `GD-01`/`GD-03` via follow-ups `GD-01-F1`, `GD-03-F1`, `GD-15`, `GD-16`, `GD-17`; owner decisions recorded 2026-12-01 (`Q-1`–`Q-5` Option A; `OQ-1` keep `calibration_enabled = TRUE`; `OQ-2` fold `1f` trial findings into `1g`; `TR-04` Option B). **`1g` design Approved by project owner 2026-12-01.**
 
 ## Review outcome
 
@@ -404,3 +404,38 @@ All 5 verification-pass follow-ups (`GD-01-F1`, `GD-03-F1`, `GD-15`, `GD-16`, `G
 - **Owner note (zero sources on Dig Deeper)** — Added explicit UI guidance in `1g` §8.2 item 1 to display `"No primary sources found for this item"` when a user-triggered Dig Deeper finds 0 eligible candidates under `TR-01`.
 
 *`make check` not run (design-only documentation revision; zero application code modified).*
+
+---
+
+## Verification pass 2 (2026-12-01)
+
+- **Verified by:** Claude Code (Opus 5.5).
+- **Scope:** commit `0db989c` (design, `data-model.md` and review diffs). I checked the follow-up fixes against `feeds/service.py` (`create_or_reactivate_feed`, `_reactivate_or_raise`, `FOR UPDATE` at `:329`/`:388`), `jobs/queue.py` (`_enqueue_or_merge_queued_research:256`, `mark_running_research_job_rerun:338`, `enqueue_or_merge_research_job:399`, `_strip_rerun_payload_expr:63`) and `worker/stages/mini_research.py:1410–1429`.
+- **`make check` not run:** the branch changes documentation only.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `GD-01-F1` (Minor) | ✅ | The budget check now runs inside `create_or_reactivate_feed` / `_reactivate_or_raise` and the `PATCH` apply step, **after** `Feed FOR UPDATE`. On reactivation it loads the locked feed's active notes. It returns `FeedValidationError` → `422` on REST and a non-zero exit on CLI `feeds add`, and writes nothing (§2.2, §5.1, §7.1.8). `1g-T10` covers reactivating an unsubscribed feed that still has active notes, through both REST and CLI. Every writer of `curation_instructions` (`api/routes/feeds.py:142/220`, `feeds/service.py:240/342/373/402`) now goes through a checked path. The one exception, OPML's `curation_instructions=""` (`:563`), writes empty text and can't exceed the budget. |
+| `GD-03-F1` (Nit) | ✅ | `1g-T09` now splits the assertions: promote checks `feeds → feedback_events → jobs → sync_state`, and a push batch with `split_cluster` + `item_feedback` checks `items → clusters → feedback_events → sync_state`. Both are orders the code actually takes. |
+| `GD-15` (Minor) | ✅ | `force_enrich` is specified on all three queue functions (names checked against `jobs/queue.py`), with OR-merge into queued jobs, `rerun_force_enrich` for running jobs, and promotion on requeue. When it's set, the completion branch chains `enrich_item` at priority 30 with `force: True`, which bypasses the `enrich_item.py:717` guard, as `cluster_item.py:1181–1217` does. The invariant is stated. `1g-T19(b)` now asserts a non-null `research_context` on a `read` item, and `(c)` asserts the merge into both queued and running jobs. |
+| `GD-16` (Nit) | ✅ | Label "Download stall timeout (s)" with help text naming the overall limits (§7.1.9, §8.2.4). `data-model.md` §4.9 is annotated. README and CLI help are updated in Slice 4, including a note that operators who raised it to 90 s can return it to 30 s. |
+| `GD-17` (Nit) | ✅ | §4.5.2 now says OPML import doesn't go through `create_or_reactivate_feed`, uses `DEFAULT_RESEARCH_POLICY` and writes no audit row, and must call the audit helper if it ever imports `research_policy`. |
+| Owner note (Dig Deeper finds zero sources) | ✅ | §8.2.1 shows "No primary sources found for this item". |
+
+**Note for the implementation review (not a follow-up):**
+- `rerun_force_enrich` has to be added to **both** the promotion `CASE` and the strip list in `_strip_rerun_payload_expr` (`jobs/queue.py:63–107`), next to `rerun_include_pdfs_override`. Otherwise a merge into a running job is recorded but never acted on.
+- `1g-T19(c)` asserts only the merge. The implementation should also show that the follow-up rerun produces the forced enrichment.
+
+**Repo-wide drift:**
+- The status lines agree: the design header, `docs/design/README.md`, `docs/README.md`, the `AGENTS.md` phase line ("`1g` In Design Review") and the root `README.md` line.
+- `data-model.md` matches the design.
+- The only untracked file is `.env.1a-1c`, which stays out of git.
+
+### Status
+
+**`Verified (2026-12-01)`.**
+- Pass 1: 12 of `GD-01`–`GD-14` resolved.
+- Pass 2: the remaining `GD-01`/`GD-03` and the follow-ups `GD-01-F1`, `GD-03-F1`, `GD-15`, `GD-16`, `GD-17` resolved.
+- No residual risks need owner acceptance.
+
+The `1g` design is ready for the owner's approval decision.
