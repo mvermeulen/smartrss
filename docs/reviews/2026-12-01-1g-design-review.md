@@ -1,0 +1,304 @@
+# Design Review: Milestone `1g` Component Design (Explicit Feedback Loop, Feed Instructions & Offline Evaluation)
+
+- **Date**: 2026-12-01
+- **Scope**: [`docs/design/1g-feedback-and-evaluation.md`](../design/1g-feedback-and-evaluation.md) (`In Design Review`, commit `d38470c` on `milestone/1g`).
+  - **Specs checked against:**
+    - [`requirements.md`](../requirements.md) (`FR-FB-01`–`03`, `FR-FEED-06`, `FR-LLM-02`, `FR-SYNC-*`, `NFR-SEC-03`, `NFR-LLM-01`);
+    - [`data-model.md`](../data-model.md) §4.8, §5 and §6.3;
+    - [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md) and [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md);
+    - the `1b`–`1f` designs.
+  - **Code on `main` it builds on:**
+    - `sync/{schemas,service}.py`, `domain/sync_merge.py`, `db/sync_log.py`;
+    - `llm/prompts.py`, `worker/stages/enrich_item.py`, `worker/llm_slot.py`, `jobs/locks.py`;
+    - `feeds/service.py`, `api/routes/feeds.py`;
+    - `frontend/src/sync/{outbox,reconciliation}.ts`, `hooks/useKeyboardShortcuts.ts`.
+  - **Also checked against:** the live `1f` trial findings ([`2026-11-30-1f-user-trial-review.md`](2026-11-30-1f-user-trial-review.md), branch `review/1f-user-trial`) and [`review-checklist.md`](../review-checklist.md).
+- **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
+- **Finding prefix**: `GD-`
+- **Status**: `Open` (owner decisions recorded 2026-12-01: `Q-1`–`Q-5` Option A; `OQ-1` keep `calibration_enabled = TRUE`; `OQ-2` fold the `1f` trial findings into `1g`)
+
+## Review outcome
+
+The design is well grounded in the existing code. Every helper and constant it builds on exists where it says:
+- `compute_feed_instructions_hash` (`prompts.py:320`);
+- the `calibration_examples` parameter and `{{calibration_examples}}` placeholder;
+- `ReservedFutureMutation`;
+- `clamp_client_timestamp` and `compute_online_lww_timestamp`;
+- `HYDRATION_CHUNK_SIZE`, `_build_replay_snapshot`, `mintFreshMutationIdsOnRepair`;
+- `applyOutboxTo*` and `re_enrich_feed_unread`;
+- the 8-level `1f` lock hierarchy.
+
+**What's strong:**
+- **Append-only events:** `feedback_events` with a separate `effective_ts` conflict clock is a sound model.
+- **Snapshot hydration:** the invariant in §4.2 heads off the `user_feedback` / `active_feed_instructions` wipe that a `model_validate(orm)` snapshot would cause.
+- **Offline add and archive:** a client-minted `instruction_id` lets them compose offline.
+- **Calibration prompt-injection:** the threat model in §2 (nonce fence, per-field caps, the safety suffix naming the tag) is correct and testable.
+- **Evaluation:** the harness is pure, has no side effects, guards against leakage, and supports before/after diffs. It is the right foundation for "measure before adopting".
+- **Exact-URL inheritance (`Q-2`):** the guard closes a real cross-feed leak.
+
+**The main risk:**
+- **`GD-01` (verified by reproduction):** the headline feature of `1g` can silently do nothing. Inline feed notes are appended after the standing `curation_instructions` and the result is cut from the end to fit 450 tokens, so the newest notes are the first to be dropped. With 1,200 characters of standing instructions, only 1 or 2 of 10 short notes reach the prompt. The 20-note cap allows about 6× the budget (20 × 500 characters ≈ 2,874 tokens). Nothing tells the user that a note was dropped.
+
+**Minors (contract details to fix in the spec):**
+- the vote tie-break overrides a single device's last action when timestamps are clamped (`GD-02`);
+- the lock hierarchy contradicts the push flow (`GD-03`);
+- `feed_instruction_add` isn't idempotent once mutation IDs are re-minted (`GD-04`);
+- eval leakage through duplicate items (`GD-05`);
+- the eval run's LLM-slot behaviour is unspecified (`GD-06`);
+- no record of which calibration examples an enrichment used (`GD-07`);
+- the feed-notes "Re-enrich Unread" button misses the item being read, as seen in the trial (`GD-08`);
+- the `fetch_pdfs` audit misses feed creation (`GD-09`);
+- `data-model.md` drift (`GD-10`).
+
+| Severity | Findings |
+| :--- | :--- |
+| Blocker | — |
+| Major | `GD-01` |
+| Minor | `GD-02`, `GD-03`, `GD-04`, `GD-05`, `GD-06`, `GD-07`, `GD-08`, `GD-09`, `GD-10` |
+| Nit | `GD-11`, `GD-12`, `GD-13`, `GD-14` |
+
+**Recommendation:** fix `GD-01` in the design before approval. It changes the write-time contract for notes, covering both push and REST, and the reader UI. The Minors are small spec edits and can be made in the same pass.
+
+I agree with Option A for `Q-1`–`Q-5`. The owner also has one new question (`OQ-1`, §Questions) and a scope question about the `1f` trial findings (`OQ-2`).
+
+---
+
+## Major
+
+### GD-01: Inline feed notes are silently cut from the prompt, newest first (verified by reproduction)
+
+**Location:**
+- §5.1 steps 1–2;
+- §2.2 (`MAX_ACTIVE_FEED_INSTRUCTIONS = 20`, 500-character notes);
+- §8.2 item 1 (Feed Notes drawer);
+- `llm/prompts.py:232` `truncate_head_to_tokens`.
+
+**Problem:** `format_feed_instructions_section` renders the standing `curation_instructions` first and then the notes in `created_at ASC` order. The combined text is then budgeted with `truncate_head_to_tokens(…, 450)`, which keeps the **beginning** and cuts the end. So:
+
+- **The most recent note is always the first one dropped.** That's exactly the note the user just wrote while reading.
+- **The 20-note cap is meaningless against the budget.** One 500-character note is about 143 estimated tokens, so 20 of them are about 2,874 tokens, roughly 6.4× the budget.
+- **Standing instructions can crowd out all notes.** `FeedUpdateRequest.curation_instructions` (`api/schemas.py:115`) has **no length limit**. Promote (§7.1.7) caps it at 8,000 characters, about 2,000 tokens, which is more than 4× the budget.
+- **The only signal is `prompt_truncated = True`** on the enrichment. The Feed Notes drawer disables the input only at 20 notes, not when the budget is full.
+
+**Reproduction** (`uv run python`, real `estimate_tokens` / `truncate_head_to_tokens`):
+- 1,200 characters of standing text (343 tokens) plus 10 notes of 200 characters (about 59 tokens each);
+- result: `truncated=True`, notes surviving `[1, 2]`; notes 3–10 are dropped.
+
+**Failure scenario:**
+1. The user has a moderately detailed standing instruction.
+2. While reading, they press `n` and add "ignore webinar recaps in this feed".
+3. They click Re-enrich Unread.
+4. The note shows as active in the drawer and syncs to every device, but it never reaches the model. Tiers don't move. The user concludes that notes don't work.
+
+This is the core loop of `FR-FB-01`/`FR-FB-02`.
+
+**Suggested fix.** The invariant to state: *every note the UI shows as active is in the prompt verbatim, or the user is told at write time that it won't fit.* Concretely:
+1. **Enforce one shared budget at write time:**
+   - Reject `feed_instruction_add` (push: `rejected` with reason `feed_instructions_budget_exceeded` and a `SyncPushFeedSnapshot`; REST: `422`) when `estimate_tokens(format_feed_instructions_section(standing, active + [new]))` would exceed `FEED_INSTRUCTIONS_BUDGET_TOKENS`.
+   - Give `PATCH /feeds/{id}` `curation_instructions` and promote the same check. A PATCH can't drop notes, so it must check the combined total too.
+   - Keep the 20-note cap only as a secondary bound, or derive it from the budget.
+2. **Make the client warn before the server rejects:**
+   - The drawer and the Feed Manager compute the same estimate from `base ⊕ fold(outbox)`.
+   - The input shows the remaining budget and disables when full, with "promote or archive notes first".
+   - An offline add that is later rejected rolls back through the existing rejection path, with a humanized message.
+3. **Optional defence in depth:** if the budget is still exceeded at prompt time, for example after a legacy oversized `curation_instructions`, truncate the **standing** text and keep the notes. Notes are the newer, more specific signal. Log at `warning`.
+
+**Tests:**
+- Extend `1g-T02`/`1g-T10`: push and REST reject an add over budget, and PATCH/promote reject a combined total over budget.
+- Extend `1g-T06`/`1g-T08`: with standing text at its limit plus the maximum allowed notes, every active note appears verbatim in the built prompt.
+- Extend `1g-T14`: the client disables at the budget, and an offline add that is rejected rolls back.
+- Extend `1g-T01`/data-model if you add a `CHECK` on `curation_instructions` length.
+
+---
+
+## Minor
+
+### GD-02: When timestamps are clamped, the vote tie-break overrides a device's own latest action
+
+**Location:** §4.1 total order; §3.1 "Why `effective_ts`…".
+
+**Problem:**
+- **Clamping produces ties.** Offline `effective_ts = min(client_ts, server_now + 5m)` (`clamp_client_timestamp`). The design notes that mutations flushed in one push share `server_now`. If a device's clock runs more than 5 minutes ahead, **every** vote in its batch clamps to the same `server_now + 5m`.
+- **The tie-break ignores order.** The tie is then broken by `VOTE_TYPE_RANK` (`thumbs_up > thumbs_down > clear_vote`), so the order of that device's own actions is ignored.
+- **Example:** the user votes 👍, then clicks 👍 again to clear it (`clear_vote`). The server keeps 👍.
+- **Visible flicker:** the client overlay folds by `local_seq`, so it shows "no vote" until the push is acknowledged. The next pull then flips the item back to 👍.
+- **Equal millisecond timestamps** (`Date.now()` on rapid key repeat of `u`) hit the same path.
+
+The property test planned in `1g-T03` would certify this as correct, because it only checks convergence across devices, not intent.
+
+**Suggested fix:**
+- **Invariant:** *for the same device, a later vote always beats an earlier one; across devices, the outcome is still independent of arrival order.*
+- **Option A:** before `VOTE_TYPE_RANK`, break ties by a per-device monotonic sequence. Add `client_seq` to `ItemFeedbackMutation`, taken from the outbox `local_seq`, and store it in `payload` or a column.
+- **Option B:** have the client guarantee strictly increasing `client_timestamp` per device (`max(now, last + 1 ms)`), and make the server clamp preserve order within a batch (for example `server_now + 5m + batch_index µs`).
+
+Either way, `1g-T03` gains a case where one device's batch is clamped and must resolve to its last action.
+
+### GD-03: The lock hierarchy places `feedback_events` before `clusters`, but the push writes it after
+
+**Location:** §3.5; §4.5.1; `sync/service.py:850–991`.
+
+**Problem:**
+- **The design's order:** `items → feedback_events → clusters → jobs`.
+- **What the push actually does:** `sync_push` locks every target in Step 3 (`3b` feeds, `3c` items, `3d` clusters) and only then runs the mutations in Step 4. So every `feedback_events` write and archive update inside a push happens **after** the cluster locks.
+- **The design agrees with the push elsewhere:** §3.5's own rule says the `split_cluster` audit row is written "after `items` and `clusters` are already locked".
+- **The test would contradict the spec:** `1g-T09` asserts a SQL lock order, so the implementation will either follow the spec and fail the test, or fail the spec.
+
+No code path locks `feedback_events` rows and then `clusters`, so the real order is `clusters → feedback_events → jobs`.
+
+**Suggested fix:**
+- Move `feedback_events` below `clusters` (and above `jobs`) in §3.5.
+- State that row locks on `feedback_events` (archive and promote updates) are only taken after the parent `feeds`/`items` lock.
+- Update `1g-T09`'s expected order to match.
+
+### GD-04: `feed_instruction_add` isn't idempotent once its mutation ID is re-minted
+
+**Location:** §4.3 (`instruction_id_conflict`); §8.1 (`mintFreshMutationIdsOnRepair`, `replay_journal`); `frontend/src/sync/outbox.ts:1059`.
+
+**Problem:**
+- **Re-minting defeats the normal dedup:** re-pairing re-mints `client_mutation_id` in **both** the outbox and the replay journal, but keeps `instruction_id`.
+- **The server then sees a conflict** whenever an add was applied but its acknowledgement was lost (a network drop, then `auth_revoked`, then re-pairing). It also happens when a journal replay after a restore targets a backup that already contains the note. The new mutation ID bypasses `sync_mutations` deduplication, and `feedback_events.id == instruction_id` already exists, so the add is rejected with `instruction_id_conflict`.
+- **The user sees a spurious error:** the client rolls back the overlay and shows a rejection for a note that does exist. The next pull then brings it back.
+
+**Suggested fix:**
+- **Invariant:** *re-sending the same note is a no-op.*
+- If the existing row has the same `id`, `target_id` and `feedback_type = 'feed_instruction'`, and the same normalized `reason_text`, return `superseded` with `SyncPushFeedSnapshot`. Reserve `instruction_id_conflict` for a mismatch: different feed or different text.
+- Add the re-pair and restore-replay case to `1g-T02` and `1g-T14`.
+
+### GD-05: `leave_one_out` evaluation leaks labels through duplicate and clustered items
+
+**Location:** §6.2 calibration modes; §5.2 self-exclusion invariant.
+
+**Problem:**
+- **Only the item itself is excluded.** Each `case_i.item_id` is left out of its own calibration pool, nothing more.
+- **Duplicates and cluster peers are near-identical items.** The same story in two feeds (exact-URL duplicates, `1e`), or members of one cluster, are routinely voted the same way. Their title and label then appear as a calibration example for the other, and the model is effectively shown the answer.
+- **Metrics are inflated.** Concordance and correction rate go up, and the inflation grows with how much the user's feeds overlap. That undermines the "before/after" comparison `FR-FB-03` exists for.
+
+**Suggested fix:**
+- In the eval modes (`leave_one_out` and `temporal`), exclude every candidate that shares the case's canonical URL or `cluster_id` at export time. Record `canonical_url` / `cluster_id` in `EvalCase`.
+- Production enrichment can keep its current rule. There, showing a peer's vote is legitimate preference, but say so explicitly in §5.2.
+- **Test:** add a pair of duplicate cases to the fixture corpus, and have `1g-T12` assert that neither appears in the other's prompt.
+
+### GD-06: The eval runner's use of `LOCK_LLM_SLOT` is unspecified (whole run or per case) and may starve or stall
+
+**Location:** §6.2 "Global Concurrency-1 Cooperation"; `worker/llm_slot.py:846`; `cluster_item.py:1721` (the `reembed` precedent).
+
+**Problem:** the worker takes `pg_try_advisory_lock` once per claim-and-execute cycle and retries immediately once the job finishes. The design says the eval runner acquires the slot, polling for up to `--lock-wait-seconds` (30 s), but not for how long it holds it.
+- **If it holds the slot for the whole run:** 200 cases at 10–30 s each is up to about 1.5 h with no enrichment for newly polled items. That may be acceptable, but the owner should know.
+- **If it acquires per case:** the runner sleeps between polls while the worker re-acquires instantly whenever it has backlog. The runner can then time out after 30 s, failing partway through a run, or make progress only in the worker's idle gaps.
+
+**Suggested fix:**
+- **Specify the behaviour:** per case, as `llm reembed` does per batch, with a per-case wait and an overall run deadline. Write partial `EvalReport` results on abort. Note that the run makes progress only when the worker has no LLM backlog.
+- **Alternatively:** offer `--exclusive`, which holds the slot for the whole run and warns how long enrichment will pause.
+- **Test:** cover both behaviours in `1g-T12` (contention, a mid-run abort, and a partial report).
+
+### GD-07: Enrichments don't record which calibration examples shaped their tier
+
+**Location:** §5.3 step 4 (only `calibration_examples_count`, and only in logs); §4.4 feedback snapshot; `FR-FB-03`.
+
+**Problem:**
+- **Calibration is now part of every prompt,** and it changes whenever any vote anywhere changes. Yet `item_enrichments` doesn't persist which examples were injected, or a hash of them.
+- **Tier shifts become inexplicable.** When a tier moves after a re-enrichment, neither the user (UI transparency) nor the evaluation (comparing against `baseline_snapshot`) can tell whether the cause was a feed note, the profile, the model, or the calibration set.
+- **The requirement isn't fully met.** `FR-FB-03` asks to record "the active prompt… at feedback time", and the calibration block is part of that prompt.
+
+**Suggested fix:**
+- Persist `calibration_examples_hash` and `calibration_example_item_ids` (a bounded list of at most 12) on `item_enrichments` (migration `0008`), and copy both into the `feedback_events.payload` snapshot.
+- Show the count in the enrichment detail view.
+- **Tests:** `1g-T06` checks the columns are written, and `1g-T01` checks the migration.
+
+### GD-08: The Feed Notes "Re-enrich Unread" quick button misses the item being read (seen in the `1f` trial)
+
+**Location:** §8.2 item 1 (Feed Notes drawer quick button). Trial findings `TR-05` and `TR-07` in [`2026-11-30-1f-user-trial-review.md`](2026-11-30-1f-user-trial-review.md).
+
+**Problem:**
+- **The item being read is excluded.** The drawer is opened from an item the user is reading, which by then is `read`. `re_enrich_feed_unread` only selects **unread** items, so the item that prompted the note is never re-enriched.
+- **The button can match nothing.** In feeds the user has read through, the trial saw `/re-enrich-unread` match **0** items (`TR-05`: 10 read, 15 expired), with no feedback in the UI.
+- **The action bar gets more crowded.** `1g` also adds three controls next to Re-enrich and Dig Deeper (👍, 👎, Feed Notes). The trial found the user clicked Re-enrich instead of Dig Deeper three times (`TR-07`).
+
+**Suggested fix:**
+- **The invariant:** *after adding a note, the user can immediately see its effect on the item in front of them.*
+- **Offer "Re-enrich this item + unread"** in the drawer (the current item at `priority = 10` plus unread), and show the result count ("re-enriching 1 + 0 unread").
+- **Settle the action-bar layout** together with the `TR-07` labelling fix: group the feedback controls separately from the enrichment actions.
+- **Test:** add the flow to `1g-T15`.
+
+### GD-09: The `config_fetch_pdfs_audit` row isn't written when a feed is created with PDF fetching on
+
+**Location:** §4.5.2; `api/routes/feeds.py:139` (`POST /feeds` accepts `research_policy`); `data-model.md` §4.8 note.
+
+**Problem:**
+- **Only two paths are audited:** the `research_policy.fetch_pdfs` change through `feed_set_field` (push) and through `PATCH`.
+- **Feed creation isn't one of them.** `POST /api/v1/feeds` with `research_policy.fetch_pdfs = true` turns PDF fetching on without writing an audit row.
+- **This path will become common.** It is the fix proposed for `TR-05` (the Add Feed form sending `research_policy`). The audit history would then start with feeds whose PDF fetching "was never turned on".
+
+**Suggested fix:**
+- **Invariant:** *every transition of `fetch_pdfs`, including an initial `true` at creation, writes exactly one audit row in the same transaction.*
+- Add the creation path (`old_value: false`, `source: "create"`). Also cover CLI and OPML import if they ever set `research_policy`.
+- **Test:** extend `1g-T04`.
+
+### GD-10: `data-model.md` no longer matches the new contract
+
+**Location:** `data-model.md` §4.8 (line 236), §5 conflict table (line 290), line 238.
+
+**Problem:** the design changes the data-model contract, but `data-model.md` is only listed under Slice 4 doc sync. `development-process.md` requires updating specs before code when contracts change. Specifically, `data-model.md`:
+- lacks `clear_vote`, `effective_ts`, the coupling and reason constraints, and the `app_settings` calibration columns;
+- describes the vote winner as "latest event per item", where the design uses the §4.1 total order;
+- names the PDF shortcut a `feed_config_update` mutation, where the real mutation is `feed_set_field`.
+
+**Suggested fix:**
+- Update `data-model.md` §4.8, §5 and §6.3 in the design-revision commit, so the approved design and the data model agree when coding starts.
+- Record whatever `GD-01`/`GD-02`/`GD-07` change there as well.
+
+---
+
+## Nits
+
+- **`GD-11`: the write-time system-prompt cap measures the shortest safety suffix.** `validate_prompt_template` uses `_format_safety_suffix('00000000')`, the variant with no research and no calibration tags. At runtime the suffix grows with the research tag (already the case in `1f`) and, from `1g`, with the calibration tag. Validate against the longest variant (`include_research=True, include_calibration=True`).
+- **`GD-12`: nothing writes or reads `feedback_type = 'note'`.** It is allowed for all three target types, but no path defines it. Either define it or drop it from the `CHECK` and from `data-model.md`.
+- **`GD-13`: `UserFeedbackDTO.created_at` holds `effective_ts`.** Rename it `effective_at`, or document it in the type, so the UI doesn't present it as the server write time.
+- **`GD-14`: the live eval may never test the injection guard.** `1g-T16` claims the adversarial thumbs-down title "acts as a calibration example for the other 11 items". Under `leave_one_out`, with a negative quota of 3 and a cap of 2 per other feed, the deterministic selector may never choose it. Assert that it was actually selected for at least one case (via `calibration_examples_used` and the example IDs, see `GD-07`), or force it with a dedicated case.
+
+---
+
+## Questions for the project owner
+
+- **`Q-1`–`Q-5` (the design's own questions):** the reviewer recommends **Option A** for all five. **Owner decision (2026-12-01): Option A for all five** — `Q-1` add `clear_vote`; `Q-2` require matching feed-instruction hashes before exact-URL inheritance; `Q-3` deterministic SQL + domain scoring, no embeddings; `Q-4` `leave_one_out` default; `Q-5` online atomic promote with editable preview and `409` diff. Antigravity should mark these decided in design §9 and drop the "awaiting owner decisions" wording from the status header.
+  - **`Q-3`:** calibrating without embeddings avoids coupling to embedding outages (`J-03`).
+  - **`Q-5`:** the editable preview plus the `409` diff is the right protection. Make sure the preview also shows the remaining budget from `GD-01`.
+- **`OQ-1`: should `calibration_enabled` default to `TRUE` (as designed) or `FALSE`?**
+  - **For `FALSE`:** the milestone's premise is to measure changes before adopting them. Calibration changes every enrichment prompt from the first vote onward, and its benefit is unproven on real data until the owner has enough votes to run `smartrss eval run --calibration-mode off` against `leave_one_out`.
+  - **For `TRUE`:** feedback starts working right away, which makes for a better first impression.
+  - **Suggestion:** if `TRUE`, the Settings card should say so and show the eval-readiness count.
+  - **Owner decision (2026-12-01): keep `calibration_enabled = TRUE` by default** (as designed). The design should still make it visible: the Settings card states that calibration is on, shows the eval-readiness count, and links the `--calibration-mode off` vs `leave_one_out` comparison command, so the owner can check the benefit once enough votes exist.
+- **`OQ-2`: are the `1f` trial findings in `1g` scope?** `GD-08` folds in part of `TR-05`/`TR-07`. The others (`TR-01` navigation-page sources, `TR-02` filler synthesis, `TR-05` Add Feed `research_policy`, `TR-06` the fixed download budget, `TR-07` labels) aren't mentioned in the design. Should they become a `1f` follow-up or join `1g`? If they join `1g`, add them to §1 and the test matrix before approval.
+  - **Owner decision (2026-12-01): add the trial findings to `1g`.** The design revision should, for each of `TR-01`, `TR-02`, `TR-03`, `TR-05`, `TR-06` and `TR-07`, add a scope item in §1, the contract change, and a row in the §10.2 test matrix (with a recorded fixture reproducing the trial case where one exists). The source is [`2026-11-30-1f-user-trial-review.md`](2026-11-30-1f-user-trial-review.md), which currently lives only on branch `review/1f-user-trial` (commit `bdffb5a`); bring it onto `milestone/1g` so the design can link it. In outline:
+    - `TR-01`: reject navigation and platform pages (site roots, author profiles, search pages, newsletter and sign-up forms, link shorteners) as research candidates, at least for `user_request` research.
+    - `TR-02`: return no synthesis, rather than filler, when no source has substantive content.
+    - `TR-03` (watch): add diagnostics (log why the synthesis was `NULL`) so a recurrence can be explained.
+    - `TR-05`: the Add Feed form sends `research_policy`, and a new feed's first batch can be researched (for example "Research recent items" on the feed, not limited to unread).
+    - `TR-06`: replace the fixed per-source total timeout with a stall (idle-read) timeout plus a larger overall cap, and report a readable reason instead of a bare `TimeoutError:`.
+    - `TR-07`: distinct labels and placement for Re-enrich and Dig Deeper, and a "Retry with Dig Deeper" hint on failed source pills; settle this together with the `1g` action-bar additions (`GD-08`).
+  - `TR-04`: **owner decision (2026-12-01): Option B** — an explicit Dig Deeper (`user_request`) fetches PDFs for that item by default without changing the feed's `fetch_pdfs`; feed-policy and heuristic research still honour `fetch_pdfs`, and the global size/page caps and sandbox still apply. Details in the trial review's `TR-04` section.
+
+---
+
+## Verification performed
+
+- **Spec cross-check:** all ten sections checked against `requirements.md`, `data-model.md` §4.8/§5/§6.3 and the `1f` design's §3.6 lock hierarchy.
+- **Code anchors confirmed on `main`:**
+  - `prompts.py:149` `_format_safety_suffix` (research flag only today);
+  - `prompts.py:232` `truncate_head_to_tokens` (keeps the start);
+  - `prompts.py:320` `compute_feed_instructions_hash`;
+  - `prompts.py:442` `build_enrichment_prompt` (`calibration_examples: str` already accepted);
+  - `sync/schemas.py:306` `ReservedFutureMutation`;
+  - `sync/service.py:850–991` push lock steps 3a–3d before Step 4;
+  - `domain/sync_merge.py:68` clamp (−90 days / +5 minutes);
+  - `worker/llm_slot.py:846` per-cycle `LOCK_LLM_SLOT` try-lock;
+  - `api/schemas.py:115` uncapped `curation_instructions`;
+  - `api/routes/feeds.py:139` creation accepts `research_policy`;
+  - `outbox.ts:1059` re-pair re-mints mutation IDs in the outbox and the journal;
+  - `useKeyboardShortcuts.ts`: `u`/`d`/`n` don't collide with the existing `j k m M s o r A`.
+- **`GD-01` reproduction:** `estimate_tokens` / `truncate_head_to_tokens` from `smartrss.llm.prompts`, run with `uv run python`:
+  - standing text 343 tokens, one 200-character note 59 tokens, one 500-character note 143 tokens;
+  - 20 × 500-character notes = 2,874 tokens against a budget of 450;
+  - standing text plus 10 notes → `truncated=True`, notes surviving `[1, 2]`.
+- **Found by reading code** (not reproduced): `GD-02` to `GD-14`.
+- **`make check` not run:** this is a design review, and the branch contains documentation only.

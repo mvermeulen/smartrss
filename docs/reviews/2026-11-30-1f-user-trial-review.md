@@ -34,7 +34,7 @@
 | Major | 0 | — |
 | Minor | 5 | `TR-01`, `TR-02`, `TR-05`, `TR-06`, `TR-07` |
 | Watch | 1 | `TR-03` |
-| Owner question | 1 | `TR-04` |
+| Owner question | 1 | `TR-04` (decided 2026-12-01: Option B) |
 
 ## Session log
 
@@ -205,6 +205,12 @@ As designed (§8.1), "Dig Deeper" sends `include_pdfs: false` unless the user ta
 
 - **Option A (current):** keep it as is. PDFs only when the feed allows them, or through the one-click action.
 - **Option B:** an explicit "Dig Deeper" implies `include_pdfs` for that item only, leaving the feed setting unchanged. The sandbox and size and page caps still apply. This matches what the user asked for ("dig deeper on this item") without opting the whole feed in.
+
+**Owner decision (2026-12-01): Option B.** "Dig Deeper" fetches PDFs for that item by default; the feed's `fetch_pdfs` setting is unchanged. Folded into `1g` scope with the other trial findings ([`1g` design review](2026-12-01-1g-design-review.md) `OQ-2`). Points for the design revision:
+- **Scope:** only explicit user requests (`trigger_reason = 'user_request'`) imply PDFs. Feed-policy and heuristic research keep honouring `fetch_pdfs`.
+- **Unchanged guardrails:** the global `research_max_pdf_mb` / `research_max_pdf_pages` caps, the sandboxed parser, and any global PDF kill switch still apply. If a global switch turns PDFs off, Dig Deeper must not override it.
+- **UI:** the amber pill's "Enable PDFs for this feed & Dig Deeper" action stays, for opting the whole feed in; the plain "Dig Deeper" no longer needs it to reach a PDF.
+- **Test:** a `user_request` run on a feed with `fetch_pdfs = false` fetches the PDF candidate; a `feed_policy` run on the same feed still records it `skipped_guardrail`.
 
 ---
 
