@@ -1462,7 +1462,10 @@ async def _execute_push_once(
                     cur_type = "feed"
                     cur_entity = await _build_push_feed_snapshot(session, feed)
                 else:
-                    instr_row.archived_at = effective_ts
+                    instr_row.archived_at = max(effective_ts, instr_row.created_at)
+                    payload_copy = dict(instr_row.payload or {})
+                    payload_copy["archived_client_ts"] = effective_ts.isoformat()
+                    instr_row.payload = payload_copy
                     await session.flush()
                     staged_events.append(SyncEvent("feed", feed.id, "upsert"))
                     outcome = "applied"

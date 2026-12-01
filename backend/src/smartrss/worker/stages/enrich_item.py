@@ -729,7 +729,8 @@ async def run_enrich_item(
                         ).scalar_one_or_none()
                         primary_has_active_job = active_id is not None
 
-            # Load deterministic few-shot calibration examples when enabled (1g §5.2)
+            # Capture calibration settings; candidates are loaded right before LLM prompt
+            # assembly so fall-throughs from lazy inheritance still receive calibration (L-02).
             cal_enabled = (
                 bool(app_settings_row.calibration_enabled) if app_settings_row is not None else True
             )
@@ -738,30 +739,6 @@ async def run_enrich_item(
                 if app_settings_row is not None
                 else 6
             )
-            if cal_enabled and cal_max > 0 and inherit_candidate is None:
-                cal_pool = await load_calibration_candidates(
-                    session,
-                    target_item_id=item_id,
-                    target_feed_id=cur_feed_row.id,
-                )
-                selected_cal = select_calibration_examples(
-                    cal_pool,
-                    target_feed_id=cur_feed_row.id,
-                    target_item_id=item_id,
-                    max_examples=cal_max,
-                )
-                calibration_prompt_inputs = [
-                    CalibrationExamplePromptInput(
-                        item_id=str(c.item_id),
-                        feed_title=c.feed_title,
-                        item_title=c.item_title,
-                        is_same_feed=(c.feed_id == cur_feed_row.id),
-                        feedback_type=c.feedback_type,
-                        reason_text=c.reason_text,
-                        snapshot_tier=c.snapshot_tier,
-                    )
-                    for c in selected_cal
-                ]
 
     if item_feed is None:
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
@@ -867,6 +844,34 @@ async def run_enrich_item(
                 completed_atomically=True,
                 lease_lost=not deferred_ok,
             )
+
+    # L-02: Load calibration examples on every path that actually reaches an LLM call
+    # (including lazy-inheritance fall-throughs: unenriched primary, under-lock reject, defer cap).
+    if cal_enabled and cal_max > 0:
+        async with session_factory() as session:
+            cal_pool = await load_calibration_candidates(
+                session,
+                target_item_id=item_id,
+                target_feed_id=feed_row.id,
+            )
+        selected_cal = select_calibration_examples(
+            cal_pool,
+            target_feed_id=feed_row.id,
+            target_item_id=item_id,
+            max_examples=cal_max,
+        )
+        calibration_prompt_inputs = [
+            CalibrationExamplePromptInput(
+                item_id=str(c.item_id),
+                feed_title=c.feed_title,
+                item_title=c.item_title,
+                is_same_feed=(c.feed_id == feed_row.id),
+                feedback_type=c.feedback_type,
+                reason_text=c.reason_text,
+                snapshot_tier=c.snapshot_tier,
+            )
+            for c in selected_cal
+        ]
 
     profile_version = profile.version if profile is not None else None
     profile_md = profile.profile_markdown if profile is not None else ""

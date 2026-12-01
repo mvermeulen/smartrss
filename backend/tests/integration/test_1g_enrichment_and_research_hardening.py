@@ -918,4 +918,328 @@ async def test_1g_t19_tr05_gd15_research_recent_read_item_and_force_enrich_merge
         j_running = await s.get(Job, q1)
         assert j_running is not None
         assert j_running.payload.get("rerun_force_enrich") is True
+
+
+async def test_l02_duplicate_inheritance_fallthrough_still_injects_calibration(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """L-02: Duplicate whose inheritance falls through (unenriched primary OR under-lock reject)
+    still loads and injects calibration examples when calibration_enabled=TRUE."""
+    now = datetime.now(UTC)
+    feed_a = uuid.uuid4()
+    feed_b = uuid.uuid4()
+    cluster_id = uuid.uuid4()
+    primary_id = uuid.uuid4()
+    dup_no_job_id = uuid.uuid4()
+    dup_under_lock_reject_id = uuid.uuid4()
+    rated_b_id = uuid.uuid4()
+    shared_url = "https://l02.example.org/shared-article"
+
+    async with session_factory() as s:
+        s.add_all(
+            [
+                Feed(id=feed_a, feed_url="https://l02a.example.org/rss", title="L02 Feed A"),
+                Feed(id=feed_b, feed_url="https://l02b.example.org/rss", title="L02 Feed B"),
+                Cluster(
+                    id=cluster_id,
+                    representative_item_id=None,
+                    title="L02 Shared Story",
+                    item_count=3,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                ),
+            ]
+        )
+        await s.flush()
+        s.add_all(
+            [
+                Item(
+                    id=primary_id,
+                    feed_id=feed_a,
+                    guid="l02-prim",
+                    raw_url=shared_url,
+                    canonical_url=shared_url,
+                    cluster_id=cluster_id,
+                    title="Primary Unenriched Story",
+                    raw_summary="Summary.",
+                    extraction_status="ok",
+                    extracted_text="Primary article body about consensus protocols.",
+                    state="unread",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                ),
+                Item(
+                    id=dup_no_job_id,
+                    feed_id=feed_b,
+                    guid="l02-dup-1",
+                    raw_url=shared_url,
+                    canonical_url=shared_url,
+                    cluster_id=cluster_id,
+                    title="Duplicate Story (Primary Has No Enrichment Or Job)",
+                    raw_summary="Summary.",
+                    extraction_status="ok",
+                    extracted_text="Duplicate article body about consensus protocols.",
+                    state="unread",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                ),
+                Item(
+                    id=dup_under_lock_reject_id,
+                    feed_id=feed_b,
+                    guid="l02-dup-2",
+                    raw_url=shared_url,
+                    canonical_url=shared_url,
+                    cluster_id=cluster_id,
+                    title="Duplicate Story (Under-Lock Reject)",
+                    raw_summary="Summary.",
+                    extraction_status="ok",
+                    extracted_text="Duplicate article body about consensus protocols.",
+                    state="unread",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                ),
+                Item(
+                    id=rated_b_id,
+                    feed_id=feed_b,
+                    guid="l02-rated-b",
+                    raw_url="https://l02b.example.org/prior-rated",
+                    canonical_url="https://l02b.example.org/prior-rated",
+                    title="Prior Highly Rated Raft Analysis",
+                    raw_summary="Great post.",
+                    extraction_status="ok",
+                    state="read",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                ),
+            ]
+        )
+        await s.flush()
+        s.add(
+            FeedbackEvent(
+                id=uuid.uuid4(),
+                target_type="item",
+                target_id=rated_b_id,
+                feedback_type="thumbs_up",
+                reason_text="Clear formal proofs and benchmarks",
+                payload={"relevance_tier": 5},
+                effective_ts=now,
+                created_at=now,
+            )
+        )
+        await s.flush()
+        await sync_log.record(
+            s,
+            [
+                SyncEvent("feed", feed_a, "upsert"),
+                SyncEvent("feed", feed_b, "upsert"),
+                SyncEvent("cluster", cluster_id, "upsert"),
+                SyncEvent("item", primary_id, "upsert"),
+                SyncEvent("item", dup_no_job_id, "upsert"),
+                SyncEvent("item", dup_under_lock_reject_id, "upsert"),
+                SyncEvent("item", rated_b_id, "upsert"),
+            ],
+        )
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{dup_no_job_id}",
+            feed_id=feed_b,
+            item_id=dup_no_job_id,
+            priority=50,
+        )
         await s.commit()
+
+    # Path 1: Primary has no enrichment and no active job -> falls through to LLM WITH calibration!
+    async with session_factory() as s:
+        job1 = await claim_next_job(s, worker_id="w-l02-1", job_types=["enrich_item"])
+        await s.commit()
+    assert job1 is not None
+
+    fake_llm1 = _RecordingFakeLLMAdapter()
+    out1 = await run_enrich_item(
+        session_factory,
+        fake_llm1,  # type: ignore[arg-type]
+        job=job1,
+        worker_id="w-l02-1",
+        claimed_attempt=job1.attempts,
+        queue_wait_ms=0,
+        started_monotonic=0.0,
+    )
+    assert out1.metric_status == "ok"
+    assert out1.inherited is False
+    assert len(fake_llm1.calls) == 1
+    assert "Prior Highly Rated Raft Analysis" in fake_llm1.calls[0][1]["content"]
+
+    async with session_factory() as s:
+        enr1 = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == dup_no_job_id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr1.calibration_example_item_ids == [str(rated_b_id)]
+        assert enr1.calibration_examples_hash is not None
+
+    # Path 2: Primary IS completed (hash matches in Step 2), but before under-lock inheritance
+    # completes, a feed note is added on Feed B so _try_lazy_inherit_enrichment returns None ->
+    # falls through to LLM WITH calibration!
+    async with session_factory() as s:
+        s.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=primary_id,
+                status="completed",
+                is_current=True,
+                tldr="Primary summary.",
+                takeaways=["Point"],
+                depth_type="deep-dive",
+                relevance_tier=4,
+                relevance_rationale="Good.",
+                model_name="fake-model",
+                feed_instructions_hash=None,
+            )
+        )
+        await s.flush()
+        await sync_log.record(s, [SyncEvent("item", primary_id, "upsert")])
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{dup_under_lock_reject_id}",
+            feed_id=feed_b,
+            item_id=dup_under_lock_reject_id,
+            priority=50,
+        )
+        await s.commit()
+
+    async def _diverge_feed_b_before_inherit() -> None:
+        async with session_factory() as s_div:
+            s_div.add(
+                FeedbackEvent(
+                    id=uuid.uuid4(),
+                    target_type="feed",
+                    target_id=feed_b,
+                    feedback_type="feed_instruction",
+                    reason_text="Require TLA+ proofs",
+                    effective_ts=datetime.now(UTC),
+                    created_at=datetime.now(UTC),
+                )
+            )
+            await s_div.flush()
+            await sync_log.record(s_div, [SyncEvent("feed", feed_b, "upsert")])
+            await s_div.commit()
+
+    async with session_factory() as s:
+        job2 = await claim_next_job(s, worker_id="w-l02-2", job_types=["enrich_item"])
+        await s.commit()
+    assert job2 is not None
+
+    fake_llm2 = _RecordingFakeLLMAdapter()
+    out2 = await run_enrich_item(
+        session_factory,
+        fake_llm2,  # type: ignore[arg-type]
+        job=job2,
+        worker_id="w-l02-2",
+        claimed_attempt=job2.attempts,
+        queue_wait_ms=0,
+        started_monotonic=0.0,
+        on_before_lazy_inherit=_diverge_feed_b_before_inherit,
+    )
+    assert out2.metric_status == "ok"
+    assert out2.inherited is False
+    assert len(fake_llm2.calls) == 1
+    assert "Prior Highly Rated Raft Analysis" in fake_llm2.calls[0][1]["content"]
+
+    async with session_factory() as s:
+        enr2 = (
+            await s.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == dup_under_lock_reject_id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one()
+        assert enr2.calibration_example_item_ids == [str(rated_b_id)]
+        assert enr2.calibration_examples_hash is not None
+        await s.commit()
+
+
+async def test_l07_research_recent_counts_queued_merge_as_already_active(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """L-07 regression: POST /feeds/{id}/research-recent counts ON CONFLICT merges into an
+    already-queued job as already_active_count, not enqueued_count."""
+    token = generate_bearer_token()
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        s.add(
+            Device(
+                id=uuid.uuid4(), name="l07-dev", platform="ubuntu", token_hash=hash_secret(token)
+            )
+        )
+        feed_id = uuid.uuid4()
+        item_id = uuid.uuid4()
+        s.add(
+            Feed(
+                id=feed_id,
+                feed_url="https://l07-feed.example.com/rss",
+                title="L-07 Feed",
+                research_policy={
+                    "enabled": True,
+                    "fetch_pdfs": True,
+                    "guidance": "",
+                    "max_hops": 1,
+                },
+            )
+        )
+        await s.flush()
+        s.add(
+            Item(
+                id=item_id,
+                feed_id=feed_id,
+                guid="l07-item-1",
+                title="L-07 Recent Item",
+                raw_url="https://l07-feed.example.com/post-1",
+                canonical_url="https://l07-feed.example.com/post-1",
+                state="unread",
+                fetched_at=now,
+                read_state_updated_at=now,
+                starred_updated_at=now,
+            )
+        )
+        await s.flush()
+        await sync_log.record(
+            s,
+            [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item_id, "upsert")],
+        )
+        await s.commit()
+
+    async with _make_client(db_engine, session_factory, token) as client:
+        resp1 = await client.post(
+            f"/api/v1/feeds/{feed_id}/research-recent",
+            json={"limit": 10, "include_read": False, "force_refetch": False},
+        )
+        assert resp1.status_code == 200
+        body1 = resp1.json()
+        assert body1["enqueued_count"] == 1
+        assert body1["already_active_count"] == 0
+        assert body1["skipped_existing_count"] == 0
+
+        # Second call while the job is STILL queued (triggers ON CONFLICT DO UPDATE merge)
+        resp2 = await client.post(
+            f"/api/v1/feeds/{feed_id}/research-recent",
+            json={"limit": 10, "include_read": False, "force_refetch": True},
+        )
+        assert resp2.status_code == 200
+        body2 = resp2.json()
+        assert body2["enqueued_count"] == 0, (
+            f"Merge into an already-queued job must not inflate enqueued_count: {body2}"
+        )
+        assert body2["already_active_count"] == 1
+        assert body2["skipped_existing_count"] == 0

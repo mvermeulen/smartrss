@@ -824,3 +824,343 @@ async def test_1g_t05_hydration_across_bootstrap_pull_search_clusters_and_feeds(
         )
         f_list = (await client.get("/api/v1/feeds")).json()
         assert len(next(f for f in f_list if f["id"] == str(fid))["active_feed_instructions"]) == 1
+
+
+async def test_l08_offline_archive_never_precedes_created_at(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """L-08 regression: offline add+archive with a past client_timestamp must clamp
+    archived_at >= created_at while preserving the client timestamp in payload."""
+    _, token = await _create_device(session_factory, "l08-dev")
+    fid, _ = await _seed_feed_items(session_factory, count=1)
+
+    instr_id = uuid.uuid4()
+    past_add_ts = datetime.now(UTC) - timedelta(hours=2)
+    past_archive_ts = datetime.now(UTC) - timedelta(hours=1, minutes=50)
+
+    async with _make_client(db_engine, session_factory, token) as client:
+        resp = await client.post(
+            "/api/v1/sync/push",
+            json={
+                "mutations": [
+                    {
+                        "client_mutation_id": str(uuid.uuid4()),
+                        "type": "feed_instruction_add",
+                        "feed_id": str(fid),
+                        "instruction_id": str(instr_id),
+                        "reason_text": "Temporary note added offline",
+                        "client_timestamp": past_add_ts.isoformat(),
+                    },
+                    {
+                        "client_mutation_id": str(uuid.uuid4()),
+                        "type": "feed_instruction_archive",
+                        "feed_id": str(fid),
+                        "feedback_event_id": str(instr_id),
+                        "client_timestamp": past_archive_ts.isoformat(),
+                    },
+                ]
+            },
+        )
+        assert resp.status_code == 200
+        results = resp.json()["results"]
+        assert [r["outcome"] for r in results] == ["applied", "applied"]
+
+    async with session_factory() as s:
+        row = await s.get(FeedbackEvent, instr_id)
+        assert row is not None
+        assert row.archived_at is not None
+        assert row.archived_at >= row.created_at, (
+            f"archived_at ({row.archived_at}) must not precede created_at ({row.created_at})"
+        )
+        assert row.payload.get("archived_client_ts") is not None
+
+
+async def test_l09_reason_text_500_chars_with_surrounding_whitespace_accepted(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """L-09 regression: 500-char reason_text padded with surrounding whitespace must be
+    accepted (stripped to 500 chars) on BOTH sync push and online REST endpoints, while
+    501 stripped chars still fails validation (422)."""
+    _, token = await _create_device(session_factory, "l09-dev")
+    fid, items = await _seed_feed_items(session_factory, count=2)
+
+    padded_500 = "  \t " + ("x" * 500) + " \n  "
+    too_long_501 = " " + ("y" * 501) + " "
+    now_iso = datetime.now(UTC).isoformat()
+
+    async with _make_client(db_engine, session_factory, token) as client:
+        # 1. Sync push: item_feedback + feed_instruction_add with padded 500-char text -> 200
+        instr_sync_id = uuid.uuid4()
+        r_push = await client.post(
+            "/api/v1/sync/push",
+            json={
+                "mutations": [
+                    {
+                        "client_mutation_id": str(uuid.uuid4()),
+                        "type": "item_feedback",
+                        "item_id": str(items[0]),
+                        "feedback_type": "thumbs_up",
+                        "reason_text": padded_500,
+                        "client_seq": 1,
+                        "client_timestamp": now_iso,
+                    },
+                    {
+                        "client_mutation_id": str(uuid.uuid4()),
+                        "type": "feed_instruction_add",
+                        "feed_id": str(fid),
+                        "instruction_id": str(instr_sync_id),
+                        "reason_text": padded_500,
+                        "client_timestamp": now_iso,
+                    },
+                ]
+            },
+        )
+        assert r_push.status_code == 200, r_push.text
+        assert [r["outcome"] for r in r_push.json()["results"]] == ["applied", "applied"]
+
+        # 2. Sync push: 501 stripped chars still rejected with 422
+        r_push_bad = await client.post(
+            "/api/v1/sync/push",
+            json={
+                "mutations": [
+                    {
+                        "client_mutation_id": str(uuid.uuid4()),
+                        "type": "item_feedback",
+                        "item_id": str(items[0]),
+                        "feedback_type": "thumbs_up",
+                        "reason_text": too_long_501,
+                        "client_seq": 2,
+                        "client_timestamp": now_iso,
+                    }
+                ]
+            },
+        )
+        assert r_push_bad.status_code == 422
+
+        # 3. Online REST: POST /items/{id}/feedback + POST /feeds/{id}/instructions -> 200/201
+        r_item = await client.post(
+            f"/api/v1/items/{items[1]}/feedback",
+            json={"feedback_type": "thumbs_down", "reason_text": padded_500},
+        )
+        assert r_item.status_code == 200, r_item.text
+        assert r_item.json()["user_feedback"]["reason_text"] == "x" * 500
+
+        r_instr = await client.post(
+            f"/api/v1/feeds/{fid}/instructions",
+            json={"reason_text": padded_500},
+        )
+        assert r_instr.status_code == 201, r_instr.text
+        assert r_instr.json()["reason_text"] == "x" * 500
+
+        # 4. Online REST: 501 stripped chars still rejected with 422
+        r_item_bad = await client.post(
+            f"/api/v1/items/{items[1]}/feedback",
+            json={"feedback_type": "thumbs_down", "reason_text": too_long_501},
+        )
+        assert r_item_bad.status_code == 422
+        r_instr_bad = await client.post(
+            f"/api/v1/feeds/{fid}/instructions",
+            json={"reason_text": too_long_501},
+        )
+        assert r_instr_bad.status_code == 422
+
+
+async def test_l10_sql_and_python_vote_resolver_agree_under_c_collation(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """L-10 regression: SQL two-stage vote CTEs (COLLATE "C") must agree with Python
+    resolve_winning_vote across mixed-case/Unicode equal-effective_ts cross-device ties."""
+    import random
+
+    from smartrss.domain.feedback import ItemVoteRecord, resolve_winning_vote
+    from smartrss.feedback.service import (
+        export_eval_dataset,
+        get_feedback_summary,
+        load_calibration_candidates,
+        load_winning_vote_event_for_item,
+    )
+
+    tie_ts = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    dev_a = uuid.uuid4()
+    dev_b = uuid.uuid4()
+    dev_c = uuid.uuid4()
+
+    # Deterministic mixed-case pairs where en_US.utf8 disagrees with code-point ("C") order:
+    # In C/Python: 'a' (97) > 'B' (66), 'z' (122) > 'A' (65), 'alpha' > 'BETA'.
+    # In en_US.utf8: 'a' < 'B' and 'alpha' < 'BETA'.
+    explicit_pairs = [
+        ("a", "B"),
+        ("B", "a"),
+        ("alpha", "BETA"),
+        ("z", "A"),
+        ("cafe", "CAFÉ"),
+        ("note-2", "Note-1"),
+    ]
+    rng = random.Random(20261201)  # noqa: S311
+    alphabet = ["a", "A", "b", "B", "z", "Z", "alpha", "Alpha", "BETA", "beta", "é", "É", ""]
+
+    fid, item_ids = await _seed_feed_items(session_factory, count=len(explicit_pairs) + 20)
+    target_item_id = uuid.uuid4()
+
+    async with session_factory() as s:
+        for idx, dev_id in enumerate((dev_a, dev_b, dev_c)):
+            s.add(
+                Device(
+                    id=dev_id,
+                    name=f"l10-dev-{idx}",
+                    platform="ubuntu",
+                    token_hash=hash_secret(f"l10-{idx}"),
+                )
+            )
+        await s.flush()
+
+        s.add(
+            Item(
+                id=target_item_id,
+                feed_id=fid,
+                guid="l10-target",
+                title="Target item for calibration",
+                raw_url="https://l10.example.com/target",
+                canonical_url="https://l10.example.com/target",
+                state="unread",
+                fetched_at=tie_ts,
+                read_state_updated_at=tie_ts,
+                starred_updated_at=tie_ts,
+            )
+        )
+        await s.flush()
+
+        expected_by_item: dict[uuid.UUID, ItemVoteRecord] = {}
+        # 1. Explicit mixed-case pairs across 2 devices with identical effective_ts & feedback_type
+        for i, (reason1, reason2) in enumerate(explicit_pairs):
+            iid = item_ids[i]
+            recs: list[ItemVoteRecord] = []
+            for dev_id, reason in ((dev_a, reason1), (dev_b, reason2)):
+                eid = uuid.uuid4()
+                mid = uuid.uuid4()
+                ev = FeedbackEvent(
+                    id=eid,
+                    target_type="item",
+                    target_id=iid,
+                    device_id=dev_id,
+                    client_mutation_id=mid,
+                    client_seq=1,
+                    feedback_type="thumbs_up",
+                    reason_text=reason or None,
+                    payload={"source": "l10"},
+                    effective_ts=tie_ts,
+                    created_at=tie_ts,
+                )
+                s.add(ev)
+                recs.append(
+                    ItemVoteRecord(
+                        id=eid,
+                        device_id=dev_id,
+                        client_mutation_id=mid,
+                        client_seq=1,
+                        feedback_type="thumbs_up",
+                        reason_text=reason or None,
+                        effective_ts=tie_ts,
+                        created_at=tie_ts,
+                    )
+                )
+            win = resolve_winning_vote(recs)
+            assert win is not None
+            expected_by_item[iid] = win
+
+        # 2. Generated 20-item multi-device tie fuzz matrix
+        for j in range(20):
+            iid = item_ids[len(explicit_pairs) + j]
+            recs = []
+            for dev_id in (dev_a, dev_b, dev_c):
+                for seq in range(1, rng.randint(1, 3) + 1):
+                    eid = uuid.uuid4()
+                    mid = uuid.uuid4()
+                    ftype = rng.choice(["thumbs_up", "thumbs_down", "clear_vote"])
+                    raw_reason = None if ftype == "clear_vote" else (rng.choice(alphabet) or None)
+                    ev = FeedbackEvent(
+                        id=eid,
+                        target_type="item",
+                        target_id=iid,
+                        device_id=dev_id,
+                        client_mutation_id=mid,
+                        client_seq=seq,
+                        feedback_type=ftype,
+                        reason_text=raw_reason,
+                        payload={"source": "l10-fuzz"},
+                        effective_ts=tie_ts,
+                        created_at=tie_ts,
+                    )
+                    s.add(ev)
+                    recs.append(
+                        ItemVoteRecord(
+                            id=eid,
+                            device_id=dev_id,
+                            client_mutation_id=mid,
+                            client_seq=seq,
+                            feedback_type=ftype,
+                            reason_text=raw_reason,
+                            effective_ts=tie_ts,
+                            created_at=tie_ts,
+                        )
+                    )
+            win = resolve_winning_vote(recs)
+            assert win is not None
+            expected_by_item[iid] = win
+
+        await s.flush()
+        await sync_log.record(
+            s,
+            [
+                SyncEvent("item", target_item_id, "upsert"),
+                *(SyncEvent("item", iid, "upsert") for iid in item_ids),
+            ],
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        # Check CTE #1: load_winning_vote_event_for_item (_WINNING_VOTES_FOR_ITEMS_SQL)
+        for iid, py_win in expected_by_item.items():
+            sql_win = await load_winning_vote_event_for_item(s, iid)
+            assert sql_win is not None
+            assert sql_win.id == py_win.id, (
+                f"SQL vs Python tie-break mismatch on {iid}: "
+                f"sql=({sql_win.feedback_type}, {sql_win.reason_text!r}) vs "
+                f"py=({py_win.feedback_type}, {py_win.reason_text!r})"
+            )
+            assert sql_win.feedback_type == py_win.feedback_type
+            assert sql_win.reason_text == py_win.reason_text
+
+        # Check CTE #2: load_calibration_candidates
+        cands = await load_calibration_candidates(
+            s,
+            target_item_id=target_item_id,
+            target_feed_id=fid,
+            as_of=tie_ts + timedelta(seconds=1),
+        )
+        cand_by_id = {c.item_id: c for c in cands}
+        for i in range(len(explicit_pairs)):
+            iid = item_ids[i]
+            assert cand_by_id[iid].reason_text == expected_by_item[iid].reason_text
+
+        # Check CTE #3: get_feedback_summary counts match Python winners
+        summary = await get_feedback_summary(s)
+        py_up = sum(1 for w in expected_by_item.values() if w.feedback_type == "thumbs_up")
+        py_down = sum(1 for w in expected_by_item.values() if w.feedback_type == "thumbs_down")
+        py_reason = sum(
+            1
+            for w in expected_by_item.values()
+            if w.feedback_type in ("thumbs_up", "thumbs_down") and w.reason_text
+        )
+        assert summary.thumbs_up_items == py_up
+        assert summary.thumbs_down_items == py_down
+        assert summary.items_with_reason == py_reason
+
+        # Check CTE #4: export_eval_dataset winners match Python winners
+        dataset = await export_eval_dataset(s, feed_id=fid, limit=100)
+        ds_by_id = {c.item_id: c for c in dataset.cases}
+        for i in range(len(explicit_pairs)):
+            iid = item_ids[i]
+            assert ds_by_id[iid].reason_text == expected_by_item[iid].reason_text

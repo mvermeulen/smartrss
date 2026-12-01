@@ -476,6 +476,7 @@ async def _fetch_single_candidate(
     max_html_bytes: int,
     max_pdf_pages: int,
     per_source_timeout_s: float,
+    pdf_wall_timeout_s: float | None = None,
     stall_timeout_s: float | None = None,
     cached: _CachedSourceSnapshot | None,
     force_refetch: bool,
@@ -525,6 +526,18 @@ async def _fetch_single_candidate(
         "application/xhtml+xml": max_html_bytes,
         "text/plain": max_html_bytes,
     }
+    # L-05: Select wall-clock ceiling by response Content-Type once headers arrive so a PDF
+    # served from an ordinary non-.pdf URL (e.g. /download?id=1) gets the full PDF ceiling.
+    html_wall = max(1.0, per_source_timeout_s)
+    pdf_wall = max(html_wall, pdf_wall_timeout_s) if pdf_wall_timeout_s is not None else html_wall
+    per_type_timeouts: dict[str, float] = {
+        "application/pdf": pdf_wall if effective_fetch_pdfs else html_wall,
+        "application/x-pdf": pdf_wall if effective_fetch_pdfs else html_wall,
+        "application/octet-stream": pdf_wall if effective_fetch_pdfs else html_wall,
+        "text/html": html_wall,
+        "application/xhtml+xml": html_wall,
+        "text/plain": html_wall,
+    }
     t_fetch_start = time.monotonic()
     slot = await rate_limiter.acquire_slot(host)
     async with slot:
@@ -532,16 +545,16 @@ async def _fetch_single_candidate(
             fetch_result = await http_client.fetch(
                 cand.source_url,
                 max_bytes=max(max_pdf_bytes, max_html_bytes),
-                total_timeout=max(1.0, per_source_timeout_s),
+                total_timeout=html_wall,
                 stall_timeout=(
-                    max(1.0, min(float(stall_timeout_s), per_source_timeout_s))
+                    max(1.0, min(float(stall_timeout_s), pdf_wall))
                     if stall_timeout_s is not None
                     else None
                 ),
                 allowed_media_types=ALLOWED_RESEARCH_MEDIA_TYPES,
                 max_bytes_by_media_type=per_type_caps,
-                sniff_pdf_for_octet_stream=cand.is_pdf_target
-                or cand.source_type in ("pdf", "arxiv"),
+                total_timeout_by_media_type=per_type_timeouts,
+                sniff_pdf_for_octet_stream=effective_fetch_pdfs,
             )
         except (
             SSRFBlockedError,
@@ -1073,9 +1086,14 @@ async def run_mini_research(
         cached_snap = cache_by_url.get(cand.canonical_source_url)
         if cached_snap is not None and not force_refetch and not is_policy_blocked_pdf:
             cache_hits += 1
-        cand_wall_s = compute_source_wall_timeout_seconds(
+        html_wall_s = compute_source_wall_timeout_seconds(
             stall_timeout_seconds=timeout_seconds,
-            is_pdf=(cand.is_pdf_target or cand.source_type in ("pdf", "arxiv")),
+            is_pdf=False,
+            max_pdf_bytes=max_pdf_bytes,
+        )
+        pdf_wall_s = compute_source_wall_timeout_seconds(
+            stall_timeout_seconds=timeout_seconds,
+            is_pdf=True,
             max_pdf_bytes=max_pdf_bytes,
         )
         outcome = await _fetch_single_candidate(
@@ -1086,7 +1104,8 @@ async def run_mini_research(
             max_pdf_bytes=max_pdf_bytes,
             max_html_bytes=max_html_bytes,
             max_pdf_pages=max_pdf_pages,
-            per_source_timeout_s=min(cand_wall_s, remaining),
+            per_source_timeout_s=min(html_wall_s, remaining),
+            pdf_wall_timeout_s=min(pdf_wall_s, remaining),
             stall_timeout_s=float(timeout_seconds),
             cached=cached_snap,
             force_refetch=force_refetch,
@@ -1134,11 +1153,14 @@ async def run_mini_research(
                     visited_urls.add(hop2_cand.canonical_source_url)
                     remaining = deadline_mono - time.monotonic()
                     if remaining >= MIN_HOP2_REMAINING_SECONDS:
-                        hop2_wall_s = compute_source_wall_timeout_seconds(
+                        hop2_html_wall_s = compute_source_wall_timeout_seconds(
                             stall_timeout_seconds=timeout_seconds,
-                            is_pdf=(
-                                hop2_cand.is_pdf_target or hop2_cand.source_type in ("pdf", "arxiv")
-                            ),
+                            is_pdf=False,
+                            max_pdf_bytes=max_pdf_bytes,
+                        )
+                        hop2_pdf_wall_s = compute_source_wall_timeout_seconds(
+                            stall_timeout_seconds=timeout_seconds,
+                            is_pdf=True,
                             max_pdf_bytes=max_pdf_bytes,
                         )
                         hop2_out = await _fetch_single_candidate(
@@ -1149,7 +1171,8 @@ async def run_mini_research(
                             max_pdf_bytes=max_pdf_bytes,
                             max_html_bytes=max_html_bytes,
                             max_pdf_pages=max_pdf_pages,
-                            per_source_timeout_s=min(hop2_wall_s, remaining),
+                            per_source_timeout_s=min(hop2_html_wall_s, remaining),
+                            pdf_wall_timeout_s=min(hop2_pdf_wall_s, remaining),
                             stall_timeout_s=float(timeout_seconds),
                             cached=None,
                             force_refetch=force_refetch,

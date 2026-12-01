@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -244,10 +245,12 @@ async def test_1g_t09_online_promote_conflict_budget_and_re_enrich(
 
 
 async def test_1g_t09_barrier_forced_lock_order_promote_and_split_plus_feedback_gd03_f1(
+    db_engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """1g-T09 / GD-03-F1: Two barrier-forced lock-order tests with max_attempts=1 (zero
-    deadlocks)."""
+    """1g-T09 / GD-03-F1 / L-01: SQL-traced + barrier-forced lock-order verification
+    with max_attempts=1 asserting feeds -> feedback_events -> jobs -> sync_state (promote)
+    and items -> clusters -> feedback_events -> sync_state (push split + vote)."""
     dev_id, _tok = await _create_device(session_factory, "lock-order-dev")
     fid, [iid1, iid2] = await _seed_feed_with_items(session_factory, item_count=2)
     now = datetime.now(UTC)
@@ -293,92 +296,173 @@ async def test_1g_t09_barrier_forced_lock_order_promote_and_split_plus_feedback_
         )
         await s.commit()
 
-    # Sub-test A: promote_feed_instructions (feeds -> feedback_events -> jobs -> sync_state)
-    # contending against a concurrent tx holding Feed FOR UPDATE then releasing cleanly
-    feed_locked = asyncio.Event()
-    release_holder = asyncio.Event()
+    def _classify_lock_stmt(stmt: str) -> str | None:
+        up = " ".join(stmt.upper().split())
+        if "FOR UPDATE" in up:
+            if "FROM FEEDS" in up:
+                return "lock:feeds"
+            if "FROM ITEMS" in up:
+                return "lock:items"
+            if "FROM CLUSTERS" in up:
+                return "lock:clusters"
+            if "FROM FEEDBACK_EVENTS" in up:
+                return "lock:feedback_events"
+            if "FROM JOBS" in up:
+                return "lock:jobs"
+            if "FROM SYNC_STATE" in up:
+                return "lock:sync_state"
+        if up.startswith("INSERT INTO FEEDBACK_EVENTS"):
+            return "write:feedback_events"
+        if up.startswith("INSERT INTO JOBS"):
+            return "write:jobs"
+        return None
 
-    async def feed_holder() -> None:
-        async with session_factory() as s_hold:
-            await s_hold.execute(sa.select(Feed).where(Feed.id == fid).with_for_update())
-            feed_locked.set()
-            await release_holder.wait()
-            await s_hold.rollback()
+    # Sub-test A: promote_feed_instructions SQL-traced lock order + concurrent barrier contender
+    # Contender holds feeds -> feedback_events in canonical order; SQL trace proves promote
+    # itself strictly obeys feeds -> feedback_events -> jobs -> sync_state (L-01).
+    promote_trace: list[str] = []
+    recording_promote = False
 
-    async def run_promote() -> int:
+    def _on_promote_sql(
+        _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _many: bool
+    ) -> None:
+        if not recording_promote:
+            return
+        tag = _classify_lock_stmt(statement)
+        if tag is not None:
+            promote_trace.append(tag)
+
+    sync_engine = db_engine.sync_engine
+    sa.event.listen(sync_engine, "before_cursor_execute", _on_promote_sql)
+    try:
+        feed_locked = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def feed_holder() -> None:
+            async with session_factory() as s_hold:
+                await s_hold.execute(sa.select(Feed).where(Feed.id == fid).with_for_update())
+                await s_hold.execute(
+                    sa.select(FeedbackEvent).where(FeedbackEvent.id == note_id).with_for_update()
+                )
+                feed_locked.set()
+                await release_holder.wait()
+                await s_hold.rollback()
+
+        async def run_promote() -> int:
+            nonlocal recording_promote
+            await feed_locked.wait()
+            async with session_factory() as s_prom:
+                recording_promote = True
+                res = await promote_feed_instructions(
+                    s_prom,
+                    feed_id=fid,
+                    expected_config_version=1,
+                    instruction_ids=[note_id],
+                    curation_instructions="Updated standing.",
+                    re_enrich_unread=True,
+                    re_enrich_limit=5,
+                )
+                await s_prom.commit()
+                recording_promote = False
+                return res.feed.config_version
+
+        holder_task = asyncio.create_task(feed_holder())
+        promote_task = asyncio.create_task(run_promote())
         await feed_locked.wait()
-        async with session_factory() as s_prom:
-            res = await promote_feed_instructions(
-                s_prom,
-                feed_id=fid,
-                expected_config_version=1,
-                instruction_ids=[note_id],
-                curation_instructions="Updated standing.",
-                re_enrich_unread=True,
-                re_enrich_limit=5,
-            )
-            await s_prom.commit()
-            return res.feed.config_version
+        await asyncio.sleep(0.05)
+        release_holder.set()
+        new_ver = await promote_task
+        await holder_task
+        assert new_ver == 2
+    finally:
+        sa.event.remove(sync_engine, "before_cursor_execute", _on_promote_sql)
 
-    holder_task = asyncio.create_task(feed_holder())
-    promote_task = asyncio.create_task(run_promote())
-    await feed_locked.wait()
-    await asyncio.sleep(0.05)
-    release_holder.set()
-    new_ver = await promote_task
-    await holder_task
-    assert new_ver == 2
+    idx_feeds = promote_trace.index("lock:feeds")
+    idx_fb = promote_trace.index("lock:feedback_events")
+    idx_jobs = next(i for i, tag in enumerate(promote_trace) if tag in ("lock:jobs", "write:jobs"))
+    idx_sync = promote_trace.index("lock:sync_state")
+    assert idx_feeds < idx_fb < idx_jobs < idx_sync, (
+        f"Promote violated feeds -> feedback_events -> jobs -> sync_state: {promote_trace}"
+    )
 
     # Sub-test B: sync_push(max_attempts=1) combining split_cluster + item_feedback
-    # (items -> clusters -> feedback_events -> sync_state) contending against concurrent item lock
-    item_locked = asyncio.Event()
-    release_item_holder = asyncio.Event()
+    # SQL trace + barrier contender proves items -> clusters -> feedback_events -> sync_state
+    push_trace: list[str] = []
+    recording_push = False
 
-    async def item_holder() -> None:
-        async with session_factory() as s_hold:
-            await s_hold.execute(sa.select(Item).where(Item.id == iid2).with_for_update())
-            item_locked.set()
-            await release_item_holder.wait()
-            await s_hold.rollback()
+    def _on_push_sql(
+        _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _many: bool
+    ) -> None:
+        if not recording_push:
+            return
+        tag = _classify_lock_stmt(statement)
+        if tag is not None:
+            push_trace.append(tag)
 
-    async def run_push_no_retry() -> list[str]:
+    sa.event.listen(sync_engine, "before_cursor_execute", _on_push_sql)
+    try:
+        item_locked = asyncio.Event()
+        release_item_holder = asyncio.Event()
+
+        async def item_holder() -> None:
+            async with session_factory() as s_hold:
+                await s_hold.execute(sa.select(Item).where(Item.id == iid2).with_for_update())
+                await s_hold.execute(sa.select(Cluster).where(Cluster.id == cid).with_for_update())
+                item_locked.set()
+                await release_item_holder.wait()
+                await s_hold.rollback()
+
+        async def run_push_no_retry() -> list[str]:
+            nonlocal recording_push
+            await item_locked.wait()
+            async with session_factory() as s_push:
+                recording_push = True
+                resp = await sync_push(
+                    s_push,
+                    device_id=dev_id,
+                    request=SyncPushRequest(
+                        mutations=[
+                            SplitClusterMutation(
+                                client_mutation_id=uuid.uuid4(),
+                                client_timestamp=now,
+                                type="split_cluster",
+                                item_id=iid2,
+                                source_cluster_id=cid,
+                            ),
+                            ItemFeedbackMutation(
+                                client_mutation_id=uuid.uuid4(),
+                                client_timestamp=now,
+                                type="item_feedback",
+                                item_id=iid2,
+                                feedback_type="thumbs_up",
+                                reason_text="Split + rate atomic",
+                                client_seq=1,
+                            ),
+                        ]
+                    ),
+                    max_attempts=1,
+                )
+                recording_push = False
+                return [r.outcome for r in resp.results]
+
+        h2 = asyncio.create_task(item_holder())
+        p2 = asyncio.create_task(run_push_no_retry())
         await item_locked.wait()
-        async with session_factory() as s_push:
-            resp = await sync_push(
-                s_push,
-                device_id=dev_id,
-                request=SyncPushRequest(
-                    mutations=[
-                        SplitClusterMutation(
-                            client_mutation_id=uuid.uuid4(),
-                            client_timestamp=now,
-                            type="split_cluster",
-                            item_id=iid2,
-                            source_cluster_id=cid,
-                        ),
-                        ItemFeedbackMutation(
-                            client_mutation_id=uuid.uuid4(),
-                            client_timestamp=now,
-                            type="item_feedback",
-                            item_id=iid2,
-                            feedback_type="thumbs_up",
-                            reason_text="Split + rate atomic",
-                            client_seq=1,
-                        ),
-                    ]
-                ),
-                max_attempts=1,
-            )
-            return [r.outcome for r in resp.results]
+        await asyncio.sleep(0.05)
+        release_item_holder.set()
+        outcomes = await p2
+        await h2
+        assert outcomes == ["applied", "applied"]
+    finally:
+        sa.event.remove(sync_engine, "before_cursor_execute", _on_push_sql)
 
-    h2 = asyncio.create_task(item_holder())
-    p2 = asyncio.create_task(run_push_no_retry())
-    await item_locked.wait()
-    await asyncio.sleep(0.05)
-    release_item_holder.set()
-    outcomes = await p2
-    await h2
-    assert outcomes == ["applied", "applied"]
+    idx_items = push_trace.index("lock:items")
+    idx_clusters = push_trace.index("lock:clusters")
+    idx_push_fb = push_trace.index("write:feedback_events")
+    idx_push_sync = push_trace.index("lock:sync_state")
+    assert idx_items < idx_clusters < idx_push_fb < idx_push_sync, (
+        f"sync_push violated items -> clusters -> feedback_events -> sync_state: {push_trace}"
+    )
 
 
 async def test_1g_t10_online_feedback_instructions_settings_and_reactivation_budget_gd01_f1(

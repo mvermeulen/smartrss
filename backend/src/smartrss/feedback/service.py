@@ -133,7 +133,7 @@ _WINNING_VOTES_FOR_ITEMS_SQL = sa.text(
             WHEN 'clear_vote' THEN 1
             ELSE 0
         END DESC,
-        COALESCE(reason_text, '') DESC,
+        COALESCE(reason_text, '') COLLATE "C" DESC,
         client_mutation_id DESC NULLS LAST,
         id DESC
     """
@@ -397,7 +397,7 @@ _CALIBRATION_POOL_SQL = sa.text(
                 WHEN 'clear_vote' THEN 1
                 ELSE 0
             END DESC,
-            COALESCE(reason_text, '') DESC,
+            COALESCE(reason_text, '') COLLATE "C" DESC,
             client_mutation_id DESC NULLS LAST,
             id DESC
     )
@@ -829,7 +829,7 @@ _FEEDBACK_SUMMARY_VOTES_SQL = sa.text(
                 WHEN 'clear_vote' THEN 1
                 ELSE 0
             END DESC,
-            COALESCE(reason_text, '') DESC,
+            COALESCE(reason_text, '') COLLATE "C" DESC,
             client_mutation_id DESC NULLS LAST,
             id DESC
     )
@@ -986,7 +986,7 @@ _EXPORT_EVAL_WINNERS_SQL = sa.text(
                 WHEN 'clear_vote' THEN 1
                 ELSE 0
             END DESC,
-            COALESCE(reason_text, '') DESC,
+            COALESCE(reason_text, '') COLLATE "C" DESC,
             client_mutation_id DESC NULLS LAST,
             id DESC
     )

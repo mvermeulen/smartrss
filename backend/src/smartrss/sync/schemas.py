@@ -334,13 +334,17 @@ class ItemFeedbackMutation(_BaseMutation):
     reason_text: str | None = Field(default=None, max_length=500)
     client_seq: int | None = Field(default=None, ge=0)
 
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            return value.strip() or None
+        return value
+
     @model_validator(mode="after")
     def _normalize_reason(self) -> ItemFeedbackMutation:
-        if self.reason_text is not None:
-            if "\x00" in self.reason_text:
-                raise ValueError("reason_text must not contain NUL bytes")
-            cleaned = self.reason_text.strip()
-            self.reason_text = cleaned or None
         if self.feedback_type == "clear_vote":
             self.reason_text = None
         return self
@@ -352,17 +356,17 @@ class FeedInstructionAddMutation(_BaseMutation):
     instruction_id: uuid.UUID
     reason_text: str = Field(min_length=1, max_length=500)
 
-    @field_validator("reason_text")
+    @field_validator("reason_text", mode="before")
     @classmethod
-    def _validate_reason(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("reason_text must not contain NUL bytes")
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("reason_text must not be empty")
-        if len(cleaned) > 500:
-            raise ValueError("reason_text must be <= 500 characters")
-        return cleaned
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("reason_text must not be empty")
+            return cleaned
+        return value
 
 
 class FeedInstructionArchiveMutation(_BaseMutation):

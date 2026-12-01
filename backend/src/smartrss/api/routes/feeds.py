@@ -68,7 +68,7 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import enqueue_job, enqueue_or_merge_research_job
+from smartrss.jobs.queue import enqueue_job, enqueue_or_merge_research_job_detailed
 from smartrss.llm.prompts import (
     FEED_INSTRUCTIONS_BUDGET_TOKENS,
     estimate_tokens,
@@ -666,7 +666,7 @@ async def research_recent_feed_items(
         if item_row.id in already_ok_ids:
             skipped_existing_count += 1
             continue
-        queued_id, running_id = await enqueue_or_merge_research_job(
+        queued_id, _running_id, was_inserted = await enqueue_or_merge_research_job_detailed(
             session,
             item_id=item_row.id,
             feed_id=feed.id,
@@ -678,10 +678,8 @@ async def research_recent_feed_items(
             force_enrich=True,
             priority=50,
         )
-        if queued_id is not None:
+        if queued_id is not None and was_inserted:
             enqueued_count += 1
-        elif running_id is not None:
-            already_active_count += 1
         else:
             already_active_count += 1
 

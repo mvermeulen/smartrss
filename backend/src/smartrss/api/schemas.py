@@ -575,6 +575,15 @@ class ItemFeedbackRequest(BaseModel):
     feedback_type: Literal["thumbs_up", "thumbs_down", "clear_vote"]
     reason_text: str | None = Field(default=None, max_length=500)
 
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            return value.strip() or None
+        return value
+
 
 class ItemFeedbackResponse(BaseModel):
     item_id: uuid.UUID
@@ -633,6 +642,18 @@ class FeedInstructionsListResponse(BaseModel):
 
 class FeedInstructionCreateRequest(BaseModel):
     reason_text: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("reason_text must not be empty")
+            return cleaned
+        return value
 
 
 class FeedInstructionArchiveResponse(BaseModel):

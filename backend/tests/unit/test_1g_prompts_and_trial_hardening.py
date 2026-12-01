@@ -456,3 +456,142 @@ async def test_1g_t20_tr06_stall_timeout_vs_slow_steady_stream_and_readable_erro
         assert out.error_message is not None
         assert "Download stalled" in out.error_message
         assert "TimeoutError:" not in out.error_message
+
+
+async def test_l05_content_type_pdf_gets_pdf_wall_timeout_from_non_pdf_url() -> None:
+    """L-05 / TR-06: A PDF served from an ordinary non-.pdf URL (e.g. /download?id=1) receives the
+    180 s PDF wall-clock ceiling based on response Content-Type, while text/html stays capped at
+    the 60 s HTML ceiling (using an accelerated fake clock)."""
+
+    async def _fake_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    policy = SSRFPolicy(resolver=_fake_dns)
+    fake_now = [0.0]
+
+    def _clock() -> float:
+        return fake_now[0]
+
+    class _AcceleratedStream(httpx.AsyncByteStream):
+        """Yields chunks advancing fake_now by step_s per chunk (simulating a 90 s slow stream)."""
+
+        def __init__(self, prefix: bytes, *, chunk_count: int, step_s: float) -> None:
+            self._prefix = prefix
+            self._chunk_count = chunk_count
+            self._step_s = step_s
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self._prefix
+            for _ in range(self._chunk_count):
+                fake_now[0] += self._step_s
+                yield b"X" * 1024
+
+        async def aclose(self) -> None:
+            return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "download" in str(request.url):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/pdf"},
+                stream=_AcceleratedStream(b"%PDF-1.7\n", chunk_count=9, step_s=10.0),
+            )
+        if "octet" in str(request.url):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                stream=_AcceleratedStream(b"%PDF-1.7\n" + b"P" * 1024, chunk_count=9, step_s=10.0),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            stream=_AcceleratedStream(b"<html><body>", chunk_count=9, step_s=10.0),
+        )
+
+    per_type_timeouts = {
+        "application/pdf": 180.0,
+        "application/x-pdf": 180.0,
+        "application/octet-stream": 180.0,
+        "text/html": 60.0,
+    }
+    transport = httpx.MockTransport(_handler)
+    async with SafeHttpClient(policy=policy, transport=transport) as client:
+        # 1. Ordinary URL serving application/pdf runs 90 s (> 60 s HTML cap) -> SUCCEEDS!
+        fake_now[0] = 0.0
+        res_pdf = await client.fetch(
+            "https://papers.example.org/download?id=1",
+            total_timeout=60.0,
+            stall_timeout=30.0,
+            total_timeout_by_media_type=per_type_timeouts,
+            clock=_clock,
+        )
+        assert res_pdf.status_code == 200
+        assert res_pdf.body_bytes.startswith(b"%PDF-1.7\n")
+
+        # 2. Ordinary URL serving sniffed PDF via application/octet-stream (90 s) -> SUCCEEDS!
+        fake_now[0] = 0.0
+        res_oct = await client.fetch(
+            "https://papers.example.org/octet?id=2",
+            total_timeout=60.0,
+            stall_timeout=30.0,
+            allowed_media_types=frozenset({"application/pdf", "text/html"}),
+            total_timeout_by_media_type={"application/pdf": 180.0, "text/html": 60.0},
+            sniff_pdf_for_octet_stream=True,
+            clock=_clock,
+        )
+        assert res_oct.status_code == 200
+        assert res_oct.body_bytes.startswith(b"%PDF-1.7\n")
+
+        # 3. Ordinary URL serving text/html runs past 60 s -> FAILS at 60 s HTML wall-clock limit!
+        fake_now[0] = 0.0
+        with pytest.raises(SSRFFetchTimeoutError) as html_exc:
+            await client.fetch(
+                "https://papers.example.org/article?id=3",
+                total_timeout=60.0,
+                stall_timeout=30.0,
+                total_timeout_by_media_type=per_type_timeouts,
+                clock=_clock,
+            )
+        assert "exceeded 60 s wall-clock limit" in str(html_exc.value)
+
+    # 4. Verify mini_research._fetch_single_candidate passes per-type PDF ceiling even when
+    # cand.is_pdf_target=False and cand.source_type='html'
+    captured_kwargs: dict[str, object] = {}
+
+    class _SpyHttpClient(SafeHttpClient):
+        def __init__(self) -> None:
+            self.policy = policy
+
+        async def fetch(self, url: str, **kwargs: object) -> object:  # type: ignore[override]
+            captured_kwargs.update(kwargs)
+            raise SSRFFetchTimeoutError("spy stop")
+
+    cand_non_pdf_url = ResearchCandidate(
+        source_url="https://papers.example.org/download?id=1",
+        canonical_source_url="https://papers.example.org/download?id=1",
+        source_type="html",
+        score=80,
+        hop_depth=1,
+        is_pdf_target=False,
+    )
+    await _fetch_single_candidate(
+        cand=cand_non_pdf_url,
+        trigger_reason="user_request",
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_pdf_bytes=20 * 1024 * 1024,
+        max_html_bytes=5 * 1024 * 1024,
+        max_pdf_pages=50,
+        per_source_timeout_s=60.0,
+        pdf_wall_timeout_s=180.0,
+        stall_timeout_s=30.0,
+        cached=None,
+        force_refetch=True,
+        http_client=_SpyHttpClient(),
+        rate_limiter=DomainRateLimiter(min_interval_seconds=0.0),
+    )
+    by_mt = captured_kwargs.get("total_timeout_by_media_type")
+    assert isinstance(by_mt, dict)
+    assert by_mt["application/pdf"] == 180.0
+    assert by_mt["text/html"] == 60.0
+    assert captured_kwargs.get("sniff_pdf_for_octet_stream") is True

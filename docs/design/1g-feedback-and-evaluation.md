@@ -730,6 +730,7 @@ Add the following new `1g` critical modules to `CRITICAL_MODULES` (alongside exi
 - `src/smartrss/domain/feedback.py` (two-stage vote resolution, calibration selection algorithm, write-time 450-token feed instruction budget validation)
 - `src/smartrss/domain/evaluation.py` (eval dataset/report schemas, ROC-AUC/alignment/correction metrics, before/after comparison)
 - `src/smartrss/feedback/service.py` (shared feedback/instruction DB operations, promotion, calibration candidate loading, eval dataset export)
+- `src/smartrss/llm/eval_runner.py` (offline eval runner, `GD-05` duplicate/cluster exclusion, `GD-06` per-case & `--exclusive` lock/abort lifecycle, `Y-10` overflow recovery ladder)
 
 Frontend critical coverage (`scripts/check-frontend-coverage.mjs` `>= 90%` gate) continues covering `reconciliation.ts`, `outbox.ts`, and `api/normalize.ts` (`>= 80%`) with all new `1g` overlay, density-aware token estimation, rollback, and replay-journal paths.
 
@@ -771,12 +772,16 @@ Note: [`docs/data-model.md`](../data-model.md) §4.6, §4.8, §4.9, and §5.2 ar
 
 ### 11.1 Implementation & Verification Record (2026-12-01)
 
-- **Deviations from approved design**: None. All `Q-1`–`Q-5` (Option A), `OQ-1`, `OQ-2`, `TR-01`–`TR-07` (`TR-04` Option B), `GD-01`–`GD-17`, and `1g-T01`–`1g-T21` are implemented as specified.
-- **Automated quality gates (`make check`)**:
-  - Backend: `ruff check` + `ruff format --check` + `mypy src` (78 files) green; **`404 passed`** (5 opt-in `live_llm` deselected); total coverage **`92.23%`** (`>= 80%`); all **31/31** critical core modules pass `>= 90%` (including `domain/feedback.py` `92.00%`, `domain/evaluation.py` `98.43%`, `feedback/service.py` `95.54%`, `sync/service.py` `93.53%`, `enrich_item.py` `93.97%`, `mini_research.py` `95.71%`, `safe_http.py` `91.97%`; lowest critical module `extract_content.py` `90.64%`).
-  - Client runner: all unit tests green.
+- **Deviations from approved design**: None. All `Q-1`–`Q-5` (Option A), `OQ-1`, `OQ-2`, `TR-01`–`TR-07` (`TR-04` Option B), `GD-01`–`GD-17`, and `1g-T01`–`1g-T21` are implemented as specified. Implementation review refinements (`L-01`–`L-10` in [`docs/reviews/2026-12-01-1g-implementation-review.md`](../reviews/2026-12-01-1g-implementation-review.md)):
+  - **Lazy-LLM calibration loading (`L-02`)**: `enrich_item` now loads calibration candidates immediately after the lazy-inheritance check succeeds in falling through to the LLM (instead of skipping calibration in Step 2 whenever an exact-URL peer existed), ensuring zero extra queries when inheritance succeeds or defers while every item reaching the LLM gets calibration.
+  - **Header-time PDF wall-clock ceiling (`L-05`)**: `SafeHttpClient.fetch(..., total_timeout_by_media_type=...)` chooses the PDF vs HTML wall-clock ceiling after 2xx response headers arrive (including `application/octet-stream` PDF magic sniffing), so non-`.pdf` URLs serving PDFs receive the full `TR-06` PDF wall-clock cap.
+  - **Eval DB active-config loading (`L-06`)**: `smartrss eval run` loads active DB prompts, model override, and interest profile whenever a DB engine is available (even under `--no-lock`) unless explicitly overridden by CLI flags, and exits with code `78` (`EX_CONFIG`) on DB config/export errors instead of silently falling back to defaults.
+  - **Additional review fixes**: SQL-trace-verified barrier lock-order assertions in `1g-T09` (`L-01`), `eval_runner.py` added to `CRITICAL_MODULES` with full `Y-10`/`GD-06` test coverage (`L-03`), `SIGTERM`/`SIGINT` partial-report handling in `eval run` (`L-04`), PostgreSQL `xmax = 0` merge-vs-insert counting in `POST /feeds/{id}/research-recent` (`L-07`), `archived_at >= created_at` clamp on offline instruction archive (`L-08`), pre-`max_length` whitespace stripping on `reason_text` across sync push and REST (`L-09`), and `COLLATE "C"` on all SQL two-stage vote CTEs for strict parity with Python `resolve_winning_vote` (`L-10`).
+- **Automated quality gates (`make check`, post-review)**:
+  - Backend: `ruff check` + `ruff format --check` + `mypy src` (78 files) green; **`414 passed`** (5 opt-in `live_llm` deselected); total coverage **`92.72%`** (`>= 80%`); all **32/32** critical core modules pass `>= 90%` (including `domain/feedback.py` `92.00%`, `domain/evaluation.py` `98.43%`, `feedback/service.py` `96.59%`, `llm/eval_runner.py` `93.84%`, `sync/service.py` `93.55%`, `enrich_item.py` `94.29%`, `mini_research.py` `95.74%`, `safe_http.py` `92.33%`; lowest critical module `extract_content.py` `90.64%`).
+  - Client runner: **`32 passed`**, coverage **`94.87%`** (`>= 90%`).
   - Frontend: `eslint` + `prettier` + `tsc --noEmit` green; **`95 passed`** across 11 suites; total coverage **`91.41%`**; all critical (`>= 90%`: `reconciliation.ts` `98.00%`, `outbox.ts` `96.16%`, `engine.ts` `96.88%`) and core (`>= 80%`: `normalize.ts` `96.56%`, `clientMeta.ts` `100.00%`) gates green.
-- **Playwright E2E (`make test-e2e`)**: **`12/12` passed** in `42.2 s`, including `src/test/e2e/feedback_1g.spec.ts` (`1g-T15`).
+- **Playwright E2E (`make test-e2e`, post-review)**: **`12/12` passed** in `42.4 s`, including `src/test/e2e/feedback_1g.spec.ts` (`1g-T15`).
 - **Live LLM Evaluation (`1g-T16`, `pytest -m live_llm tests/live/test_1g_live_eval.py -s`)**:
   - Host runtime: local Ollama `http://127.0.0.1:11434`, model `qwen3.5:35b-a3b-q8_0-ctx256k`, `2/2` passed in `194.03 s`.
   - **Baseline (`calibration_mode=off`, no feed instructions)**: `14/14` evaluated (`failed=0`), ROC-AUC Concordance `100.0%`, Alignment `100.0%` (`up>=4: 100.0%`, `down<=2: 100.0%`), Separation `+3.43` (`pos=4.43`, `neg=1.00`), Correction `100.0%`, `T1=7, T4=4, T5=3 (21.4%)`, latency `p50=5396 ms`, `p95=16350 ms`, `12,873` prompt tokens.

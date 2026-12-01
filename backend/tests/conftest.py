@@ -232,6 +232,7 @@ class StubSafeHttpClient(SafeHttpClient):
         stall_timeout: float | None = None,
         allowed_media_types: Any = None,
         max_bytes_by_media_type: Any = None,
+        total_timeout_by_media_type: Any = None,
         sniff_pdf_for_octet_stream: bool = False,
     ) -> FetchResult:
         hdrs = dict(headers or {})

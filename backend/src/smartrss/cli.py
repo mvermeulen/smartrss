@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 import uuid
 from collections.abc import Mapping
@@ -1525,48 +1526,45 @@ def eval_run_cmd(
                     cases = cases[:limit]
                 loaded_dataset = loaded_dataset.model_copy(update={"cases": cases})
 
-            if factory is not None and not no_lock:
-                try:
-                    async with factory() as session:
-                        p_rows = list(
-                            (
-                                await session.execute(
-                                    sa.select(PromptConfig).where(
-                                        PromptConfig.is_active.is_(True),
-                                        PromptConfig.name.in_(
-                                            ("enrichment_system", "enrichment_user")
-                                        ),
-                                    )
+            need_config_from_db = (
+                sys_tmpl is None or usr_tmpl is None or prof_override is None or eff_model is None
+            )
+            if factory is not None and need_config_from_db:
+                async with factory() as session:
+                    p_rows = list(
+                        (
+                            await session.execute(
+                                sa.select(PromptConfig).where(
+                                    PromptConfig.is_active.is_(True),
+                                    PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
                                 )
                             )
-                            .scalars()
-                            .all()
                         )
-                        by_name = {r.name: r for r in p_rows}
-                        sys_row = by_name.get("enrichment_system")
-                        usr_row = by_name.get("enrichment_user")
-                        if sys_tmpl is None and sys_row is not None:
-                            sys_tmpl = sys_row.template_text
-                            sys_id = sys_row.id
-                        if usr_tmpl is None and usr_row is not None:
-                            usr_tmpl = usr_row.template_text
-                            usr_id = usr_row.id
-                        if eff_model is None:
-                            eff_model = resolve_effective_model(sys_row, usr_row, cfg)
-                        if prof_override is None:
-                            ip_row = (
-                                await session.execute(
-                                    sa.select(InterestProfile).where(
-                                        InterestProfile.is_active.is_(True)
-                                    )
+                        .scalars()
+                        .all()
+                    )
+                    by_name = {r.name: r for r in p_rows}
+                    sys_row = by_name.get("enrichment_system")
+                    usr_row = by_name.get("enrichment_user")
+                    if sys_tmpl is None and sys_row is not None:
+                        sys_tmpl = sys_row.template_text
+                        sys_id = sys_row.id
+                    if usr_tmpl is None and usr_row is not None:
+                        usr_tmpl = usr_row.template_text
+                        usr_id = usr_row.id
+                    if eff_model is None:
+                        eff_model = resolve_effective_model(sys_row, usr_row, cfg)
+                    if prof_override is None:
+                        ip_row = (
+                            await session.execute(
+                                sa.select(InterestProfile).where(
+                                    InterestProfile.is_active.is_(True)
                                 )
-                            ).scalar_one_or_none()
-                            if ip_row is not None:
-                                prof_md = ip_row.profile_markdown
-                                prof_ver = ip_row.version
-                except Exception:
-                    if from_db:
-                        raise
+                            )
+                        ).scalar_one_or_none()
+                        if ip_row is not None:
+                            prof_md = ip_row.profile_markdown
+                            prof_ver = ip_row.version
 
             async with LLMAdapter(cfg) as adapter:
                 runner = EvalRunner(
@@ -1574,29 +1572,56 @@ def eval_run_cmd(
                     settings=cfg,
                     engine=None if no_lock else engine,
                 )
-                return await runner.run(
-                    loaded_dataset,
-                    model_name=eff_model,
-                    system_template=sys_tmpl,
-                    system_prompt_id=sys_id,
-                    user_template=usr_tmpl,
-                    user_prompt_id=usr_id,
-                    interest_profile_markdown=prof_md,
-                    interest_profile_version=prof_ver,
-                    feed_instructions_overrides=feed_instr_overrides,
-                    calibration_mode=calibration_mode,
-                    calibration_max_examples=calibration_max_examples,
-                    exclusive_lock=exclusive,
-                    lock_wait_seconds=float(lock_wait_seconds),
-                    max_duration_seconds=(
-                        float(max_duration_seconds) if max_duration_seconds is not None else None
-                    ),
+                run_task = asyncio.create_task(
+                    runner.run(
+                        loaded_dataset,
+                        model_name=eff_model,
+                        system_template=sys_tmpl,
+                        system_prompt_id=sys_id,
+                        user_template=usr_tmpl,
+                        user_prompt_id=usr_id,
+                        interest_profile_markdown=prof_md,
+                        interest_profile_version=prof_ver,
+                        feed_instructions_overrides=feed_instr_overrides,
+                        calibration_mode=calibration_mode,
+                        calibration_max_examples=calibration_max_examples,
+                        exclusive_lock=exclusive,
+                        lock_wait_seconds=float(lock_wait_seconds),
+                        max_duration_seconds=(
+                            float(max_duration_seconds)
+                            if max_duration_seconds is not None
+                            else None
+                        ),
+                    )
                 )
+                loop = asyncio.get_running_loop()
+                installed_sigs: list[signal.Signals] = []
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, run_task.cancel)
+                        installed_sigs.append(sig)
+                    except (NotImplementedError, ValueError, RuntimeError):
+                        pass
+                try:
+                    return await run_task
+                finally:
+                    for sig in installed_sigs:
+                        loop.remove_signal_handler(sig)
         finally:
             if engine is not None:
                 await engine.dispose()
 
-    report = asyncio.run(_run())
+    try:
+        report = asyncio.run(_run())
+    except Exception as exc:
+        typer.echo(
+            "ERROR: Failed to run evaluation "
+            f"(DB config/export error: {type(exc).__name__}: {exc}). "
+            "Ensure DATABASE_URL is reachable or pass explicit --system-prompt, --user-prompt, "
+            "--interest-profile, and --model overrides with --no-lock.",
+            err=True,
+        )
+        raise typer.Exit(code=EX_CONFIG) from None
     if out is not None:
         _atomic_write_text(out, report.model_dump_json(indent=2) + "\n")
 

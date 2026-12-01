@@ -468,6 +468,7 @@ async def _iter_raw_with_stall_timeout(
     response: httpx.Response,
     *,
     stall_timeout: float | None,
+    wall_timeout: float | None = None,
     progress_state: dict[str, int | None],
     started_at: float,
     clock: Callable[[], float],
@@ -481,6 +482,14 @@ async def _iter_raw_with_stall_timeout(
         return
     aiter = response.aiter_raw().__aiter__()
     while True:
+        if wall_timeout is not None and (clock() - started_at) > wall_timeout:
+            prog = _format_transfer_progress(
+                int(progress_state.get("received") or 0),
+                progress_state.get("content_length"),
+            )
+            raise SafeHttpTimeoutError(
+                f"Download exceeded {wall_timeout:.0f} s wall-clock limit ({prog})"
+            )
         try:
             if stall_timeout is not None:
                 async with asyncio.timeout(stall_timeout):
@@ -516,6 +525,7 @@ async def _read_bounded_body(
     max_bytes: int,
     require_pdf_magic: bool = False,
     stall_timeout: float | None = None,
+    wall_timeout: float | None = None,
     progress_state: dict[str, int | None] | None = None,
     started_at: float | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -542,6 +552,7 @@ async def _read_bounded_body(
     chunk_stream = _iter_raw_with_stall_timeout(
         response,
         stall_timeout=stall_timeout,
+        wall_timeout=wall_timeout,
         progress_state=state,
         started_at=t0,
         clock=clock,
@@ -712,6 +723,7 @@ class SafeHttpClient:
         stall_timeout: float | None = None,
         allowed_media_types: frozenset[str] | None = None,
         max_bytes_by_media_type: Mapping[str, int] | None = None,
+        total_timeout_by_media_type: Mapping[str, float] | None = None,
         sniff_pdf_for_octet_stream: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> FetchResult:
@@ -720,6 +732,12 @@ class SafeHttpClient:
         effective_timeout = (
             total_timeout if total_timeout is not None else self.default_total_timeout
         )
+        outer_timeout = (
+            max([effective_timeout, *total_timeout_by_media_type.values()])
+            if total_timeout_by_media_type
+            else effective_timeout
+        )
+        active_wall_timeout = outer_timeout
 
         req_headers = {
             "User-Agent": self.user_agent,
@@ -749,7 +767,7 @@ class SafeHttpClient:
         )
 
         try:
-            async with asyncio.timeout(effective_timeout):
+            async with asyncio.timeout(outer_timeout):
                 while True:
                     self.policy.validate_url(current_url)
 
@@ -813,19 +831,36 @@ class SafeHttpClient:
                         else:
                             body_max_bytes = min(effective_max_bytes, 1_048_576)
 
+                        # Resolve media-type-specific wall-clock ceiling once headers arrive (L-05)
+                        body_wall_timeout = effective_timeout
+                        if total_timeout_by_media_type is not None and 200 <= status < 300:
+                            if media_type in total_timeout_by_media_type:
+                                body_wall_timeout = total_timeout_by_media_type[media_type]
+                            elif (
+                                require_pdf_magic
+                                and "application/pdf" in total_timeout_by_media_type
+                            ):
+                                body_wall_timeout = total_timeout_by_media_type["application/pdf"]
+                        active_wall_timeout = body_wall_timeout
+                        remaining_body_wall = max(
+                            0.0, body_wall_timeout - max(0.0, clock() - started_at)
+                        )
+
                         encoding = _normalize_content_encoding(
                             response.headers.get("content-encoding")
                         )
-                        body_bytes = await _read_bounded_body(
-                            response,
-                            encoding=encoding,
-                            max_bytes=body_max_bytes,
-                            require_pdf_magic=require_pdf_magic,
-                            stall_timeout=stall_timeout,
-                            progress_state=progress_state,
-                            started_at=started_at,
-                            clock=clock,
-                        )
+                        async with asyncio.timeout(remaining_body_wall):
+                            body_bytes = await _read_bounded_body(
+                                response,
+                                encoding=encoding,
+                                max_bytes=body_max_bytes,
+                                require_pdf_magic=require_pdf_magic,
+                                stall_timeout=stall_timeout,
+                                wall_timeout=body_wall_timeout,
+                                progress_state=progress_state,
+                                started_at=started_at,
+                                clock=clock,
+                            )
                         norm_headers = {k.lower(): v for k, v in response.headers.items()}
                         permanent_url = (
                             current_url if (redirects_followed > 0 and all_permanent) else None
@@ -848,7 +883,7 @@ class SafeHttpClient:
                 progress_state.get("content_length"),
             )
             raise SafeHttpTimeoutError(
-                f"Download exceeded {effective_timeout:.0f} s wall-clock limit ({prog})"
+                f"Download exceeded {active_wall_timeout:.0f} s wall-clock limit ({prog})"
             ) from exc
 
 

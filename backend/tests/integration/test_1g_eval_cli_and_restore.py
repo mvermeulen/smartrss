@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import subprocess
+import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,16 +24,29 @@ from smartrss.db.models import (
     AppSettings,
     Feed,
     FeedbackEvent,
+    InterestProfile,
     Item,
     ItemEnrichment,
     Job,
+    PromptConfig,
     ResearchSource,
     SyncChange,
 )
-from smartrss.db.sync_log import SyncEvent, sync_log
-from smartrss.domain.evaluation import EvalDataset, EvalReport
+from smartrss.db.sync_log import INTEREST_PROFILE_ENTITY_ID, SyncEvent, sync_log
+from smartrss.domain.evaluation import (
+    EvalCase,
+    EvalDataset,
+    EvalReport,
+    EvalResearchSource,
+    text_sha256,
+)
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
-from smartrss.llm.adapter import EnrichmentCallResult, LLMCallMetrics
+from smartrss.llm.adapter import (
+    EnrichmentCallResult,
+    LLMCallMetrics,
+    LLMContextLengthError,
+    LLMContextTruncatedError,
+)
 from smartrss.llm.eval_runner import EvalRunner
 from smartrss.llm.schema import EnrichmentOutput, NormalizedTag
 
@@ -411,3 +427,570 @@ async def test_1g_t13_cli_eval_feedback_settings_research_and_restore_drill_pari
     assert "feedback_events" in drill_tables
     assert "research_sources" in drill_tables
     assert "item_enrichments" in drill_tables
+
+
+async def test_l03_eval_runner_overflow_ladder_and_error_prediction() -> None:
+    """L-03: Exercises every rung of EvalRunner's Y-10 overflow recovery ladder plus
+    per-case error prediction capture without crashing the run."""
+    now = datetime.now(UTC)
+    long_article = "Detailed PostgreSQL MVCC vacuum internals analysis. " * 220
+    long_research = "Primary research benchmark showing 3.1x throughput speedup. " * 120
+
+    def _make_case(idx: int) -> EvalCase:
+        return EvalCase(
+            item_id=uuid.uuid4(),
+            feed_id=uuid.uuid4(),
+            feed_title="Systems Blog",
+            title=f"Overflow Test Case {idx}",
+            raw_url=f"https://overflow.example.org/{idx}",
+            canonical_url=f"https://overflow.example.org/{idx}",
+            extracted_text=long_article,
+            raw_summary="Short plain summary fallback text.",
+            extraction_status="ok",
+            research_sources=[
+                EvalResearchSource(
+                    source_url=f"https://arxiv.org/pdf/2601.0000{idx}.pdf",
+                    source_type="arxiv",
+                    title="Research Paper",
+                    page_count=12,
+                    excerpt=long_research,
+                )
+            ],
+            label="thumbs_up",
+            feedback_effective_ts=now,
+        )
+
+    class _LadderAdapter:
+        """Fails the first `fail_count` attempts with overflow errors, then succeeds."""
+
+        def __init__(self, fail_sequence: list[Exception]) -> None:
+            self.effective_num_ctx = 8192
+            self._fails = list(fail_sequence)
+            self.attempts = 0
+            self.seen_include_research: list[bool] = []
+
+        async def enrich(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            model: str,
+            estimated_prompt_tokens: int = 0,
+            estimated_system_tokens: int = 0,
+            include_research_context: bool = False,
+        ) -> EnrichmentCallResult:
+            self.attempts += 1
+            self.seen_include_research.append(include_research_context)
+            if self._fails:
+                raise self._fails.pop(0)
+            return EnrichmentCallResult(
+                output=EnrichmentOutput(
+                    tldr="Recovered summary.",
+                    takeaways=["Point 1", "Point 2"],
+                    tags=["systems"],
+                    depth_type="deep-dive",
+                    relevance_tier=4,
+                    relevance_rationale="Recovered via overflow ladder.",
+                    research_context="Paper insight." if include_research_context else None,
+                ),
+                tags=[NormalizedTag(slug="systems", display_name="Systems")],
+                metrics=LLMCallMetrics(
+                    model_name=model,
+                    prompt_eval_ms=4,
+                    generation_ms=8,
+                    total_latency_ms=12,
+                    prompt_tokens=estimated_prompt_tokens or 100,
+                    completion_tokens=30,
+                    parse_retries=0,
+                ),
+            )
+
+    ov1 = LLMContextLengthError(
+        "context length exceeded",
+        actual_prompt_tokens=8600,
+        context_limit_tokens=8192,
+    )
+    ov2 = LLMContextTruncatedError(
+        "prompt silently truncated",
+        actual_prompt_tokens=8400,
+        context_limit_tokens=8192,
+    )
+
+    # Rung 1: shrunk retry succeeds (attempt 2, with research)
+    ad1 = _LadderAdapter([ov1])
+    rep1 = await EvalRunner(ad1, engine=None).run(  # type: ignore[arg-type]
+        EvalDataset(source="fixture", exported_at=now, cases=[_make_case(1)]),
+        calibration_mode="off",
+    )
+    assert rep1.completed is True
+    assert rep1.predictions[0].predicted_tier == 4
+    assert rep1.predictions[0].error is None
+    assert ad1.attempts == 2
+
+    # Rung 2: research-free retry succeeds (attempt 3, include_research_context=False)
+    ad2 = _LadderAdapter([ov1, ov2])
+    rep2 = await EvalRunner(ad2, engine=None).run(  # type: ignore[arg-type]
+        EvalDataset(source="fixture", exported_at=now, cases=[_make_case(2)]),
+        calibration_mode="off",
+    )
+    assert rep2.predictions[0].predicted_tier == 4
+    assert ad2.attempts == 3
+    assert ad2.seen_include_research[-1] is False
+
+    # Rung 3: summary-only fallback succeeds (attempt 4)
+    ad3 = _LadderAdapter([ov1, ov2, ov1])
+    rep3 = await EvalRunner(ad3, engine=None).run(  # type: ignore[arg-type]
+        EvalDataset(source="fixture", exported_at=now, cases=[_make_case(3)]),
+        calibration_mode="off",
+    )
+    assert rep3.predictions[0].predicted_tier == 4
+    assert ad3.attempts == 4
+
+    # Rung 4: metadata-only fallback succeeds (attempt 5)
+    ad4 = _LadderAdapter([ov1, ov2, ov1, ov2])
+    rep4 = await EvalRunner(ad4, engine=None).run(  # type: ignore[arg-type]
+        EvalDataset(source="fixture", exported_at=now, cases=[_make_case(4)]),
+        calibration_mode="off",
+    )
+    assert rep4.predictions[0].predicted_tier == 4
+    assert ad4.attempts == 5
+
+    # Per-case generic/terminal failure -> captured in EvalCasePrediction.error
+    ad_err = _LadderAdapter([RuntimeError("boom from adapter")])
+    rep_err = await EvalRunner(ad_err, engine=None).run(  # type: ignore[arg-type]
+        EvalDataset(source="fixture", exported_at=now, cases=[_make_case(5)]),
+        calibration_mode="off",
+    )
+    assert rep_err.completed is True
+    assert rep_err.metrics.failed_cases == 1
+    assert rep_err.predictions[0].predicted_tier is None
+    assert rep_err.predictions[0].error and "RuntimeError: boom" in rep_err.predictions[0].error
+
+
+async def test_l03_eval_runner_gd06_exclusive_hold_aborts_and_cli_exit_codes(
+    db_engine: AsyncEngine,
+    test_db_url: str,
+    tmp_path: Path,
+) -> None:
+    """L-03: Verifies --exclusive holds LOCK_LLM_SLOT during execution (from a 2nd PG conn),
+    all GD-06 partial abort paths after >=1 case, and CLI exit codes 75 & 130."""
+    dataset = EvalDataset.model_validate_json(FIXTURE_PATH.read_text(encoding="utf-8"))
+    small_ds = dataset.model_copy(update={"cases": dataset.cases[:4]})
+
+    # 1. Prove --exclusive ACTUALLY holds LOCK_LLM_SLOT on a 2nd PG connection mid-run
+    entered_case1 = asyncio.Event()
+    release_case1 = asyncio.Event()
+
+    class _PausingAdapter(_DeterministicEvalAdapter):
+        async def enrich(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+            if not entered_case1.is_set():
+                entered_case1.set()
+                await release_case1.wait()
+            return await super().enrich(messages, **kwargs)
+
+    runner_excl = EvalRunner(_PausingAdapter(), engine=db_engine)  # type: ignore[arg-type]
+    task_excl = asyncio.create_task(
+        runner_excl.run(small_ds, calibration_mode="off", exclusive_lock=True)
+    )
+    await entered_case1.wait()
+    async with db_engine.connect() as conn2:
+        got_lock = bool(
+            (await conn2.execute(sa.text(f"SELECT pg_try_advisory_lock({LOCK_LLM_SLOT})"))).scalar()
+        )
+        assert got_lock is False, "LOCK_LLM_SLOT must be held during --exclusive run"
+    release_case1.set()
+    rep_excl = await task_excl
+    assert rep_excl.completed is True
+    assert len(rep_excl.predictions) == 4
+    async with db_engine.connect() as conn3:
+        got_after = bool(
+            (await conn3.execute(sa.text(f"SELECT pg_try_advisory_lock({LOCK_LLM_SLOT})"))).scalar()
+        )
+        assert got_after is True
+        await conn3.execute(sa.text(f"SELECT pg_advisory_unlock({LOCK_LLM_SLOT})"))
+
+    # 2. --exclusive lock_timeout when slot is already held
+    async with advisory_session_lock(db_engine, LOCK_LLM_SLOT) as acquired:
+        assert acquired is True
+        rep_excl_to = await EvalRunner(
+            _DeterministicEvalAdapter(),  # type: ignore[arg-type]
+            engine=db_engine,
+        ).run(
+            small_ds,
+            calibration_mode="off",
+            exclusive_lock=True,
+            lock_wait_seconds=0.05,
+            lock_poll_interval=0.02,
+        )
+    assert rep_excl_to.completed is False
+    assert rep_excl_to.abort_reason == "lock_timeout"
+    assert len(rep_excl_to.predictions) == 0
+
+    # 3. --exclusive max_duration abort after 1 completed case
+    fake_clock = [0.0]
+
+    def _advancing_clock() -> float:
+        return fake_clock[0]
+
+    class _ClockBumpingAdapter(_DeterministicEvalAdapter):
+        async def enrich(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+            fake_clock[0] += 10.0
+            return await super().enrich(messages, **kwargs)
+
+    rep_excl_dur = await EvalRunner(
+        _ClockBumpingAdapter(),  # type: ignore[arg-type]
+        engine=db_engine,
+        clock=_advancing_clock,
+    ).run(
+        small_ds,
+        calibration_mode="off",
+        exclusive_lock=True,
+        max_duration_seconds=5.0,
+    )
+    assert rep_excl_dur.completed is False
+    assert rep_excl_dur.abort_reason == "max_duration"
+    assert len(rep_excl_dur.predictions) == 1
+    assert rep_excl_dur.metrics.evaluated_cases == 1
+
+    # 4. Per-case max_duration abort after 1 completed case (before next case)
+    fake_clock[0] = 0.0
+    rep_pc_dur = await EvalRunner(
+        _ClockBumpingAdapter(),  # type: ignore[arg-type]
+        engine=db_engine,
+        clock=_advancing_clock,
+    ).run(
+        small_ds,
+        calibration_mode="off",
+        exclusive_lock=False,
+        max_duration_seconds=5.0,
+    )
+    assert rep_pc_dur.completed is False
+    assert rep_pc_dur.abort_reason == "max_duration"
+    assert len(rep_pc_dur.predictions) == 1
+
+    # 5. Per-case max_duration abort while waiting on a contested LOCK_LLM_SLOT
+    async with advisory_session_lock(db_engine, LOCK_LLM_SLOT) as acquired:
+        assert acquired is True
+        rep_wait_dur = await EvalRunner(
+            _DeterministicEvalAdapter(),  # type: ignore[arg-type]
+            engine=db_engine,
+        ).run(
+            small_ds,
+            calibration_mode="off",
+            exclusive_lock=False,
+            lock_wait_seconds=5.0,
+            lock_poll_interval=0.02,
+            max_duration_seconds=0.06,
+        )
+    assert rep_wait_dur.completed is False
+    assert rep_wait_dur.abort_reason == "max_duration"
+
+    # 6. Mid-run CancelledError ("interrupted") after 1 completed case
+    case_idx = [0]
+
+    class _CancelOnSecondAdapter(_DeterministicEvalAdapter):
+        async def enrich(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+            case_idx[0] += 1
+            if case_idx[0] == 2:
+                raise asyncio.CancelledError()
+            return await super().enrich(messages, **kwargs)
+
+    rep_int = await EvalRunner(
+        _CancelOnSecondAdapter(),  # type: ignore[arg-type]
+        engine=None,
+    ).run(small_ds, calibration_mode="off")
+    assert rep_int.completed is False
+    assert rep_int.abort_reason == "interrupted"
+    assert len(rep_int.predictions) == 1
+
+    # 7. CLI exit code 75 (EX_TEMPFAIL) on lock_timeout and 130 on interrupted
+    ds_file = tmp_path / "small.json"
+    ds_file.write_text(small_ds.model_dump_json(), encoding="utf-8")
+    out_75 = tmp_path / "out75.json"
+    out_130 = tmp_path / "out130.json"
+    cli_runner = CliRunner()
+    mock_settings = Settings(database_url=test_db_url)
+
+    async with advisory_session_lock(db_engine, LOCK_LLM_SLOT) as acquired:
+        assert acquired is True
+        with (
+            patch("smartrss.cli.get_settings", return_value=mock_settings),
+            patch("smartrss.cli.LLMAdapter", return_value=_DeterministicEvalAdapter()),
+        ):
+            res_75 = await asyncio.to_thread(
+                cli_runner.invoke,
+                cli_app,
+                [
+                    "eval",
+                    "run",
+                    "--dataset",
+                    str(ds_file),
+                    "--lock-wait-seconds",
+                    "1",
+                    "--out",
+                    str(out_75),
+                ],
+            )
+    assert res_75.exit_code == 75
+    assert EvalReport.model_validate_json(out_75.read_text(encoding="utf-8")).abort_reason == (
+        "lock_timeout"
+    )
+
+    case_idx[0] = 0
+    with (
+        patch("smartrss.cli.get_settings", return_value=mock_settings),
+        patch("smartrss.cli.LLMAdapter", return_value=_CancelOnSecondAdapter()),
+    ):
+        res_130 = await asyncio.to_thread(
+            cli_runner.invoke,
+            cli_app,
+            [
+                "eval",
+                "run",
+                "--dataset",
+                str(ds_file),
+                "--no-lock",
+                "--out",
+                str(out_130),
+            ],
+        )
+    assert res_130.exit_code == 130
+    rep_130 = EvalReport.model_validate_json(out_130.read_text(encoding="utf-8"))
+    assert rep_130.completed is False
+    assert rep_130.abort_reason == "interrupted"
+    assert len(rep_130.predictions) == 1
+
+
+async def test_l04_eval_run_sigterm_writes_partial_report_and_exits_130(
+    test_db_url: str,
+    tmp_path: Path,
+) -> None:
+    """L-04: Sending SIGTERM to a real `smartrss eval run` subprocess cancels cleanly,
+    writes a valid partial EvalReport (completed=False, abort_reason='interrupted'),
+    and exits with code 130."""
+    dataset = EvalDataset.model_validate_json(FIXTURE_PATH.read_text(encoding="utf-8"))
+    small_ds = dataset.model_copy(update={"cases": dataset.cases[:4]})
+    ds_file = tmp_path / "sigterm_ds.json"
+    out_file = tmp_path / "sigterm_out.json"
+    marker_file = tmp_path / "case1_done.marker"
+    ds_file.write_text(small_ds.model_dump_json(), encoding="utf-8")
+
+    # Small runner script patching LLMAdapter with an async fake that writes a marker after case 1
+    # and sleeps on case 2 so the parent can deliver SIGTERM deterministically.
+    script_file = tmp_path / "run_eval_sigterm.py"
+    script_file.write_text(
+        f"""
+import asyncio, sys
+from pathlib import Path
+from unittest.mock import patch
+from smartrss.cli import app
+from smartrss.llm.adapter import EnrichmentCallResult, LLMCallMetrics
+from smartrss.llm.schema import EnrichmentOutput, NormalizedTag
+
+class _SlowFakeAdapter:
+    effective_num_ctx = 8192
+    def __init__(self, _cfg):
+        self._n = 0
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *_exc):
+        return None
+    async def enrich(self, messages, *, model, **kwargs):
+        self._n += 1
+        if self._n >= 2:
+            Path({str(marker_file)!r}).write_text("ready", encoding="utf-8")
+            await asyncio.sleep(30.0)
+        return EnrichmentCallResult(
+            output=EnrichmentOutput(
+                tldr="Done.", takeaways=["A"], tags=["t"], depth_type="deep-dive",
+                relevance_tier=4, relevance_rationale="Ok.", research_context=None,
+            ),
+            tags=[NormalizedTag(slug="t", display_name="T")],
+            metrics=LLMCallMetrics(
+                model_name=model, prompt_eval_ms=1, generation_ms=1,
+                total_latency_ms=2, prompt_tokens=50, completion_tokens=10, parse_retries=0,
+            ),
+        )
+
+with patch("smartrss.cli.LLMAdapter", _SlowFakeAdapter):
+    app(
+        ["eval", "run", "--dataset", {str(ds_file)!r}, "--no-lock", "--out", {str(out_file)!r}],
+        standalone_mode=True,
+    )
+""",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["DATABASE_URL"] = test_db_url
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(script_file),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        # Wait until case 1 has completed and case 2 is sleeping
+        for _ in range(100):
+            if marker_file.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert marker_file.exists(), "Subprocess did not reach case 2 in time"
+
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    assert proc.returncode == 130, f"stdout={stdout.decode()} stderr={stderr.decode()}"
+    assert out_file.exists()
+    rep = EvalReport.model_validate_json(out_file.read_text(encoding="utf-8"))
+    assert rep.completed is False
+    assert rep.abort_reason == "interrupted"
+    assert len(rep.predictions) == 1
+
+
+async def test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fails_on_db_error(
+    session_factory: async_sessionmaker[AsyncSession],
+    test_db_url: str,
+    tmp_path: Path,
+) -> None:
+    """L-06: `eval run --no-lock` still loads active DB prompts, model override & interest
+    profile unless explicitly overridden, and fails loudly (exit 78) on DB errors."""
+    custom_profile_md = "# Custom Active Profile\n- Prefer Rust & PostgreSQL internals."
+    custom_sys = "Custom system prompt rubric for L-06.\nRespond with JSON matching the schema."
+    custom_usr = (
+        "Custom user prompt:\n{{feed_instructions}}\n{{interest_profile}}\n"
+        "{{calibration_examples}}\n{{article_metadata}}\n{{article_content}}\n"
+        "{{research_sources}}"
+    )
+    sys_id = uuid.uuid4()
+    usr_id = uuid.uuid4()
+
+    async with session_factory() as s:
+        # Activate custom InterestProfile (version 2)
+        existing_ips = (await s.execute(sa.select(InterestProfile))).scalars().all()
+        for ip in existing_ips:
+            ip.is_active = False
+        await s.flush()
+        s.add(
+            InterestProfile(
+                id=uuid.uuid4(),
+                version=2,
+                profile_markdown=custom_profile_md,
+                is_active=True,
+            )
+        )
+        await s.flush()
+        await sync_log.record(
+            s, [SyncEvent("interest_profile", INTEREST_PROFILE_ENTITY_ID, "upsert")]
+        )
+        # Activate custom system & user prompts
+        max_sys = int(
+            (
+                await s.scalar(
+                    sa.select(sa.func.coalesce(sa.func.max(PromptConfig.version), 0)).where(
+                        PromptConfig.name == "enrichment_system"
+                    )
+                )
+            )
+            or 0
+        )
+        max_usr = int(
+            (
+                await s.scalar(
+                    sa.select(sa.func.coalesce(sa.func.max(PromptConfig.version), 0)).where(
+                        PromptConfig.name == "enrichment_user"
+                    )
+                )
+            )
+            or 0
+        )
+        await s.execute(
+            sa.update(PromptConfig)
+            .where(PromptConfig.name.in_(("enrichment_system", "enrichment_user")))
+            .values(is_active=False)
+        )
+        s.add_all(
+            [
+                PromptConfig(
+                    id=sys_id,
+                    name="enrichment_system",
+                    version=max_sys + 1,
+                    origin="user",
+                    template_text=custom_sys,
+                    model_override="custom-override-model",
+                    is_active=True,
+                ),
+                PromptConfig(
+                    id=usr_id,
+                    name="enrichment_user",
+                    version=max_usr + 1,
+                    origin="user",
+                    template_text=custom_usr,
+                    is_active=True,
+                ),
+            ]
+        )
+        await s.commit()
+
+    dataset = EvalDataset.model_validate_json(FIXTURE_PATH.read_text(encoding="utf-8"))
+    one_case_ds = dataset.model_copy(update={"cases": dataset.cases[:1]})
+    ds_file = tmp_path / "l06_ds.json"
+    out_file = tmp_path / "l06_out.json"
+    ds_file.write_text(one_case_ds.model_dump_json(), encoding="utf-8")
+
+    cli_runner = CliRunner()
+    mock_settings = Settings(database_url=test_db_url)
+    with (
+        patch("smartrss.cli.get_settings", return_value=mock_settings),
+        patch("smartrss.cli.LLMAdapter", return_value=_DeterministicEvalAdapter()),
+    ):
+        res_ok = await asyncio.to_thread(
+            cli_runner.invoke,
+            cli_app,
+            [
+                "eval",
+                "run",
+                "--dataset",
+                str(ds_file),
+                "--no-lock",
+                "--calibration-mode",
+                "off",
+                "--out",
+                str(out_file),
+            ],
+        )
+    assert res_ok.exit_code == 0, res_ok.output
+    rep = EvalReport.model_validate_json(out_file.read_text(encoding="utf-8"))
+    assert rep.provenance.system_prompt_id == sys_id
+    assert rep.provenance.user_prompt_id == usr_id
+    assert rep.provenance.system_prompt_sha256 == text_sha256(custom_sys)
+    assert rep.provenance.user_prompt_sha256 == text_sha256(custom_usr)
+    assert rep.provenance.interest_profile_version == 2
+    assert rep.provenance.interest_profile_sha256 == text_sha256(custom_profile_md)
+    assert rep.provenance.model_name == "custom-override-model"
+
+    # Broken DATABASE_URL without explicit overrides -> fails loudly (EX_CONFIG=78), never silent!
+    bad_settings = Settings(database_url="postgresql+psycopg://bad:bad@127.0.0.1:1/nonexistent")
+    with (
+        patch("smartrss.cli.get_settings", return_value=bad_settings),
+        patch("smartrss.cli.LLMAdapter", return_value=_DeterministicEvalAdapter()),
+    ):
+        res_fail = await asyncio.to_thread(
+            cli_runner.invoke,
+            cli_app,
+            [
+                "eval",
+                "run",
+                "--dataset",
+                str(ds_file),
+                "--no-lock",
+                "--calibration-mode",
+                "off",
+            ],
+        )
+    assert res_fail.exit_code == 78
+    assert "ERROR:" in res_fail.output
