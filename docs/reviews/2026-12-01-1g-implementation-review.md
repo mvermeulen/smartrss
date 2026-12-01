@@ -10,7 +10,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-01) — awaiting verification (pass 2)`
+- **Status:** `Verified (2026-12-01)` — pass 1: 9 of 10 resolved, follow-ups `L-05-F1` (minor), `L-04-F1`, `L-06-F1` (nits); pass 2: all resolved; `1g` **Implementation Approved** by project owner 2026-12-01
 
 ## Review outcome
 
@@ -400,3 +400,48 @@ All three Pass 1 follow-ups (`L-05-F1`, `L-04-F1`, `L-06-F1`) have been fixed, r
   - Backend: `ruff check`, `ruff format --check`, `mypy src` (78 files) clean; **`415 passed`**, 5 deselected; total coverage **`92.69%`**; all **`32/32`** critical modules `>= 90%` (`mini_research.py` **`95.75%`**, `llm/eval_runner.py` **`93.84%`**).
   - Client runner: **`32 passed`**, **`94.87%`** coverage.
   - Frontend: `eslint`, `prettier`, `tsc --noEmit` clean; **`95 passed`** across 11 files; **`91.41%`** coverage; all critical/core gates green (no frontend files changed since `make test-e2e` 12/12 green).
+
+---
+
+## Verification pass 2 (2026-12-01)
+
+- **Verifier:** Claude Code (Opus 5.5).
+- **Scope:** follow-up fixes in `edf30e5` on `milestone/1g`. All 3 follow-ups have a resolution entry.
+- **Method:** same as pass 1. Each fixed path was mutated one at a time, the cited test run with `-k`, the file restored, and the restore confirmed with `git diff --quiet`. The tree was left clean.
+
+### `make check` (exit `0`)
+- **Backend:** clean.
+  - **`415 passed`**, 5 deselected (+1 test, matching the resolution notes).
+  - Total coverage **`92.67%`** (resolution notes: `92.69%`; within variation).
+  - **32/32** critical modules at `>= 90%` (`mini_research.py` `95.75%`).
+- **Client runner:** `32 passed`.
+- **Frontend:** `95 passed`, `91.41%`.
+- **`make test-e2e`:** not re-run. No frontend files changed since pass 1.
+
+### Verdicts
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| `L-05-F1` | ✅ | The fix (`mini_research.py:650–653`) bases the parse budget on `pdf_wall` for `PDF_MEDIA_TYPES` when PDF fetching is on. `PDF_MEDIA_TYPES` includes `application/octet-stream`, which covers sniffed PDFs. Two mutations, each run with `test_l05_f1_slow_pdf_download_preserves_pdf_parse_timeout_budget`: <br>(a) budget back to `per_source_timeout_s` → **failed** (`Case 0 … collapsed to 2.0 s`); <br>(b) `octet-stream` dropped from the PDF budget → **failed** (`Case 2 … collapsed to 2.0 s`). <br>Both restores passed. The test drives all three URL/media shapes from my pass-1 reproduction, with the 90 s download now leaving a 90 s parse budget. |
+| `L-04-F1` | ✅ | `pytest -k test_l04` alone: **1 passed**. The `L-04` revert (`SIGTERM` removed from the handlers) also fails standalone now (`-15 != 130`), so the revert proof no longer needs a companion test. |
+| `L-06-F1` | ✅ | Two mutations, each run with `test_l06_…`: <br>(a) handler widened back to `except Exception` → **failed** (`Non-DB error must not be mapped to EX_CONFIG (78)`); <br>(b) config-load wrapper made to catch nothing (`except ZeroDivisionError`) → **failed** (`exit_code 1 != 78`, raw `OperationalError`). <br>Both restores passed. |
+
+**Totals:** 3 ✅, 0 ⚠️, 0 ❌. Combined with pass 1, all `L-01`–`L-10` and `L-04-F1`, `L-05-F1`, `L-06-F1` are resolved.
+
+### Observations (no follow-up opened)
+- **`cli.py:1506–1507` and `:1520–1527` are uncovered.** These are the `build_engine` wrapper and the whole `eval run --from-db` export block. No CLI test runs `eval run --from-db`; the export function itself is covered via `export_eval_dataset` and `eval export` tests. Worth adding in a later milestone. It is not a regression.
+- **`L-01` trace assertion (repeated from pass 1):** it uses first occurrences, so it does not catch a later re-lock of a higher table after `feedback_events`. This is optional hardening.
+
+### Drift checks
+- Each `1g` review appears once in `docs/README.md`.
+- The design §11.1 `L-05`/`L-06` bullets now mention `L-05-F1` and `L-06-F1`.
+- The status lines for `1g` (design header, `docs/design/README.md`, root `README.md`, `AGENTS.md`) consistently read "In Implementation Review".
+- `CRITICAL_MODULES` is 32/32, matching design §10.1.
+- The only untracked file is `.env.1a-1c` (old settings with secrets), which must stay out of git.
+
+### Residual risks for owner awareness
+- The live `1g-T16` corpus is at its ceiling (the baseline already scores 100%), so the benefit of calibration is still unproven. The real-data A/B comparison (`OQ-1`) remains the owner's check.
+
+**Status:** `Verified (2026-12-01)`. Milestone `1g` is ready for the owner's `Implementation Approved` decision.
+
+**Owner decision (2026-12-01):** the project owner approved the `1g` implementation after verification pass 2 (`1g` **Implementation Approved**).
