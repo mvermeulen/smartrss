@@ -25,6 +25,7 @@ from smartrss.db.recanonicalize import recanonicalize_all_items
 from smartrss.db.schema_version import find_alembic_ini as _find_alembic_ini
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.domain.clustering import validate_cluster_model_thresholds
+from smartrss.domain.evaluation import EvalDataset, EvalReport
 from smartrss.feeds.service import (
     MAX_OPML_BYTES,
     FeedAlreadySubscribedError,
@@ -60,6 +61,8 @@ feeds_app = typer.Typer(help="Headless feed management commands", no_args_is_hel
 llm_app = typer.Typer(help="Local LLM health and backfill commands", no_args_is_help=True)
 cluster_app = typer.Typer(help="Story clustering and embedding commands", no_args_is_help=True)
 research_app = typer.Typer(help="Mini-research and PDF commands", no_args_is_help=True)
+eval_app = typer.Typer(help="Offline relevance evaluation commands", no_args_is_help=True)
+feedback_app = typer.Typer(help="Explicit user feedback summary commands", no_args_is_help=True)
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -71,8 +74,11 @@ app.add_typer(feeds_app, name="feeds")
 app.add_typer(llm_app, name="llm")
 app.add_typer(cluster_app, name="cluster")
 app.add_typer(research_app, name="research")
+app.add_typer(eval_app, name="eval")
+app.add_typer(feedback_app, name="feedback")
 
 EX_CONFIG = 78
+EX_TEMPFAIL = 75
 
 VALID_SETTINGS_MIN: dict[str, int] = {
     "backfill_cap": 0,
@@ -89,6 +95,7 @@ VALID_SETTINGS_MIN: dict[str, int] = {
     "research_max_pdf_pages": 5,
     "research_max_hops_cap": 1,
     "research_timeout_seconds": 5,
+    "calibration_max_examples": 0,
 }
 VALID_SETTINGS_MAX: dict[str, int] = {
     "backfill_cap": 500,
@@ -105,6 +112,7 @@ VALID_SETTINGS_MAX: dict[str, int] = {
     "research_max_pdf_pages": 200,
     "research_max_hops_cap": 2,
     "research_timeout_seconds": 120,
+    "calibration_max_examples": 12,
 }
 BOOL_SETTING_KEYS: frozenset[str] = frozenset(
     {
@@ -114,6 +122,7 @@ BOOL_SETTING_KEYS: frozenset[str] = frozenset(
         "cluster_borderline_llm_enabled",
         "research_enabled",
         "research_auto_heuristic_enabled",
+        "calibration_enabled",
     }
 )
 STR_SETTING_KEYS: frozenset[str] = frozenset(
@@ -1186,9 +1195,11 @@ def research_run(
         help="Bypass the 7-day cross-item cache and refetch sources",
     ),
     include_pdfs: bool = typer.Option(
-        False,
+        True,
         "--include-pdfs/--no-include-pdfs",
-        help="Allow PDF parsing for this item even if feed fetch_pdfs is off",
+        help=(
+            "Allow PDF parsing for this item without modifying feed fetch_pdfs (default: on, TR-04)"
+        ),
     ),
     execute: bool = typer.Option(
         False,
@@ -1267,6 +1278,359 @@ def research_run(
             f"item_id={out['item_id']} job_id={out['job_id']} status={out['status']} "
             f"force_refetch={out['force_refetch']} include_pdfs={out['include_pdfs']}"
         )
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    data = content.encode("utf-8")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dest)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+@feedback_app.command("summary")
+def feedback_summary_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Print labeled item & feed instruction counts for offline eval readiness (1g §7.2)."""
+    from smartrss.feedback.service import get_feedback_summary
+
+    cfg = get_settings()
+
+    async def _run() -> dict[str, int]:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                stats = await get_feedback_summary(session)
+            return {
+                "labeled_items_total": stats.labeled_items_total,
+                "thumbs_up_items": stats.thumbs_up_items,
+                "thumbs_down_items": stats.thumbs_down_items,
+                "items_with_reason": stats.items_with_reason,
+                "active_feed_instructions": stats.active_feed_instructions,
+                "archived_feed_instructions": stats.archived_feed_instructions,
+                "split_cluster_events": stats.split_cluster_events,
+                "fetch_pdfs_audit_events": stats.fetch_pdfs_audit_events,
+            }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"labeled_items={payload['labeled_items_total']} "
+            f"(up={payload['thumbs_up_items']}, down={payload['thumbs_down_items']}, "
+            f"with_reason={payload['items_with_reason']})"
+        )
+        typer.echo(
+            f"feed_instructions: active={payload['active_feed_instructions']}, "
+            f"archived={payload['archived_feed_instructions']}"
+        )
+        typer.echo(
+            f"audit_events: split_cluster={payload['split_cluster_events']}, "
+            f"fetch_pdfs={payload['fetch_pdfs_audit_events']}"
+        )
+
+
+@eval_app.command("export")
+def eval_export_cmd(
+    out: Path = typer.Option(..., "--out", "-o", help="Output JSON file path for EvalDataset"),
+    feed: uuid.UUID | None = typer.Option(None, "--feed", help="Restrict to a single feed UUID"),
+    since: str | None = typer.Option(
+        None, "--since", help="Only export items rated on/after this ISO-8601 timestamp"
+    ),
+    limit: int = typer.Option(200, "--limit", min=1, max=2000, help="Max labeled items to export"),
+) -> None:
+    """Export labeled items (excluding retracted clear_vote) into an EvalDataset JSON file."""
+    from smartrss.feedback.service import export_eval_dataset
+
+    since_dt: datetime | None = None
+    if since is not None:
+        try:
+            since_dt = datetime.fromisoformat(since)
+            if since_dt.tzinfo is None:
+                since_dt = since_dt.replace(tzinfo=UTC)
+        except ValueError as exc:
+            typer.echo(f"ERROR: Invalid --since timestamp: {exc}", err=True)
+            raise typer.Exit(code=2) from None
+
+    cfg = get_settings()
+
+    async def _run() -> EvalDataset:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                return await export_eval_dataset(session, feed_id=feed, since=since_dt, limit=limit)
+        finally:
+            await engine.dispose()
+
+    dataset = asyncio.run(_run())
+    if not dataset.cases:
+        typer.echo(
+            "No labeled items found matching filters. Rate items with 👍/👎 first.", err=True
+        )
+        raise typer.Exit(code=2)
+
+    _atomic_write_text(out, dataset.model_dump_json(indent=2) + "\n")
+    up_cnt = sum(1 for c in dataset.cases if c.label == "thumbs_up")
+    down_cnt = sum(1 for c in dataset.cases if c.label == "thumbs_down")
+    typer.echo(
+        f"Exported {len(dataset.cases)} labeled items (up={up_cnt}, down={down_cnt}) to {out}"
+    )
+
+
+@eval_app.command("run")
+def eval_run_cmd(
+    dataset: Path | None = typer.Option(None, "--dataset", help="Path to EvalDataset JSON file"),
+    from_db: bool = typer.Option(
+        False, "--from-db", help="Export labeled items directly from PostgreSQL without saving"
+    ),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Write full (or partial on abort) EvalReport JSON to path"
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override LLM model name"),
+    system_prompt_file: Path | None = typer.Option(
+        None, "--system-prompt-file", help="Override system prompt template from file"
+    ),
+    user_prompt_file: Path | None = typer.Option(
+        None, "--user-prompt-file", help="Override user prompt template from file"
+    ),
+    profile_file: Path | None = typer.Option(
+        None, "--profile-file", help="Override Interest Profile Markdown from file"
+    ),
+    feed_instructions_file: Path | None = typer.Option(
+        None,
+        "--feed-instructions-file",
+        help='Override per-feed instructions from JSON map {"<feed_uuid>": "instructions"}',
+    ),
+    calibration_mode: Literal["leave_one_out", "temporal", "off"] = typer.Option(
+        "leave_one_out",
+        "--calibration-mode",
+        help="Calibration mode: leave_one_out (default), temporal, or off",
+    ),
+    calibration_max_examples: int = typer.Option(
+        6, "--calibration-max-examples", min=0, max=12, help="Max calibration examples per item"
+    ),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Cap number of evaluated cases"),
+    feed: uuid.UUID | None = typer.Option(None, "--feed", help="Filter cases to one feed UUID"),
+    lock_wait_seconds: int = typer.Option(
+        60,
+        "--lock-wait-seconds",
+        min=1,
+        help="Max seconds to wait for LOCK_LLM_SLOT per case (or once under --exclusive)",
+    ),
+    max_duration_seconds: int | None = typer.Option(
+        None, "--max-duration-seconds", min=1, help="Optional overall wall-clock budget in seconds"
+    ),
+    exclusive: bool = typer.Option(
+        False,
+        "--exclusive",
+        help="Hold LOCK_LLM_SLOT for the entire run (pauses background daemon enrichment)",
+    ),
+    no_lock: bool = typer.Option(
+        False, "--no-lock", help="Skip PostgreSQL LOCK_LLM_SLOT (isolated fixture runs only)"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit EvalReport JSON to stdout"),
+) -> None:
+    """Run zero-mutation offline relevance evaluation against local LLM (1g §6.2, GD-06).
+
+    By default acquires LOCK_LLM_SLOT per case, yielding to live background worker jobs between
+    cases. Pass --exclusive to hold the slot across the whole run (pausing background enrichment).
+    """
+    from smartrss.db.models import InterestProfile
+    from smartrss.domain.evaluation import EvalDataset, format_eval_summary_table
+    from smartrss.feedback.service import export_eval_dataset
+    from smartrss.llm.eval_runner import EvalRunner
+    from smartrss.llm.prompts import resolve_effective_model
+
+    if (dataset is None) == (not from_db):
+        typer.echo("ERROR: Pass exactly one of --dataset <path> or --from-db", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+    sys_override = system_prompt_file.read_text(encoding="utf-8") if system_prompt_file else None
+    usr_override = user_prompt_file.read_text(encoding="utf-8") if user_prompt_file else None
+    prof_override = profile_file.read_text(encoding="utf-8") if profile_file else None
+
+    feed_instr_overrides: dict[uuid.UUID, str] = {}
+    if feed_instructions_file is not None:
+        raw_map = json.loads(feed_instructions_file.read_text(encoding="utf-8"))
+        if not isinstance(raw_map, dict):
+            typer.echo("ERROR: --feed-instructions-file must be a JSON object", err=True)
+            raise typer.Exit(code=2)
+        for k, v in raw_map.items():
+            feed_instr_overrides[uuid.UUID(str(k))] = str(v)
+
+    if exclusive and not no_lock and not json_output:
+        typer.echo(
+            "WARNING: --exclusive enabled; holding LOCK_LLM_SLOT across entire run "
+            "(background enrichment paused until completion).",
+            err=True,
+        )
+
+    preloaded_dataset_json: str | None = (
+        dataset.read_text(encoding="utf-8") if (not from_db and dataset is not None) else None
+    )
+
+    async def _run() -> EvalReport:
+        need_db = (
+            from_db
+            or (not no_lock)
+            or (
+                sys_override is None
+                or usr_override is None
+                or prof_override is None
+                or model is None
+            )
+        )
+        engine = build_engine(cfg.database_url) if need_db else None
+        factory = build_sessionmaker(engine) if engine is not None else None
+        try:
+            sys_tmpl = sys_override
+            usr_tmpl = usr_override
+            prof_md = prof_override if prof_override is not None else ""
+            sys_id: uuid.UUID | None = None
+            usr_id: uuid.UUID | None = None
+            prof_ver: int | None = None
+            eff_model = model
+
+            loaded_dataset: EvalDataset
+            if from_db:
+                assert factory is not None
+                async with factory() as session:
+                    loaded_dataset = await export_eval_dataset(
+                        session, feed_id=feed, limit=limit or 200
+                    )
+            else:
+                assert preloaded_dataset_json is not None
+                loaded_dataset = EvalDataset.model_validate_json(preloaded_dataset_json)
+                cases = loaded_dataset.cases
+                if feed is not None:
+                    cases = [c for c in cases if c.feed_id == feed]
+                if limit is not None:
+                    cases = cases[:limit]
+                loaded_dataset = loaded_dataset.model_copy(update={"cases": cases})
+
+            if factory is not None and not no_lock:
+                try:
+                    async with factory() as session:
+                        p_rows = list(
+                            (
+                                await session.execute(
+                                    sa.select(PromptConfig).where(
+                                        PromptConfig.is_active.is_(True),
+                                        PromptConfig.name.in_(
+                                            ("enrichment_system", "enrichment_user")
+                                        ),
+                                    )
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        by_name = {r.name: r for r in p_rows}
+                        sys_row = by_name.get("enrichment_system")
+                        usr_row = by_name.get("enrichment_user")
+                        if sys_tmpl is None and sys_row is not None:
+                            sys_tmpl = sys_row.template_text
+                            sys_id = sys_row.id
+                        if usr_tmpl is None and usr_row is not None:
+                            usr_tmpl = usr_row.template_text
+                            usr_id = usr_row.id
+                        if eff_model is None:
+                            eff_model = resolve_effective_model(sys_row, usr_row, cfg)
+                        if prof_override is None:
+                            ip_row = (
+                                await session.execute(
+                                    sa.select(InterestProfile).where(
+                                        InterestProfile.is_active.is_(True)
+                                    )
+                                )
+                            ).scalar_one_or_none()
+                            if ip_row is not None:
+                                prof_md = ip_row.profile_markdown
+                                prof_ver = ip_row.version
+                except Exception:
+                    if from_db:
+                        raise
+
+            async with LLMAdapter(cfg) as adapter:
+                runner = EvalRunner(
+                    adapter,
+                    settings=cfg,
+                    engine=None if no_lock else engine,
+                )
+                return await runner.run(
+                    loaded_dataset,
+                    model_name=eff_model,
+                    system_template=sys_tmpl,
+                    system_prompt_id=sys_id,
+                    user_template=usr_tmpl,
+                    user_prompt_id=usr_id,
+                    interest_profile_markdown=prof_md,
+                    interest_profile_version=prof_ver,
+                    feed_instructions_overrides=feed_instr_overrides,
+                    calibration_mode=calibration_mode,
+                    calibration_max_examples=calibration_max_examples,
+                    exclusive_lock=exclusive,
+                    lock_wait_seconds=float(lock_wait_seconds),
+                    max_duration_seconds=(
+                        float(max_duration_seconds) if max_duration_seconds is not None else None
+                    ),
+                )
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    report = asyncio.run(_run())
+    if out is not None:
+        _atomic_write_text(out, report.model_dump_json(indent=2) + "\n")
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(format_eval_summary_table(report))
+
+    if not report.completed:
+        if report.abort_reason == "interrupted":
+            raise typer.Exit(code=130)
+        raise typer.Exit(code=EX_TEMPFAIL)
+
+
+@eval_app.command("compare")
+def eval_compare_cmd(
+    baseline: Path = typer.Argument(..., help="Baseline EvalReport JSON path"),
+    candidate: Path = typer.Argument(..., help="Candidate EvalReport JSON path"),
+    json_output: bool = typer.Option(False, "--json", help="Emit EvalComparison JSON to stdout"),
+) -> None:
+    """Compare two EvalReport files on their shared items and display deltas (1g §6.1)."""
+    from smartrss.domain.evaluation import (
+        EvalReport,
+        compare_eval_reports,
+        format_eval_comparison_table,
+    )
+
+    base_rep = EvalReport.model_validate_json(baseline.read_text(encoding="utf-8"))
+    cand_rep = EvalReport.model_validate_json(candidate.read_text(encoding="utf-8"))
+    comp = compare_eval_reports(base_rep, cand_rep)
+    if json_output:
+        typer.echo(comp.model_dump_json(indent=2))
+    else:
+        typer.echo(format_eval_comparison_table(comp))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smartrss.api.deps import get_current_device, get_db_session
 from smartrss.api.schemas import ClusterDetailResponse, ClusterMemberDTO
 from smartrss.db.models import Cluster, Device, Item
+from smartrss.feedback.service import load_user_feedback_for_items
 from smartrss.sync.schemas import SyncClusterDTO
 from smartrss.sync.service import (
     _hydrate_items_enrichments_and_tags,
@@ -61,6 +62,7 @@ async def get_cluster_detail(
     research_map = await load_research_sources_for_items(
         session, member_ids, enrichments_by_item=enr_map
     )
+    feedback_map = await load_user_feedback_for_items(session, member_ids)
     members = []
     for row in rows:
         base = _row_to_sync_item_dto(
@@ -68,6 +70,7 @@ async def get_cluster_detail(
             enrichment=enr_map.get(row.id),
             tags=tags_map.get(row.id),
             research_sources=research_map.get(row.id),
+            user_feedback=feedback_map.get(row.id),
         )
         members.append(
             ClusterMemberDTO(

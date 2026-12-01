@@ -91,6 +91,16 @@ export function applyOutboxToItem(
       current.cluster_id === m.source_cluster_id
     ) {
       current.cluster_id = null;
+    } else if (m.type === "item_feedback" && m.item_id === current.id) {
+      if (m.feedback_type === "clear_vote") {
+        current.user_feedback = null;
+      } else {
+        current.user_feedback = {
+          feedback_type: m.feedback_type,
+          reason_text: m.reason_text,
+          created_at: m.client_timestamp,
+        };
+      }
     }
   }
 
@@ -122,11 +132,12 @@ export function applyOutboxToSearchItem(
     unexpired_at: overlaid.unexpired_at,
     read_state_updated_at: overlaid.read_state_updated_at,
     starred_updated_at: overlaid.starred_updated_at,
+    user_feedback: overlaid.user_feedback,
   };
 }
 
 /**
- * Pure feed overlay function (`1c` §6.4, U-01).
+ * Pure feed overlay function (`1c` §6.4, U-01, 1g §8.2).
  */
 export function applyOutboxToFeed(
   base: SyncFeedDTO,
@@ -135,6 +146,7 @@ export function applyOutboxToFeed(
   const current: SyncFeedDTO = {
     ...base,
     research_policy: { ...base.research_policy },
+    active_feed_instructions: (base.active_feed_instructions ?? []).map((n) => ({ ...n })),
     field_updated_at: { ...base.field_updated_at },
   };
 
@@ -142,27 +154,38 @@ export function applyOutboxToFeed(
 
   for (const row of sorted) {
     const m = row.payload;
-    if (m.type !== "feed_set_field" || m.feed_id !== current.id) {
-      continue;
+    if (m.type === "feed_set_field" && m.feed_id === current.id) {
+      switch (m.field) {
+        case "status":
+          current.status = m.value as FeedStatus;
+          break;
+        case "category_id":
+          current.category_id = (m.value as string | null) ?? null;
+          break;
+        case "expiration_days_override":
+          current.expiration_days_override = (m.value as number | null) ?? null;
+          break;
+        case "research_policy.enabled":
+          current.research_policy.enabled = Boolean(m.value);
+          break;
+        case "research_policy.fetch_pdfs":
+          current.research_policy.fetch_pdfs = Boolean(m.value);
+          break;
+      }
+      current.field_updated_at[m.field] = m.client_timestamp;
+    } else if (m.type === "feed_instruction_add" && m.feed_id === current.id) {
+      if (!current.active_feed_instructions.some((n) => n.id === m.instruction_id)) {
+        current.active_feed_instructions.push({
+          id: m.instruction_id,
+          reason_text: m.reason_text,
+          created_at: m.client_timestamp,
+        });
+      }
+    } else if (m.type === "feed_instruction_archive" && m.feed_id === current.id) {
+      current.active_feed_instructions = current.active_feed_instructions.filter(
+        (n) => n.id !== m.feedback_event_id,
+      );
     }
-    switch (m.field) {
-      case "status":
-        current.status = m.value as FeedStatus;
-        break;
-      case "category_id":
-        current.category_id = (m.value as string | null) ?? null;
-        break;
-      case "expiration_days_override":
-        current.expiration_days_override = (m.value as number | null) ?? null;
-        break;
-      case "research_policy.enabled":
-        current.research_policy.enabled = Boolean(m.value);
-        break;
-      case "research_policy.fetch_pdfs":
-        current.research_policy.fetch_pdfs = Boolean(m.value);
-        break;
-    }
-    current.field_updated_at[m.field] = m.client_timestamp;
   }
 
   return current;
@@ -183,6 +206,7 @@ export function mergeItemSnapshotIntoBase(
     unexpired_at: snap.unexpired_at,
     read_state_updated_at: snap.read_state_updated_at,
     starred_updated_at: snap.starred_updated_at,
+    ...(snap.user_feedback !== undefined ? { user_feedback: snap.user_feedback } : {}),
     updated_at: snap.updated_at,
   };
 }
@@ -197,6 +221,11 @@ export function mergeFeedSnapshotIntoBase(
     category_id: snap.category_id,
     expiration_days_override: snap.expiration_days_override,
     research_policy: { ...snap.research_policy },
+    ...(snap.active_feed_instructions !== undefined
+      ? {
+          active_feed_instructions: snap.active_feed_instructions.map((n) => ({ ...n })),
+        }
+      : {}),
     config_version: snap.config_version,
     field_updated_at: { ...snap.field_updated_at },
     updated_at: snap.updated_at,
@@ -210,7 +239,8 @@ export function collectProtectedItemIds(outboxRows: readonly OutboxRow[]): Set<s
     if (
       m.type === "item_set_state" ||
       m.type === "item_set_starred" ||
-      m.type === "split_cluster"
+      m.type === "split_cluster" ||
+      m.type === "item_feedback"
     ) {
       ids.add(m.item_id);
     } else if (m.type === "item_mark_bulk_read") {
@@ -368,6 +398,12 @@ export function humanizeRejectionReason(reason: string | null): string {
       return "Article already moved to a different story cluster on the server.";
     case "already_singleton":
       return "Article is already in its own standalone story.";
+    case "feed_instructions_budget_exceeded":
+      return "Feed instruction budget (450 tokens) is full. Archive or promote existing notes first.";
+    case "max_feed_instructions_exceeded":
+      return "This feed already has the maximum of 20 active notes. Archive or promote existing notes first.";
+    case "instruction_id_conflict":
+      return "Feed note ID conflicted with an existing note on the server.";
     default:
       return reason ? `Server rejected change (${reason}).` : "Server rejected change.";
   }

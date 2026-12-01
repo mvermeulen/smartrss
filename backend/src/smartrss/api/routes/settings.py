@@ -45,6 +45,8 @@ _PATCHABLE_FIELDS: tuple[str, ...] = (
     "research_max_pdf_pages",
     "research_max_hops_cap",
     "research_timeout_seconds",
+    "calibration_enabled",
+    "calibration_max_examples",
 )
 
 

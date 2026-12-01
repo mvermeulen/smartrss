@@ -4,13 +4,19 @@
  */
 
 import { ApiHttpError, ApiNetworkError, type SmartRSSApiClient } from "../api/client";
-import { getSyncMeta, setSyncMeta } from "../db/clientMeta";
+import {
+  getFeedbackClockMeta,
+  getSyncMeta,
+  setFeedbackClockMeta,
+  setSyncMeta,
+} from "../db/clientMeta";
 import type { FailedMutationRow, OutboxRow, ReplayJournalRow, SmartRSSDB } from "../db/schema";
 import { uuidv4 } from "../security/uuid";
 import type {
   BulkReadScope,
   FeedMutableField,
   ItemMarkBulkReadMutation,
+  ItemVoteFeedbackType,
   SyncMutationInput,
   SyncPushFeedSnapshot,
   SyncPushItemSnapshot,
@@ -301,6 +307,160 @@ export async function enqueueFeedField(
   return inserted;
 }
 
+/**
+ * Enqueue an offline-capable item vote (`thumbs_up`, `thumbs_down`, or `clear_vote`) with
+ * per-device strictly increasing `client_seq` and `client_timestamp` (1g §8.2, GD-02).
+ */
+export async function enqueueItemFeedback(
+  db: SmartRSSDB,
+  itemId: string,
+  feedbackType: ItemVoteFeedbackType,
+  reasonText: string | null = null,
+  displayLabel = "Article",
+  nowMs = Date.now(),
+): Promise<OutboxRow> {
+  const id = itemId.toLowerCase();
+  const mutationId = uuidv4();
+  const normalizedReason =
+    feedbackType === "clear_vote"
+      ? null
+      : reasonText && reasonText.trim().length > 0
+        ? reasonText.trim()
+        : null;
+
+  let inserted!: OutboxRow;
+  await db.transaction("rw", [db.client_meta, db.items_base, db.items, db.outbox], async () => {
+    const clock = await getFeedbackClockMeta(db);
+    const nextSeq = clock.feedback_seq + 1;
+    const nextTsMs = Math.max(nowMs, clock.last_client_ts_ms + 1);
+    const tsIso = new Date(nextTsMs).toISOString();
+    await setFeedbackClockMeta(db, {
+      feedback_seq: nextSeq,
+      last_client_ts_ms: nextTsMs,
+    });
+
+    const payload: SyncMutationInput = {
+      type: "item_feedback",
+      client_mutation_id: mutationId,
+      client_timestamp: tsIso,
+      item_id: id,
+      feedback_type: feedbackType,
+      reason_text: normalizedReason,
+      client_seq: nextSeq,
+    };
+
+    const base = await db.items_base.get(id);
+    const row: OutboxRow = {
+      client_mutation_id: mutationId,
+      created_at: tsIso,
+      payload,
+      entity_key: `item:${id}`,
+      target_absent: base === undefined,
+      captured_item_ids: null,
+      display_label: displayLabel,
+      attempts: 0,
+      last_error: null,
+    };
+    const localSeq = await db.outbox.add(row);
+    inserted = { ...row, local_seq: localSeq };
+    if (base) {
+      await recomputeItemInTx(db, id);
+    }
+  });
+  return inserted;
+}
+
+/**
+ * Enqueue an offline-capable active feed curation note with client-minted `instruction_id`
+ * so subsequent offline archives can reference it immediately (1g §8.2, GD-04).
+ */
+export async function enqueueFeedInstructionAdd(
+  db: SmartRSSDB,
+  feedId: string,
+  reasonText: string,
+  displayLabel = "Feed note",
+  nowIso = new Date().toISOString(),
+): Promise<OutboxRow> {
+  const id = feedId.toLowerCase();
+  const trimmed = reasonText.trim();
+  const mutationId = uuidv4();
+  const instructionId = uuidv4();
+  const payload: SyncMutationInput = {
+    type: "feed_instruction_add",
+    client_mutation_id: mutationId,
+    client_timestamp: nowIso,
+    feed_id: id,
+    instruction_id: instructionId,
+    reason_text: trimmed,
+  };
+
+  let inserted!: OutboxRow;
+  await db.transaction("rw", [db.feeds_base, db.feeds, db.outbox], async () => {
+    const base = await db.feeds_base.get(id);
+    const row: OutboxRow = {
+      client_mutation_id: mutationId,
+      created_at: nowIso,
+      payload,
+      entity_key: `feed:${id}`,
+      target_absent: base === undefined,
+      captured_item_ids: null,
+      display_label: displayLabel,
+      attempts: 0,
+      last_error: null,
+    };
+    const localSeq = await db.outbox.add(row);
+    inserted = { ...row, local_seq: localSeq };
+    if (base) {
+      await recomputeFeedInTx(db, id);
+    }
+  });
+  return inserted;
+}
+
+/**
+ * Enqueue an offline-capable archive for an active feed curation note (1g §8.2).
+ */
+export async function enqueueFeedInstructionArchive(
+  db: SmartRSSDB,
+  feedId: string,
+  feedbackEventId: string,
+  displayLabel = "Archive feed note",
+  nowIso = new Date().toISOString(),
+): Promise<OutboxRow> {
+  const id = feedId.toLowerCase();
+  const eventId = feedbackEventId.toLowerCase();
+  const mutationId = uuidv4();
+  const payload: SyncMutationInput = {
+    type: "feed_instruction_archive",
+    client_mutation_id: mutationId,
+    client_timestamp: nowIso,
+    feed_id: id,
+    feedback_event_id: eventId,
+  };
+
+  let inserted!: OutboxRow;
+  await db.transaction("rw", [db.feeds_base, db.feeds, db.outbox], async () => {
+    const base = await db.feeds_base.get(id);
+    const row: OutboxRow = {
+      client_mutation_id: mutationId,
+      created_at: nowIso,
+      payload,
+      entity_key: `feed:${id}`,
+      target_absent: base === undefined,
+      captured_item_ids: null,
+      display_label: displayLabel,
+      attempts: 0,
+      last_error: null,
+    };
+    const localSeq = await db.outbox.add(row);
+    inserted = { ...row, local_seq: localSeq };
+    if (base) {
+      await recomputeFeedInTx(db, id);
+    }
+  });
+  return inserted;
+}
+
 export interface BulkReadEnqueueOptions {
   scope: BulkReadScope;
   feedId?: string | null;
@@ -443,10 +603,19 @@ export async function enqueueBulkMarkRead(
 
 function collectEntityTargets(row: OutboxRow): { itemIds: string[]; feedIds: string[] } {
   const m = row.payload;
-  if (m.type === "item_set_state" || m.type === "item_set_starred" || m.type === "split_cluster") {
+  if (
+    m.type === "item_set_state" ||
+    m.type === "item_set_starred" ||
+    m.type === "split_cluster" ||
+    m.type === "item_feedback"
+  ) {
     return { itemIds: [m.item_id], feedIds: [] };
   }
-  if (m.type === "feed_set_field") {
+  if (
+    m.type === "feed_set_field" ||
+    m.type === "feed_instruction_add" ||
+    m.type === "feed_instruction_archive"
+  ) {
     return { itemIds: [], feedIds: [m.feed_id] };
   }
   const itemIds = new Set<string>();
@@ -545,7 +714,9 @@ async function applyPushSuccessBatch(
 
           if (
             row.target_absent &&
-            (row.payload.type === "item_set_state" || row.payload.type === "item_set_starred")
+            (row.payload.type === "item_set_state" ||
+              row.payload.type === "item_set_starred" ||
+              row.payload.type === "item_feedback")
           ) {
             archiveUpdates.push({
               itemId: row.payload.item_id,
@@ -578,7 +749,9 @@ async function applyPushSuccessBatch(
             }
           } else if (
             row.target_absent &&
-            (row.payload.type === "item_set_state" || row.payload.type === "item_set_starred")
+            (row.payload.type === "item_set_state" ||
+              row.payload.type === "item_set_starred" ||
+              row.payload.type === "item_feedback")
           ) {
             archiveUpdates.push({
               itemId: row.payload.item_id,
@@ -1173,9 +1346,12 @@ export async function prepareOutboxForRestore(
         const entityKey =
           jr.payload.type === "item_set_state" ||
           jr.payload.type === "item_set_starred" ||
-          jr.payload.type === "split_cluster"
+          jr.payload.type === "split_cluster" ||
+          jr.payload.type === "item_feedback"
             ? `item:${jr.payload.item_id}`
-            : jr.payload.type === "feed_set_field"
+            : jr.payload.type === "feed_set_field" ||
+                jr.payload.type === "feed_instruction_add" ||
+                jr.payload.type === "feed_instruction_archive"
               ? `feed:${jr.payload.feed_id}`
               : "bulk";
         await db.outbox.add({

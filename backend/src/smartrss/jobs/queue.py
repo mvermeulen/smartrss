@@ -71,6 +71,7 @@ def _strip_rerun_payload_expr() -> Any:
                   OR payload ? 'rerun_force_refetch'
                   OR payload ? 'rerun_include_pdfs_override'
                   OR payload ? 'rerun_skip_inheritance'
+                  OR payload ? 'rerun_force_enrich'
                 THEN jsonb_build_object(
                     'trigger_reason',
                     CASE
@@ -94,7 +95,10 @@ def _strip_rerun_payload_expr() -> Any:
                       OR COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false),
                     'skip_inheritance',
                     COALESCE(CAST(payload->>'skip_inheritance' AS boolean), false)
-                      OR COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false),
+                    'force_enrich',
+                    COALESCE(CAST(payload->>'force_enrich' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_force_enrich' AS boolean), false)
                 )
                 ELSE CAST('{}' AS jsonb)
             END
@@ -105,6 +109,7 @@ def _strip_rerun_payload_expr() -> Any:
         - 'rerun_force_refetch'
         - 'rerun_include_pdfs_override'
         - 'rerun_skip_inheritance'
+        - 'rerun_force_enrich'
         """
     )
 
@@ -267,14 +272,17 @@ async def _enqueue_or_merge_queued_research(
     include_pdfs_override: bool,
     is_backfill: bool,
     skip_inheritance: bool,
+    force_enrich: bool = False,
 ) -> int | None:
-    """Insert a queued mini_research job or atomically merge options into an existing one (F-02)."""
+    """Insert a queued mini_research job or atomically merge options into an existing one (F-02,
+    GD-15)."""
     payload: dict[str, Any] = {
         "trigger_reason": trigger_reason,
         "force_refetch": force_refetch,
         "include_pdfs_override": include_pdfs_override,
         "is_backfill": is_backfill,
         "skip_inheritance": skip_inheritance,
+        "force_enrich": force_enrich,
     }
     stmt = postgresql.insert(Job).values(
         job_type="mini_research",
@@ -314,6 +322,9 @@ async def _enqueue_or_merge_queued_research(
             'skip_inheritance',
             COALESCE(CAST(jobs.payload->>'skip_inheritance' AS boolean), false)
               OR COALESCE(CAST(EXCLUDED.payload->>'skip_inheritance' AS boolean), false),
+            'force_enrich',
+            COALESCE(CAST(jobs.payload->>'force_enrich' AS boolean), false)
+              OR COALESCE(CAST(EXCLUDED.payload->>'force_enrich' AS boolean), false),
             'is_backfill',
             COALESCE(CAST(jobs.payload->>'is_backfill' AS boolean), false)
               AND COALESCE(CAST(EXCLUDED.payload->>'is_backfill' AS boolean), false)
@@ -344,8 +355,9 @@ async def mark_running_research_job_rerun(
     force_refetch: bool,
     include_pdfs_override: bool,
     skip_inheritance: bool = False,
+    force_enrich: bool = False,
 ) -> int | None:
-    """Atomically record merged rerun_* options on a running mini_research job (F-02)."""
+    """Atomically record merged rerun_* options on a running mini_research job (F-02, GD-15)."""
     sql = sa.text(
         """
         UPDATE jobs
@@ -373,7 +385,10 @@ async def mark_running_research_job_rerun(
                   OR CAST(:include_pdfs_override AS boolean),
                 'rerun_skip_inheritance',
                 COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
-                  OR CAST(:skip_inheritance AS boolean)
+                  OR CAST(:skip_inheritance AS boolean),
+                'rerun_force_enrich',
+                COALESCE(CAST(payload->>'rerun_force_enrich' AS boolean), false)
+                  OR CAST(:force_enrich AS boolean)
             ),
             updated_at = now()
         WHERE job_type = 'mini_research'
@@ -391,6 +406,7 @@ async def mark_running_research_job_rerun(
             "force_refetch": force_refetch,
             "include_pdfs_override": include_pdfs_override,
             "skip_inheritance": skip_inheritance,
+            "force_enrich": force_enrich,
         },
     )
     return result.scalar_one_or_none()
@@ -406,11 +422,13 @@ async def enqueue_or_merge_research_job(
     include_pdfs_override: bool = False,
     is_backfill: bool = False,
     skip_inheritance: bool = False,
+    force_enrich: bool = False,
     run_id: uuid.UUID | None = None,
     priority: int = 50,
     max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
 ) -> tuple[int | None, int | None]:
-    """Enqueue mini_research or atomically merge options into any active queued/running job (F-02).
+    """Enqueue mini_research or atomically merge options into any active queued/running job
+    (F-02, GD-15).
 
     Returns (queued_or_merged_job_id, rerun_marked_running_job_id).
     """
@@ -428,6 +446,7 @@ async def enqueue_or_merge_research_job(
         include_pdfs_override=include_pdfs_override,
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
     )
     if queued_id is not None:
         return queued_id, None
@@ -440,6 +459,7 @@ async def enqueue_or_merge_research_job(
         force_refetch=force_refetch,
         include_pdfs_override=include_pdfs_override,
         skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
     )
     if running_id is not None:
         return None, running_id
@@ -458,6 +478,7 @@ async def enqueue_or_merge_research_job(
         include_pdfs_override=include_pdfs_override,
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
     )
     return retry_id, None
 

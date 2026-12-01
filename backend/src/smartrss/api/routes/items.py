@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.api.deps import get_current_device, get_db_session
 from smartrss.api.schemas import (
+    ItemFeedbackRequest,
+    ItemFeedbackResponse,
     ItemListResponse,
     ItemResearchSourcesResponse,
     ItemResponse,
@@ -20,6 +22,7 @@ from smartrss.api.schemas import (
     TriggerResearchResponse,
 )
 from smartrss.db.models import AppSettings, Device, Item, ItemEnrichment, ResearchSource
+from smartrss.feedback.service import FeedbackNotFoundError, record_item_feedback_online
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
     enqueue_or_mark_rerun,
@@ -258,4 +261,37 @@ async def get_item_research_sources(
         item_id=item_id,
         inherited_from_item_id=None,
         sources=[],
+    )
+
+
+@router.post("/{item_id}/feedback", response_model=ItemFeedbackResponse)
+async def post_item_feedback(
+    item_id: uuid.UUID,
+    body: ItemFeedbackRequest,
+    device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ItemFeedbackResponse:
+    """Online convenience endpoint for explicit item votes with C7 monotonic timestamps (1g
+    §7.1)."""
+    try:
+        event_id, winning_fb = await record_item_feedback_online(
+            session,
+            item_id=item_id,
+            feedback_type=body.feedback_type,
+            reason_text=body.reason_text,
+            device_id=device.id,
+        )
+    except FeedbackNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    await session.commit()
+    return ItemFeedbackResponse(
+        item_id=item_id,
+        user_feedback=winning_fb,
+        event_id=event_id,
     )

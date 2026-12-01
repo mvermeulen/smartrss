@@ -37,6 +37,7 @@ from smartrss.domain.research import (
     ResearchCandidate,
     TriggerReason,
     compute_per_item_deadline_seconds,
+    compute_source_wall_timeout_seconds,
     discover_candidates,
     discover_hop2_candidate,
     effective_max_hops_for,
@@ -59,6 +60,7 @@ from smartrss.security.safe_http import (
     SafeHttpClient,
     SafeHttpError,
     SSRFBlockedError,
+    SSRFFetchTimeoutError,
     TooManyRedirectsError,
     UnsupportedEncodingError,
     UnsupportedMediaTypeError,
@@ -474,6 +476,7 @@ async def _fetch_single_candidate(
     max_html_bytes: int,
     max_pdf_pages: int,
     per_source_timeout_s: float,
+    stall_timeout_s: float | None = None,
     cached: _CachedSourceSnapshot | None,
     force_refetch: bool,
     http_client: SafeHttpClient,
@@ -530,6 +533,11 @@ async def _fetch_single_candidate(
                 cand.source_url,
                 max_bytes=max(max_pdf_bytes, max_html_bytes),
                 total_timeout=max(1.0, per_source_timeout_s),
+                stall_timeout=(
+                    max(1.0, min(float(stall_timeout_s), per_source_timeout_s))
+                    if stall_timeout_s is not None
+                    else None
+                ),
                 allowed_media_types=ALLOWED_RESEARCH_MEDIA_TYPES,
                 max_bytes_by_media_type=per_type_caps,
                 sniff_pdf_for_octet_stream=cand.is_pdf_target
@@ -552,7 +560,7 @@ async def _fetch_single_candidate(
                 hop_depth=cand.hop_depth,
                 error_message=sanitize_research_error(str(exc)),
             )
-        except (SafeHttpError, TimeoutError, httpx.HTTPError, OSError) as exc:
+        except SSRFFetchTimeoutError as exc:
             return _FetchedSourceOutcome(
                 source_url=cand.source_url,
                 canonical_source_url=cand.canonical_source_url,
@@ -561,7 +569,27 @@ async def _fetch_single_candidate(
                 trigger_reason=trigger_reason,
                 fetch_status="failed",
                 hop_depth=cand.hop_depth,
-                error_message=sanitize_research_error(f"{type(exc).__name__}: {exc}"),
+                error_message=sanitize_research_error(str(exc)),
+                is_transient_failure=True,
+            )
+        except (SafeHttpError, TimeoutError, httpx.HTTPError, OSError) as exc:
+            elapsed_err = max(0.0, time.monotonic() - t_fetch_start)
+            detail = str(exc).strip()
+            if isinstance(exc, TimeoutError) and not detail:
+                err_text = f"Download timed out after {elapsed_err:.0f} s"
+            elif detail:
+                err_text = f"{type(exc).__name__}: {detail}"
+            else:
+                err_text = f"{type(exc).__name__} after {elapsed_err:.0f} s"
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="failed",
+                hop_depth=cand.hop_depth,
+                error_message=sanitize_research_error(err_text),
                 is_transient_failure=True,
             )
 
@@ -767,6 +795,7 @@ async def run_mini_research(
     include_pdfs_override = bool(payload.get("include_pdfs_override", False))
     is_backfill = bool(payload.get("is_backfill", False))
     payload_skip_inheritance = bool(payload.get("skip_inheritance", False))
+    payload_force_enrich = bool(payload.get("force_enrich", False))
 
     # -----------------------------------------------------------------------
     # Step 1 — Short Read Tx (no I/O, no locks held across Step 2)
@@ -976,6 +1005,8 @@ async def run_mini_research(
     per_item_deadline_s = compute_per_item_deadline_seconds(
         research_timeout_seconds=timeout_seconds,
         research_max_sources_per_item=max_sources,
+        max_pdf_bytes=max_pdf_bytes,
+        include_pdfs=effective_fetch_pdfs,
     )
     deadline_mono = time.monotonic() + per_item_deadline_s
 
@@ -1042,6 +1073,11 @@ async def run_mini_research(
         cached_snap = cache_by_url.get(cand.canonical_source_url)
         if cached_snap is not None and not force_refetch and not is_policy_blocked_pdf:
             cache_hits += 1
+        cand_wall_s = compute_source_wall_timeout_seconds(
+            stall_timeout_seconds=timeout_seconds,
+            is_pdf=(cand.is_pdf_target or cand.source_type in ("pdf", "arxiv")),
+            max_pdf_bytes=max_pdf_bytes,
+        )
         outcome = await _fetch_single_candidate(
             cand=cand,
             trigger_reason=trigger_reason,
@@ -1050,7 +1086,8 @@ async def run_mini_research(
             max_pdf_bytes=max_pdf_bytes,
             max_html_bytes=max_html_bytes,
             max_pdf_pages=max_pdf_pages,
-            per_source_timeout_s=min(float(timeout_seconds), remaining),
+            per_source_timeout_s=min(cand_wall_s, remaining),
+            stall_timeout_s=float(timeout_seconds),
             cached=cached_snap,
             force_refetch=force_refetch,
             http_client=http_client,
@@ -1097,6 +1134,13 @@ async def run_mini_research(
                     visited_urls.add(hop2_cand.canonical_source_url)
                     remaining = deadline_mono - time.monotonic()
                     if remaining >= MIN_HOP2_REMAINING_SECONDS:
+                        hop2_wall_s = compute_source_wall_timeout_seconds(
+                            stall_timeout_seconds=timeout_seconds,
+                            is_pdf=(
+                                hop2_cand.is_pdf_target or hop2_cand.source_type in ("pdf", "arxiv")
+                            ),
+                            max_pdf_bytes=max_pdf_bytes,
+                        )
                         hop2_out = await _fetch_single_candidate(
                             cand=hop2_cand,
                             trigger_reason=trigger_reason,
@@ -1105,7 +1149,8 @@ async def run_mini_research(
                             max_pdf_bytes=max_pdf_bytes,
                             max_html_bytes=max_html_bytes,
                             max_pdf_pages=max_pdf_pages,
-                            per_source_timeout_s=min(float(timeout_seconds), remaining),
+                            per_source_timeout_s=min(hop2_wall_s, remaining),
+                            stall_timeout_s=float(timeout_seconds),
                             cached=None,
                             force_refetch=force_refetch,
                             http_client=http_client,
@@ -1371,6 +1416,9 @@ async def run_mini_research(
             rerun_skip_inheritance = payload_skip_inheritance or bool(
                 post_payload.get("rerun_skip_inheritance", False)
             )
+            rerun_force_enrich = payload_force_enrich or bool(
+                post_payload.get("rerun_force_enrich", False)
+            )
             raw_rerun_prio = post_payload.get("rerun_priority")
             rerun_prio = (
                 int(raw_rerun_prio)
@@ -1388,6 +1436,7 @@ async def run_mini_research(
                 include_pdfs_override=rerun_include_pdfs,
                 is_backfill=False,
                 skip_inheritance=rerun_skip_inheritance,
+                force_enrich=rerun_force_enrich,
                 run_id=run_id or job.run_id,
                 priority=rerun_prio,
                 max_attempts=DEFAULT_RESEARCH_MAX_ATTEMPTS,
@@ -1413,21 +1462,40 @@ async def run_mini_research(
                 or bool(existing_fresh_urls)
                 or preserved_existing_ok > 0
             )
-            await enqueue_or_mark_rerun(
-                session,
-                job_type="enrich_item",
-                dedupe_key=f"item:{item_id}",
-                feed_id=feed_id,
-                item_id=item_id,
-                run_id=run_id or job.run_id,
-                priority=90 if is_backfill else 50,
-                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
-                payload={
-                    "is_backfill": is_backfill,
-                    "skip_inheritance": payload_skip_inheritance or any_ok_persisted,
-                },
-                bump_existing=not is_backfill,
-            )
+            if payload_force_enrich:
+                # GD-15: Research Recent forces priority-30 (< 50) re-enrichment even for read items
+                await enqueue_or_mark_rerun(
+                    session,
+                    job_type="enrich_item",
+                    dedupe_key=f"item:{item_id}",
+                    feed_id=feed_id,
+                    item_id=item_id,
+                    run_id=run_id or job.run_id,
+                    priority=30,
+                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                    payload={
+                        "is_backfill": False,
+                        "force": True,
+                        "skip_inheritance": payload_skip_inheritance or any_ok_persisted,
+                    },
+                    bump_existing=True,
+                )
+            else:
+                await enqueue_or_mark_rerun(
+                    session,
+                    job_type="enrich_item",
+                    dedupe_key=f"item:{item_id}",
+                    feed_id=feed_id,
+                    item_id=item_id,
+                    run_id=run_id or job.run_id,
+                    priority=90 if is_backfill else 50,
+                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                    payload={
+                        "is_backfill": is_backfill,
+                        "skip_inheritance": payload_skip_inheritance or any_ok_persisted,
+                    },
+                    bump_existing=not is_backfill,
+                )
 
         # Determine metric_status (E2, Z-01-F1): preserved existing 'ok' rows count as ok
         # and are excluded from persisted_failed / persisted_skipped.

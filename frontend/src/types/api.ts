@@ -1,12 +1,14 @@
 /** Exact TypeScript mirrors of backend Milestone 1a/1b REST & System API schemas. */
 
 import type {
+  ActiveFeedInstructionDTO,
   ClusterModelThresholdEntry,
   ExtractionStatus,
   FeedHealthState,
   FeedStatus,
   ItemEnrichmentDTO,
   ItemState,
+  ItemVoteFeedbackType,
   ResearchPolicy,
   ResearchSourceDTO,
   SyncClusterDTO,
@@ -121,7 +123,9 @@ export interface FeedResponse {
   fetch_full_text: boolean;
   research_policy: ResearchPolicy;
   curation_instructions: string;
+  active_feed_instructions?: ActiveFeedInstructionDTO[];
   curation_instructions_estimated_tokens?: number;
+  effective_instructions_estimated_tokens?: number;
   curation_instructions_budget_tokens?: number;
   field_updated_at: Record<string, string>;
   config_version: number;
@@ -361,6 +365,8 @@ export interface AppSettingsUpdateRequest {
   research_max_pdf_pages?: number;
   research_max_hops_cap?: number;
   research_timeout_seconds?: number;
+  calibration_enabled?: boolean;
+  calibration_max_examples?: number;
 }
 
 export interface AppSettingsResponse {
@@ -388,6 +394,8 @@ export interface AppSettingsResponse {
   research_max_pdf_pages: number;
   research_max_hops_cap: number;
   research_timeout_seconds: number;
+  calibration_enabled: boolean;
+  calibration_max_examples: number;
   updated_at: string;
   llm_unload?: LLMUnloadResponse | null;
 }
@@ -529,4 +537,105 @@ export interface SearchResponse {
   limit: number;
   offset: number;
   results: SearchResultDTO[];
+}
+
+// --- Milestone 1g: Explicit Feedback, Feed Instructions & Research Recent ---
+
+export interface ItemFeedbackRequest {
+  feedback_type: ItemVoteFeedbackType;
+  reason_text?: string | null;
+}
+
+export interface ItemFeedbackResponse {
+  item_id: string;
+  user_feedback: UserFeedbackDTO | null;
+  event_id: string;
+}
+
+export interface FeedbackEventResponse {
+  id: string;
+  target_type: "item" | "feed" | "cluster";
+  target_id: string;
+  target_title: string | null;
+  feedback_type: string;
+  reason_text: string | null;
+  payload: Record<string, unknown>;
+  effective_ts: string;
+  archived_at: string | null;
+  created_at: string;
+}
+
+export interface FeedbackListResponse {
+  events: FeedbackEventResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface FeedbackSummaryResponse {
+  labeled_items_total: number;
+  thumbs_up_items: number;
+  thumbs_down_items: number;
+  items_with_reason: number;
+  active_feed_instructions: number;
+  archived_feed_instructions: number;
+  split_cluster_events: number;
+  fetch_pdfs_audit_events: number;
+}
+
+export interface FeedInstructionDetailDTO {
+  id: string;
+  reason_text: string;
+  payload: Record<string, unknown>;
+  effective_ts: string;
+  archived_at: string | null;
+  created_at: string;
+}
+
+export interface FeedInstructionsListResponse {
+  feed_id: string;
+  curation_instructions: string;
+  config_version: number;
+  effective_instructions_estimated_tokens: number;
+  budget_tokens: number;
+  instructions: FeedInstructionDetailDTO[];
+}
+
+export interface FeedInstructionCreateRequest {
+  reason_text: string;
+}
+
+export interface FeedInstructionArchiveResponse {
+  id: string;
+  feed_id: string;
+  archived_at: string;
+  already_archived: boolean;
+}
+
+export interface PromoteFeedInstructionsRequest {
+  expected_config_version: number;
+  instruction_ids: string[];
+  curation_instructions: string;
+  re_enrich_unread?: boolean;
+  re_enrich_limit?: number;
+}
+
+export interface PromoteFeedInstructionsResponse {
+  feed: FeedResponse;
+  promoted_count: number;
+  re_enrich_enqueued_count: number;
+  re_enrich_already_active_count: number;
+}
+
+export interface ResearchRecentFeedRequest {
+  limit?: number;
+  include_read?: boolean;
+  force_refetch?: boolean;
+}
+
+export interface ResearchRecentFeedResponse {
+  feed_id: string;
+  enqueued_count: number;
+  already_active_count: number;
+  skipped_existing_count: number;
 }

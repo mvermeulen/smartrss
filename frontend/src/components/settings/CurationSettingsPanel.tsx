@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
 import { DEFAULT_APP_SETTINGS, estimateTokens } from "../../api/normalize";
 import type {
+  FeedbackEventResponse,
+  FeedbackSummaryResponse,
   InterestProfileResponse,
   PromptConfigResponse,
   PromptVersionResponse,
@@ -102,6 +104,20 @@ export function CurationSettingsPanel({
   );
   const [researchMsg, setResearchMsg] = useState<string | null>(null);
 
+  // 1g Feedback Calibration & Offline Evaluation settings (OQ-1)
+  const [calibrationEnabled, setCalibrationEnabled] = useState(
+    appSettings?.calibration_enabled ?? DEFAULT_APP_SETTINGS.calibration_enabled,
+  );
+  const [calibrationMaxExamples, setCalibrationMaxExamples] = useState(
+    appSettings?.calibration_max_examples ?? DEFAULT_APP_SETTINGS.calibration_max_examples,
+  );
+  const [calibrationMsg, setCalibrationMsg] = useState<string | null>(null);
+  const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummaryResponse | null>(null);
+  const [recentHistoryOpen, setRecentHistoryOpen] = useState(false);
+  const [recentFeedback, setRecentFeedback] = useState<FeedbackEventResponse[]>([]);
+  const [recentFeedbackLoading, setRecentFeedbackLoading] = useState(false);
+  const [copiedCmdIdx, setCopiedCmdIdx] = useState<number | null>(null);
+
   // Interest profile state
   const [profile, setProfile] = useState<InterestProfileResponse | null>(null);
   const [profileDraft, setProfileDraft] = useState(cachedInterestProfile?.profile_markdown ?? "");
@@ -191,6 +207,12 @@ export function CurationSettingsPanel({
       setResearchTimeoutSecs(
         appSettings.research_timeout_seconds ?? DEFAULT_APP_SETTINGS.research_timeout_seconds,
       );
+      setCalibrationEnabled(
+        appSettings.calibration_enabled ?? DEFAULT_APP_SETTINGS.calibration_enabled,
+      );
+      setCalibrationMaxExamples(
+        appSettings.calibration_max_examples ?? DEFAULT_APP_SETTINGS.calibration_max_examples,
+      );
     }
   }, [appSettings]);
 
@@ -203,13 +225,15 @@ export function CurationSettingsPanel({
   const loadOnlineCurationData = useCallback(async () => {
     if (!apiClient || !isOnline) return;
     try {
-      const [prof, promptList] = await Promise.all([
+      const [prof, promptList, fbSum] = await Promise.all([
         apiClient.getInterestProfile(),
         apiClient.listPrompts(),
+        apiClient.getFeedbackSummary().catch(() => null),
       ]);
       setProfile(prof);
       setProfileDraft(prof.profile_markdown);
       setPrompts(promptList);
+      setFeedbackSummary(fbSum);
       const selected = promptList.find((p) => p.name === activePromptName) ?? promptList[0] ?? null;
       if (selected) {
         setPromptDraft(selected.template_text);
@@ -424,10 +448,67 @@ export function CurationSettingsPanel({
       researchTimeoutSecs < 5 ||
       researchTimeoutSecs > 120
     ) {
-      return "Per-source timeout must be an integer between 5 and 120 seconds.";
+      return "Download stall timeout must be an integer between 5 and 120 seconds.";
     }
     return null;
   })();
+
+  const calibrationValidationError = (() => {
+    if (
+      !Number.isInteger(calibrationMaxExamples) ||
+      calibrationMaxExamples < 0 ||
+      calibrationMaxExamples > 12
+    ) {
+      return "Max calibration examples must be an integer between 0 and 12.";
+    }
+    return null;
+  })();
+
+  const handleSaveCalibration = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiClient || !isOnline || calibrationValidationError) return;
+    setCalibrationMsg(null);
+    try {
+      await apiClient.updateSettings({
+        calibration_enabled: calibrationEnabled,
+        calibration_max_examples: calibrationMaxExamples,
+      });
+      setCalibrationMsg("Feedback calibration settings saved.");
+      await onSettingsUpdated();
+    } catch (err) {
+      setCalibrationMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleRecentFeedback = async () => {
+    const nextOpen = !recentHistoryOpen;
+    setRecentHistoryOpen(nextOpen);
+    if (nextOpen && apiClient && isOnline) {
+      setRecentFeedbackLoading(true);
+      try {
+        const res = await apiClient.listFeedback({ limit: 20 });
+        setRecentFeedback(res.events);
+      } catch {
+        setRecentFeedback([]);
+      } finally {
+        setRecentFeedbackLoading(false);
+      }
+    }
+  };
+
+  const evalCommands: readonly string[] = [
+    "smartrss eval export --out eval-dataset.json",
+    "smartrss eval run --dataset eval-dataset.json --calibration-mode off --out baseline.json",
+    "smartrss eval run --dataset eval-dataset.json --calibration-mode leave_one_out --out calibrated.json",
+    "smartrss eval compare baseline.json calibrated.json",
+  ];
+
+  const handleCopyEvalCommand = (cmd: string, idx: number) => {
+    void navigator.clipboard?.writeText(cmd).then(() => {
+      setCopiedCmdIdx(idx);
+      window.setTimeout(() => setCopiedCmdIdx((cur) => (cur === idx ? null : cur)), 1800);
+    });
+  };
 
   const handleSaveResearch = async (e: FormEvent) => {
     e.preventDefault();
@@ -852,7 +933,7 @@ export function CurationSettingsPanel({
           </div>
 
           <div>
-            <label className="block font-medium">Per-Source Timeout (5–120 seconds)</label>
+            <label className="block font-medium">Download stall timeout (5–120 seconds)</label>
             <input
               type="number"
               min={5}
@@ -863,6 +944,10 @@ export function CurationSettingsPanel({
               onChange={(e) => setResearchTimeoutSecs(Number(e.target.value))}
               className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
             />
+            <p className="mt-1 text-[11px] text-slate-500">
+              Aborts if no bytes arrive for this many seconds. Steady downloads remain bounded by
+              wall-clock ceilings (60–180 s HTML, up to 180 s PDF, 300 s per item).
+            </p>
           </div>
         </div>
 
@@ -893,6 +978,205 @@ export function CurationSettingsPanel({
             >
               {researchMsg}
             </span>
+          )}
+        </div>
+      </form>
+
+      {/* 1g Feedback Calibration & Offline Evaluation (OQ-1) */}
+      <form
+        data-testid="calibration-settings-card"
+        onSubmit={handleSaveCalibration}
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold">
+                Feedback Calibration &amp; Offline Evaluation
+              </h2>
+              <span
+                data-testid="calibration-status-badge"
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                  calibrationEnabled
+                    ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                    : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {calibrationEnabled ? "Calibration ON" : "Calibration OFF"}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              Injects up to N recent 👍/👎 ratings as few-shot calibration examples during
+              enrichment. Compare impact offline with{" "}
+              <code className="font-mono">--calibration-mode off</code> vs{" "}
+              <code className="font-mono">leave_one_out</code>.
+            </p>
+          </div>
+          {!isOnline && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Read-only while detached
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              data-testid="calibration-enabled-checkbox"
+              disabled={!isOnline}
+              checked={calibrationEnabled}
+              onChange={(e) => setCalibrationEnabled(e.target.checked)}
+            />
+            Inject explicit feedback examples into LLM prompts
+          </label>
+          <div>
+            <label className="block font-medium">Max Calibration Examples (0–12)</label>
+            <input
+              type="number"
+              min={0}
+              max={12}
+              data-testid="calibration-max-examples-input"
+              disabled={!isOnline || !calibrationEnabled}
+              value={calibrationMaxExamples}
+              onChange={(e) => setCalibrationMaxExamples(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+
+        {calibrationValidationError && (
+          <p role="alert" className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+            {calibrationValidationError}
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            data-testid="save-calibration-settings-btn"
+            disabled={!isOnline || Boolean(calibrationValidationError)}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save Calibration Settings
+          </button>
+          {calibrationMsg && (
+            <span
+              role="status"
+              data-testid="calibration-settings-status"
+              className="text-emerald-700 dark:text-emerald-400"
+            >
+              {calibrationMsg}
+            </span>
+          )}
+        </div>
+
+        {feedbackSummary && (
+          <div
+            data-testid="feedback-summary-counts"
+            className="mt-3 grid grid-cols-2 gap-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-950/60"
+          >
+            <div>
+              <div className="text-[10px] uppercase text-slate-500">Eval-Ready Items</div>
+              <div className="font-mono text-sm font-semibold">
+                {feedbackSummary.labeled_items_total}{" "}
+                <span className="text-[11px] font-normal text-slate-500">
+                  (👍 {feedbackSummary.thumbs_up_items} / 👎 {feedbackSummary.thumbs_down_items})
+                </span>
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase text-slate-500">With Reason</div>
+              <div className="font-mono text-sm font-semibold">
+                {feedbackSummary.items_with_reason}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase text-slate-500">Active Feed Notes</div>
+              <div className="font-mono text-sm font-semibold">
+                {feedbackSummary.active_feed_instructions}{" "}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({feedbackSummary.archived_feed_instructions} archived)
+                </span>
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase text-slate-500">Audit Events</div>
+              <div className="font-mono text-sm font-semibold">
+                {feedbackSummary.split_cluster_events} split •{" "}
+                {feedbackSummary.fetch_pdfs_audit_events} PDF
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-3 space-y-1.5">
+          <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+            Offline A/B Evaluation CLI Commands
+          </div>
+          {evalCommands.map((cmd, idx) => (
+            <div
+              key={cmd}
+              className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-950"
+            >
+              <code className="truncate">{cmd}</code>
+              <button
+                type="button"
+                data-testid={`copy-eval-cmd-${idx}`}
+                onClick={() => handleCopyEvalCommand(cmd, idx)}
+                className="shrink-0 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[10px] font-medium hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+              >
+                {copiedCmdIdx === idx ? "Copied" : "Copy"}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-3">
+          <button
+            type="button"
+            data-testid="recent-feedback-history-toggle"
+            disabled={!isOnline}
+            onClick={() => void handleToggleRecentFeedback()}
+            className="text-[11px] font-medium text-sky-700 hover:underline disabled:opacity-40 dark:text-sky-300"
+          >
+            {recentHistoryOpen ? "▾" : "▸"} Recent Feedback History (last 20)
+          </button>
+          {recentHistoryOpen && (
+            <div
+              data-testid="recent-feedback-history-list"
+              className="mt-1.5 max-h-56 space-y-1 overflow-y-auto rounded border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950"
+            >
+              {recentFeedbackLoading ? (
+                <p className="text-[11px] text-slate-500">Loading recent feedback…</p>
+              ) : recentFeedback.length === 0 ? (
+                <p className="text-[11px] italic text-slate-500">
+                  No explicit feedback events recorded yet.
+                </p>
+              ) : (
+                recentFeedback.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded bg-white px-2 py-1 text-[11px] dark:bg-slate-900"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono font-semibold text-sky-800 dark:text-sky-300">
+                        {ev.feedback_type}
+                      </span>{" "}
+                      <span className="font-medium text-slate-700 dark:text-slate-200">
+                        {ev.target_title ?? ev.target_id.slice(0, 8)}
+                      </span>
+                      {ev.reason_text && (
+                        <span className="ml-1 text-slate-500">— {ev.reason_text}</span>
+                      )}
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                      {ev.effective_ts.slice(0, 16).replace("T", " ")}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
           )}
         </div>
       </form>

@@ -23,6 +23,7 @@ from smartrss.db.models import (
     ClusterExclusion,
     Device,
     Feed,
+    FeedbackEvent,
     InterestProfile,
     Item,
     ItemEnrichment,
@@ -72,9 +73,9 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 await conn.execute(
                     sa.text(
                         "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                        "research_sources, item_embeddings, cluster_exclusions, item_enrichments, "
-                        "item_tags, tags, items, clusters, feeds, categories, sync_changes, "
-                        "pairing_codes, devices RESTART IDENTITY CASCADE"
+                        "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
+                        "item_enrichments, item_tags, tags, items, clusters, feeds, categories, "
+                        "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
                     )
                 )
                 await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
@@ -117,6 +118,7 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                         "research_max_sources_per_item = 2, research_max_pdf_mb = 20, "
                         "research_max_html_mb = 5, research_max_pdf_pages = 50, "
                         "research_max_hops_cap = 1, research_timeout_seconds = 30, "
+                        "calibration_enabled = TRUE, calibration_max_examples = 6, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -693,6 +695,7 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
             feeds = (await session.execute(sa.select(Feed))).scalars().all()
             jobs = (await session.execute(sa.select(Job))).scalars().all()
             devices = (await session.execute(sa.select(Device))).scalars().all()
+            fb_events = (await session.execute(sa.select(FeedbackEvent))).scalars().all()
             sync_mutation_count = int(
                 (
                     await session.execute(sa.select(sa.func.count()).select_from(SyncMutation))
@@ -745,6 +748,17 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
                     }
                     for d in devices
                 },
+                "feedback_events": [
+                    {
+                        "id": str(ev.id),
+                        "target_type": ev.target_type,
+                        "target_id": str(ev.target_id),
+                        "feedback_type": ev.feedback_type,
+                        "reason_text": ev.reason_text,
+                        "archived_at": ev.archived_at.isoformat() if ev.archived_at else None,
+                    }
+                    for ev in fb_events
+                ],
             }
     finally:
         await engine.dispose()

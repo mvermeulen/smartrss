@@ -50,11 +50,17 @@ export interface FullResyncRequestMeta {
   requested_at: number;
 }
 
+export interface FeedbackClockMeta {
+  feedback_seq: number;
+  last_client_ts_ms: number;
+}
+
 export type ClientMetaValue =
   | AuthMeta
   | SyncCursorMeta
   | SyncLockMeta
   | FullResyncRequestMeta
+  | FeedbackClockMeta
   | SyncAppSettingsDTO
   | SyncInterestProfileDTO
   | UiPrefs

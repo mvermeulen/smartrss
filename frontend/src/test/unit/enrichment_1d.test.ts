@@ -20,8 +20,8 @@ describe("1d-T14 normalizers, token estimator & failed-enrichment localSearch", 
   it("estimates tokens conservatively via UTF-8 byte heuristic", () => {
     expect(estimateTokens("")).toBe(0);
     expect(estimateTokens("hello world")).toBe(Math.ceil(11 / 3.5));
-    // Multi-byte UTF-8 characters count actual bytes, not UTF-16 code units
-    expect(estimateTokens("🚀🔥")).toBe(Math.ceil(8 / 3.5));
+    // Multi-byte UTF-8 characters (100% dense) use 2.0 bytes/token matching backend GD-01
+    expect(estimateTokens("🚀🔥")).toBe(Math.ceil(8 / 2.0));
   });
 
   it("normalizes ItemEnrichment created_at to canonical UTC ISO and preserves error_summary", () => {

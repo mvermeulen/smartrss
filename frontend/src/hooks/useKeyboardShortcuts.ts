@@ -6,6 +6,9 @@ export interface KeyboardShortcutHandlers {
   onToggleRead: () => void;
   onMarkClusterRead: () => void;
   onToggleStar: () => void;
+  onToggleThumbsUp?: () => void;
+  onToggleThumbsDown?: () => void;
+  onOpenFeedNotes?: () => void;
   onOpenExternal: () => void;
   onFocusSearch: () => void;
   onSync: () => void;
@@ -66,6 +69,24 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers, enabled
         case "s":
           e.preventDefault();
           handlers.onToggleStar();
+          break;
+        case "u":
+          if (handlers.onToggleThumbsUp) {
+            e.preventDefault();
+            handlers.onToggleThumbsUp();
+          }
+          break;
+        case "d":
+          if (handlers.onToggleThumbsDown) {
+            e.preventDefault();
+            handlers.onToggleThumbsDown();
+          }
+          break;
+        case "n":
+          if (handlers.onOpenFeedNotes) {
+            e.preventDefault();
+            handlers.onOpenFeedNotes();
+          }
           break;
         case "o":
         case "Enter":

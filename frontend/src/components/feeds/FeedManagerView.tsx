@@ -1,12 +1,21 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
-import { estimateTokens } from "../../api/normalize";
-import type { FeedResponse, FeedUpdateRequest, OpmlImportResponse } from "../../types/api";
+import {
+  estimateEffectiveFeedInstructionsTokens,
+  FEED_INSTRUCTIONS_BUDGET_TOKENS,
+  MAX_ACTIVE_FEED_INSTRUCTIONS,
+} from "../../api/normalize";
+import type {
+  FeedInstructionDetailDTO,
+  FeedResponse,
+  FeedUpdateRequest,
+  OpmlImportResponse,
+} from "../../types/api";
 import type { SyncAppSettingsDTO, SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
 import { describeDeferredPoll, formatRelativePollTime } from "./feedSchedule";
 import { cleanPastedFeedUrl } from "./feedUrlInput";
 
-const FEED_INSTRUCTIONS_BUDGET = 450;
+const FEED_INSTRUCTIONS_BUDGET = FEED_INSTRUCTIONS_BUDGET_TOKENS;
 
 export function FeedManagerView({
   isOnline,
@@ -14,6 +23,8 @@ export function FeedManagerView({
   categories,
   feeds,
   appSettings,
+  onAddFeedNote,
+  onArchiveFeedNote,
   onSyncAfterOnlineWrite,
 }: {
   isOnline: boolean;
@@ -21,12 +32,16 @@ export function FeedManagerView({
   categories: readonly SyncCategoryDTO[];
   feeds: readonly SyncFeedDTO[];
   appSettings?: SyncAppSettingsDTO | null;
+  onAddFeedNote?: (feed: SyncFeedDTO, reasonText: string) => void;
+  onArchiveFeedNote?: (feed: SyncFeedDTO, noteId: string) => void;
   onSyncAfterOnlineWrite: () => Promise<void>;
 }) {
   // Add feed state
   const [newFeedUrl, setNewFeedUrl] = useState("");
   const [newFeedTitle, setNewFeedTitle] = useState("");
   const [newFeedCatId, setNewFeedCatId] = useState("");
+  const [newFeedResearchEnabled, setNewFeedResearchEnabled] = useState(false);
+  const [newFeedResearchFetchPdfs, setNewFeedResearchFetchPdfs] = useState(false);
   const [addStatus, setAddStatus] = useState<string | null>(null);
 
   // Category state
@@ -60,7 +75,25 @@ export function FeedManagerView({
     serverVersion: number;
     serverInstructions: string;
     draftInstructions: string;
+    mode: "patch" | "promote";
   } | null>(null);
+
+  // 1g Active feed notes + promotion + archived history state inside Edit Feed modal
+  const [modalNewNoteText, setModalNewNoteText] = useState("");
+  const [selectedPromoteIds, setSelectedPromoteIds] = useState<string[]>([]);
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [promoteDraft, setPromoteDraft] = useState("");
+  const [promoteReEnrichUnread, setPromoteReEnrichUnread] = useState(false);
+  const [promoteBusy, setPromoteBusy] = useState(false);
+  const [promoteStatus, setPromoteStatus] = useState<string | null>(null);
+  const [archivedHistoryOpen, setArchivedHistoryOpen] = useState(false);
+  const [archivedHistory, setArchivedHistory] = useState<FeedInstructionDetailDTO[]>([]);
+  const [archivedLoading, setArchivedLoading] = useState(false);
+
+  const liveEditingFeed = useMemo(() => {
+    if (!editingFeed) return null;
+    return feeds.find((f) => f.id === editingFeed.id) ?? editingFeed;
+  }, [editingFeed, feeds]);
 
   const categoryNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -110,6 +143,14 @@ export function FeedManagerView({
     setEditInstructions(feed.curation_instructions);
     setEditError(null);
     setConflictState(null);
+    setModalNewNoteText("");
+    setSelectedPromoteIds([]);
+    setPromoteOpen(false);
+    setPromoteDraft("");
+    setPromoteReEnrichUnread(false);
+    setPromoteStatus(null);
+    setArchivedHistoryOpen(false);
+    setArchivedHistory([]);
   };
 
   const handleAddFeed = async (e: FormEvent) => {
@@ -121,13 +162,26 @@ export function FeedManagerView({
       setNewFeedUrl(cleanedUrl);
     }
     try {
+      const includeResearchPolicy = newFeedResearchEnabled || newFeedResearchFetchPdfs;
       await apiClient.createFeed({
         feed_url: cleanedUrl,
         title: newFeedTitle.trim() || null,
         category_id: newFeedCatId || null,
+        ...(includeResearchPolicy
+          ? {
+              research_policy: {
+                enabled: newFeedResearchEnabled,
+                fetch_pdfs: newFeedResearchFetchPdfs,
+                guidance: "",
+                max_hops: 1,
+              },
+            }
+          : {}),
       });
       setNewFeedUrl("");
       setNewFeedTitle("");
+      setNewFeedResearchEnabled(false);
+      setNewFeedResearchFetchPdfs(false);
       setAddStatus("Feed added and queued for polling.");
       await onSyncAfterOnlineWrite();
     } catch (err) {
@@ -222,6 +276,7 @@ export function FeedManagerView({
           serverVersion: latest.config_version,
           serverInstructions: latest.curation_instructions,
           draftInstructions: targetInstructions,
+          mode: "patch",
         });
       } else {
         setEditError(err instanceof Error ? err.message : String(err));
@@ -278,6 +333,102 @@ export function FeedManagerView({
       );
     } catch (err) {
       setReEnrichStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResearchRecent = async (feed: SyncFeedDTO) => {
+    if (!apiClient || !isOnline) return;
+    setReEnrichStatus(null);
+    try {
+      const res = await apiClient.researchRecentFeedItems(feed.id, {
+        limit: 10,
+        include_read: true,
+        force_refetch: false,
+      });
+      setReEnrichStatus(
+        `Queued mini-research for ${res.enqueued_count} recent item(s) in "${feed.title}" (${res.already_active_count} already active, ${res.skipped_existing_count} skipped with existing sources).`,
+      );
+      await onSyncAfterOnlineWrite();
+    } catch (err) {
+      setReEnrichStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenPromotePreview = () => {
+    if (!liveEditingFeed || selectedPromoteIds.length === 0) return;
+    const selectedNotes = liveEditingFeed.active_feed_instructions.filter((n) =>
+      selectedPromoteIds.includes(n.id),
+    );
+    const standing = editInstructions.trim();
+    const bullets = selectedNotes.map((n) => `- ${n.reason_text}`).join("\n");
+    const merged = standing ? `${standing}\n${bullets}` : bullets;
+    setPromoteDraft(merged);
+    setPromoteOpen(true);
+    setPromoteStatus(null);
+    setConflictState(null);
+  };
+
+  const submitPromoteNotes = async (overrideVersion?: number, overrideDraft?: string) => {
+    if (!apiClient || !isOnline || !liveEditingFeed || selectedPromoteIds.length === 0) return;
+    setPromoteBusy(true);
+    setEditError(null);
+    setPromoteStatus(null);
+    const draftText = overrideDraft ?? promoteDraft;
+    try {
+      const res = await apiClient.promoteFeedInstructions(liveEditingFeed.id, {
+        expected_config_version: overrideVersion ?? liveEditingFeed.config_version,
+        instruction_ids: selectedPromoteIds,
+        curation_instructions: draftText,
+        re_enrich_unread: promoteReEnrichUnread,
+        re_enrich_limit: 50,
+      });
+      setEditInstructions(res.feed.curation_instructions);
+      setEditingFeed({
+        ...liveEditingFeed,
+        curation_instructions: res.feed.curation_instructions,
+        config_version: res.feed.config_version,
+        active_feed_instructions: res.feed.active_feed_instructions ?? [],
+      });
+      setSelectedPromoteIds([]);
+      setPromoteOpen(false);
+      setConflictState(null);
+      const reEnrichSuffix = promoteReEnrichUnread
+        ? ` Queued ${res.re_enrich_enqueued_count} unread item(s) for re-enrichment.`
+        : "";
+      setPromoteStatus(
+        `Promoted ${res.promoted_count} note(s) into standing instructions (v${res.feed.config_version}).${reEnrichSuffix}`,
+      );
+      await onSyncAfterOnlineWrite();
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        const latest = await apiClient.getFeed(liveEditingFeed.id);
+        setConflictState({
+          serverVersion: latest.config_version,
+          serverInstructions: latest.curation_instructions,
+          draftInstructions: draftText,
+          mode: "promote",
+        });
+      } else {
+        setEditError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setPromoteBusy(false);
+    }
+  };
+
+  const handleToggleArchivedHistory = async () => {
+    const nextOpen = !archivedHistoryOpen;
+    setArchivedHistoryOpen(nextOpen);
+    if (nextOpen && apiClient && isOnline && liveEditingFeed) {
+      setArchivedLoading(true);
+      try {
+        const res = await apiClient.listFeedInstructions(liveEditingFeed.id, true);
+        setArchivedHistory(res.instructions.filter((i) => i.archived_at !== null));
+      } catch {
+        setArchivedHistory([]);
+      } finally {
+        setArchivedLoading(false);
+      }
     }
   };
 
@@ -341,6 +492,34 @@ export function FeedManagerView({
                   </option>
                 ))}
               </select>
+              <div
+                data-testid="add-feed-research-policy"
+                className="space-y-1 rounded border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/60"
+              >
+                <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Mini-Research Policy
+                </div>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="add-feed-research-enabled"
+                    disabled={!isOnline}
+                    checked={newFeedResearchEnabled}
+                    onChange={(e) => setNewFeedResearchEnabled(e.target.checked)}
+                  />
+                  Enable automatic mini-research
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid="add-feed-research-fetch-pdfs"
+                    disabled={!isOnline}
+                    checked={newFeedResearchFetchPdfs}
+                    onChange={(e) => setNewFeedResearchFetchPdfs(e.target.checked)}
+                  />
+                  Fetch &amp; parse linked PDFs
+                </label>
+              </div>
               <button
                 type="submit"
                 disabled={!isOnline}
@@ -494,7 +673,18 @@ export function FeedManagerView({
                     : "Uncategorized";
                   return (
                     <tr key={feed.id}>
-                      <td className="py-2 pr-3 font-medium">{feed.title}</td>
+                      <td className="py-2 pr-3 font-medium">
+                        <span>{feed.title}</span>
+                        {(feed.active_feed_instructions?.length ?? 0) > 0 && (
+                          <span
+                            data-testid={`feed-notes-badge-${feed.id}`}
+                            className="ml-1.5 inline-block rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900 dark:bg-indigo-900/50 dark:text-indigo-200"
+                          >
+                            {feed.active_feed_instructions.length}{" "}
+                            {feed.active_feed_instructions.length === 1 ? "note" : "notes"}
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">
                         {categoryLabel}
                       </td>
@@ -536,6 +726,22 @@ export function FeedManagerView({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            data-testid={`research-recent-feed-btn-${feed.id}`}
+                            disabled={!isOnline || appSettings?.research_enabled === false}
+                            title={
+                              !isOnline
+                                ? "Connect to home LAN to trigger mini-research"
+                                : appSettings?.research_enabled === false
+                                  ? "Mini-research is disabled in Settings"
+                                  : "Queue mini-research for up to 10 recent items lacking primary sources"
+                            }
+                            onClick={() => void handleResearchRecent(feed)}
+                            className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"
+                          >
+                            Research Recent
+                          </button>
+                          <button
+                            type="button"
                             data-testid={`re-enrich-feed-btn-${feed.id}`}
                             disabled={!isOnline}
                             title={
@@ -568,267 +774,547 @@ export function FeedManagerView({
         </div>
       </div>
 
-      {/* Edit Feed Modal + 409 Conflict Diff Dialog */}
-      {editingFeed && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Edit feed"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
-        >
-          <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-5 text-xs shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="text-base font-semibold">Edit Feed: {editingFeed.title}</h2>
-            <div className="mt-3 space-y-2.5">
-              <div>
-                <label htmlFor="edit-feed-title-input" className="block font-medium">
-                  Title
-                </label>
-                <input
-                  id="edit-feed-title-input"
-                  data-testid="edit-feed-title-input"
-                  type="text"
-                  value={editTitle}
-                  onChange={(e) => setEditTitle(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div>
-                <label htmlFor="edit-feed-category-select" className="block font-medium">
-                  Category
-                </label>
-                <select
-                  id="edit-feed-category-select"
-                  data-testid="edit-feed-category-select"
-                  aria-label="Category"
-                  value={editCategoryId}
-                  onChange={(e) => setEditCategoryId(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="">Uncategorized</option>
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-medium">Feed URL</label>
-                <input
-                  type="url"
-                  value={editUrl}
-                  onChange={(e) => setEditUrl(cleanPastedFeedUrl(e.target.value))}
-                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div className="flex gap-4">
-                <div className="flex-1">
-                  <label className="block font-medium">Poll Interval (minutes)</label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={10080}
-                    value={editPoll}
-                    onChange={(e) => setEditPoll(Number(e.target.value))}
-                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </div>
-                <label className="flex items-end gap-2 pb-1.5 font-medium">
-                  <input
-                    type="checkbox"
-                    checked={editFullText}
-                    onChange={(e) => setEditFullText(e.target.checked)}
-                  />
-                  Fetch full text
-                </label>
-              </div>
-              <div
-                data-testid="edit-feed-research-policy-section"
-                className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60"
-              >
-                <div className="font-semibold text-slate-700 dark:text-slate-200">
-                  Mini-Research Policy
-                </div>
-                <div className="flex flex-wrap gap-4">
-                  <label className="flex items-center gap-2 font-medium">
-                    <input
-                      type="checkbox"
-                      data-testid="edit-feed-research-enabled"
-                      checked={editResearchEnabled}
-                      onChange={(e) => setEditResearchEnabled(e.target.checked)}
-                    />
-                    Enable automatic mini-research
-                  </label>
-                  <label className="flex items-center gap-2 font-medium">
-                    <input
-                      type="checkbox"
-                      data-testid="edit-feed-research-fetch-pdfs"
-                      checked={editResearchFetchPdfs}
-                      onChange={(e) => setEditResearchFetchPdfs(e.target.checked)}
-                    />
-                    Fetch &amp; parse linked PDFs
-                  </label>
-                </div>
-                <div>
-                  <label htmlFor="edit-feed-research-max-hops" className="block font-medium">
-                    Max link hops
-                  </label>
-                  <select
-                    id="edit-feed-research-max-hops"
-                    data-testid="edit-feed-research-max-hops"
-                    value={editResearchMaxHops}
-                    onChange={(e) => setEditResearchMaxHops(Number(e.target.value))}
-                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value={0}>0 — Direct URL only</option>
-                    <option value={1}>1 — Linked primary source</option>
-                    <option value={2}>2 — Landing page → PDF</option>
-                  </select>
-                  {appSettings?.research_max_hops_cap != null &&
-                    editResearchMaxHops > appSettings.research_max_hops_cap && (
-                      <p
-                        data-testid="edit-feed-hops-cap-hint"
-                        className="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
-                      >
-                        Global max-hops cap is currently {appSettings.research_max_hops_cap} in
-                        Settings (effective hops will be capped at{" "}
-                        {appSettings.research_max_hops_cap}).
-                      </p>
-                    )}
-                </div>
-                <div>
-                  <label htmlFor="edit-feed-research-guidance" className="block font-medium">
-                    Research guidance (optional, max 1,000 chars)
-                  </label>
-                  <textarea
-                    id="edit-feed-research-guidance"
-                    data-testid="edit-feed-research-guidance"
-                    rows={2}
-                    maxLength={1000}
-                    value={editResearchGuidance}
-                    onChange={(e) => setEditResearchGuidance(e.target.value)}
-                    placeholder="e.g. Follow linked arXiv papers and official GitHub benchmarks"
-                    className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </div>
-              </div>
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <label className="block font-medium">
-                    Standing Curation Instructions (v{editingFeed.config_version})
-                  </label>
-                  <span
-                    data-testid="feed-instructions-token-count"
-                    className={`font-mono text-[11px] ${
-                      estimateTokens(editInstructions) > FEED_INSTRUCTIONS_BUDGET
-                        ? "font-semibold text-amber-700 dark:text-amber-400"
-                        : "text-slate-500"
-                    }`}
-                  >
-                    ~{estimateTokens(editInstructions)} / {FEED_INSTRUCTIONS_BUDGET} tokens
-                  </span>
-                </div>
-                <textarea
-                  data-testid="curation-instructions-input"
-                  rows={4}
-                  value={editInstructions}
-                  onChange={(e) => setEditInstructions(e.target.value)}
-                  placeholder="e.g. Prioritize deep technical postmortems; skip weekly sponsor roundups."
-                  className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
-                />
-                {estimateTokens(editInstructions) > FEED_INSTRUCTIONS_BUDGET && (
-                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
-                    Exceeds {FEED_INSTRUCTIONS_BUDGET}-token prompt budget: only the first ~
-                    {FEED_INSTRUCTIONS_BUDGET} tokens are sent to the LLM.
-                  </p>
-                )}
-              </div>
+      {/* Edit Feed Modal + Active Feed Notes Promotion + 409 Conflict Diff Dialog */}
+      {liveEditingFeed &&
+        (() => {
+          const activeNotes = liveEditingFeed.active_feed_instructions ?? [];
+          const activeNoteTexts = activeNotes.map((n) => n.reason_text);
+          const combinedTokens = estimateEffectiveFeedInstructionsTokens(
+            editInstructions,
+            activeNoteTexts,
+          );
+          const remainingCombined = Math.max(0, FEED_INSTRUCTIONS_BUDGET - combinedTokens);
+          const trimmedModalNote = modalNewNoteText.trim();
+          const projectedModalTokens = trimmedModalNote
+            ? estimateEffectiveFeedInstructionsTokens(editInstructions, [
+                ...activeNoteTexts,
+                trimmedModalNote,
+              ])
+            : combinedTokens;
+          const canAddModalNote = Boolean(
+            trimmedModalNote &&
+            activeNotes.length < MAX_ACTIVE_FEED_INSTRUCTIONS &&
+            projectedModalTokens <= FEED_INSTRUCTIONS_BUDGET &&
+            (onAddFeedNote || (apiClient && isOnline)),
+          );
+          const unpromotedNoteTexts = activeNotes
+            .filter((n) => !selectedPromoteIds.includes(n.id))
+            .map((n) => n.reason_text);
+          const promoteCombinedTokens = estimateEffectiveFeedInstructionsTokens(
+            promoteDraft,
+            unpromotedNoteTexts,
+          );
+          const promoteOverBudget = promoteCombinedTokens > FEED_INSTRUCTIONS_BUDGET;
+          const instructionsChangedAndOverBudget =
+            editInstructions !== liveEditingFeed.curation_instructions &&
+            combinedTokens > FEED_INSTRUCTIONS_BUDGET;
 
-              {conflictState && (
-                <div
-                  data-testid="conflict-diff-dialog"
-                  className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/50"
-                >
-                  <p className="font-semibold text-amber-900 dark:text-amber-200">
-                    Version Conflict (HTTP 409): server is now at v{conflictState.serverVersion}
-                  </p>
-                  <div className="mt-2 grid gap-2 md:grid-cols-2">
-                    <div>
-                      <div className="font-medium text-slate-600 dark:text-slate-300">
-                        Server version
-                      </div>
-                      <pre className="mt-1 whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
-                        {conflictState.serverInstructions || "(empty)"}
-                      </pre>
+          const handleModalAddNote = async () => {
+            if (!canAddModalNote) return;
+            if (onAddFeedNote) {
+              onAddFeedNote(liveEditingFeed, trimmedModalNote);
+              setModalNewNoteText("");
+              return;
+            }
+            if (apiClient && isOnline) {
+              try {
+                await apiClient.createFeedInstruction(liveEditingFeed.id, {
+                  reason_text: trimmedModalNote,
+                });
+                setModalNewNoteText("");
+                await onSyncAfterOnlineWrite();
+              } catch (err) {
+                setEditError(err instanceof Error ? err.message : String(err));
+              }
+            }
+          };
+
+          const handleModalArchiveNote = async (noteId: string) => {
+            setSelectedPromoteIds((prev) => prev.filter((id) => id !== noteId));
+            if (onArchiveFeedNote) {
+              onArchiveFeedNote(liveEditingFeed, noteId);
+              return;
+            }
+            if (apiClient && isOnline) {
+              try {
+                await apiClient.archiveFeedInstruction(liveEditingFeed.id, noteId);
+                await onSyncAfterOnlineWrite();
+              } catch (err) {
+                setEditError(err instanceof Error ? err.message : String(err));
+              }
+            }
+          };
+
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Edit feed"
+              className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/60 p-4"
+            >
+              <div className="my-auto max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-slate-200 bg-white p-5 text-xs shadow-xl dark:border-slate-800 dark:bg-slate-900">
+                <h2 className="text-base font-semibold">Edit Feed: {liveEditingFeed.title}</h2>
+                <div className="mt-3 space-y-2.5">
+                  <div>
+                    <label htmlFor="edit-feed-title-input" className="block font-medium">
+                      Title
+                    </label>
+                    <input
+                      id="edit-feed-title-input"
+                      data-testid="edit-feed-title-input"
+                      type="text"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-feed-category-select" className="block font-medium">
+                      Category
+                    </label>
+                    <select
+                      id="edit-feed-category-select"
+                      data-testid="edit-feed-category-select"
+                      aria-label="Category"
+                      value={editCategoryId}
+                      onChange={(e) => setEditCategoryId(e.target.value)}
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="">Uncategorized</option>
+                      {categories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium">Feed URL</label>
+                    <input
+                      type="url"
+                      value={editUrl}
+                      onChange={(e) => setEditUrl(cleanPastedFeedUrl(e.target.value))}
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div className="flex gap-4">
+                    <div className="flex-1">
+                      <label className="block font-medium">Poll Interval (minutes)</label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={10080}
+                        value={editPoll}
+                        onChange={(e) => setEditPoll(Number(e.target.value))}
+                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </div>
+                    <label className="flex items-end gap-2 pb-1.5 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={editFullText}
+                        onChange={(e) => setEditFullText(e.target.checked)}
+                      />
+                      Fetch full text
+                    </label>
+                  </div>
+                  <div
+                    data-testid="edit-feed-research-policy-section"
+                    className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                  >
+                    <div className="font-semibold text-slate-700 dark:text-slate-200">
+                      Mini-Research Policy
+                    </div>
+                    <div className="flex flex-wrap gap-4">
+                      <label className="flex items-center gap-2 font-medium">
+                        <input
+                          type="checkbox"
+                          data-testid="edit-feed-research-enabled"
+                          checked={editResearchEnabled}
+                          onChange={(e) => setEditResearchEnabled(e.target.checked)}
+                        />
+                        Enable automatic mini-research
+                      </label>
+                      <label className="flex items-center gap-2 font-medium">
+                        <input
+                          type="checkbox"
+                          data-testid="edit-feed-research-fetch-pdfs"
+                          checked={editResearchFetchPdfs}
+                          onChange={(e) => setEditResearchFetchPdfs(e.target.checked)}
+                        />
+                        Fetch &amp; parse linked PDFs
+                      </label>
                     </div>
                     <div>
-                      <div className="font-medium text-slate-600 dark:text-slate-300">
-                        Your draft
-                      </div>
-                      <pre className="mt-1 whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
-                        {conflictState.draftInstructions || "(empty)"}
-                      </pre>
+                      <label htmlFor="edit-feed-research-max-hops" className="block font-medium">
+                        Max link hops
+                      </label>
+                      <select
+                        id="edit-feed-research-max-hops"
+                        data-testid="edit-feed-research-max-hops"
+                        value={editResearchMaxHops}
+                        onChange={(e) => setEditResearchMaxHops(Number(e.target.value))}
+                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value={0}>0 — Direct URL only</option>
+                        <option value={1}>1 — Linked primary source</option>
+                        <option value={2}>2 — Landing page → PDF</option>
+                      </select>
+                      {appSettings?.research_max_hops_cap != null &&
+                        editResearchMaxHops > appSettings.research_max_hops_cap && (
+                          <p
+                            data-testid="edit-feed-hops-cap-hint"
+                            className="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
+                          >
+                            Global max-hops cap is currently {appSettings.research_max_hops_cap} in
+                            Settings (effective hops will be capped at{" "}
+                            {appSettings.research_max_hops_cap}).
+                          </p>
+                        )}
+                    </div>
+                    <div>
+                      <label htmlFor="edit-feed-research-guidance" className="block font-medium">
+                        Research guidance (optional, max 1,000 chars)
+                      </label>
+                      <textarea
+                        id="edit-feed-research-guidance"
+                        data-testid="edit-feed-research-guidance"
+                        rows={2}
+                        maxLength={1000}
+                        value={editResearchGuidance}
+                        onChange={(e) => setEditResearchGuidance(e.target.value)}
+                        placeholder="e.g. Follow linked arXiv papers and official GitHub benchmarks"
+                        className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
+                      />
                     </div>
                   </div>
-                  <div className="mt-2 flex gap-2">
-                    <button
-                      type="button"
-                      data-testid="conflict-overwrite-btn"
-                      onClick={() =>
-                        void submitEditPatch(
-                          conflictState.serverVersion,
-                          conflictState.draftInstructions,
-                        )
-                      }
-                      className="rounded bg-amber-700 px-2.5 py-1 font-medium text-white"
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block font-medium">
+                        Standing Curation Instructions (v{liveEditingFeed.config_version})
+                      </label>
+                      <span
+                        data-testid="feed-instructions-token-count"
+                        className={`font-mono text-[11px] ${
+                          combinedTokens > FEED_INSTRUCTIONS_BUDGET
+                            ? "font-semibold text-rose-600 dark:text-rose-400"
+                            : "text-slate-500"
+                        }`}
+                      >
+                        ~{combinedTokens} / {FEED_INSTRUCTIONS_BUDGET} tokens ({remainingCombined}{" "}
+                        remaining incl. {activeNotes.length} note
+                        {activeNotes.length === 1 ? "" : "s"})
+                      </span>
+                    </div>
+                    <textarea
+                      data-testid="curation-instructions-input"
+                      rows={4}
+                      value={editInstructions}
+                      onChange={(e) => setEditInstructions(e.target.value)}
+                      placeholder="e.g. Prioritize deep technical postmortems; skip weekly sponsor roundups."
+                      className="mt-1 w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    {combinedTokens > FEED_INSTRUCTIONS_BUDGET && (
+                      <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                        Combined standing instructions + active notes exceed the{" "}
+                        {FEED_INSTRUCTIONS_BUDGET}-token budget. Shorten instructions or
+                        archive/promote notes before saving.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* 1g Active Feed Notes & Promotion */}
+                  <div
+                    data-testid="edit-feed-notes-section"
+                    className="space-y-2 rounded-md border border-indigo-200 bg-indigo-50/50 p-3 dark:border-indigo-900 dark:bg-indigo-950/30"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-indigo-950 dark:text-indigo-200">
+                        Active Feed Notes &amp; Promotion ({activeNotes.length} /{" "}
+                        {MAX_ACTIVE_FEED_INSTRUCTIONS})
+                      </span>
+                      {selectedPromoteIds.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="open-promote-preview-btn"
+                          disabled={!isOnline}
+                          onClick={handleOpenPromotePreview}
+                          className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                        >
+                          Promote Selected ({selectedPromoteIds.length}) → Standing Instructions
+                        </button>
+                      )}
+                    </div>
+
+                    {activeNotes.length === 0 ? (
+                      <p className="text-[11px] italic text-slate-500">
+                        No active notes on this feed.
+                      </p>
+                    ) : (
+                      <ul className="space-y-1">
+                        {activeNotes.map((note) => {
+                          const checked = selectedPromoteIds.includes(note.id);
+                          return (
+                            <li
+                              key={note.id}
+                              className="flex items-center justify-between gap-2 rounded border border-indigo-200/80 bg-white px-2 py-1 dark:border-indigo-900 dark:bg-slate-900"
+                            >
+                              <label className="flex min-w-0 flex-1 items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`select-promote-note-${note.id}`}
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setSelectedPromoteIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, note.id]
+                                        : prev.filter((id) => id !== note.id),
+                                    );
+                                  }}
+                                />
+                                <span className="truncate">{note.reason_text}</span>
+                              </label>
+                              <button
+                                type="button"
+                                data-testid={`edit-archive-note-btn-${note.id}`}
+                                onClick={() => void handleModalArchiveNote(note.id)}
+                                className="shrink-0 rounded border border-slate-300 px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                Archive
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        maxLength={500}
+                        data-testid="edit-add-note-input"
+                        value={modalNewNoteText}
+                        onChange={(e) => setModalNewNoteText(e.target.value)}
+                        placeholder="Add an active feed note…"
+                        className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                      <button
+                        type="button"
+                        data-testid="edit-add-note-btn"
+                        disabled={!canAddModalNote}
+                        onClick={() => void handleModalAddNote()}
+                        className="rounded border border-indigo-400 bg-white px-2.5 py-1 font-medium text-indigo-900 hover:bg-indigo-100 disabled:opacity-40 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200"
+                      >
+                        Add Note
+                      </button>
+                    </div>
+
+                    {promoteOpen && (
+                      <div
+                        data-testid="promote-notes-panel"
+                        className="space-y-2 rounded border border-indigo-300 bg-white p-2.5 dark:border-indigo-800 dark:bg-slate-900"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-indigo-900 dark:text-indigo-200">
+                            Editable Standing Instructions Preview
+                          </span>
+                          <span
+                            data-testid="promote-token-count"
+                            className={`font-mono text-[11px] ${
+                              promoteOverBudget
+                                ? "font-semibold text-rose-600 dark:text-rose-400"
+                                : "text-slate-500"
+                            }`}
+                          >
+                            ~{promoteCombinedTokens} / {FEED_INSTRUCTIONS_BUDGET} tokens (
+                            {Math.max(0, FEED_INSTRUCTIONS_BUDGET - promoteCombinedTokens)}{" "}
+                            remaining)
+                          </span>
+                        </div>
+                        <textarea
+                          data-testid="promote-preview-textarea"
+                          rows={4}
+                          value={promoteDraft}
+                          onChange={(e) => setPromoteDraft(e.target.value)}
+                          className="w-full rounded border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
+                        />
+                        <label className="flex items-center gap-2 text-[11px]">
+                          <input
+                            type="checkbox"
+                            data-testid="promote-re-enrich-checkbox"
+                            checked={promoteReEnrichUnread}
+                            onChange={(e) => setPromoteReEnrichUnread(e.target.checked)}
+                          />
+                          Re-enrich unread items after promoting
+                        </label>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPromoteOpen(false)}
+                            className="rounded border border-slate-300 px-2.5 py-1 font-medium dark:border-slate-700"
+                          >
+                            Cancel Promotion
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="confirm-promote-notes-btn"
+                            disabled={!isOnline || promoteBusy || promoteOverBudget}
+                            onClick={() => void submitPromoteNotes()}
+                            className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                          >
+                            {promoteBusy ? "Promoting…" : "Confirm Promote"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {promoteStatus && (
+                      <p
+                        role="status"
+                        data-testid="promote-notes-status"
+                        className="text-[11px] text-emerald-700 dark:text-emerald-400"
+                      >
+                        {promoteStatus}
+                      </p>
+                    )}
+
+                    <div>
+                      <button
+                        type="button"
+                        data-testid="archived-notes-history-toggle"
+                        disabled={!isOnline}
+                        onClick={() => void handleToggleArchivedHistory()}
+                        className="text-[11px] font-medium text-indigo-700 hover:underline disabled:opacity-40 dark:text-indigo-300"
+                      >
+                        {archivedHistoryOpen ? "▾" : "▸"} Archived / Promoted Notes History
+                      </button>
+                      {archivedHistoryOpen && (
+                        <div
+                          data-testid="archived-notes-history-list"
+                          className="mt-1.5 space-y-1 rounded border border-slate-200 bg-white p-2 dark:border-slate-800 dark:bg-slate-950"
+                        >
+                          {archivedLoading ? (
+                            <p className="text-[11px] text-slate-500">Loading history…</p>
+                          ) : archivedHistory.length === 0 ? (
+                            <p className="text-[11px] italic text-slate-500">
+                              No archived or promoted notes yet.
+                            </p>
+                          ) : (
+                            archivedHistory.map((h) => {
+                              const promotedVer = h.payload?.promoted_to_config_version;
+                              return (
+                                <div
+                                  key={h.id}
+                                  className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300"
+                                >
+                                  <span className="truncate">{h.reason_text}</span>
+                                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                    {typeof promotedVer === "number"
+                                      ? `Promoted → v${promotedVer}`
+                                      : "Archived"}
+                                  </span>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {conflictState && (
+                    <div
+                      data-testid="conflict-diff-dialog"
+                      className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/50"
                     >
-                      Overwrite with my draft
-                    </button>
+                      <p className="font-semibold text-amber-900 dark:text-amber-200">
+                        Version Conflict (HTTP 409): server is now at v{conflictState.serverVersion}
+                      </p>
+                      <div className="mt-2 grid gap-2 md:grid-cols-2">
+                        <div>
+                          <div className="font-medium text-slate-600 dark:text-slate-300">
+                            Server version
+                          </div>
+                          <pre className="mt-1 whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
+                            {conflictState.serverInstructions || "(empty)"}
+                          </pre>
+                        </div>
+                        <div>
+                          <div className="font-medium text-slate-600 dark:text-slate-300">
+                            Your draft
+                          </div>
+                          <pre className="mt-1 whitespace-pre-wrap rounded bg-white p-2 dark:bg-slate-900">
+                            {conflictState.draftInstructions || "(empty)"}
+                          </pre>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex gap-2">
+                        <button
+                          type="button"
+                          data-testid="conflict-overwrite-btn"
+                          onClick={() =>
+                            conflictState.mode === "promote"
+                              ? void submitPromoteNotes(
+                                  conflictState.serverVersion,
+                                  conflictState.draftInstructions,
+                                )
+                              : void submitEditPatch(
+                                  conflictState.serverVersion,
+                                  conflictState.draftInstructions,
+                                )
+                          }
+                          className="rounded bg-amber-700 px-2.5 py-1 font-medium text-white"
+                        >
+                          Overwrite with my draft
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditInstructions(conflictState.serverInstructions);
+                            setPromoteDraft(conflictState.serverInstructions);
+                            setEditingFeed({
+                              ...liveEditingFeed,
+                              config_version: conflictState.serverVersion,
+                              curation_instructions: conflictState.serverInstructions,
+                            });
+                            setConflictState(null);
+                          }}
+                          className="rounded border border-amber-400 px-2.5 py-1 font-medium"
+                        >
+                          Reload server version
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {editError && <p className="text-rose-600">{editError}</p>}
+
+                  <div className="flex justify-end gap-2 pt-2">
                     <button
                       type="button"
                       onClick={() => {
-                        setEditInstructions(conflictState.serverInstructions);
-                        setEditingFeed({
-                          ...editingFeed,
-                          config_version: conflictState.serverVersion,
-                          curation_instructions: conflictState.serverInstructions,
-                        });
+                        setEditingFeed(null);
                         setConflictState(null);
                       }}
-                      className="rounded border border-amber-400 px-2.5 py-1 font-medium"
+                      className="rounded border border-slate-300 px-3 py-1.5 font-medium dark:border-slate-700"
                     >
-                      Reload server version
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="save-feed-edit-btn"
+                      disabled={instructionsChangedAndOverBudget}
+                      onClick={() => void submitEditPatch()}
+                      className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+                    >
+                      Save Changes
                     </button>
                   </div>
                 </div>
-              )}
-
-              {editError && <p className="text-rose-600">{editError}</p>}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingFeed(null);
-                    setConflictState(null);
-                  }}
-                  className="rounded border border-slate-300 px-3 py-1.5 font-medium dark:border-slate-700"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  data-testid="save-feed-edit-btn"
-                  onClick={() => void submitEditPatch()}
-                  className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700"
-                >
-                  Save Changes
-                </button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
     </div>
   );
 }

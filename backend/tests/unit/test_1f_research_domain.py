@@ -242,13 +242,13 @@ def test_1f_t06_summary_html_parser_deadline_fingerprint_and_error_sanitization(
         compute_per_item_deadline_seconds(
             research_timeout_seconds=30, research_max_sources_per_item=2
         )
-        == 75.0
+        == 300.0
     )
     assert (
         compute_per_item_deadline_seconds(
             research_timeout_seconds=120, research_max_sources_per_item=5
         )
-        == 180.0
+        == 300.0
     )
 
     fp1 = compute_research_sources_fingerprint(

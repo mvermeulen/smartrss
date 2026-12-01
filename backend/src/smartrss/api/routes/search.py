@@ -17,6 +17,7 @@ from smartrss.api.schemas import (
     SnippetFragmentDTO,
 )
 from smartrss.db.models import Device
+from smartrss.feedback.service import load_user_feedback_for_items
 from smartrss.llm.schema import DepthType
 from smartrss.search.fts import NegationOnlySearchQueryError, search_items
 from smartrss.sync.schemas import ItemEnrichmentDTO
@@ -84,11 +85,13 @@ async def search_endpoint(
     enr_by_item: dict[uuid.UUID, ItemEnrichmentDTO] = {
         r.id: ItemEnrichmentDTO(**r.enrichment) for r in page.results if r.enrichment is not None
     }
+    result_ids = [r.id for r in page.results]
     research_by_item = await load_research_sources_for_items(
         session,
-        [r.id for r in page.results],
+        result_ids,
         enrichments_by_item=enr_by_item,
     )
+    feedback_by_item = await load_user_feedback_for_items(session, result_ids)
 
     return SearchResponse(
         query=page.query,
@@ -122,7 +125,7 @@ async def search_endpoint(
                     enrichment=enr_by_item.get(r.id),
                     tags=list(r.tags),
                     research_sources=list(research_by_item.get(r.id, [])),
-                    user_feedback=None,
+                    user_feedback=feedback_by_item.get(r.id),
                     updated_at=r.updated_at,
                 ),
                 rank=r.rank,

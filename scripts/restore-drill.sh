@@ -41,6 +41,7 @@ DRILL_TABLES=(
   item_enrichments
   item_tags
   research_sources
+  feedback_events
   tags
   interest_profiles
   prompt_configs

@@ -22,12 +22,20 @@ import type {
   DeadLetterListResponse,
   DeviceResponse,
   FeedCreateRequest,
+  FeedbackListResponse,
+  FeedbackSummaryResponse,
+  FeedInstructionArchiveResponse,
+  FeedInstructionCreateRequest,
+  FeedInstructionDetailDTO,
+  FeedInstructionsListResponse,
   FeedPollTriggerResponse,
   FeedResponse,
   FeedUpdateRequest,
   HealthResponse,
   InterestProfileResponse,
   InterestProfileUpdateRequest,
+  ItemFeedbackRequest,
+  ItemFeedbackResponse,
   ItemResearchSourcesResponse,
   ItemResponse,
   MetricsWindow,
@@ -35,12 +43,16 @@ import type {
   OpmlImportResponse,
   PairExchangeRequest,
   PairExchangeResponse,
+  PromoteFeedInstructionsRequest,
+  PromoteFeedInstructionsResponse,
   PromptConfigResponse,
   PromptConfigUpdateRequest,
   PromptConfigUpdateResponse,
   PromptVersionResponse,
   ReEnrichFeedResponse,
   ReEnrichItemResponse,
+  ResearchRecentFeedRequest,
+  ResearchRecentFeedResponse,
   SearchResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
@@ -61,10 +73,16 @@ import {
   normalizeDeadLetterJob,
   normalizeDeadLetterList,
   normalizeDeviceResponse,
+  normalizeFeedbackList,
+  normalizeFeedInstructionArchiveResponse,
+  normalizeFeedInstructionDetail,
+  normalizeFeedInstructionsList,
   normalizeFeedResponse,
   normalizeInterestProfile,
+  normalizeItemFeedbackResponse,
   normalizeItemResearchSources,
   normalizeItemResponse,
+  normalizePromoteFeedInstructionsResponse,
   normalizePromptConfig,
   normalizePromptConfigUpdate,
   normalizePromptVersion,
@@ -499,7 +517,7 @@ export class SmartRSSApiClient {
 
   async triggerItemResearch(
     itemId: string,
-    body: TriggerResearchRequest = { force_refetch: true },
+    body: TriggerResearchRequest = { force_refetch: true, include_pdfs: true },
   ): Promise<TriggerResearchResponse> {
     const res = await this.requestJson<TriggerResearchResponse>(
       "POST",
@@ -507,6 +525,106 @@ export class SmartRSSApiClient {
       { body },
     );
     return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async researchRecentFeedItems(
+    feedId: string,
+    body: ResearchRecentFeedRequest = {},
+  ): Promise<ResearchRecentFeedResponse> {
+    const res = await this.requestJson<ResearchRecentFeedResponse>(
+      "POST",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/research-recent`,
+      { body },
+    );
+    return { ...res, feed_id: res.feed_id.toLowerCase() };
+  }
+
+  // --- 1g Explicit Feedback & Feed Instructions ---
+  async postItemFeedback(itemId: string, body: ItemFeedbackRequest): Promise<ItemFeedbackResponse> {
+    const res = await this.requestJson<ItemFeedbackResponse>(
+      "POST",
+      `/api/v1/items/${encodeURIComponent(itemId)}/feedback`,
+      { body },
+    );
+    return normalizeItemFeedbackResponse(res);
+  }
+
+  async listFeedback(
+    params: {
+      target_type?: "item" | "feed" | "cluster";
+      target_id?: string;
+      feedback_type?: string;
+      include_archived?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<FeedbackListResponse> {
+    const qs = new URLSearchParams();
+    if (params.target_type) qs.set("target_type", params.target_type);
+    if (params.target_id) qs.set("target_id", params.target_id);
+    if (params.feedback_type) qs.set("feedback_type", params.feedback_type);
+    if (params.include_archived !== undefined) {
+      qs.set("include_archived", String(params.include_archived));
+    }
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const query = qs.toString();
+    const res = await this.requestJson<FeedbackListResponse>(
+      "GET",
+      `/api/v1/feedback${query ? `?${query}` : ""}`,
+    );
+    return normalizeFeedbackList(res);
+  }
+
+  async getFeedbackSummary(): Promise<FeedbackSummaryResponse> {
+    return this.requestJson<FeedbackSummaryResponse>("GET", "/api/v1/feedback/summary");
+  }
+
+  async listFeedInstructions(
+    feedId: string,
+    includeArchived = false,
+  ): Promise<FeedInstructionsListResponse> {
+    const qs = includeArchived ? "?include_archived=true" : "";
+    const res = await this.requestJson<FeedInstructionsListResponse>(
+      "GET",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/instructions${qs}`,
+    );
+    return normalizeFeedInstructionsList(res);
+  }
+
+  async createFeedInstruction(
+    feedId: string,
+    body: FeedInstructionCreateRequest,
+  ): Promise<FeedInstructionDetailDTO> {
+    const res = await this.requestJson<FeedInstructionDetailDTO>(
+      "POST",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/instructions`,
+      { body },
+    );
+    return normalizeFeedInstructionDetail(res);
+  }
+
+  async archiveFeedInstruction(
+    feedId: string,
+    instructionId: string,
+  ): Promise<FeedInstructionArchiveResponse> {
+    const res = await this.requestJson<FeedInstructionArchiveResponse>(
+      "DELETE",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/instructions/${encodeURIComponent(instructionId)}`,
+    );
+    return normalizeFeedInstructionArchiveResponse(res);
+  }
+
+  async promoteFeedInstructions(
+    feedId: string,
+    body: PromoteFeedInstructionsRequest,
+  ): Promise<PromoteFeedInstructionsResponse> {
+    const res = await this.requestJson<PromoteFeedInstructionsResponse>(
+      "POST",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/instructions/promote`,
+      { body },
+    );
+    return normalizePromoteFeedInstructionsResponse(res);
   }
 
   async getItemResearchSources(itemId: string): Promise<ItemResearchSourcesResponse> {

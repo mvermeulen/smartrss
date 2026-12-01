@@ -17,7 +17,7 @@ from alembic.config import Config as AlembicConfig
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from smartrss.api.app import create_app
-from smartrss.config import Settings
+from smartrss.config import Settings, get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
 from smartrss.db.sync_log import bypass_sync_guard
 from smartrss.security.auth import (
@@ -83,15 +83,16 @@ async def _clean_db_for_integration(
         yield
         return
 
+    get_settings.cache_clear()
     engine: AsyncEngine = request.getfixturevalue("db_engine")
     with bypass_sync_guard():
         async with engine.begin() as conn:
             await conn.execute(
                 sa.text(
                     "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                    "research_sources, item_embeddings, cluster_exclusions, item_enrichments, "
-                    "item_tags, tags, items, clusters, feeds, categories, sync_changes, "
-                    "pairing_codes, devices RESTART IDENTITY CASCADE"
+                    "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
+                    "item_enrichments, item_tags, tags, items, clusters, feeds, categories, "
+                    "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
                 )
             )
             await conn.execute(sa.text("DELETE FROM interest_profiles WHERE version > 1"))
@@ -145,6 +146,7 @@ async def _clean_db_for_integration(
                     "research_max_sources_per_item = 2, research_max_pdf_mb = 20, "
                     "research_max_html_mb = 5, research_max_pdf_pages = 50, "
                     "research_max_hops_cap = 1, research_timeout_seconds = 30, "
+                    "calibration_enabled = TRUE, calibration_max_examples = 6, "
                     "updated_at = now() WHERE id = 1"
                 )
             )
@@ -227,6 +229,7 @@ class StubSafeHttpClient(SafeHttpClient):
         headers: Any = None,
         max_bytes: int | None = None,
         total_timeout: float | None = None,
+        stall_timeout: float | None = None,
         allowed_media_types: Any = None,
         max_bytes_by_media_type: Any = None,
         sniff_pdf_for_octet_stream: bool = False,
