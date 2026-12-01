@@ -1487,6 +1487,9 @@ def eval_run_cmd(
         dataset.read_text(encoding="utf-8") if (not from_db and dataset is not None) else None
     )
 
+    class _EvalDbConfigError(RuntimeError):
+        """Raised when DB dataset export or active prompt/profile load fails."""
+
     async def _run() -> EvalReport:
         need_db = (
             from_db
@@ -1498,7 +1501,10 @@ def eval_run_cmd(
                 or model is None
             )
         )
-        engine = build_engine(cfg.database_url) if need_db else None
+        try:
+            engine = build_engine(cfg.database_url) if need_db else None
+        except (sa.exc.SQLAlchemyError, OSError) as exc:
+            raise _EvalDbConfigError(f"{type(exc).__name__}: {exc}") from exc
         factory = build_sessionmaker(engine) if engine is not None else None
         try:
             sys_tmpl = sys_override
@@ -1512,10 +1518,13 @@ def eval_run_cmd(
             loaded_dataset: EvalDataset
             if from_db:
                 assert factory is not None
-                async with factory() as session:
-                    loaded_dataset = await export_eval_dataset(
-                        session, feed_id=feed, limit=limit or 200
-                    )
+                try:
+                    async with factory() as session:
+                        loaded_dataset = await export_eval_dataset(
+                            session, feed_id=feed, limit=limit or 200
+                        )
+                except (sa.exc.SQLAlchemyError, OSError) as exc:
+                    raise _EvalDbConfigError(f"{type(exc).__name__}: {exc}") from exc
             else:
                 assert preloaded_dataset_json is not None
                 loaded_dataset = EvalDataset.model_validate_json(preloaded_dataset_json)
@@ -1530,41 +1539,46 @@ def eval_run_cmd(
                 sys_tmpl is None or usr_tmpl is None or prof_override is None or eff_model is None
             )
             if factory is not None and need_config_from_db:
-                async with factory() as session:
-                    p_rows = list(
-                        (
-                            await session.execute(
-                                sa.select(PromptConfig).where(
-                                    PromptConfig.is_active.is_(True),
-                                    PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
+                try:
+                    async with factory() as session:
+                        p_rows = list(
+                            (
+                                await session.execute(
+                                    sa.select(PromptConfig).where(
+                                        PromptConfig.is_active.is_(True),
+                                        PromptConfig.name.in_(
+                                            ("enrichment_system", "enrichment_user")
+                                        ),
+                                    )
                                 )
                             )
+                            .scalars()
+                            .all()
                         )
-                        .scalars()
-                        .all()
-                    )
-                    by_name = {r.name: r for r in p_rows}
-                    sys_row = by_name.get("enrichment_system")
-                    usr_row = by_name.get("enrichment_user")
-                    if sys_tmpl is None and sys_row is not None:
-                        sys_tmpl = sys_row.template_text
-                        sys_id = sys_row.id
-                    if usr_tmpl is None and usr_row is not None:
-                        usr_tmpl = usr_row.template_text
-                        usr_id = usr_row.id
-                    if eff_model is None:
-                        eff_model = resolve_effective_model(sys_row, usr_row, cfg)
-                    if prof_override is None:
-                        ip_row = (
-                            await session.execute(
-                                sa.select(InterestProfile).where(
-                                    InterestProfile.is_active.is_(True)
+                        by_name = {r.name: r for r in p_rows}
+                        sys_row = by_name.get("enrichment_system")
+                        usr_row = by_name.get("enrichment_user")
+                        if sys_tmpl is None and sys_row is not None:
+                            sys_tmpl = sys_row.template_text
+                            sys_id = sys_row.id
+                        if usr_tmpl is None and usr_row is not None:
+                            usr_tmpl = usr_row.template_text
+                            usr_id = usr_row.id
+                        if eff_model is None:
+                            eff_model = resolve_effective_model(sys_row, usr_row, cfg)
+                        if prof_override is None:
+                            ip_row = (
+                                await session.execute(
+                                    sa.select(InterestProfile).where(
+                                        InterestProfile.is_active.is_(True)
+                                    )
                                 )
-                            )
-                        ).scalar_one_or_none()
-                        if ip_row is not None:
-                            prof_md = ip_row.profile_markdown
-                            prof_ver = ip_row.version
+                            ).scalar_one_or_none()
+                            if ip_row is not None:
+                                prof_md = ip_row.profile_markdown
+                                prof_ver = ip_row.version
+                except (sa.exc.SQLAlchemyError, OSError) as exc:
+                    raise _EvalDbConfigError(f"{type(exc).__name__}: {exc}") from exc
 
             async with LLMAdapter(cfg) as adapter:
                 runner = EvalRunner(
@@ -1613,10 +1627,10 @@ def eval_run_cmd(
 
     try:
         report = asyncio.run(_run())
-    except Exception as exc:
+    except _EvalDbConfigError as exc:
         typer.echo(
-            "ERROR: Failed to run evaluation "
-            f"(DB config/export error: {type(exc).__name__}: {exc}). "
+            "ERROR: Failed to load evaluation DB config/dataset "
+            f"({exc}). "
             "Ensure DATABASE_URL is reachable or pass explicit --system-prompt, --user-prompt, "
             "--interest-profile, and --model overrides with --no-lock.",
             err=True,

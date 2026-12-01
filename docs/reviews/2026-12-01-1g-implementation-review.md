@@ -10,7 +10,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-01) — awaiting verification`
+- **Status:** `Addressed (2026-12-01) — awaiting verification (pass 2)`
 
 ## Review outcome
 
@@ -302,3 +302,101 @@ All 10 findings (`L-01`–`L-10`: 6 Minor, 4 Nit) have been fixed on `milestone/
   - Client runner: **`32 passed`**, **`94.87%`** coverage.
   - Frontend: `eslint`, `prettier`, `tsc --noEmit` clean; **`95 passed`** across 11 files; **`91.41%`** coverage; all critical (`>= 90%`) and core (`>= 80%`) gates green.
 - **`make test-e2e`**: **`12/12 passed`** (`42.4 s`).
+
+---
+
+## Verification pass (2026-12-01)
+
+- **Verifier:** Claude Code (Opus 5.5).
+- **Scope:** fixes in `25d0ddb` on `milestone/1g`. All 10 findings have a resolution entry.
+- **Method:** every Minor and Nit fix was reverted or mutated in the working tree, one path at a time. The cited test was run with `-k`, the file was restored, and the restore was confirmed clean with `git diff --quiet`. The tree was left clean.
+
+### `make check` (exit `0`)
+- **Backend:** `ruff`, `ruff format --check` and `mypy` are clean.
+  - **`414 passed`**, 5 deselected. That is +10 tests, matching the resolution notes.
+  - Total coverage **`92.70%`** (resolution notes: `92.72%`; within run-to-run variation).
+  - **32/32** critical modules at `>= 90%`, including `llm/eval_runner.py` at **`93.84%`**.
+- **Client runner:** `32 passed`.
+- **Frontend:** `95 passed`, **`91.41%`**; all gates green.
+- **`make test-e2e`:** not re-run. No frontend files changed in `25d0ddb`.
+
+### Verdicts
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| `L-01` | ✅ | Moved `promote_feed_instructions`' `Feed FOR UPDATE` after the `feedback_events FOR UPDATE`, the same mutation as in the review → `-k barrier_forced_lock_order` **failed** (`['lock:feedback_events', 'lock:feeds', …]`). Restored → passed. *Observation (no follow-up):* the trace asserts on the **first** occurrence of each tag (`list.index`), so a later re-lock of `feeds`/`items` after `feedback_events` would not be caught. Asserting `max(idx of higher locks) < min(idx of feedback_events)` would state the `GD-03` invariant exactly. |
+| `L-02` | ✅ | Reverted each fall-through path separately with `test_l02_duplicate_inheritance_fallthrough_still_injects_calibration`. **Failed** both times (the rated title was missing from the prompt). Restored → passed. The new load runs in its own short session after the inherit/defer returns, so only paths that reach the LLM pay for it. |
+| `L-03` | ✅ | Coverage `66%` → `93.84%`; the module is now in `CRITICAL_MODULES` and design §10.1. Mutation: the `--exclusive` branch takes no lock (`_acquire_llm_slot_with_wait(None, …)`) → `test_l03_eval_runner_gd06_exclusive_hold_aborts_and_cli_exit_codes` **failed** (`LOCK_LLM_SLOT must be held during --exclusive run`). Restored → passed. |
+| `L-04` | ✅ | Two reverts, each run with `test_l04_eval_run_sigterm_writes_partial_report_and_exits_130`: <br>(a) `SIGTERM` dropped from the handler tuple; <br>(b) no handlers at all. <br>Both **failed** (`returncode -15 != 130`). Restored → passed. See `L-04-F1` for test isolation. |
+| `L-05` | ⚠️ | The ceiling fix is correct. Three reverts each **failed** `test_l05_content_type_pdf_gets_pdf_wall_timeout_from_non_pdf_url`, and each restore passed: <br>(a) media-type lookup disabled in `safe_http.fetch`; <br>(b) the sniffed-`octet-stream` branch disabled; <br>(c) `mini_research` passing `total_timeout_by_media_type=None`. <br>**But the fix reduces the PDF parse budget to the 2 s floor** after any PDF download longer than about 58 s, `.pdf` URLs included. **Reproduced.** See `L-05-F1`. |
+| `L-06` | ✅ | Two reverts, each run with `test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fails_on_db_error`: <br>(a) DB config load gated on `not no_lock` again → **failed** (`provenance.system_prompt_id is None`); <br>(b) DB load wrapped in `try/except Exception: pass` → **failed** (`exit_code 0 != 78`). <br>Both restores passed. *Observation:* the new `except Exception` around `asyncio.run(_run())` reports **any** setup exception (for example `LLMAdapter` failing to reach Ollama) as a "DB config/export error" with exit `78`. This is cosmetic; see `L-06-F1`. |
+| `L-07` | ✅ | Dropped `and was_inserted` → `test_l07_research_recent_counts_queued_merge_as_already_active` **failed** (`enqueued_count 1`). Restored → passed. |
+| `L-08` | ✅ | Reverted to `archived_at = effective_ts` → `test_l08_offline_archive_never_precedes_created_at` **failed**. Restored → passed. The client timestamp is preserved in `payload.archived_client_ts`. |
+| `L-09` | ✅ | Validators switched back to `mode="after"`, run with `test_l09_reason_text_500_chars_with_surrounding_whitespace_accepted`: <br>(a) in `sync/schemas.py` → **failed** (`422 string_too_long` for both mutation types); <br>(b) in `api/schemas.py` → **failed** (`422` on REST). <br>Both restores passed. |
+| `L-10` | ✅ | Removed `COLLATE "C"` from all 4 CTEs → `test_l10_sql_and_python_vote_resolver_agree_under_c_collation` **failed** (`sql='B' vs py='a'`). Restored → passed. The Python resolver now serves as the test oracle for all 4 SQL copies, which resolves the "test-only" half of the finding. |
+
+**Totals:** 9 ✅, 1 ⚠️ (`L-05`), 0 ❌.
+
+### Follow-ups
+
+#### `L-05-F1` — Minor: the `L-05` fix cuts the PDF parse budget to the 2 s floor after a slow PDF download (regression)
+- **Location:** `backend/src/smartrss/worker/stages/mini_research.py:650`. The line `remaining_parse_timeout = max(2.0, per_source_timeout_s - elapsed_fetch)` feeds `extract_pdf_isolated(timeout_seconds=…)` at `:672`.
+- **Problem:** the `L-05` fix now passes `per_source_timeout_s = min(html_wall_s, remaining)` for **every** candidate. That value is the 60 s HTML ceiling at the default 30 s stall. The PDF ceiling travels separately in `pdf_wall_timeout_s`, but the parse budget is still computed from `per_source_timeout_s`.
+  - Before the fix, a `.pdf`/arXiv candidate got `per_source_timeout_s` = the PDF ceiling (up to 180 s). A 90 s download then left 90 s for parsing.
+  - Now any PDF download over about 58 s leaves **2 s** for the isolated parse, which includes subprocess start-up. This is exactly the slow-host, large-PDF case `TR-06` exists for. The download now succeeds, but the extraction times out.
+- **Verified by reproduction:** temporary unit test, since deleted.
+  - Setup: a stub `http_client.fetch` advances `mini_research.time.monotonic` by 90 s and returns a valid `application/pdf` body; `extract_pdf_isolated` is patched to capture `timeout_seconds`.
+  - Result: `timeout_seconds == 2.0`, both for `is_pdf_target=True` (`…/paper.pdf`) and for `is_pdf_target=False` (`…/dl?id=1`).
+  - At `f739c31`, the `.pdf` case received `max(2, 180 − 90) = 90 s`.
+- **Fix:** the invariant to test is *"a PDF's parse budget is what is left of the **PDF** ceiling after the download, whatever its URL"*. For example:
+  - compute `remaining_parse_timeout` from `pdf_wall_timeout_s` when `media_type in PDF_MEDIA_TYPES`, and from the HTML ceiling otherwise; or
+  - give the PDF parse its own floor (for example `>= research_timeout_seconds`), capped by the per-item deadline.
+- **Regression test:** the reproduction above. Assert that the parse timeout is `>= 60 s` after a 90 s PDF download for both URL shapes. Prove it fails with the fix reverted.
+
+#### `L-04-F1` — Nit: `test_l04_…` cannot be run on its own
+- **Problem:** `pytest -k test_l04` (or the node ID alone) **errors in setup** with `RuntimeError: This event loop is already running`. The autouse `_clean_db_for_integration` fixture fetches `db_engine` lazily through `request.getfixturevalue` inside an async fixture, and this test is the first to need `db_engine` when it runs alone. In the full suite, or after any test that requests `db_engine` directly, it passes.
+- **Impact:** the revert-the-fix proof (`development-process.md` §7) has to select a companion test. The resolution's "revert proof" for `L-04` must have been run that way or in the full suite.
+- **Fix:** have the test (or `_clean_db_for_integration`) request `db_engine` as a direct fixture argument. Confirm with `pytest -k test_l04` alone.
+
+#### `L-06-F1` — Nit: the `eval run` error message calls every setup failure a DB error
+- **Location:** `backend/src/smartrss/cli.py:1616–1624`.
+- **Problem:** the `except Exception` around `asyncio.run(_run())` also catches failures that have nothing to do with the DB, such as `LLMAdapter` start-up, dataset I/O, or a runner bug. It labels them all "DB config/export error" and exits `78`.
+- **Fix:** narrow the handler to the DB config-load and export block (`SQLAlchemyError` / `OSError` from engine connect). Let other exceptions keep their own message and exit code.
+
+### Repo-wide drift checks
+- `docs/README.md`: one `1g` implementation-review row, with no duplicates.
+- `docs/design/README.md`, the design header, the root `README.md` "Current Implementation" line and `AGENTS.md` all consistently say `1g` is "In Implementation Review".
+- `CRITICAL_MODULES` (32 entries) matches design §10.1, which now lists `llm/eval_runner.py`.
+- Untracked files: only `.env.1a-1c` (old settings with secrets). It must stay out of git.
+- Design §11.1 records the `L-02`, `L-05` and `L-06` behaviour changes. When `L-05-F1` is fixed, its `L-05` bullet should mention the parse budget.
+
+### Residual risks for owner awareness
+- The live `1g-T16` corpus is at its ceiling: the baseline already scores 100%, so it cannot show a calibration benefit. The real-data A/B comparison (`OQ-1`) remains the owner's check.
+
+**Status:** `Addressed — verification found follow-ups` (`L-05-F1` Minor; `L-04-F1` and `L-06-F1` Nits). Hand back to Antigravity (`address-review-findings`).
+
+---
+
+## Follow-up Resolutions (Pass 1, 2026-12-01)
+
+All three Pass 1 follow-ups (`L-05-F1`, `L-04-F1`, `L-06-F1`) have been fixed, revert-proven, and verified with full `make check`.
+
+### `L-05-F1` — Minor: Compute PDF parse timeout budget from `pdf_wall` instead of HTML `per_source_timeout_s`
+- **Fix:** Updated `backend/src/smartrss/worker/stages/mini_research.py:648-653` to compute `source_wall_budget_s = pdf_wall if (media_type in PDF_MEDIA_TYPES and effective_fetch_pdfs) else html_wall` and `remaining_parse_timeout = max(2.0, source_wall_budget_s - elapsed_fetch)`, so isolated PDF parsing receives the remaining PDF wall-clock budget regardless of URL shape (`.pdf`, non-`.pdf`, or sniffed `application/octet-stream`). Synced `docs/design/1g-feedback-and-evaluation.md` §11.1.
+- **Regression test:** `backend/tests/unit/test_1g_prompts_and_trial_hardening.py::test_l05_f1_slow_pdf_download_preserves_pdf_parse_timeout_budget` (advances fake `mini_research.time.monotonic` by 90 s during download and asserts `extract_pdf_isolated(..., timeout_seconds=...)` receives `90.0 s >= 60.0 s` across `.pdf` URL, non-`.pdf` `application/pdf` URL, and sniffed `application/octet-stream` PDF).
+- **Revert proof:** Temporarily reverted to `max(2.0, per_source_timeout_s - elapsed_fetch)` → test **FAILED** (`AssertionError: Case 0 PDF parse timeout collapsed to 2.0 s after 90 s download`). Restored → **PASSED** (`0.12 s`). Fixed lines covered (`mini_research.py` `95.75%`).
+
+### `L-04-F1` — Nit: Make `test_l04` runnable standalone
+- **Fix:** Added `db_engine: AsyncEngine` directly to `test_l04_eval_run_sigterm_writes_partial_report_and_exits_130`'s fixture signature in `backend/tests/integration/test_1g_eval_cli_and_restore.py:763-770` so `db_engine` initializes before the autouse `_clean_db_for_integration` fixture.
+- **Verification:** Reproduced `RuntimeError: This event loop is already running` with `pytest -q tests/integration/test_1g_eval_cli_and_restore.py -k test_l04` before the fix; after the fix, standalone `pytest -q tests/integration/test_1g_eval_cli_and_restore.py -k test_l04` **PASSED** (`1 passed in 0.81 s`).
+
+### `L-06-F1` — Nit: Narrow `eval run` DB error handler to DB engine/export/config queries
+- **Fix:** Introduced a local `_EvalDbConfigError` inside `eval_run_cmd` (`backend/src/smartrss/cli.py:1490-1638`) wrapping only `build_engine`, `export_eval_dataset`, and active `PromptConfig`/`InterestProfile` DB queries on `(sa.exc.SQLAlchemyError, OSError)` → `EX_CONFIG` (`78`). Non-DB setup/runtime failures (e.g. `LLMAdapter` unreachable) now propagate with their own exception and exit code instead of being mislabeled as DB errors. Synced `docs/design/1g-feedback-and-evaluation.md` §11.1.
+- **Regression test:** Extended `backend/tests/integration/test_1g_eval_cli_and_restore.py::test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fails_on_db_error` to assert that an `LLMAdapter` `RuntimeError("Ollama unreachable on 11434")` against a healthy DB does **not** exit `78`, does **not** print `"DB config"`, and preserves the `RuntimeError`.
+- **Revert proof:** Temporarily widened `except _EvalDbConfigError` back to `except Exception` → test **FAILED** (`AssertionError: Non-DB error must not be mapped to EX_CONFIG (78): ERROR: Failed to load evaluation DB config/dataset (Ollama unreachable on 11434)...`). Restored → **PASSED** (`0.28 s`).
+
+### Post-Follow-Up Verification
+- **`make check`**: exit `0`
+  - Backend: `ruff check`, `ruff format --check`, `mypy src` (78 files) clean; **`415 passed`**, 5 deselected; total coverage **`92.69%`**; all **`32/32`** critical modules `>= 90%` (`mini_research.py` **`95.75%`**, `llm/eval_runner.py` **`93.84%`**).
+  - Client runner: **`32 passed`**, **`94.87%`** coverage.
+  - Frontend: `eslint`, `prettier`, `tsc --noEmit` clean; **`95 passed`** across 11 files; **`91.41%`** coverage; all critical/core gates green (no frontend files changed since `make test-e2e` 12/12 green).

@@ -761,12 +761,14 @@ async def test_l03_eval_runner_gd06_exclusive_hold_aborts_and_cli_exit_codes(
 
 
 async def test_l04_eval_run_sigterm_writes_partial_report_and_exits_130(
+    db_engine: AsyncEngine,
     test_db_url: str,
     tmp_path: Path,
 ) -> None:
-    """L-04: Sending SIGTERM to a real `smartrss eval run` subprocess cancels cleanly,
+    """L-04 / L-04-F1: Sending SIGTERM to a real `smartrss eval run` subprocess cancels cleanly,
     writes a valid partial EvalReport (completed=False, abort_reason='interrupted'),
-    and exits with code 130."""
+    and exits with code 130. Requests `db_engine` directly so it runs standalone."""
+    _ = db_engine
     dataset = EvalDataset.model_validate_json(FIXTURE_PATH.read_text(encoding="utf-8"))
     small_ds = dataset.model_copy(update={"cases": dataset.cases[:4]})
     ds_file = tmp_path / "sigterm_ds.json"
@@ -994,3 +996,37 @@ async def test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fail
         )
     assert res_fail.exit_code == 78
     assert "ERROR:" in res_fail.output
+    assert "DB config/dataset" in res_fail.output
+
+    # L-06-F1: Non-DB setup error (e.g. LLMAdapter unreachable) must NOT be mislabeled as a DB
+    # config/dataset error or mapped to EX_CONFIG (78).
+    class _FailingAdapter:
+        async def __aenter__(self) -> _FailingAdapter:
+            raise RuntimeError("Ollama unreachable on 11434")
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    with (
+        patch("smartrss.cli.get_settings", return_value=mock_settings),
+        patch("smartrss.cli.LLMAdapter", return_value=_FailingAdapter()),
+    ):
+        res_llm_err = await asyncio.to_thread(
+            cli_runner.invoke,
+            cli_app,
+            [
+                "eval",
+                "run",
+                "--dataset",
+                str(ds_file),
+                "--no-lock",
+                "--calibration-mode",
+                "off",
+            ],
+        )
+    assert res_llm_err.exit_code != 78, (
+        f"Non-DB error must not be mapped to EX_CONFIG (78): {res_llm_err.output}"
+    )
+    assert "DB config" not in res_llm_err.output
+    assert isinstance(res_llm_err.exception, RuntimeError)
+    assert "Ollama unreachable" in str(res_llm_err.exception)

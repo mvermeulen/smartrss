@@ -647,7 +647,10 @@ async def _fetch_single_candidate(
     content_bytes = len(body_bytes)
     media_type = parse_media_type(fetch_result.content_type)
     elapsed_fetch = time.monotonic() - t_fetch_start
-    remaining_parse_timeout = max(2.0, per_source_timeout_s - elapsed_fetch)
+    source_wall_budget_s = (
+        pdf_wall if (media_type in PDF_MEDIA_TYPES and effective_fetch_pdfs) else html_wall
+    )
+    remaining_parse_timeout = max(2.0, source_wall_budget_s - elapsed_fetch)
 
     # 4. PDF extraction in isolated subprocess (S1, S5, F-01)
     if media_type in PDF_MEDIA_TYPES:

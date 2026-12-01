@@ -595,3 +595,125 @@ async def test_l05_content_type_pdf_gets_pdf_wall_timeout_from_non_pdf_url() -> 
     assert by_mt["application/pdf"] == 180.0
     assert by_mt["text/html"] == 60.0
     assert captured_kwargs.get("sniff_pdf_for_octet_stream") is True
+
+
+async def test_l05_f1_slow_pdf_download_preserves_pdf_parse_timeout_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-05-F1 regression: After a slow (90 s) PDF download, isolated PDF parsing must receive
+    the remaining PDF wall-clock budget (180 - 90 = 90 s >= 60 s), NOT the 2 s floor derived from
+    the 60 s HTML ceiling — for .pdf URLs, non-.pdf URLs, and sniffed octet-stream PDFs alike."""
+    from smartrss.domain.research import ResearchCandidate
+    from smartrss.extract.client import PdfExtractionResult
+    from smartrss.security.safe_http import DomainRateLimiter, FetchResult
+    from smartrss.worker.stages import mini_research as mr
+
+    clock_val = 1000.0
+
+    def _fake_monotonic() -> float:
+        return clock_val
+
+    monkeypatch.setattr(mr.time, "monotonic", _fake_monotonic)
+
+    captured_parse_timeouts: list[float] = []
+
+    async def _fake_extract_pdf_isolated(
+        *,
+        pdf_bytes: bytes,
+        max_pages: int,
+        timeout_seconds: float,
+    ) -> PdfExtractionResult:
+        _ = (pdf_bytes, max_pages)
+        captured_parse_timeouts.append(timeout_seconds)
+        return PdfExtractionResult(
+            ok=True,
+            status="ok",
+            excerpt="Extracted PDF excerpt.",
+            title="Slow Host Paper",
+            page_count=12,
+            truncated=False,
+        )
+
+    monkeypatch.setattr(mr, "extract_pdf_isolated", _fake_extract_pdf_isolated)
+
+    cases = [
+        (
+            ResearchCandidate(
+                source_url="https://arxiv.org/pdf/2601.12345.pdf",
+                canonical_source_url="https://arxiv.org/pdf/2601.12345.pdf",
+                source_type="arxiv",
+                anchor_text="Paper PDF",
+                score=90,
+                hop_depth=1,
+                is_pdf_target=True,
+            ),
+            "application/pdf",
+        ),
+        (
+            ResearchCandidate(
+                source_url="https://slow-host.example.org/dl?id=1",
+                canonical_source_url="https://slow-host.example.org/dl?id=1",
+                source_type="html",
+                anchor_text="Download full paper",
+                score=80,
+                hop_depth=1,
+                is_pdf_target=False,
+            ),
+            "application/pdf",
+        ),
+        (
+            ResearchCandidate(
+                source_url="https://slow-host.example.org/blob?id=2",
+                canonical_source_url="https://slow-host.example.org/blob?id=2",
+                source_type="html",
+                anchor_text="Download binary paper",
+                score=80,
+                hop_depth=1,
+                is_pdf_target=False,
+            ),
+            "application/octet-stream",
+        ),
+    ]
+
+    class _SlowPdfHttpClient:
+        def __init__(self, content_type: str) -> None:
+            self._content_type = content_type
+
+        async def fetch(self, url: str, **kwargs: object) -> FetchResult:
+            nonlocal clock_val
+            _ = kwargs
+            clock_val += 90.0
+            return FetchResult(
+                status_code=200,
+                final_url=url,
+                permanent_redirect_url=None,
+                headers={"content-type": self._content_type},
+                body_bytes=b"%PDF-1.7\n" + (b"x" * 2048),
+                content_type=self._content_type,
+            )
+
+    for cand, resp_content_type in cases:
+        outcome = await mr._fetch_single_candidate(
+            cand=cand,
+            trigger_reason="user_request",
+            effective_fetch_pdfs=True,
+            effective_max_hops=1,
+            max_pdf_bytes=20 * 1024 * 1024,
+            max_html_bytes=5 * 1024 * 1024,
+            max_pdf_pages=50,
+            per_source_timeout_s=60.0,
+            pdf_wall_timeout_s=180.0,
+            stall_timeout_s=30.0,
+            cached=None,
+            force_refetch=True,
+            http_client=_SlowPdfHttpClient(resp_content_type),  # type: ignore[arg-type]
+            rate_limiter=DomainRateLimiter(min_interval_seconds=0.0),
+        )
+        assert outcome.fetch_status == "ok"
+
+    assert len(captured_parse_timeouts) == 3
+    for idx, parse_timeout in enumerate(captured_parse_timeouts):
+        assert parse_timeout >= 60.0, (
+            f"Case {idx} PDF parse timeout collapsed to {parse_timeout} s after 90 s download"
+        )
+        assert parse_timeout == pytest.approx(90.0)
