@@ -488,6 +488,12 @@ class AppSettings(Base):
     research_timeout_seconds: Mapped[int] = mapped_column(
         sa.SmallInteger(), nullable=False, default=30, server_default=sa.text("30")
     )
+    calibration_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    calibration_max_examples: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=6, server_default=sa.text("6")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -565,6 +571,13 @@ class ItemEnrichment(Base):
     relevance_rationale: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     research_context: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     feed_instructions_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    calibration_examples_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    calibration_example_item_ids: Mapped[list[str]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
     prompt_truncated: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
     prompt_eval_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     generation_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
@@ -702,5 +715,39 @@ class ResearchSource(Base):
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
     updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class FeedbackEvent(Base):
+    __tablename__ = "feedback_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    client_mutation_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True), nullable=True, unique=True
+    )
+    device_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("devices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    client_seq: Mapped[int | None] = mapped_column(sa.BigInteger(), nullable=True)
+    target_type: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    target_id: Mapped[uuid.UUID] = mapped_column(postgresql.UUID(as_uuid=True), nullable=False)
+    feedback_type: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    reason_text: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=dict,
+        server_default=sa.text("'{}'::jsonb"),
+    )
+    effective_ts: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

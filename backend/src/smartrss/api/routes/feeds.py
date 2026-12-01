@@ -13,17 +13,49 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smartrss.api.deps import get_current_device, get_db_session, get_ssrf_policy
 from smartrss.api.schemas import (
     FeedCreateRequest,
+    FeedInstructionArchiveResponse,
+    FeedInstructionCreateRequest,
+    FeedInstructionDetailDTO,
+    FeedInstructionsListResponse,
     FeedPollTriggerResponse,
     FeedResponse,
     FeedUpdateRequest,
     OpmlImportRequest,
     OpmlImportResponse,
+    PromoteFeedInstructionsRequest,
+    PromoteFeedInstructionsResponse,
     ReEnrichFeedRequest,
     ReEnrichFeedResponse,
+    ResearchRecentFeedRequest,
+    ResearchRecentFeedResponse,
 )
-from smartrss.db.models import Category, Device, Feed, Item
+from smartrss.db.models import (
+    AppSettings,
+    Category,
+    Device,
+    Feed,
+    FeedbackEvent,
+    Item,
+    ResearchSource,
+)
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.feedback import (
+    FeedInstructionsBudgetExceededError,
+    validate_feed_instructions_budget,
+)
 from smartrss.domain.sync_merge import apply_feed_status_transition
+from smartrss.feedback.service import (
+    FeedbackNotFoundError,
+    FeedbackValidationError,
+    FeedConfigVersionConflictError,
+    add_feed_instruction_online,
+    archive_feed_instruction_online,
+    enqueue_feed_re_enrich_unread,
+    load_active_feed_instruction_texts,
+    load_active_feed_instructions,
+    maybe_record_fetch_pdfs_audit,
+    promote_feed_instructions,
+)
 from smartrss.feeds.service import (
     FeedAlreadySubscribedError,
     FeedCategoryNotFoundError,
@@ -36,10 +68,35 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import enqueue_job
+from smartrss.jobs.queue import enqueue_job, enqueue_or_merge_research_job_detailed
+from smartrss.llm.prompts import (
+    FEED_INSTRUCTIONS_BUDGET_TOKENS,
+    estimate_tokens,
+    format_feed_instructions_section,
+)
 from smartrss.security.safe_http import SSRFPolicy
+from smartrss.sync.schemas import ActiveFeedInstructionDTO
 
 router = APIRouter(prefix="/api/v1/feeds", tags=["feeds"])
+
+
+def _feed_to_response(
+    feed: Feed,
+    active_instructions: list[ActiveFeedInstructionDTO] | None = None,
+) -> FeedResponse:
+    resp = FeedResponse.model_validate(feed)
+    resp.active_feed_instructions = list(active_instructions or [])
+    return resp
+
+
+async def _hydrate_feed_responses(
+    session: AsyncSession,
+    feeds: list[Feed],
+) -> list[FeedResponse]:
+    if not feeds:
+        return []
+    instr_map = await load_active_feed_instructions(session, [f.id for f in feeds])
+    return [_feed_to_response(f, instr_map.get(f.id)) for f in feeds]
 
 
 @router.get("", response_model=list[FeedResponse])
@@ -50,7 +107,7 @@ async def list_feeds(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[FeedResponse]:
     rows = await list_feeds_query(session, status_filter=status_filter, health_state=health_state)
-    return [FeedResponse.model_validate(r) for r in rows]
+    return await _hydrate_feed_responses(session, rows)
 
 
 @router.get("/health", response_model=list[FeedResponse])
@@ -64,7 +121,7 @@ async def feeds_health(
         (Feed.health_state == "degraded", 2),
         else_=3,
     )
-    rows = (
+    rows = list(
         (
             await session.execute(
                 sa.select(Feed).order_by(
@@ -78,7 +135,7 @@ async def feeds_health(
         .scalars()
         .all()
     )
-    return [FeedResponse.model_validate(r) for r in rows]
+    return await _hydrate_feed_responses(session, rows)
 
 
 @router.post("/import-opml", response_model=OpmlImportResponse)
@@ -122,7 +179,7 @@ async def export_opml_endpoint(
 @router.post("", response_model=FeedResponse, status_code=status.HTTP_201_CREATED)
 async def create_feed(
     body: FeedCreateRequest,
-    _device: Device = Depends(get_current_device),
+    device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
     ssrf_policy: SSRFPolicy = Depends(get_ssrf_policy),
 ) -> FeedResponse:
@@ -141,6 +198,7 @@ async def create_feed(
             ),
             curation_instructions=body.curation_instructions,
             fields_set=body.model_fields_set,
+            device_id=device.id,
         )
     except (FeedValidationError, FeedCategoryNotFoundError) as exc:
         raise HTTPException(
@@ -154,7 +212,8 @@ async def create_feed(
         ) from exc
 
     await session.commit()
-    return FeedResponse.model_validate(feed)
+    instr_map = await load_active_feed_instructions(session, [feed.id])
+    return _feed_to_response(feed, instr_map.get(feed.id))
 
 
 @router.get("/{feed_id}", response_model=FeedResponse)
@@ -166,14 +225,15 @@ async def get_feed(
     feed = await session.get(Feed, feed_id)
     if feed is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
-    return FeedResponse.model_validate(feed)
+    instr_map = await load_active_feed_instructions(session, [feed.id])
+    return _feed_to_response(feed, instr_map.get(feed.id))
 
 
 @router.patch("/{feed_id}", response_model=FeedResponse)
 async def update_feed(
     feed_id: uuid.UUID,
     body: FeedUpdateRequest,
-    _device: Device = Depends(get_current_device),
+    device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
     ssrf_policy: SSRFPolicy = Depends(get_ssrf_policy),
 ) -> FeedResponse:
@@ -200,13 +260,9 @@ async def update_feed(
     field_ts: dict[str, str] = dict(feed.field_updated_at or {})
     trigger_poll = False
 
-    # Optimistic version check ONLY when curation_instructions changes
-    if (
-        "curation_instructions" in fields_set
-        and body.curation_instructions is not None
-        and body.curation_instructions != feed.curation_instructions
-    ):
-        if (
+    # Optimistic version check & write-time 450-token budget check under Feed FOR UPDATE (GD-01)
+    if "curation_instructions" in fields_set and body.curation_instructions is not None:
+        if body.curation_instructions != feed.curation_instructions and (
             body.expected_config_version is None
             or body.expected_config_version != feed.config_version
         ):
@@ -217,8 +273,17 @@ async def update_feed(
                     "current_config_version": feed.config_version,
                 },
             )
-        feed.curation_instructions = body.curation_instructions
-        feed.config_version += 1
+        active_notes = await load_active_feed_instruction_texts(session, feed.id)
+        try:
+            validate_feed_instructions_budget(body.curation_instructions, active_notes)
+        except (FeedInstructionsBudgetExceededError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        if body.curation_instructions != feed.curation_instructions:
+            feed.curation_instructions = body.curation_instructions
+            feed.config_version += 1
 
     # feed_url edit: validate via SSRFPolicy, check collision, reset health & backfill
     if "feed_url" in fields_set and body.feed_url is not None:
@@ -283,9 +348,20 @@ async def update_feed(
         stamp_online_lww(field_ts, "fetch_full_text", now, feed.created_at)
 
     if "research_policy" in fields_set and body.research_policy is not None:
+        old_fetch_pdfs = bool((feed.research_policy or {}).get("fetch_pdfs", False))
         rp_dict: dict[str, Any] = body.research_policy.model_dump()
         stamp_research_policy_fields(field_ts, feed.research_policy, rp_dict, now, feed.created_at)
         feed.research_policy = rp_dict
+        maybe_record_fetch_pdfs_audit(
+            session,
+            feed_id=feed.id,
+            old_value=old_fetch_pdfs,
+            new_value=bool(rp_dict.get("fetch_pdfs", False)),
+            source="online_patch",
+            effective_ts=now,
+            server_now=now,
+            device_id=device.id,
+        )
 
     feed.field_updated_at = field_ts
     feed.updated_at = now
@@ -302,7 +378,8 @@ async def update_feed(
 
     await sync_log.record(session, [SyncEvent("feed", feed.id, "upsert")])
     await session.commit()
-    return FeedResponse.model_validate(feed)
+    instr_map = await load_active_feed_instructions(session, [feed.id])
+    return _feed_to_response(feed, instr_map.get(feed.id))
 
 
 @router.post("/{feed_id}/poll", response_model=FeedPollTriggerResponse)
@@ -341,76 +418,275 @@ async def re_enrich_feed_unread(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
 
     eff_limit = limit if limit is not None else (body.limit if body is not None else 50)
-    items = list(
+    enqueued_count, already_active_count = await enqueue_feed_re_enrich_unread(
+        session, feed=feed, limit=eff_limit
+    )
+    await session.commit()
+    return ReEnrichFeedResponse(
+        feed_id=feed_id,
+        enqueued_count=enqueued_count,
+        already_active_count=already_active_count,
+    )
+
+
+@router.get("/{feed_id}/instructions", response_model=FeedInstructionsListResponse)
+async def list_feed_instructions(
+    feed_id: uuid.UUID,
+    include_archived: bool = Query(default=False),
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> FeedInstructionsListResponse:
+    feed = await session.get(Feed, feed_id)
+    if feed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
+
+    stmt = sa.select(FeedbackEvent).where(
+        FeedbackEvent.target_type == "feed",
+        FeedbackEvent.target_id == feed_id,
+        FeedbackEvent.feedback_type == "feed_instruction",
+    )
+    if not include_archived:
+        stmt = stmt.where(FeedbackEvent.archived_at.is_(None))
+    rows = list((await session.execute(stmt)).scalars().all())
+    active_rows = sorted(
+        [r for r in rows if r.archived_at is None],
+        key=lambda r: (r.created_at, str(r.id)),
+    )
+    archived_rows = sorted(
+        [r for r in rows if r.archived_at is not None],
+        key=lambda r: (r.archived_at or r.created_at, str(r.id)),
+        reverse=True,
+    )
+    ordered = [*active_rows, *archived_rows]
+    est_tokens = estimate_tokens(
+        format_feed_instructions_section(
+            feed.curation_instructions,
+            [r.reason_text for r in active_rows if r.reason_text],
+        )
+    )
+    return FeedInstructionsListResponse(
+        feed_id=feed.id,
+        curation_instructions=feed.curation_instructions,
+        config_version=feed.config_version,
+        effective_instructions_estimated_tokens=est_tokens,
+        budget_tokens=FEED_INSTRUCTIONS_BUDGET_TOKENS,
+        instructions=[
+            FeedInstructionDetailDTO(
+                id=r.id,
+                reason_text=r.reason_text or "",
+                payload=dict(r.payload or {}),
+                effective_ts=r.effective_ts,
+                archived_at=r.archived_at,
+                created_at=r.created_at,
+            )
+            for r in ordered
+        ],
+    )
+
+
+@router.post(
+    "/{feed_id}/instructions",
+    response_model=FeedInstructionDetailDTO,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_feed_instruction(
+    feed_id: uuid.UUID,
+    body: FeedInstructionCreateRequest,
+    device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> FeedInstructionDetailDTO:
+    try:
+        evt = await add_feed_instruction_online(
+            session,
+            feed_id=feed_id,
+            reason_text=body.reason_text,
+            device_id=device.id,
+        )
+    except FeedbackNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (
+        FeedInstructionsBudgetExceededError,
+        FeedbackValidationError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    await session.commit()
+    return FeedInstructionDetailDTO(
+        id=evt.id,
+        reason_text=evt.reason_text or "",
+        payload=dict(evt.payload or {}),
+        effective_ts=evt.effective_ts,
+        archived_at=evt.archived_at,
+        created_at=evt.created_at,
+    )
+
+
+@router.delete(
+    "/{feed_id}/instructions/{instruction_id}",
+    response_model=FeedInstructionArchiveResponse,
+)
+async def delete_feed_instruction(
+    feed_id: uuid.UUID,
+    instruction_id: uuid.UUID,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> FeedInstructionArchiveResponse:
+    try:
+        evt, newly_archived = await archive_feed_instruction_online(
+            session,
+            feed_id=feed_id,
+            instruction_id=instruction_id,
+        )
+    except FeedbackNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    await session.commit()
+    assert evt.archived_at is not None
+    return FeedInstructionArchiveResponse(
+        id=evt.id,
+        feed_id=feed_id,
+        archived_at=evt.archived_at,
+        already_archived=not newly_archived,
+    )
+
+
+@router.post("/{feed_id}/instructions/promote", response_model=PromoteFeedInstructionsResponse)
+async def promote_feed_instructions_endpoint(
+    feed_id: uuid.UUID,
+    body: PromoteFeedInstructionsRequest,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> PromoteFeedInstructionsResponse:
+    """Atomically promote selected active feed notes into standing curation_instructions (Q-5)."""
+    try:
+        res = await promote_feed_instructions(
+            session,
+            feed_id=feed_id,
+            expected_config_version=body.expected_config_version,
+            instruction_ids=body.instruction_ids,
+            curation_instructions=body.curation_instructions,
+            re_enrich_unread=body.re_enrich_unread,
+            re_enrich_limit=body.re_enrich_limit,
+        )
+    except FeedbackNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except FeedConfigVersionConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "curation_instructions version conflict",
+                "current_config_version": exc.current_config_version,
+                "current_curation_instructions": exc.current_curation_instructions,
+                "active_feed_instructions": [
+                    n.model_dump(mode="json") for n in exc.active_feed_instructions
+                ],
+            },
+        ) from exc
+    except (
+        FeedInstructionsBudgetExceededError,
+        FeedbackValidationError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    await session.commit()
+    return PromoteFeedInstructionsResponse(
+        feed=_feed_to_response(res.feed, res.active_feed_instructions),
+        promoted_count=res.promoted_count,
+        re_enrich_enqueued_count=res.re_enrich_enqueued_count,
+        re_enrich_already_active_count=res.re_enrich_already_active_count,
+    )
+
+
+@router.post("/{feed_id}/research-recent", response_model=ResearchRecentFeedResponse)
+async def research_recent_feed_items(
+    feed_id: uuid.UUID,
+    body: ResearchRecentFeedRequest | None = None,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ResearchRecentFeedResponse:
+    """Enqueue mini-research (+ forced priority-30 re-enrichment) on recent items (TR-05, GD-15)."""
+    feed = await session.get(Feed, feed_id)
+    if feed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
+
+    app_settings = await session.get(AppSettings, 1)
+    if app_settings is not None and not app_settings.research_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Mini-research is currently disabled in global settings.",
+        )
+
+    req = body or ResearchRecentFeedRequest()
+    states = ("unread", "read") if req.include_read else ("unread",)
+    candidate_items = list(
         (
             await session.execute(
                 sa.select(Item)
-                .where(Item.feed_id == feed_id, Item.state == "unread")
+                .where(Item.feed_id == feed_id, Item.state.in_(states))
                 .order_by(Item.fetched_at.desc(), Item.id.desc())
-                .limit(eff_limit)
+                .limit(req.limit)
             )
         )
         .scalars()
         .all()
     )
 
-    import asyncio
-
-    from smartrss.db.models import AppSettings
-    from smartrss.domain.research import ExtractedLink, extract_links_from_summary_html
-    from smartrss.worker.stages.mini_research import chain_research_or_enrich
-
-    app_settings = await session.get(AppSettings, 1)
-    # Z-04 / F-12: Batch-parse raw_summary links off the event loop once per backfill request
-    # whenever global heuristic mode is active and the feed is not already opted in.
-    feed_rp = feed.research_policy or {}
-    need_heuristic_summary_parse = (
-        bool(items)
-        and feed.status == "active"
-        and (bool(app_settings.research_enabled) if app_settings is not None else True)
-        and (
-            bool(app_settings.research_auto_heuristic_enabled)
-            if app_settings is not None
-            else False
+    already_ok_ids: set[uuid.UUID] = set()
+    if candidate_items and not req.force_refetch:
+        cand_ids = [it.id for it in candidate_items]
+        already_ok_ids = set(
+            (
+                await session.execute(
+                    sa.select(ResearchSource.item_id)
+                    .where(
+                        ResearchSource.item_id == sa.any_(sa.cast(cand_ids, sa.ARRAY(sa.UUID()))),
+                        ResearchSource.fetch_status == "ok",
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
         )
-        and not (bool(feed_rp.get("enabled", False)) or bool(feed_rp.get("fetch_pdfs", False)))
-    )
-    summary_links_by_item: dict[uuid.UUID, list[ExtractedLink]] = {}
-    if need_heuristic_summary_parse:
-        parse_inputs = [(it.id, it.raw_summary, it.raw_url) for it in items]
 
-        def _parse_batch() -> dict[uuid.UUID, list[ExtractedLink]]:
-            return {
-                iid: extract_links_from_summary_html(raw_sum, base_url=raw_url)
-                for iid, raw_sum, raw_url in parse_inputs
-            }
-
-        summary_links_by_item = await asyncio.to_thread(_parse_batch)
-
+    fetch_pdfs = bool((feed.research_policy or {}).get("fetch_pdfs", False))
     enqueued_count = 0
     already_active_count = 0
-    for item_row in items:
-        _jtype, job_id = await chain_research_or_enrich(
+    skipped_existing_count = 0
+
+    for item_row in candidate_items:
+        if item_row.id in already_ok_ids:
+            skipped_existing_count += 1
+            continue
+        queued_id, _running_id, was_inserted = await enqueue_or_merge_research_job_detailed(
             session,
-            item=item_row,
-            feed=feed,
-            settings=app_settings,
-            priority=90,
-            is_backfill=True,
-            force_enrich=False,
-            bump_existing=False,
-            summary_links=summary_links_by_item.get(item_row.id)
-            if need_heuristic_summary_parse
-            else None,
+            item_id=item_row.id,
+            feed_id=feed.id,
+            trigger_reason="feed_policy",
+            force_refetch=req.force_refetch,
+            include_pdfs_override=fetch_pdfs,
+            is_backfill=False,
+            skip_inheritance=True,
+            force_enrich=True,
+            priority=50,
         )
-        if job_id is not None:
+        if queued_id is not None and was_inserted:
             enqueued_count += 1
         else:
             already_active_count += 1
 
     await session.commit()
-    return ReEnrichFeedResponse(
-        feed_id=feed_id,
+    return ResearchRecentFeedResponse(
+        feed_id=feed.id,
         enqueued_count=enqueued_count,
         already_active_count=already_active_count,
+        skipped_existing_count=skipped_existing_count,
     )

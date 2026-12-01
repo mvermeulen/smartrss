@@ -2,7 +2,13 @@
 
 import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../types/sync";
 import type { StoragePersistenceStatus, UiPrefs } from "../types/ui";
-import type { AuthMeta, FullResyncRequestMeta, SmartRSSDB, SyncCursorMeta } from "./schema";
+import type {
+  AuthMeta,
+  FeedbackClockMeta,
+  FullResyncRequestMeta,
+  SmartRSSDB,
+  SyncCursorMeta,
+} from "./schema";
 
 export type { FullResyncRequestMeta };
 
@@ -94,6 +100,27 @@ export async function getUiPrefs(db: SmartRSSDB): Promise<UiPrefs> {
 
 export async function setUiPrefs(db: SmartRSSDB, prefs: UiPrefs): Promise<void> {
   await db.client_meta.put({ key: "ui_prefs", value: prefs });
+}
+
+export const DEFAULT_FEEDBACK_CLOCK: FeedbackClockMeta = {
+  feedback_seq: 0,
+  last_client_ts_ms: 0,
+};
+
+export async function getFeedbackClockMeta(db: SmartRSSDB): Promise<FeedbackClockMeta> {
+  const row = await db.client_meta.get("feedback_clock");
+  const val = row?.value as Partial<FeedbackClockMeta> | undefined;
+  return {
+    feedback_seq: typeof val?.feedback_seq === "number" ? val.feedback_seq : 0,
+    last_client_ts_ms: typeof val?.last_client_ts_ms === "number" ? val.last_client_ts_ms : 0,
+  };
+}
+
+export async function setFeedbackClockMeta(
+  db: SmartRSSDB,
+  clock: FeedbackClockMeta,
+): Promise<void> {
+  await db.client_meta.put({ key: "feedback_clock", value: clock });
 }
 
 export async function requestStoragePersistence(): Promise<StoragePersistenceStatus> {

@@ -57,8 +57,9 @@ def _sample_prompt_kwargs(**overrides: object) -> dict[str, object]:
 
 
 def test_1f_t10a_prompt_revisions_and_optional_research_placeholder() -> None:
-    """1f-T10(a): Default revisions are 1f-v1; {{research_sources}} is optional for user prompts."""
-    assert DEFAULT_SYSTEM_REVISION == "1f-v1"
+    """1f-T10(a): Default revisions are 1g-v1/1f-v1; {{research_sources}} is optional for user
+    prompts."""
+    assert DEFAULT_SYSTEM_REVISION == "1g-v1"
     assert DEFAULT_USER_REVISION == "1f-v1"
     assert "{{research_sources}}" in DEFAULT_ENRICHMENT_USER_TEMPLATE
 

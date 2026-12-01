@@ -96,6 +96,53 @@ _SAME_SITE_NAV_SEGMENTS: tuple[str, ...] = (
     "/signup",
     "/subscribe",
 )
+# TR-01: Universal nav, search, newsletter/signup, shortener & generic platform noise filters
+_UNIVERSAL_NOISE_PATH_SEGMENTS: tuple[str, ...] = (
+    "/search",
+    "/newsletter",
+    "/newsletters",
+    "/subscribe",
+    "/signup",
+    "/signin",
+    "/login",
+)
+_LINK_SHORTENER_HOSTS: frozenset[str] = frozenset(
+    {
+        "bit.ly",
+        "t.co",
+        "tinyurl.com",
+        "ow.ly",
+        "buff.ly",
+        "lnkd.in",
+        "goo.gl",
+        "dlvr.it",
+        "ift.tt",
+        "trib.al",
+    }
+)
+_GENERIC_PLATFORM_HOSTS: frozenset[str] = frozenset(
+    {
+        "substack.com",
+        "www.substack.com",
+        "medium.com",
+        "www.medium.com",
+        "ghost.org",
+        "www.ghost.org",
+        "beehiiv.com",
+        "www.beehiiv.com",
+        "buttondown.email",
+        "www.buttondown.email",
+        "mailchimp.com",
+        "www.mailchimp.com",
+    }
+)
+_AUTHOR_PROFILE_RE = re.compile(
+    r"^/@[^/]+(?:/(?:about|notes|posts|subscribers)?)?/?$", re.IGNORECASE
+)
+_NOISE_SUBDOMAIN_PREFIXES: tuple[str, ...] = ("forms.", "subscribe.")
+PDF_MIN_THROUGHPUT_BYTES_PER_SEC = 64 * 1024
+MAX_RESEARCH_SOURCE_WALL_SECONDS = 180
+MAX_RESEARCH_ITEM_DEADLINE_SECONDS = 300
 _BLOCKED_ASSET_EXTENSIONS: tuple[str, ...] = (
     ".png",
     ".jpg",
@@ -416,6 +463,68 @@ def _tokenize_guidance(guidance: str) -> frozenset[str]:
     return frozenset(tokens[:MAX_GUIDANCE_KEYWORDS])
 
 
+def _is_outbound_noise_url(url: str) -> bool:
+    """Return True if an outbound candidate URL is a nav/profile/search/signup/shortener page
+    (TR-01)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    path_lower = path.lower()
+    query_params = parse_qs(parts.query)
+
+    # 1. Link shorteners & forms/subscribe subdomains
+    if host in _LINK_SHORTENER_HOSTS:
+        return True
+    if any(host.startswith(prefix) for prefix in _NOISE_SUBDOMAIN_PREFIXES):
+        return True
+
+    # 2. Bare host root on outbound hops (e.g. https://substack.com/ or https://example.org/)
+    if path in ("", "/") and not parts.query:
+        return True
+
+    # 3. Author/user profile paths (/@handle or /@handle/about|notes|posts)
+    if _AUTHOR_PROFILE_RE.match(path):
+        return True
+
+    # 4. Search endpoints (/search, /search/..., ?s=, ?q=) & newsletter/signup pages
+    if any(
+        path_lower == seg or path_lower.startswith(f"{seg}/") or f"{seg}/" in path_lower
+        for seg in _UNIVERSAL_NOISE_PATH_SEGMENTS
+    ):
+        return True
+    if "s" in query_params or "q" in query_params:
+        return True
+
+    # 5. Generic publishing platform root/profile/promo links (keep specific posts like /p/slug or
+    # /@u/post-slug)
+    if host in _GENERIC_PLATFORM_HOSTS:
+        segs = [s for s in path.split("/") if s]
+        if not segs:
+            return True
+        if segs[0].startswith("@"):
+            # Only allow /@user/<post-slug> with a substantive slug (not profile tabs)
+            if len(segs) < 2 or segs[1].lower() in ("about", "notes", "posts", "subscribers"):
+                return True
+        elif segs[0].lower() in (
+            "home",
+            "about",
+            "pricing",
+            "discover",
+            "browse",
+            "top",
+            "leaderboard",
+            "inbox",
+            "app",
+            "subscribe",
+            "sign-in",
+            "signup",
+            "features",
+        ):
+            return True
+
+    return False
+
+
 def _score_candidate(
     *,
     effective_url: str,
@@ -433,6 +542,13 @@ def _score_candidate(
     path_lower = (parts.path or "").lower()
     orig_host = (urlsplit(original_url).hostname or "").lower()
 
+    # Drop universal nav/profile/search/newsletter/shortener/platform-root noise on outbound hops
+    # (TR-01)
+    if hop_depth > 0 and (
+        _is_outbound_noise_url(effective_url) or _is_outbound_noise_url(original_url)
+    ):
+        return -100
+
     # Drop same-site nav/profile/tag links on outbound hops
     if (
         hop_depth > 0
@@ -443,6 +559,7 @@ def _score_candidate(
         return -100
 
     score = 0
+    has_positive_content_signal = False
 
     # Tier A (+80)
     is_tier_a = (
@@ -454,23 +571,31 @@ def _score_candidate(
     )
     if is_tier_a:
         score += 80
+        has_positive_content_signal = True
     elif source_type == "repo":
         score += 55
+        has_positive_content_signal = True
 
     # Context / anchor cues (+25)
     combined_text = f"{anchor_text} {context_snippet}".lower()
     if any(cue in combined_text for cue in _PRIMARY_SOURCE_CUES):
         score += 25
-
-    # External domain bonus (+15)
-    if hop_depth > 0 and item_host and host and host != item_host:
-        score += 15
+        has_positive_content_signal = True
 
     # Per-feed guidance keyword boost (+20)
     if guidance_tokens:
         haystack = f"{effective_url.lower()} {combined_text}"
         if any(tok in haystack for tok in guidance_tokens):
             score += 20
+            has_positive_content_signal = True
+
+    # TR-01: External-domain bonus (+15) NEVER qualifies an arbitrary link without a content signal
+    if hop_depth > 0 and not has_positive_content_signal:
+        return 0
+
+    # External domain bonus (+15)
+    if hop_depth > 0 and item_host and host and host != item_host:
+        score += 15
 
     # Social media discussion penalty (-50)
     if host in _SOCIAL_DISCUSSION_HOSTS:
@@ -802,13 +927,39 @@ async def should_auto_research_async(
     )
 
 
+def compute_source_wall_timeout_seconds(
+    *,
+    stall_timeout_seconds: int,
+    is_pdf: bool,
+    max_pdf_bytes: int = 20 * 1024 * 1024,
+) -> float:
+    """Compute overall per-source wall-clock ceiling paired with idle stall timeout (TR-06)."""
+    stall = max(5, int(stall_timeout_seconds))
+    if is_pdf:
+        throughput_s = int(max(1, max_pdf_bytes) / PDF_MIN_THROUGHPUT_BYTES_PER_SEC)
+        return float(min(max(stall * 3, throughput_s), MAX_RESEARCH_SOURCE_WALL_SECONDS))
+    return float(min(max(stall * 2, 60), MAX_RESEARCH_SOURCE_WALL_SECONDS))
+
+
 def compute_per_item_deadline_seconds(
     *,
     research_timeout_seconds: int,
     research_max_sources_per_item: int,
+    max_pdf_bytes: int = 20 * 1024 * 1024,
+    include_pdfs: bool = True,
 ) -> float:
-    """Single unified per-item wall-clock deadline formula (1f §6.2, F-09)."""
-    return float(min(int(research_timeout_seconds) * int(research_max_sources_per_item) + 15, 180))
+    """Single unified per-item wall-clock deadline formula (1f §6.2, TR-06)."""
+    source_wall = compute_source_wall_timeout_seconds(
+        stall_timeout_seconds=research_timeout_seconds,
+        is_pdf=include_pdfs,
+        max_pdf_bytes=max_pdf_bytes,
+    )
+    return float(
+        min(
+            int(source_wall) * max(1, int(research_max_sources_per_item)) + 30,
+            MAX_RESEARCH_ITEM_DEADLINE_SECONDS,
+        )
+    )
 
 
 def compute_research_sources_fingerprint(

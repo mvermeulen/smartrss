@@ -20,6 +20,7 @@ from smartrss.db.models import (
     Cluster,
     ClusterExclusion,
     Feed,
+    FeedbackEvent,
     InterestProfile,
     Item,
     ItemEnrichment,
@@ -32,6 +33,11 @@ from smartrss.db.models import (
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.clustering import ENRICHED_STATUSES
+from smartrss.domain.feedback import (
+    MAX_ACTIVE_FEED_INSTRUCTIONS,
+    FeedInstructionsBudgetExceededError,
+    validate_feed_instructions_budget,
+)
 from smartrss.domain.sync_merge import (
     FEED_STATUS_RANK,
     MAX_RAW_SUMMARY_CHARS,
@@ -48,16 +54,27 @@ from smartrss.domain.sync_merge import (
     normalize_utc,
     parse_field_timestamp,
 )
+from smartrss.feedback.service import (
+    build_item_feedback_snapshot_payload,
+    load_active_feed_instruction_texts,
+    load_active_feed_instructions,
+    load_user_feedback_for_items,
+    load_winning_vote_event_for_item,
+    maybe_record_fetch_pdfs_audit,
+)
 from smartrss.jobs.queue import enqueue_job
 from smartrss.llm.schema import sanitize_error_summary
 from smartrss.sync.schemas import (
+    ActiveFeedInstructionDTO,
+    FeedInstructionAddMutation,
+    FeedInstructionArchiveMutation,
     FeedSetFieldMutation,
     ItemEnrichmentDTO,
+    ItemFeedbackMutation,
     ItemMarkBulkReadMutation,
     ItemSetStarredMutation,
     ItemSetStateMutation,
     ResearchSourceDTO,
-    ReservedFutureMutation,
     SplitClusterMutation,
     SyncAppSettingsDTO,
     SyncBootstrapResponse,
@@ -75,6 +92,7 @@ from smartrss.sync.schemas import (
     SyncPushRequest,
     SyncPushResponse,
     SyncPushResult,
+    UserFeedbackDTO,
 )
 from smartrss.worker.stages.cluster_item import recompute_cluster_metadata
 
@@ -125,6 +143,7 @@ def _row_to_sync_item_dto(
     enrichment: ItemEnrichmentDTO | None = None,
     tags: list[str] | None = None,
     research_sources: list[ResearchSourceDTO] | None = None,
+    user_feedback: UserFeedbackDTO | None = None,
 ) -> SyncItemDTO:
     capped_summary, truncated = cap_raw_summary(row.raw_summary_slice)
     lead_excerpt = derive_lead_excerpt(
@@ -157,7 +176,7 @@ def _row_to_sync_item_dto(
         enrichment=enrichment,
         tags=list(tags) if tags is not None else [],
         research_sources=list(research_sources) if research_sources is not None else [],
-        user_feedback=None,
+        user_feedback=user_feedback,
         updated_at=row.updated_at,
     )
 
@@ -299,6 +318,7 @@ async def _hydrate_items_enrichments_and_tags(
                 error_summary=(
                     sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
                 ),
+                calibration_examples_count=len(enr.calibration_example_item_ids or []),
                 created_at=enr.created_at,
             )
 
@@ -316,7 +336,11 @@ async def _hydrate_items_enrichments_and_tags(
     return enr_map, tags_map
 
 
-def _feed_to_sync_dto(feed: Feed) -> SyncFeedDTO:
+def _feed_to_sync_dto(
+    feed: Feed,
+    *,
+    active_feed_instructions: list[ActiveFeedInstructionDTO] | None = None,
+) -> SyncFeedDTO:
     return SyncFeedDTO(
         id=feed.id,
         category_id=feed.category_id,
@@ -332,11 +356,34 @@ def _feed_to_sync_dto(feed: Feed) -> SyncFeedDTO:
         fetch_full_text=feed.fetch_full_text,
         research_policy=dict(feed.research_policy or {}),
         curation_instructions=feed.curation_instructions,
-        active_feed_instructions=[],
+        active_feed_instructions=list(active_feed_instructions or []),
         config_version=feed.config_version,
         field_updated_at=dict(feed.field_updated_at or {}),
         updated_at=feed.updated_at,
     )
+
+
+async def _build_push_item_snapshot(
+    session: AsyncSession,
+    item: Item,
+) -> SyncPushItemSnapshot:
+    """Build slim push item snapshot ALWAYS hydrating authoritative user_feedback (1g §4.2)."""
+    fb_map = await load_user_feedback_for_items(session, [item.id])
+    snap = SyncPushItemSnapshot.model_validate(item)
+    snap.user_feedback = fb_map.get(item.id)
+    return snap
+
+
+async def _build_push_feed_snapshot(
+    session: AsyncSession,
+    feed: Feed,
+) -> SyncPushFeedSnapshot:
+    """Build slim push feed snapshot ALWAYS hydrating authoritative active_feed_instructions (1g
+    §4.2)."""
+    instr_map = await load_active_feed_instructions(session, [feed.id])
+    snap = SyncPushFeedSnapshot.model_validate(feed)
+    snap.active_feed_instructions = list(instr_map.get(feed.id, []))
+    return snap
 
 
 async def _begin_repeatable_read_ro(session: AsyncSession) -> None:
@@ -380,12 +427,14 @@ async def sync_bootstrap(
     research_map = await load_research_sources_for_items(
         session, page_item_ids, enrichments_by_item=enr_map
     )
+    feedback_map = await load_user_feedback_for_items(session, page_item_ids)
     item_dtos = [
         _row_to_sync_item_dto(
             r,
             enrichment=enr_map.get(r.id),
             tags=tags_map.get(r.id),
             research_sources=research_map.get(r.id),
+            user_feedback=feedback_map.get(r.id),
         )
         for r in page_items
     ]
@@ -417,6 +466,7 @@ async def sync_bootstrap(
         .all()
     )
     feed_rows = (await session.execute(sa.select(Feed).order_by(Feed.id.asc()))).scalars().all()
+    feed_instr_map = await load_active_feed_instructions(session, [f.id for f in feed_rows])
     cluster_rows = (
         (
             await session.execute(
@@ -451,7 +501,10 @@ async def sync_bootstrap(
         server_now=server_now,
         watermark=sync_state.current_seq,
         categories=[SyncCategoryDTO.model_validate(c) for c in cat_rows],
-        feeds=[_feed_to_sync_dto(f) for f in feed_rows],
+        feeds=[
+            _feed_to_sync_dto(f, active_feed_instructions=feed_instr_map.get(f.id))
+            for f in feed_rows
+        ],
         clusters=[SyncClusterDTO.model_validate(c) for c in cluster_rows],
         interest_profile=profile_dto,
         app_settings=SyncAppSettingsDTO.model_validate(settings_row),
@@ -553,13 +606,18 @@ async def sync_pull(
                 categories_map[c.id] = SyncCategoryDTO.model_validate(c)
 
     feeds_map: dict[uuid.UUID, SyncFeedDTO] = {}
-    for start in range(0, len(upsert_ids.get("feed", [])), HYDRATION_CHUNK_SIZE):
-        chunk = upsert_ids["feed"][start : start + HYDRATION_CHUNK_SIZE]
-        feed_rows = (
-            (await session.execute(sa.select(Feed).where(Feed.id.in_(chunk)))).scalars().all()
-        )
-        for f in feed_rows:
-            feeds_map[f.id] = _feed_to_sync_dto(f)
+    pull_feed_ids = upsert_ids.get("feed", [])
+    if pull_feed_ids:
+        pull_feed_instr_map = await load_active_feed_instructions(session, pull_feed_ids)
+        for start in range(0, len(pull_feed_ids), HYDRATION_CHUNK_SIZE):
+            chunk = pull_feed_ids[start : start + HYDRATION_CHUNK_SIZE]
+            feed_rows = (
+                (await session.execute(sa.select(Feed).where(Feed.id.in_(chunk)))).scalars().all()
+            )
+            for f in feed_rows:
+                feeds_map[f.id] = _feed_to_sync_dto(
+                    f, active_feed_instructions=pull_feed_instr_map.get(f.id)
+                )
 
     clusters_map: dict[uuid.UUID, SyncClusterDTO] = {}
     for start in range(0, len(upsert_ids.get("cluster", [])), HYDRATION_CHUNK_SIZE):
@@ -579,6 +637,7 @@ async def sync_pull(
         research_map = await load_research_sources_for_items(
             session, pull_item_ids, enrichments_by_item=enr_map
         )
+        feedback_map = await load_user_feedback_for_items(session, pull_item_ids)
         for start in range(0, len(pull_item_ids), HYDRATION_CHUNK_SIZE):
             chunk = pull_item_ids[start : start + HYDRATION_CHUNK_SIZE]
             item_rows = (
@@ -592,6 +651,7 @@ async def sync_pull(
                     enrichment=enr_map.get(r.id),
                     tags=tags_map.get(r.id),
                     research_sources=research_map.get(r.id),
+                    user_feedback=feedback_map.get(r.id),
                 )
 
     app_settings_dto: SyncAppSettingsDTO | None = None
@@ -666,6 +726,17 @@ def _mutation_payload_sha256(mutation: SyncMutationInput) -> str:
     elif isinstance(mutation, SplitClusterMutation):
         payload["item_id"] = str(mutation.item_id)
         payload["source_cluster_id"] = str(mutation.source_cluster_id)
+    elif isinstance(mutation, ItemFeedbackMutation):
+        payload["item_id"] = str(mutation.item_id)
+        payload["reason_text"] = mutation.reason_text
+        payload["client_seq"] = mutation.client_seq
+    elif isinstance(mutation, FeedInstructionAddMutation):
+        payload["feed_id"] = str(mutation.feed_id)
+        payload["instruction_id"] = str(mutation.instruction_id)
+        payload["reason_text"] = mutation.reason_text
+    elif isinstance(mutation, FeedInstructionArchiveMutation):
+        payload["feed_id"] = str(mutation.feed_id)
+        payload["feedback_event_id"] = str(mutation.feedback_event_id)
     elif (
         isinstance(mutation, FeedSetFieldMutation)
         and mutation.field == "category_id"
@@ -684,9 +755,20 @@ def _mutation_payload_sha256(mutation: SyncMutationInput) -> str:
 
 
 def _mutation_entity_meta(mutation: SyncMutationInput) -> tuple[str, uuid.UUID | None]:
-    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation, SplitClusterMutation)):
+    if isinstance(
+        mutation,
+        (
+            ItemSetStateMutation,
+            ItemSetStarredMutation,
+            SplitClusterMutation,
+            ItemFeedbackMutation,
+        ),
+    ):
         return "item", mutation.item_id
-    if isinstance(mutation, FeedSetFieldMutation):
+    if isinstance(
+        mutation,
+        (FeedSetFieldMutation, FeedInstructionAddMutation, FeedInstructionArchiveMutation),
+    ):
         return "feed", mutation.feed_id
     if isinstance(mutation, ItemMarkBulkReadMutation):
         if mutation.scope == "feed":
@@ -787,13 +869,13 @@ async def _build_replay_snapshot(
         if item is None:
             item = await session.get(Item, existing.entity_id)
         if item is not None:
-            return "item", SyncPushItemSnapshot.model_validate(item)
+            return "item", await _build_push_item_snapshot(session, item)
     elif existing.entity_type == "feed":
         feed = feeds_by_id.get(existing.entity_id)
         if feed is None:
             feed = await session.get(Feed, existing.entity_id)
         if feed is not None:
-            return "feed", SyncPushFeedSnapshot.model_validate(feed)
+            return "feed", await _build_push_feed_snapshot(session, feed)
     return None, None
 
 
@@ -847,8 +929,9 @@ async def _execute_push_once(
         seen_ids_for_plan.add(mid)
         to_execute_indices.add(idx)
 
-    # Step 3: Collect targets and lock in strict 7-level hierarchy (1e §3.5):
-    # categories -> feeds -> items -> clusters -> jobs -> app_settings -> sync_state
+    # Step 3: Collect targets and lock in strict 9-level hierarchy (1g §3.3, GD-03):
+    # categories -> feeds -> items -> research_sources -> clusters -> feedback_events -> jobs ->
+    # app_settings -> sync_state
     cat_ids_to_check: set[uuid.UUID] = set()
     feed_ids_to_lock: set[uuid.UUID] = set()
     explicit_item_ids: set[uuid.UUID] = set()
@@ -857,11 +940,13 @@ async def _execute_push_once(
 
     for idx in to_execute_indices:
         m = mutations[idx]
-        if isinstance(m, (ItemSetStateMutation, ItemSetStarredMutation)):
+        if isinstance(m, (ItemSetStateMutation, ItemSetStarredMutation, ItemFeedbackMutation)):
             explicit_item_ids.add(m.item_id)
         elif isinstance(m, SplitClusterMutation):
             explicit_item_ids.add(m.item_id)
             cluster_ids_to_lock.add(m.source_cluster_id)
+        elif isinstance(m, (FeedInstructionAddMutation, FeedInstructionArchiveMutation)):
+            feed_ids_to_lock.add(m.feed_id)
         elif isinstance(m, FeedSetFieldMutation):
             feed_ids_to_lock.add(m.feed_id)
             if m.field == "category_id" and m.value is not None:
@@ -1046,20 +1131,13 @@ async def _execute_push_once(
         entity_type, entity_id = _mutation_entity_meta(mutation)
         effective_ts, skew_reason = clamp_client_timestamp(mutation.client_timestamp, server_now)
 
-        if isinstance(mutation, ReservedFutureMutation):
+        if skew_reason is not None or effective_ts is None:
             outcome: Literal["applied", "superseded", "rejected"] = "rejected"
-            reason: str | None = "unsupported_mutation_type"
+            reason: str | None = "clock_skew"
             affected_count: int | None = None
-            cur_type: Literal["item", "feed"] | None = None
-            cur_entity: SyncPushItemSnapshot | SyncPushFeedSnapshot | None = None
-            eff_to_store = effective_ts or server_now
-        elif skew_reason is not None or effective_ts is None:
-            outcome = "rejected"
-            reason = "clock_skew"
-            affected_count = None
             eff_to_store = server_now
-            cur_type, cur_entity = _snapshot_for_target(
-                mutation, items_by_id=items_by_id, feeds_by_id=feeds_by_id
+            cur_type, cur_entity = await _snapshot_for_target(
+                session, mutation, items_by_id=items_by_id, feeds_by_id=feeds_by_id
             )
         elif isinstance(mutation, ItemSetStateMutation):
             eff_to_store = effective_ts
@@ -1108,7 +1186,7 @@ async def _execute_push_once(
                     outcome = "superseded"
                     reason = None
                     cur_type = "item"
-                    cur_entity = SyncPushItemSnapshot.model_validate(item)
+                    cur_entity = await _build_push_item_snapshot(session, item)
         elif isinstance(mutation, ItemSetStarredMutation):
             eff_to_store = effective_ts
             affected_count = None
@@ -1146,7 +1224,7 @@ async def _execute_push_once(
                     outcome = "superseded"
                     reason = None
                     cur_type = "item"
-                    cur_entity = SyncPushItemSnapshot.model_validate(item)
+                    cur_entity = await _build_push_item_snapshot(session, item)
         elif isinstance(mutation, SplitClusterMutation):
             eff_to_store = effective_ts
             affected_count = None
@@ -1159,7 +1237,7 @@ async def _execute_push_once(
                 outcome = "superseded"
                 reason = "cluster_changed"
                 cur_type = "item"
-                cur_entity = SyncPushItemSnapshot.model_validate(item)
+                cur_entity = await _build_push_item_snapshot(session, item)
             else:
                 src_cluster = clusters_by_id.get(mutation.source_cluster_id)
                 if (
@@ -1170,7 +1248,7 @@ async def _execute_push_once(
                     outcome = "superseded"
                     reason = "already_singleton"
                     cur_type = "item"
-                    cur_entity = SyncPushItemSnapshot.model_validate(item)
+                    cur_entity = await _build_push_item_snapshot(session, item)
                 else:
                     cur_tier = (
                         await session.execute(
@@ -1216,6 +1294,28 @@ async def _execute_push_once(
                         )
                     )
 
+                    # 1e carry-forward (1g §4.5): atomic durable split_cluster audit event
+                    session.add(
+                        FeedbackEvent(
+                            id=uuid.uuid4(),
+                            client_mutation_id=mid,
+                            device_id=device_id,
+                            client_seq=None,
+                            target_type="cluster",
+                            target_id=mutation.source_cluster_id,
+                            feedback_type="split_cluster",
+                            reason_text=None,
+                            payload={
+                                "item_id": str(item.id),
+                                "new_cluster_id": str(new_cluster.id),
+                                "feed_id": str(item.feed_id),
+                            },
+                            effective_ts=effective_ts,
+                            created_at=server_now,
+                        )
+                    )
+                    await session.flush()
+
                     src_event = await recompute_cluster_metadata(
                         session,
                         mutation.source_cluster_id,
@@ -1225,6 +1325,149 @@ async def _execute_push_once(
                     staged_events.append(SyncEvent("item", item.id, "upsert"))
                     if src_event is not None:
                         staged_events.append(src_event)
+                    outcome = "applied"
+                    reason = None
+                    cur_type, cur_entity = None, None
+        elif isinstance(mutation, ItemFeedbackMutation):
+            eff_to_store = effective_ts
+            affected_count = None
+            item = items_by_id.get(mutation.item_id)
+            if item is None:
+                outcome = "rejected"
+                reason = "entity_not_found"
+                cur_type, cur_entity = None, None
+            else:
+                snap_payload = await build_item_feedback_snapshot_payload(session, item)
+                evt_id = uuid.uuid4()
+                session.add(
+                    FeedbackEvent(
+                        id=evt_id,
+                        client_mutation_id=mid,
+                        device_id=device_id,
+                        client_seq=mutation.client_seq,
+                        target_type="item",
+                        target_id=item.id,
+                        feedback_type=mutation.feedback_type,
+                        reason_text=mutation.reason_text,
+                        payload=snap_payload,
+                        effective_ts=effective_ts,
+                        created_at=server_now,
+                    )
+                )
+                await session.flush()
+                staged_events.append(SyncEvent("item", item.id, "upsert"))
+                winner = await load_winning_vote_event_for_item(session, item.id)
+                if winner is not None and winner.id == evt_id:
+                    outcome = "applied"
+                    reason = None
+                    cur_type, cur_entity = None, None
+                else:
+                    outcome = "superseded"
+                    reason = None
+                    cur_type = "item"
+                    cur_entity = await _build_push_item_snapshot(session, item)
+        elif isinstance(mutation, FeedInstructionAddMutation):
+            eff_to_store = effective_ts
+            affected_count = None
+            feed = feeds_by_id.get(mutation.feed_id)
+            if feed is None:
+                outcome = "rejected"
+                reason = "entity_not_found"
+                cur_type, cur_entity = None, None
+            else:
+                existing_instr = await session.get(FeedbackEvent, mutation.instruction_id)
+                if existing_instr is not None:
+                    if (
+                        existing_instr.target_type == "feed"
+                        and existing_instr.target_id == feed.id
+                        and existing_instr.feedback_type == "feed_instruction"
+                        and existing_instr.reason_text == mutation.reason_text
+                    ):
+                        # GD-04: idempotent re-send resolves cleanly BEFORE cap/budget checks
+                        outcome = "superseded"
+                        reason = None
+                    else:
+                        outcome = "rejected"
+                        reason = "instruction_id_conflict"
+                    cur_type = "feed"
+                    cur_entity = await _build_push_feed_snapshot(session, feed)
+                else:
+                    active_notes = await load_active_feed_instruction_texts(session, feed.id)
+                    if len(active_notes) >= MAX_ACTIVE_FEED_INSTRUCTIONS:
+                        outcome = "rejected"
+                        reason = "max_feed_instructions_exceeded"
+                        cur_type = "feed"
+                        cur_entity = await _build_push_feed_snapshot(session, feed)
+                    else:
+                        try:
+                            validate_feed_instructions_budget(
+                                feed.curation_instructions,
+                                [*active_notes, mutation.reason_text],
+                            )
+                        except FeedInstructionsBudgetExceededError:
+                            outcome = "rejected"
+                            reason = "feed_instructions_budget_exceeded"
+                            cur_type = "feed"
+                            cur_entity = await _build_push_feed_snapshot(session, feed)
+                        else:
+                            session.add(
+                                FeedbackEvent(
+                                    id=mutation.instruction_id,
+                                    client_mutation_id=mid,
+                                    device_id=device_id,
+                                    client_seq=None,
+                                    target_type="feed",
+                                    target_id=feed.id,
+                                    feedback_type="feed_instruction",
+                                    reason_text=mutation.reason_text,
+                                    payload={"feed_config_version": feed.config_version},
+                                    effective_ts=effective_ts,
+                                    created_at=server_now,
+                                )
+                            )
+                            await session.flush()
+                            staged_events.append(SyncEvent("feed", feed.id, "upsert"))
+                            outcome = "applied"
+                            reason = None
+                            cur_type, cur_entity = None, None
+        elif isinstance(mutation, FeedInstructionArchiveMutation):
+            eff_to_store = effective_ts
+            affected_count = None
+            feed = feeds_by_id.get(mutation.feed_id)
+            if feed is None:
+                outcome = "rejected"
+                reason = "entity_not_found"
+                cur_type, cur_entity = None, None
+            else:
+                instr_row = (
+                    await session.execute(
+                        sa.select(FeedbackEvent)
+                        .where(
+                            FeedbackEvent.id == mutation.feedback_event_id,
+                            FeedbackEvent.target_type == "feed",
+                            FeedbackEvent.target_id == feed.id,
+                            FeedbackEvent.feedback_type == "feed_instruction",
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if instr_row is None:
+                    outcome = "rejected"
+                    reason = "entity_not_found"
+                    cur_type = "feed"
+                    cur_entity = await _build_push_feed_snapshot(session, feed)
+                elif instr_row.archived_at is not None:
+                    outcome = "superseded"
+                    reason = None
+                    cur_type = "feed"
+                    cur_entity = await _build_push_feed_snapshot(session, feed)
+                else:
+                    instr_row.archived_at = max(effective_ts, instr_row.created_at)
+                    payload_copy = dict(instr_row.payload or {})
+                    payload_copy["archived_client_ts"] = effective_ts.isoformat()
+                    instr_row.payload = payload_copy
+                    await session.flush()
+                    staged_events.append(SyncEvent("feed", feed.id, "upsert"))
                     outcome = "applied"
                     reason = None
                     cur_type, cur_entity = None, None
@@ -1244,7 +1487,7 @@ async def _execute_push_once(
                     outcome = "rejected"
                     reason = val_err
                     cur_type = "feed"
-                    cur_entity = SyncPushFeedSnapshot.model_validate(feed)
+                    cur_entity = await _build_push_feed_snapshot(session, feed)
                 else:
                     cur_val = _get_feed_field_value(feed, mutation.field)
                     stored_ts = parse_field_timestamp(
@@ -1265,6 +1508,20 @@ async def _execute_push_once(
                             ts=winning_ts,
                             server_now=server_now,
                         )
+                        if mutation.field == "research_policy.fetch_pdfs":
+                            audit_evt = maybe_record_fetch_pdfs_audit(
+                                session,
+                                feed_id=feed.id,
+                                old_value=bool(cur_val),
+                                new_value=bool(winning_val),
+                                source="sync_push",
+                                effective_ts=effective_ts,
+                                server_now=server_now,
+                                device_id=device_id,
+                                client_mutation_id=mid,
+                            )
+                            if audit_evt is not None:
+                                await session.flush()
                         if should_poll:
                             poll_feed_enqueues.append(feed.id)
                         staged_events.append(SyncEvent("feed", feed.id, "upsert"))
@@ -1275,7 +1532,7 @@ async def _execute_push_once(
                         outcome = "superseded"
                         reason = None
                         cur_type = "feed"
-                        cur_entity = SyncPushFeedSnapshot.model_validate(feed)
+                        cur_entity = await _build_push_feed_snapshot(session, feed)
         else:
             # ItemMarkBulkReadMutation
             eff_to_store = effective_ts
@@ -1357,20 +1614,32 @@ async def _execute_push_once(
     )
 
 
-def _snapshot_for_target(
+async def _snapshot_for_target(
+    session: AsyncSession,
     mutation: SyncMutationInput,
     *,
     items_by_id: dict[uuid.UUID, Item],
     feeds_by_id: dict[uuid.UUID, Feed],
 ) -> tuple[Literal["item", "feed"] | None, SyncPushItemSnapshot | SyncPushFeedSnapshot | None]:
-    if isinstance(mutation, (ItemSetStateMutation, ItemSetStarredMutation, SplitClusterMutation)):
+    if isinstance(
+        mutation,
+        (
+            ItemSetStateMutation,
+            ItemSetStarredMutation,
+            SplitClusterMutation,
+            ItemFeedbackMutation,
+        ),
+    ):
         item = items_by_id.get(mutation.item_id)
         if item is not None:
-            return "item", SyncPushItemSnapshot.model_validate(item)
-    elif isinstance(mutation, FeedSetFieldMutation):
+            return "item", await _build_push_item_snapshot(session, item)
+    elif isinstance(
+        mutation,
+        (FeedSetFieldMutation, FeedInstructionAddMutation, FeedInstructionArchiveMutation),
+    ):
         feed = feeds_by_id.get(mutation.feed_id)
         if feed is not None:
-            return "feed", SyncPushFeedSnapshot.model_validate(feed)
+            return "feed", await _build_push_feed_snapshot(session, feed)
     return None, None
 
 

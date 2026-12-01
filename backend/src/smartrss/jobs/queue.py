@@ -71,6 +71,7 @@ def _strip_rerun_payload_expr() -> Any:
                   OR payload ? 'rerun_force_refetch'
                   OR payload ? 'rerun_include_pdfs_override'
                   OR payload ? 'rerun_skip_inheritance'
+                  OR payload ? 'rerun_force_enrich'
                 THEN jsonb_build_object(
                     'trigger_reason',
                     CASE
@@ -94,7 +95,10 @@ def _strip_rerun_payload_expr() -> Any:
                       OR COALESCE(CAST(payload->>'rerun_include_pdfs_override' AS boolean), false),
                     'skip_inheritance',
                     COALESCE(CAST(payload->>'skip_inheritance' AS boolean), false)
-                      OR COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false),
+                    'force_enrich',
+                    COALESCE(CAST(payload->>'force_enrich' AS boolean), false)
+                      OR COALESCE(CAST(payload->>'rerun_force_enrich' AS boolean), false)
                 )
                 ELSE CAST('{}' AS jsonb)
             END
@@ -105,6 +109,7 @@ def _strip_rerun_payload_expr() -> Any:
         - 'rerun_force_refetch'
         - 'rerun_include_pdfs_override'
         - 'rerun_skip_inheritance'
+        - 'rerun_force_enrich'
         """
     )
 
@@ -267,14 +272,21 @@ async def _enqueue_or_merge_queued_research(
     include_pdfs_override: bool,
     is_backfill: bool,
     skip_inheritance: bool,
-) -> int | None:
-    """Insert a queued mini_research job or atomically merge options into an existing one (F-02)."""
+    force_enrich: bool = False,
+) -> tuple[int | None, bool]:
+    """Insert a queued mini_research job or atomically merge options into an existing one (F-02,
+    GD-15).
+
+    Returns ``(job_id, was_inserted)`` where ``was_inserted`` is True iff PostgreSQL inserted a new
+    row (``xmax = 0``) rather than updating an already-queued row via ``ON CONFLICT DO UPDATE``.
+    """
     payload: dict[str, Any] = {
         "trigger_reason": trigger_reason,
         "force_refetch": force_refetch,
         "include_pdfs_override": include_pdfs_override,
         "is_backfill": is_backfill,
         "skip_inheritance": skip_inheritance,
+        "force_enrich": force_enrich,
     }
     stmt = postgresql.insert(Job).values(
         job_type="mini_research",
@@ -314,6 +326,9 @@ async def _enqueue_or_merge_queued_research(
             'skip_inheritance',
             COALESCE(CAST(jobs.payload->>'skip_inheritance' AS boolean), false)
               OR COALESCE(CAST(EXCLUDED.payload->>'skip_inheritance' AS boolean), false),
+            'force_enrich',
+            COALESCE(CAST(jobs.payload->>'force_enrich' AS boolean), false)
+              OR COALESCE(CAST(EXCLUDED.payload->>'force_enrich' AS boolean), false),
             'is_backfill',
             COALESCE(CAST(jobs.payload->>'is_backfill' AS boolean), false)
               AND COALESCE(CAST(EXCLUDED.payload->>'is_backfill' AS boolean), false)
@@ -331,8 +346,16 @@ async def _enqueue_or_merge_queued_research(
         },
         where=Job.status == "queued",
     )
-    result = await session.execute(stmt.returning(Job.id))
-    return result.scalar_one_or_none()
+    result = await session.execute(
+        stmt.returning(
+            Job.id,
+            sa.literal_column("(xmax = 0)", type_=sa.Boolean()).label("was_inserted"),
+        )
+    )
+    row = result.one_or_none()
+    if row is None:
+        return None, False
+    return int(row[0]), bool(row[1])
 
 
 async def mark_running_research_job_rerun(
@@ -344,8 +367,9 @@ async def mark_running_research_job_rerun(
     force_refetch: bool,
     include_pdfs_override: bool,
     skip_inheritance: bool = False,
+    force_enrich: bool = False,
 ) -> int | None:
-    """Atomically record merged rerun_* options on a running mini_research job (F-02)."""
+    """Atomically record merged rerun_* options on a running mini_research job (F-02, GD-15)."""
     sql = sa.text(
         """
         UPDATE jobs
@@ -373,7 +397,10 @@ async def mark_running_research_job_rerun(
                   OR CAST(:include_pdfs_override AS boolean),
                 'rerun_skip_inheritance',
                 COALESCE(CAST(payload->>'rerun_skip_inheritance' AS boolean), false)
-                  OR CAST(:skip_inheritance AS boolean)
+                  OR CAST(:skip_inheritance AS boolean),
+                'rerun_force_enrich',
+                COALESCE(CAST(payload->>'rerun_force_enrich' AS boolean), false)
+                  OR CAST(:force_enrich AS boolean)
             ),
             updated_at = now()
         WHERE job_type = 'mini_research'
@@ -391,9 +418,83 @@ async def mark_running_research_job_rerun(
             "force_refetch": force_refetch,
             "include_pdfs_override": include_pdfs_override,
             "skip_inheritance": skip_inheritance,
+            "force_enrich": force_enrich,
         },
     )
     return result.scalar_one_or_none()
+
+
+async def enqueue_or_merge_research_job_detailed(
+    session: AsyncSession,
+    *,
+    item_id: uuid.UUID,
+    feed_id: uuid.UUID | None,
+    trigger_reason: str = "feed_policy",
+    force_refetch: bool = False,
+    include_pdfs_override: bool = False,
+    is_backfill: bool = False,
+    skip_inheritance: bool = False,
+    force_enrich: bool = False,
+    run_id: uuid.UUID | None = None,
+    priority: int = 50,
+    max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
+) -> tuple[int | None, int | None, bool]:
+    """Enqueue mini_research or atomically merge options into any active queued/running job
+    (F-02, GD-15, L-07).
+
+    Returns ``(queued_or_merged_job_id, rerun_marked_running_job_id, was_inserted)``.
+    ``was_inserted`` is True only when a brand-new queued row was inserted (not merged into an
+    already-queued row).
+    """
+    dedupe_key = f"item:{item_id}"
+    queued_id, was_inserted = await _enqueue_or_merge_queued_research(
+        session,
+        dedupe_key=dedupe_key,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+        is_backfill=is_backfill,
+        skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
+    )
+    if queued_id is not None:
+        return queued_id, None, was_inserted
+
+    running_id = await mark_running_research_job_rerun(
+        session,
+        dedupe_key=dedupe_key,
+        priority=priority,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+        skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
+    )
+    if running_id is not None:
+        return None, running_id, False
+
+    # Running job finished right between statements; retry insert/merge once
+    retry_id, retry_inserted = await _enqueue_or_merge_queued_research(
+        session,
+        dedupe_key=dedupe_key,
+        feed_id=feed_id,
+        item_id=item_id,
+        run_id=run_id,
+        priority=priority,
+        max_attempts=max_attempts,
+        trigger_reason=trigger_reason,
+        force_refetch=force_refetch,
+        include_pdfs_override=include_pdfs_override,
+        is_backfill=is_backfill,
+        skip_inheritance=skip_inheritance,
+        force_enrich=force_enrich,
+    )
+    return retry_id, None, retry_inserted
 
 
 async def enqueue_or_merge_research_job(
@@ -406,60 +507,31 @@ async def enqueue_or_merge_research_job(
     include_pdfs_override: bool = False,
     is_backfill: bool = False,
     skip_inheritance: bool = False,
+    force_enrich: bool = False,
     run_id: uuid.UUID | None = None,
     priority: int = 50,
     max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
 ) -> tuple[int | None, int | None]:
-    """Enqueue mini_research or atomically merge options into any active queued/running job (F-02).
+    """Enqueue mini_research or atomically merge options into any active queued/running job
+    (F-02, GD-15).
 
     Returns (queued_or_merged_job_id, rerun_marked_running_job_id).
     """
-    dedupe_key = f"item:{item_id}"
-    queued_id = await _enqueue_or_merge_queued_research(
+    queued_id, running_id, _was_inserted = await enqueue_or_merge_research_job_detailed(
         session,
-        dedupe_key=dedupe_key,
-        feed_id=feed_id,
         item_id=item_id,
-        run_id=run_id,
-        priority=priority,
-        max_attempts=max_attempts,
+        feed_id=feed_id,
         trigger_reason=trigger_reason,
         force_refetch=force_refetch,
         include_pdfs_override=include_pdfs_override,
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
-    )
-    if queued_id is not None:
-        return queued_id, None
-
-    running_id = await mark_running_research_job_rerun(
-        session,
-        dedupe_key=dedupe_key,
-        priority=priority,
-        trigger_reason=trigger_reason,
-        force_refetch=force_refetch,
-        include_pdfs_override=include_pdfs_override,
-        skip_inheritance=skip_inheritance,
-    )
-    if running_id is not None:
-        return None, running_id
-
-    # Running job finished right between statements; retry insert/merge once
-    retry_id = await _enqueue_or_merge_queued_research(
-        session,
-        dedupe_key=dedupe_key,
-        feed_id=feed_id,
-        item_id=item_id,
+        force_enrich=force_enrich,
         run_id=run_id,
         priority=priority,
         max_attempts=max_attempts,
-        trigger_reason=trigger_reason,
-        force_refetch=force_refetch,
-        include_pdfs_override=include_pdfs_override,
-        is_backfill=is_backfill,
-        skip_inheritance=skip_inheritance,
     )
-    return retry_id, None
+    return queued_id, running_id
 
 
 async def claim_next_job(

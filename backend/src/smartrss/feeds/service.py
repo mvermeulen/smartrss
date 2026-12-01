@@ -20,6 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.db.models import DEFAULT_RESEARCH_POLICY, AppSettings, Category, Feed
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.feedback import (
+    FeedInstructionsBudgetExceededError,
+    validate_feed_instructions_budget,
+)
 from smartrss.domain.opml import OpmlParseError, OpmlSubscription, export_opml, parse_opml
 from smartrss.domain.sync_merge import (
     apply_feed_status_transition,
@@ -27,6 +31,10 @@ from smartrss.domain.sync_merge import (
     parse_field_timestamp,
 )
 from smartrss.domain.url_canon import canonicalize_url, default_title_from_url
+from smartrss.feedback.service import (
+    load_active_feed_instruction_texts,
+    maybe_record_fetch_pdfs_audit,
+)
 from smartrss.jobs.queue import enqueue_job
 from smartrss.security.safe_http import SafeHttpError, SSRFPolicy, validate_feed_url_syntax
 
@@ -195,7 +203,8 @@ async def list_feeds_query(
     return list((await session.execute(stmt)).scalars().all())
 
 
-def _reactivate_or_raise(
+async def _reactivate_or_raise(
+    session: AsyncSession,
     existing: Feed,
     *,
     now: datetime,
@@ -207,10 +216,21 @@ def _reactivate_or_raise(
     research_policy: dict[str, Any] | None,
     curation_instructions: str,
     fields_set: Collection[str],
+    device_id: uuid.UUID | None = None,
 ) -> Feed:
     """Reactivate an unsubscribed feed preserving unspecified fields (D3), or raise conflict."""
     if existing.status != "unsubscribed":
         raise FeedAlreadySubscribedError(existing.id, existing.status, existing.feed_url)
+
+    # GD-01-F1: Enforce write-time 450-token budget under Feed FOR UPDATE before mutating anything
+    if curation_instructions and curation_instructions != existing.curation_instructions:
+        active_notes = await load_active_feed_instruction_texts(session, existing.id)
+        try:
+            validate_feed_instructions_budget(curation_instructions, active_notes)
+        except (FeedInstructionsBudgetExceededError, ValueError) as exc:
+            raise FeedValidationError(str(exc)) from exc
+
+    old_fetch_pdfs = bool((existing.research_policy or {}).get("fetch_pdfs", False))
 
     field_ts = dict(existing.field_updated_at or {})
     apply_feed_status_transition(existing, "active", now)
@@ -236,6 +256,16 @@ def _reactivate_or_raise(
             field_ts, existing.research_policy, new_rp, now, existing.created_at
         )
         existing.research_policy = new_rp
+        maybe_record_fetch_pdfs_audit(
+            session,
+            feed_id=existing.id,
+            old_value=old_fetch_pdfs,
+            new_value=bool(new_rp.get("fetch_pdfs", False)),
+            source="reactivate",
+            effective_ts=now,
+            server_now=now,
+            device_id=device_id,
+        )
     if curation_instructions and curation_instructions != existing.curation_instructions:
         existing.curation_instructions = curation_instructions
         existing.config_version += 1
@@ -259,6 +289,7 @@ async def create_or_reactivate_feed(
     research_policy: dict[str, Any] | None = None,
     curation_instructions: str = "",
     fields_set: Collection[str] = (),
+    device_id: uuid.UUID | None = None,
 ) -> tuple[Feed, bool]:
     """Create a new feed or reactivate an unsubscribed feed. Caller owns session.commit() (C6).
 
@@ -267,6 +298,14 @@ async def create_or_reactivate_feed(
     """
     if category_id is not None and category_name is not None:
         raise FeedValidationError("Pass either category_id or category_name, not both")
+
+    # GD-01-F1: Reject oversized standing instructions up front (and re-check with active notes on
+    # reactivation)
+    if curation_instructions:
+        try:
+            validate_feed_instructions_budget(curation_instructions, ())
+        except (FeedInstructionsBudgetExceededError, ValueError) as exc:
+            raise FeedValidationError(str(exc)) from exc
 
     # 1. Validate URL + DNS strictly BEFORE acquiring any DB row locks (C1, E-10-F1)
     cleaned_url = await validate_feed_url(ssrf_policy, feed_url)
@@ -330,7 +369,8 @@ async def create_or_reactivate_feed(
     ).scalar_one_or_none()
 
     if existing is not None:
-        feed = _reactivate_or_raise(
+        feed = await _reactivate_or_raise(
+            session,
             existing,
             now=now,
             user_title=user_title,
@@ -341,6 +381,7 @@ async def create_or_reactivate_feed(
             research_policy=research_policy,
             curation_instructions=curation_instructions,
             fields_set=fields_set,
+            device_id=device_id,
         )
         reactivated = True
     else:
@@ -352,6 +393,9 @@ async def create_or_reactivate_feed(
         else:
             final_title = default_title_from_url(cleaned_url)
 
+        initial_rp = (
+            dict(research_policy) if research_policy is not None else dict(DEFAULT_RESEARCH_POLICY)
+        )
         feed = Feed(
             id=uuid.uuid4(),
             category_id=resolved_category_id,
@@ -365,11 +409,7 @@ async def create_or_reactivate_feed(
             initial_backfill_done=False,
             expiration_days_override=expiration_days_override,
             fetch_full_text=fetch_full_text,
-            research_policy=(
-                dict(research_policy)
-                if research_policy is not None
-                else dict(DEFAULT_RESEARCH_POLICY)
-            ),
+            research_policy=initial_rp,
             curation_instructions=curation_instructions,
             field_updated_at=field_ts,
             config_version=1,
@@ -382,6 +422,17 @@ async def create_or_reactivate_feed(
                 session.add(feed)
                 await session.flush()
             reactivated = False
+            # GD-09: Record audit event if newly created feed opts into fetch_pdfs=True
+            maybe_record_fetch_pdfs_audit(
+                session,
+                feed_id=feed.id,
+                old_value=False,
+                new_value=bool(initial_rp.get("fetch_pdfs", False)),
+                source="create",
+                effective_ts=now,
+                server_now=now,
+                device_id=device_id,
+            )
         except IntegrityError:
             winner = (
                 await session.execute(
@@ -390,7 +441,8 @@ async def create_or_reactivate_feed(
             ).scalar_one_or_none()
             if winner is None:
                 raise
-            feed = _reactivate_or_raise(
+            feed = await _reactivate_or_raise(
+                session,
                 winner,
                 now=now,
                 user_title=user_title,
@@ -401,6 +453,7 @@ async def create_or_reactivate_feed(
                 research_policy=research_policy,
                 curation_instructions=curation_instructions,
                 fields_set=fields_set,
+                device_id=device_id,
             )
             reactivated = True
 

@@ -402,6 +402,30 @@ export function ItemList({
                         Archive
                       </span>
                     )}
+                    {item.user_feedback && (
+                      <span
+                        data-testid="item-feedback-badge"
+                        aria-label={
+                          item.user_feedback.feedback_type === "thumbs_up"
+                            ? "Rated useful"
+                            : "Rated not relevant"
+                        }
+                        title={
+                          item.user_feedback.reason_text
+                            ? `${item.user_feedback.feedback_type === "thumbs_up" ? "Useful" : "Not relevant"}: ${item.user_feedback.reason_text}`
+                            : item.user_feedback.feedback_type === "thumbs_up"
+                              ? "Rated useful"
+                              : "Rated not relevant"
+                        }
+                        className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-medium ${
+                          item.user_feedback.feedback_type === "thumbs_up"
+                            ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
+                            : "bg-rose-100 text-rose-900 dark:bg-rose-900/40 dark:text-rose-200"
+                        }`}
+                      >
+                        {item.user_feedback.feedback_type === "thumbs_up" ? "👍" : "👎"}
+                      </span>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <span className="text-[11px] text-slate-400">
@@ -540,6 +564,19 @@ export function ItemList({
                           <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
                             {childFeed}
                           </span>
+                          {child.user_feedback && (
+                            <span
+                              data-testid="item-feedback-badge"
+                              aria-label={
+                                child.user_feedback.feedback_type === "thumbs_up"
+                                  ? "Rated useful"
+                                  : "Rated not relevant"
+                              }
+                              className="shrink-0 text-[10px]"
+                            >
+                              {child.user_feedback.feedback_type === "thumbs_up" ? "👍" : "👎"}
+                            </span>
+                          )}
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
                           <span className="text-[10px] text-slate-400">

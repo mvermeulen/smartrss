@@ -51,8 +51,9 @@ async def test_alembic_upgrade_downgrade_upgrade_on_scratch_db(
                 cap = conn.execute(
                     sa.text("SELECT backfill_cap FROM app_settings WHERE id = 1")
                 ).scalar_one()
-                # 0004 emits seq=1..2, 0005 emits seq=3, 0007 emits app_settings upsert (seq=4)
-                assert seq == 4
+                # 0004 emits seq=1..2, 0005 emits seq=3, 0007 emits seq=4, 0008 emits app_settings
+                # upsert (seq=5)
+                assert seq == 5
                 assert cap == 10
         finally:
             verify_engine.dispose()

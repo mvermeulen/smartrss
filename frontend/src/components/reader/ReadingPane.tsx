@@ -1,11 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SmartRSSApiClient } from "../../api/client";
+import {
+  estimateEffectiveFeedInstructionsTokens,
+  FEED_INSTRUCTIONS_BUDGET_TOKENS,
+  MAX_ACTIVE_FEED_INSTRUCTIONS,
+} from "../../api/normalize";
 import type { LocalItemRecord } from "../../db/schema";
 import { safeExternalHref } from "../../security/urlSafety";
 import type { ItemResponse, SearchItemDTO } from "../../types/api";
 import type {
   FeedMutableField,
   FeedStatus,
+  ItemVoteFeedbackType,
   ResearchSourceDTO,
   SyncAppSettingsDTO,
   SyncCategoryDTO,
@@ -13,6 +19,32 @@ import type {
   SyncFeedDTO,
 } from "../../types/sync";
 import { SafeHtml } from "./SafeHtml";
+
+const POSITIVE_REASON_CHIPS: readonly string[] = [
+  "Deep technical detail",
+  "Primary source / paper",
+  "Core topic",
+  "Actionable insight",
+];
+
+const NEGATIVE_REASON_CHIPS: readonly string[] = [
+  "Clickbait / shallow",
+  "Off-topic",
+  "Marketing / press release",
+  "Repetitive",
+];
+
+function formatRatedTime(iso: string): string {
+  const diffMs = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(diffMs) || diffMs < 60_000) return "just now";
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d ago`;
+  return iso.slice(0, 10);
+}
 
 function formatSourceTypeBadge(sourceType: string): string {
   switch (sourceType.toLowerCase()) {
@@ -61,6 +93,10 @@ export function ReadingPane({
   onSelectItemId,
   onMarkClusterRead,
   onSplitFromCluster,
+  onSubmitFeedback,
+  onAddFeedNote,
+  onArchiveFeedNote,
+  feedNotesOpenTrigger,
   onSyncAfterOnlineWrite,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
@@ -85,6 +121,10 @@ export function ReadingPane({
   onSelectItemId?: (itemId: string) => void;
   onMarkClusterRead?: (itemIds: string[], title: string) => void;
   onSplitFromCluster?: (itemId: string, sourceClusterId: string, title: string) => void;
+  onSubmitFeedback?: (feedbackType: ItemVoteFeedbackType, reasonText: string | null) => void;
+  onAddFeedNote?: (feed: SyncFeedDTO, reasonText: string) => void;
+  onArchiveFeedNote?: (feed: SyncFeedDTO, noteId: string) => void;
+  feedNotesOpenTrigger?: number;
   onSyncAfterOnlineWrite?: () => Promise<void>;
 }) {
   const [bodyTab, setBodyTab] = useState<"summary" | "excerpt" | "extracted">("summary");
@@ -95,6 +135,16 @@ export function ReadingPane({
   const [reEnrichBusy, setReEnrichBusy] = useState(false);
   const [digDeeperBusy, setDigDeeperBusy] = useState(false);
   const [reEnrichToast, setReEnrichToast] = useState<string | null>(null);
+  const [reasonDraft, setReasonDraft] = useState("");
+  const [feedNotesOpen, setFeedNotesOpen] = useState(false);
+  const [newFeedNoteText, setNewFeedNoteText] = useState("");
+  const [reEnrichBatchBusy, setReEnrichBatchBusy] = useState(false);
+  const [digDeeperPendingForItem, setDigDeeperPendingForItem] = useState<{
+    itemId: string;
+    prevEnrichedAt: string | null;
+  } | null>(null);
+  const [noSourcesFoundItemId, setNoSourcesFoundItemId] = useState<string | null>(null);
+  const feedNoteInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setBodyTab("summary");
@@ -102,7 +152,38 @@ export function ReadingPane({
     setFullError(null);
     setFeedMenuOpen(false);
     setReEnrichToast(null);
+    setNewFeedNoteText("");
+    setNoSourcesFoundItemId(null);
+    setDigDeeperPendingForItem(null);
   }, [item?.id]);
+
+  useEffect(() => {
+    setReasonDraft(item?.user_feedback?.reason_text ?? "");
+  }, [item?.id, item?.user_feedback?.reason_text, item?.user_feedback?.feedback_type]);
+
+  useEffect(() => {
+    if (feedNotesOpenTrigger && feedNotesOpenTrigger > 0 && item && feed) {
+      setFeedNotesOpen(true);
+      window.setTimeout(() => {
+        feedNoteInputRef.current?.focus();
+      }, 0);
+    }
+  }, [feedNotesOpenTrigger, item, feed]);
+
+  useEffect(() => {
+    if (
+      digDeeperPendingForItem &&
+      item &&
+      item.id === digDeeperPendingForItem.itemId &&
+      item.enrichment?.created_at &&
+      item.enrichment.created_at !== digDeeperPendingForItem.prevEnrichedAt
+    ) {
+      if ((item.research_sources?.length ?? 0) === 0) {
+        setNoSourcesFoundItemId(item.id);
+      }
+      setDigDeeperPendingForItem(null);
+    }
+  }, [digDeeperPendingForItem, item]);
 
   if (!item) {
     return (
@@ -140,19 +221,29 @@ export function ReadingPane({
     }
   };
 
+  const hasFailedOrSkippedSources = (item.research_sources ?? []).some(
+    (s) => s.fetch_status === "failed" || s.fetch_status === "skipped_guardrail",
+  );
+
   const handleReEnrich = async () => {
     if (!apiClient || !isOnline) return;
     setReEnrichBusy(true);
     setReEnrichToast(null);
     try {
       const res = await apiClient.reEnrichItem(item.id);
+      let baseMsg: string;
       if (res.after_running_job !== null) {
-        setReEnrichToast("Queued to run after current enrichment finishes.");
+        baseMsg = "Queued to re-summarize after current enrichment finishes.";
       } else if (res.queued) {
-        setReEnrichToast("Re-enrichment queued.");
+        baseMsg = "Re-summarization queued.";
       } else {
-        setReEnrichToast("Enrichment is already queued.");
+        baseMsg = "Re-summarization is already queued.";
       }
+      if (hasFailedOrSkippedSources) {
+        baseMsg +=
+          " Tip: existing failed/skipped sources are not re-fetched — use Dig Deeper to retry fetching primary sources.";
+      }
+      setReEnrichToast(baseMsg);
     } catch (err) {
       setReEnrichToast(err instanceof Error ? err.message : String(err));
     } finally {
@@ -162,14 +253,19 @@ export function ReadingPane({
 
   const researchDisabledGlobally = appSettings?.research_enabled === false;
 
-  const handleDigDeeper = async (includePdfs = false) => {
+  const handleDigDeeper = async (includePdfs = true) => {
     if (!apiClient || !isOnline || researchDisabledGlobally) return;
     setDigDeeperBusy(true);
     setReEnrichToast(null);
+    setNoSourcesFoundItemId(null);
     try {
       const res = await apiClient.triggerItemResearch(item.id, {
         force_refetch: true,
         include_pdfs: includePdfs,
+      });
+      setDigDeeperPendingForItem({
+        itemId: item.id,
+        prevEnrichedAt: item.enrichment?.created_at ?? null,
       });
       if (res.status === "rerun_marked") {
         setReEnrichToast("Research rerun queued — will update primary-source synthesis shortly.");
@@ -181,6 +277,30 @@ export function ReadingPane({
       setReEnrichToast(err instanceof Error ? err.message : String(err));
     } finally {
       setDigDeeperBusy(false);
+    }
+  };
+
+  const handleReEnrichItemAndUnread = async () => {
+    if (!apiClient || !isOnline || !feed) return;
+    setReEnrichBatchBusy(true);
+    setReEnrichToast(null);
+    try {
+      const [itemRes, feedRes] = await Promise.all([
+        apiClient.reEnrichItem(item.id),
+        apiClient.reEnrichFeedUnread(feed.id, 50),
+      ]);
+      const itemPart =
+        itemRes.queued || itemRes.after_running_job !== null
+          ? "Queued this item"
+          : "This item already queued";
+      setReEnrichToast(
+        `${itemPart} plus ${feedRes.enqueued_count} unread item(s) in "${feed.title}" for re-enrichment (${feedRes.already_active_count} already active).`,
+      );
+      void onSyncAfterOnlineWrite?.();
+    } catch (err) {
+      setReEnrichToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReEnrichBatchBusy(false);
     }
   };
 
@@ -271,6 +391,19 @@ export function ReadingPane({
                   </span>
                 )}
                 {statusBadge}
+                {(src.fetch_status === "failed" || src.fetch_status === "skipped_guardrail") &&
+                  isOnline &&
+                  !researchDisabledGlobally && (
+                    <button
+                      type="button"
+                      data-testid={`retry-source-dig-deeper-btn-${i}`}
+                      disabled={digDeeperBusy}
+                      onClick={() => void handleDigDeeper(true)}
+                      className="rounded border border-sky-400 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-700 dark:bg-sky-950 dark:text-sky-200"
+                    >
+                      Retry with Dig Deeper
+                    </button>
+                  )}
                 {isPdfSkippedOff && (
                   <span className="flex flex-wrap items-center gap-1.5 text-[10px] text-amber-800 dark:text-amber-300">
                     <span>PDF skipped (feed PDF fetching is off)</span>
@@ -367,13 +500,13 @@ export function ReadingPane({
             disabled={!isOnline || reEnrichBusy}
             title={
               isOnline
-                ? "Queue priority LLM re-enrichment for this item"
-                : "Connect to home LAN to trigger re-enrichment"
+                ? "Re-run AI summary and tier using existing sources (does not re-fetch links)"
+                : "Connect to home LAN to trigger re-summarization"
             }
             onClick={() => void handleReEnrich()}
             className="rounded-md border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
           >
-            {reEnrichBusy ? "Queuing…" : "Re-enrich"}
+            {reEnrichBusy ? "Queuing…" : "Re-summarize"}
           </button>
           <button
             type="button"
@@ -384,10 +517,10 @@ export function ReadingPane({
                 ? "Requires server connection"
                 : researchDisabledGlobally
                   ? "Mini-research is disabled in Settings"
-                  : "Fetch primary sources (papers, docs, repos) and synthesize context"
+                  : "Fetch primary sources (papers, docs, repos, incl. PDFs) and re-summarize"
             }
-            onClick={() => void handleDigDeeper(false)}
-            className="rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200 dark:hover:bg-sky-900"
+            onClick={() => void handleDigDeeper(true)}
+            className="rounded-md border border-sky-400 bg-sky-100 px-2.5 py-1 font-semibold text-sky-950 hover:bg-sky-200 disabled:opacity-40 dark:border-sky-700 dark:bg-sky-900/70 dark:text-sky-100 dark:hover:bg-sky-800"
           >
             {digDeeperBusy ? "Researching…" : "Dig Deeper"}
           </button>
@@ -585,13 +718,13 @@ export function ReadingPane({
                 disabled={!isOnline || reEnrichBusy}
                 title={
                   isOnline
-                    ? "Retry AI enrichment for this item"
-                    : "Connect to home LAN to trigger re-enrichment"
+                    ? "Re-run AI summary and tier using existing sources (does not re-fetch links)"
+                    : "Connect to home LAN to trigger re-summarization"
                 }
                 onClick={() => void handleReEnrich()}
                 className="rounded border border-rose-300 bg-white px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-40 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
               >
-                Re-enrich
+                Re-summarize
               </button>
             </div>
             {item.enrichment.error_summary && (
@@ -677,6 +810,15 @@ export function ReadingPane({
             {item.research_sources &&
               item.research_sources.length > 0 &&
               renderResearchSourcesList(item.research_sources)}
+            {(item.enrichment.calibration_examples_count ?? 0) > 0 && (
+              <div
+                data-testid="enrichment-calibration-badge"
+                className="mt-2.5 border-t border-sky-200/80 pt-1.5 text-[11px] text-slate-600 dark:border-sky-900/80 dark:text-slate-400"
+              >
+                Calibrated with {item.enrichment.calibration_examples_count} example
+                {item.enrichment.calibration_examples_count === 1 ? "" : "s"}
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -688,6 +830,315 @@ export function ReadingPane({
             )}
           </>
         )}
+
+        {noSourcesFoundItemId === item.id && (item.research_sources?.length ?? 0) === 0 && (
+          <p
+            data-testid="dig-deeper-no-sources-notice"
+            className="mt-2 text-xs italic text-slate-500 dark:text-slate-400"
+          >
+            No primary sources found for this item.
+          </p>
+        )}
+
+        {/* 1g Separated Curation Feedback Strip + Inline Feed Notes Drawer (GD-01, GD-08, GD-13) */}
+        {(() => {
+          const currentVote = item.user_feedback?.feedback_type ?? null;
+          const activeNotes = feed?.active_feed_instructions ?? [];
+          const activeNoteTexts = activeNotes.map((n) => n.reason_text);
+          const usedTokens = feed
+            ? estimateEffectiveFeedInstructionsTokens(feed.curation_instructions, activeNoteTexts)
+            : 0;
+          const remainingTokens = Math.max(0, FEED_INSTRUCTIONS_BUDGET_TOKENS - usedTokens);
+          const trimmedNewNote = newFeedNoteText.trim();
+          const projectedTokens =
+            feed && trimmedNewNote
+              ? estimateEffectiveFeedInstructionsTokens(feed.curation_instructions, [
+                  ...activeNoteTexts,
+                  trimmedNewNote,
+                ])
+              : usedTokens;
+          const noteCapReached = activeNotes.length >= MAX_ACTIVE_FEED_INSTRUCTIONS;
+          const noteOverBudget = projectedTokens > FEED_INSTRUCTIONS_BUDGET_TOKENS;
+          const canAddFeedNote = Boolean(
+            feed && onAddFeedNote && trimmedNewNote && !noteCapReached && !noteOverBudget,
+          );
+          const reasonChips =
+            currentVote === "thumbs_up"
+              ? POSITIVE_REASON_CHIPS
+              : currentVote === "thumbs_down"
+                ? NEGATIVE_REASON_CHIPS
+                : [];
+
+          const handleVoteClick = (target: "thumbs_up" | "thumbs_down") => {
+            if (!onSubmitFeedback) return;
+            if (currentVote === target) {
+              onSubmitFeedback("clear_vote", null);
+            } else {
+              onSubmitFeedback(target, null);
+            }
+          };
+
+          const handleReasonChipClick = (chip: string) => {
+            if (!onSubmitFeedback || !currentVote) return;
+            const nextReason = reasonDraft === chip ? "" : chip;
+            setReasonDraft(nextReason);
+            onSubmitFeedback(currentVote, nextReason || null);
+          };
+
+          const handleSaveReason = () => {
+            if (!onSubmitFeedback || !currentVote) return;
+            onSubmitFeedback(currentVote, reasonDraft.trim() || null);
+          };
+
+          const handleSubmitFeedNote = () => {
+            if (!feed || !onAddFeedNote || !canAddFeedNote) return;
+            onAddFeedNote(feed, trimmedNewNote);
+            setNewFeedNoteText("");
+          };
+
+          return (
+            <section
+              aria-label="Curation feedback"
+              data-testid="curation-feedback-strip"
+              className="mt-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3 text-xs dark:border-slate-800 dark:bg-slate-900/60"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    Curation Feedback
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="feedback-thumbs-up-btn"
+                    aria-pressed={currentVote === "thumbs_up"}
+                    disabled={!onSubmitFeedback}
+                    onClick={() => handleVoteClick("thumbs_up")}
+                    className={`rounded-md border px-2 py-1 font-medium transition-colors ${
+                      currentVote === "thumbs_up"
+                        ? "border-emerald-500 bg-emerald-100 text-emerald-950 dark:border-emerald-600 dark:bg-emerald-900/60 dark:text-emerald-100"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-emerald-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-emerald-950/40"
+                    }`}
+                  >
+                    👍 Useful (u)
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="feedback-thumbs-down-btn"
+                    aria-pressed={currentVote === "thumbs_down"}
+                    disabled={!onSubmitFeedback}
+                    onClick={() => handleVoteClick("thumbs_down")}
+                    className={`rounded-md border px-2 py-1 font-medium transition-colors ${
+                      currentVote === "thumbs_down"
+                        ? "border-rose-500 bg-rose-100 text-rose-950 dark:border-rose-600 dark:bg-rose-900/60 dark:text-rose-100"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-rose-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-rose-950/40"
+                    }`}
+                  >
+                    👎 Not relevant (d)
+                  </button>
+                  {item.user_feedback && (
+                    <span
+                      data-testid="feedback-rated-timestamp"
+                      title={new Date(item.user_feedback.created_at).toLocaleString()}
+                      className="text-[11px] text-slate-500 dark:text-slate-400"
+                    >
+                      Rated {formatRatedTime(item.user_feedback.created_at)}
+                    </span>
+                  )}
+                </div>
+
+                {feed && (
+                  <button
+                    type="button"
+                    data-testid="feed-notes-toggle-btn"
+                    aria-expanded={feedNotesOpen}
+                    onClick={() => setFeedNotesOpen((v) => !v)}
+                    className={`rounded-md border px-2 py-1 font-medium ${
+                      feedNotesOpen
+                        ? "border-indigo-400 bg-indigo-50 text-indigo-900 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    Feed Notes (n){" "}
+                    <span
+                      data-testid="feed-notes-count-badge"
+                      className="ml-1 rounded bg-slate-200 px-1 py-0.2 font-mono text-[10px] dark:bg-slate-800"
+                    >
+                      {activeNotes.length}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {currentVote && (
+                <div className="mt-2 space-y-1.5 border-t border-slate-200/80 pt-2 dark:border-slate-800">
+                  <div className="flex flex-wrap gap-1">
+                    {reasonChips.map((chip) => {
+                      const active = reasonDraft.trim() === chip;
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          data-testid={`feedback-reason-chip-${chip.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
+                          onClick={() => handleReasonChipClick(chip)}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] ${
+                            active
+                              ? "border-sky-500 bg-sky-100 font-medium text-sky-900 dark:border-sky-600 dark:bg-sky-900/60 dark:text-sky-100"
+                              : "border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={500}
+                      data-testid="feedback-reason-input"
+                      value={reasonDraft}
+                      onChange={(e) => setReasonDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleSaveReason();
+                        }
+                      }}
+                      placeholder="Optional short reason for future calibration…"
+                      className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <button
+                      type="button"
+                      data-testid="feedback-save-reason-btn"
+                      onClick={handleSaveReason}
+                      className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Save reason
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {feed && feedNotesOpen && (
+                <div
+                  data-testid="feed-notes-drawer"
+                  className="mt-2.5 space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-800"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Active Feed Notes for {feed.title}
+                    </span>
+                    <span
+                      data-testid="feed-notes-budget-meter"
+                      className={`font-mono text-[11px] ${
+                        noteOverBudget || usedTokens > FEED_INSTRUCTIONS_BUDGET_TOKENS
+                          ? "font-semibold text-rose-600 dark:text-rose-400"
+                          : "text-slate-500"
+                      }`}
+                    >
+                      {usedTokens} / {FEED_INSTRUCTIONS_BUDGET_TOKENS} tokens used •{" "}
+                      {remainingTokens} remaining
+                    </span>
+                  </div>
+
+                  {activeNotes.length === 0 ? (
+                    <p className="text-[11px] italic text-slate-500">
+                      No active feed notes yet. Add a concise rule below (works offline).
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeNotes.map((note) => (
+                        <span
+                          key={note.id}
+                          data-testid={`feed-note-chip-${note.id}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
+                        >
+                          <span>{note.reason_text}</span>
+                          {onArchiveFeedNote && (
+                            <button
+                              type="button"
+                              aria-label={`Archive note: ${note.reason_text}`}
+                              data-testid={`archive-feed-note-btn-${note.id}`}
+                              onClick={() => onArchiveFeedNote(feed, note.id)}
+                              className="ml-0.5 rounded px-1 font-bold text-indigo-700 hover:bg-indigo-200 dark:text-indigo-300 dark:hover:bg-indigo-900"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={feedNoteInputRef}
+                      type="text"
+                      maxLength={500}
+                      data-testid="add-feed-note-input"
+                      value={newFeedNoteText}
+                      onChange={(e) => setNewFeedNoteText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && canAddFeedNote) {
+                          e.preventDefault();
+                          handleSubmitFeedNote();
+                        }
+                      }}
+                      placeholder="e.g. Skip sponsored digests; prioritize benchmarks"
+                      className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <button
+                      type="button"
+                      data-testid="add-feed-note-btn"
+                      disabled={!canAddFeedNote}
+                      onClick={handleSubmitFeedNote}
+                      className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                    >
+                      Add Note
+                    </button>
+                  </div>
+
+                  {noteCapReached && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      Maximum of {MAX_ACTIVE_FEED_INSTRUCTIONS} active notes reached. Archive or
+                      promote notes in Feeds first.
+                    </p>
+                  )}
+                  {noteOverBudget && (
+                    <p
+                      data-testid="feed-notes-budget-error"
+                      className="text-[11px] text-rose-600 dark:text-rose-400"
+                    >
+                      Adding this note would use {projectedTokens} /{" "}
+                      {FEED_INSTRUCTIONS_BUDGET_TOKENS} tokens. Shorten the note or archive/promote
+                      existing notes first.
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] text-slate-500">
+                      Notes apply automatically to new items; re-enrich to apply immediately.
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="re-enrich-item-and-unread-btn"
+                      disabled={!isOnline || reEnrichBatchBusy}
+                      title={
+                        isOnline
+                          ? "Queue re-enrichment for this item plus unread items in this feed"
+                          : "Connect to home LAN to re-enrich items"
+                      }
+                      onClick={() => void handleReEnrichItemAndUnread()}
+                      className="rounded border border-sky-300 bg-sky-50 px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"
+                    >
+                      {reEnrichBatchBusy ? "Queuing…" : "Re-enrich this item + unread"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
         {/* Content body view selector */}
         <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">

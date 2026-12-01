@@ -247,6 +247,8 @@ async def test_1b_t05_push_idempotency_payload_hash_concurrent_retry_and_expired
                     "client_timestamp": t_mut,
                     "type": "item_feedback",
                     "item_id": str(item_1),
+                    "feedback_type": "thumbs_up",
+                    "reason_text": "Solid analysis",
                 },
                 {
                     "client_mutation_id": mid_clock_skew,
@@ -279,12 +281,12 @@ async def test_1b_t05_push_idempotency_payload_hash_concurrent_retry_and_expired
     assert res1[2]["outcome"] == "applied"
     assert res1[3]["outcome"] == "rejected"
     assert res1[3]["reason"] == "mutation_id_conflict"
-    assert res1[4]["outcome"] == "rejected"
-    assert res1[4]["reason"] == "unsupported_mutation_type"
+    assert res1[4]["outcome"] == "applied"
     assert res1[5]["outcome"] == "rejected"
     assert res1[5]["reason"] == "clock_skew"
     assert res1[5]["current_entity_type"] == "item"
     assert "raw_summary" not in res1[5]["current_entity"]
+    assert res1[5]["current_entity"]["user_feedback"]["feedback_type"] == "thumbs_up"
     assert res1[6]["outcome"] == "rejected"
     assert res1[6]["reason"] == "entity_not_found"
     assert res1[6]["current_entity"] is None

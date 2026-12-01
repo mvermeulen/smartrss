@@ -335,6 +335,7 @@ async def _load_batch_enrichment_and_tags(
             "error_summary": (
                 sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
             ),
+            "calibration_examples_count": len(enr.calibration_example_item_ids or []),
             "created_at": enr.created_at,
         }
 

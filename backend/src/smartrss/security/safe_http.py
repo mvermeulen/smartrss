@@ -78,8 +78,12 @@ class SSRFConnectionError(SafeHttpError):
     """Raised when DNS resolution, TCP connect, TLS handshake, or network I/O fails."""
 
 
-class SafeHttpTimeoutError(SafeHttpError):
-    """Raised when an outbound HTTP connect, read, write, or pool operation times out."""
+class SafeHttpTimeoutError(SafeHttpError, TimeoutError):
+    """Raised when an outbound HTTP connect, read, write, stall, or wall-clock operation times
+    out."""
+
+
+SSRFFetchTimeoutError = SafeHttpTimeoutError
 
 
 class TooManyRedirectsError(SafeHttpError):
@@ -441,17 +445,101 @@ def _check_pdf_magic_prefix(chunks: list[bytes], *, total_bytes: int, eof: bool)
     return True
 
 
+def _format_transfer_progress(received_bytes: int, total_bytes: int | None) -> str:
+    """Format human-readable transfer progress for timeout errors (TR-06)."""
+
+    def _fmt(n: int) -> str:
+        if n >= 1024 * 1024:
+            return f"{n / (1024 * 1024):.1f} MB"
+        if n >= 1024:
+            return f"{n / 1024:.1f} KB"
+        return f"{n} B"
+
+    if total_bytes is not None and total_bytes > 0:
+        if total_bytes >= 1024 * 1024:
+            recv_mb = received_bytes / (1024 * 1024)
+            tot_mb = total_bytes / (1024 * 1024)
+            return f"{recv_mb:.1f} of {tot_mb:.1f} MB received"
+        return f"{_fmt(received_bytes)} of {_fmt(total_bytes)} received"
+    return f"{_fmt(received_bytes)} received"
+
+
+async def _iter_raw_with_stall_timeout(
+    response: httpx.Response,
+    *,
+    stall_timeout: float | None,
+    wall_timeout: float | None = None,
+    progress_state: dict[str, int | None],
+    started_at: float,
+    clock: Callable[[], float],
+) -> AsyncIterator[bytes]:
+    """Iterate response raw chunks resetting idle stall timer on every chunk (TR-06)."""
+    if response.is_stream_consumed:
+        data = response.content
+        if data:
+            progress_state["received"] = int(progress_state.get("received") or 0) + len(data)
+            yield data
+        return
+    aiter = response.aiter_raw().__aiter__()
+    while True:
+        if wall_timeout is not None and (clock() - started_at) > wall_timeout:
+            prog = _format_transfer_progress(
+                int(progress_state.get("received") or 0),
+                progress_state.get("content_length"),
+            )
+            raise SafeHttpTimeoutError(
+                f"Download exceeded {wall_timeout:.0f} s wall-clock limit ({prog})"
+            )
+        try:
+            if stall_timeout is not None:
+                async with asyncio.timeout(stall_timeout):
+                    chunk = await aiter.__anext__()
+            else:
+                chunk = await aiter.__anext__()
+        except StopAsyncIteration:
+            return
+        except (TimeoutError, httpx.ReadTimeout, SafeHttpTimeoutError) as exc:
+            elapsed = max(0.0, clock() - started_at)
+            stall_display = stall_timeout if stall_timeout is not None else elapsed
+            prog = _format_transfer_progress(
+                int(progress_state.get("received") or 0),
+                progress_state.get("content_length"),
+            )
+            cause = (
+                exc.__cause__
+                if (isinstance(exc, SafeHttpTimeoutError) and exc.__cause__ is not None)
+                else exc
+            )
+            raise SafeHttpTimeoutError(
+                f"Download stalled after {stall_display:.0f} s with no data ({prog})"
+            ) from cause
+        if chunk:
+            progress_state["received"] = int(progress_state.get("received") or 0) + len(chunk)
+        yield chunk
+
+
 async def _read_bounded_body(
     response: httpx.Response,
     *,
     encoding: str,
     max_bytes: int,
     require_pdf_magic: bool = False,
+    stall_timeout: float | None = None,
+    wall_timeout: float | None = None,
+    progress_state: dict[str, int | None] | None = None,
+    started_at: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bytes:
+    state: dict[str, int | None] = (
+        progress_state if progress_state is not None else {"received": 0, "content_length": None}
+    )
+    t0 = started_at if started_at is not None else clock()
     content_length_raw = response.headers.get("content-length")
     if content_length_raw:
         try:
-            if int(content_length_raw.strip()) > max_bytes:
+            parsed_cl = int(content_length_raw.strip())
+            state["content_length"] = parsed_cl
+            if parsed_cl > max_bytes:
                 raise ResponseTooLargeError(
                     f"Content-Length {content_length_raw} exceeds limit {max_bytes}"
                 )
@@ -461,9 +549,17 @@ async def _read_bounded_body(
     wire_total = 0
     out_chunks: list[bytes] = []
     magic_verified = not require_pdf_magic
+    chunk_stream = _iter_raw_with_stall_timeout(
+        response,
+        stall_timeout=stall_timeout,
+        wall_timeout=wall_timeout,
+        progress_state=state,
+        started_at=t0,
+        clock=clock,
+    )
 
     if encoding == "identity":
-        async for chunk in response.aiter_raw():
+        async for chunk in chunk_stream:
             wire_total += len(chunk)
             if wire_total > max_bytes:
                 raise ResponseTooLargeError(f"Response exceeded {max_bytes} bytes")
@@ -479,7 +575,7 @@ async def _read_bounded_body(
     if encoding in ("gzip", "x-gzip"):
         decompressed_total = 0
         dec = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
-        async for chunk in response.aiter_raw():
+        async for chunk in chunk_stream:
             wire_total += len(chunk)
             if wire_total > max_bytes:
                 raise ResponseTooLargeError(f"Compressed response exceeded {max_bytes} bytes")
@@ -530,7 +626,7 @@ async def _read_bounded_body(
     tried_raw_fallback = False
     first_chunk_seen = False
 
-    async for chunk in response.aiter_raw():
+    async for chunk in chunk_stream:
         wire_total += len(chunk)
         if wire_total > max_bytes:
             raise ResponseTooLargeError(f"Compressed response exceeded {max_bytes} bytes")
@@ -624,15 +720,24 @@ class SafeHttpClient:
         headers: Mapping[str, str] | None = None,
         max_bytes: int | None = None,
         total_timeout: float | None = None,
+        stall_timeout: float | None = None,
         allowed_media_types: frozenset[str] | None = None,
         max_bytes_by_media_type: Mapping[str, int] | None = None,
+        total_timeout_by_media_type: Mapping[str, float] | None = None,
         sniff_pdf_for_octet_stream: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> FetchResult:
         """Fetch a URL with SSRF validation, manual redirect revalidation, and bounded streaming."""
         effective_max_bytes = max_bytes if max_bytes is not None else self.default_max_bytes
         effective_timeout = (
             total_timeout if total_timeout is not None else self.default_total_timeout
         )
+        outer_timeout = (
+            max([effective_timeout, *total_timeout_by_media_type.values()])
+            if total_timeout_by_media_type
+            else effective_timeout
+        )
+        active_wall_timeout = outer_timeout
 
         req_headers = {
             "User-Agent": self.user_agent,
@@ -647,86 +752,139 @@ class SafeHttpClient:
         redirects_followed = 0
         all_permanent = True
         hop_retried = False
+        progress_state: dict[str, int | None] = {"received": 0, "content_length": None}
+        started_at = clock()
 
-        async with asyncio.timeout(effective_timeout):
-            while True:
-                self.policy.validate_url(current_url)
+        req_timeout = (
+            httpx.Timeout(
+                connect=min(10.0, stall_timeout),
+                read=stall_timeout,
+                write=15.0,
+                pool=10.0,
+            )
+            if stall_timeout is not None
+            else None
+        )
 
-                stream_cm = self._client.stream("GET", current_url, headers=req_headers)
-                try:
-                    response = await stream_cm.__aenter__()
-                except (SafeHttpError, httpx.HTTPError) as exc:
-                    if not hop_retried and _is_retryable_stale_connection_error(exc):
-                        hop_retried = True
-                        continue
-                    raise
+        try:
+            async with asyncio.timeout(outer_timeout):
+                while True:
+                    self.policy.validate_url(current_url)
 
-                try:
-                    status = response.status_code
-                    if status in REDIRECT_STATUSES:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise SafeHttpError(
-                                f"Redirect response ({status}) missing Location header"
-                            )
-                        if redirects_followed >= self.max_redirects:
-                            raise TooManyRedirectsError(
-                                f"Exceeded max redirects ({self.max_redirects}) from {url}"
-                            )
-                        redirects_followed += 1
-                        if status not in PERMANENT_REDIRECT_STATUSES:
-                            all_permanent = False
-                        current_url = urljoin(current_url, location.strip())
-                        hop_retried = False
-                        continue
+                    stream_kwargs: dict[str, Any] = {"headers": req_headers}
+                    if req_timeout is not None:
+                        stream_kwargs["timeout"] = req_timeout
+                    stream_cm = self._client.stream("GET", current_url, **stream_kwargs)
+                    try:
+                        response = await stream_cm.__aenter__()
+                    except (SafeHttpError, httpx.HTTPError) as exc:
+                        if not hop_retried and _is_retryable_stale_connection_error(exc):
+                            hop_retried = True
+                            continue
+                        raise
 
-                    media_type = parse_media_type(response.headers.get("content-type"))
-                    require_pdf_magic = False
-                    body_max_bytes = effective_max_bytes
-                    if 200 <= status < 300:
-                        if (
-                            allowed_media_types is not None
-                            and media_type not in allowed_media_types
-                        ):
-                            if (
-                                sniff_pdf_for_octet_stream
-                                and media_type == "application/octet-stream"
-                            ):
-                                require_pdf_magic = True
-                            else:
-                                raise UnsupportedMediaTypeError(
-                                    f"Unsupported Content-Type: {media_type!r}",
-                                    media_type=media_type,
+                    try:
+                        status = response.status_code
+                        if status in REDIRECT_STATUSES:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise SafeHttpError(
+                                    f"Redirect response ({status}) missing Location header"
                                 )
-                        if max_bytes_by_media_type is not None:
-                            if media_type in max_bytes_by_media_type:
-                                body_max_bytes = max_bytes_by_media_type[media_type]
-                            elif require_pdf_magic and "application/pdf" in max_bytes_by_media_type:
-                                body_max_bytes = max_bytes_by_media_type["application/pdf"]
-                    else:
-                        body_max_bytes = min(effective_max_bytes, 1_048_576)
+                            if redirects_followed >= self.max_redirects:
+                                raise TooManyRedirectsError(
+                                    f"Exceeded max redirects ({self.max_redirects}) from {url}"
+                                )
+                            redirects_followed += 1
+                            if status not in PERMANENT_REDIRECT_STATUSES:
+                                all_permanent = False
+                            current_url = urljoin(current_url, location.strip())
+                            hop_retried = False
+                            continue
 
-                    encoding = _normalize_content_encoding(response.headers.get("content-encoding"))
-                    body_bytes = await _read_bounded_body(
-                        response,
-                        encoding=encoding,
-                        max_bytes=body_max_bytes,
-                        require_pdf_magic=require_pdf_magic,
-                    )
-                    norm_headers = {k.lower(): v for k, v in response.headers.items()}
-                    permanent_url = (
-                        current_url if (redirects_followed > 0 and all_permanent) else None
-                    )
-                    return FetchResult(
-                        status_code=status,
-                        final_url=current_url,
-                        permanent_redirect_url=permanent_url,
-                        headers=norm_headers,
-                        body_bytes=body_bytes,
-                        content_type=norm_headers.get("content-type"),
-                    )
-                finally:
-                    await stream_cm.__aexit__(None, None, None)
+                        media_type = parse_media_type(response.headers.get("content-type"))
+                        require_pdf_magic = False
+                        body_max_bytes = effective_max_bytes
+                        if 200 <= status < 300:
+                            if (
+                                allowed_media_types is not None
+                                and media_type not in allowed_media_types
+                            ):
+                                if (
+                                    sniff_pdf_for_octet_stream
+                                    and media_type == "application/octet-stream"
+                                ):
+                                    require_pdf_magic = True
+                                else:
+                                    raise UnsupportedMediaTypeError(
+                                        f"Unsupported Content-Type: {media_type!r}",
+                                        media_type=media_type,
+                                    )
+                            if max_bytes_by_media_type is not None:
+                                if media_type in max_bytes_by_media_type:
+                                    body_max_bytes = max_bytes_by_media_type[media_type]
+                                elif (
+                                    require_pdf_magic
+                                    and "application/pdf" in max_bytes_by_media_type
+                                ):
+                                    body_max_bytes = max_bytes_by_media_type["application/pdf"]
+                        else:
+                            body_max_bytes = min(effective_max_bytes, 1_048_576)
+
+                        # Resolve media-type-specific wall-clock ceiling once headers arrive (L-05)
+                        body_wall_timeout = effective_timeout
+                        if total_timeout_by_media_type is not None and 200 <= status < 300:
+                            if media_type in total_timeout_by_media_type:
+                                body_wall_timeout = total_timeout_by_media_type[media_type]
+                            elif (
+                                require_pdf_magic
+                                and "application/pdf" in total_timeout_by_media_type
+                            ):
+                                body_wall_timeout = total_timeout_by_media_type["application/pdf"]
+                        active_wall_timeout = body_wall_timeout
+                        remaining_body_wall = max(
+                            0.0, body_wall_timeout - max(0.0, clock() - started_at)
+                        )
+
+                        encoding = _normalize_content_encoding(
+                            response.headers.get("content-encoding")
+                        )
+                        async with asyncio.timeout(remaining_body_wall):
+                            body_bytes = await _read_bounded_body(
+                                response,
+                                encoding=encoding,
+                                max_bytes=body_max_bytes,
+                                require_pdf_magic=require_pdf_magic,
+                                stall_timeout=stall_timeout,
+                                wall_timeout=body_wall_timeout,
+                                progress_state=progress_state,
+                                started_at=started_at,
+                                clock=clock,
+                            )
+                        norm_headers = {k.lower(): v for k, v in response.headers.items()}
+                        permanent_url = (
+                            current_url if (redirects_followed > 0 and all_permanent) else None
+                        )
+                        return FetchResult(
+                            status_code=status,
+                            final_url=current_url,
+                            permanent_redirect_url=permanent_url,
+                            headers=norm_headers,
+                            body_bytes=body_bytes,
+                            content_type=norm_headers.get("content-type"),
+                        )
+                    finally:
+                        await stream_cm.__aexit__(None, None, None)
+        except SafeHttpTimeoutError:
+            raise
+        except TimeoutError as exc:
+            prog = _format_transfer_progress(
+                int(progress_state.get("received") or 0),
+                progress_state.get("content_length"),
+            )
+            raise SafeHttpTimeoutError(
+                f"Download exceeded {active_wall_timeout:.0f} s wall-clock limit ({prog})"
+            ) from exc
 
 
 class DomainRateLimiter:

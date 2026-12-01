@@ -13,11 +13,18 @@ import type {
   DeadLetterJobResponse,
   DeadLetterListResponse,
   DeviceResponse,
+  FeedbackEventResponse,
+  FeedbackListResponse,
+  FeedInstructionArchiveResponse,
+  FeedInstructionDetailDTO,
+  FeedInstructionsListResponse,
   FeedResponse,
   InterestProfileResponse,
+  ItemFeedbackResponse,
   ItemResearchSourcesResponse,
   ItemResponse,
   PipelineRunResponse,
+  PromoteFeedInstructionsResponse,
   PromptConfigResponse,
   PromptConfigUpdateResponse,
   PromptVersionResponse,
@@ -27,6 +34,7 @@ import type {
   SystemMetricsResponse,
 } from "../types/api";
 import type {
+  ActiveFeedInstructionDTO,
   ItemEnrichmentDTO,
   ResearchSourceDTO,
   SyncAppSettingsDTO,
@@ -41,13 +49,78 @@ import type {
   SyncPushItemSnapshot,
   SyncPushResponse,
   SyncPushResult,
+  UserFeedbackDTO,
 } from "../types/sync";
 
 const utf8Encoder = new TextEncoder();
 
+export const PROSE_BYTES_PER_TOKEN = 3.5;
+export const DENSE_BYTES_PER_TOKEN = 2.0;
+export const DENSE_RATIO_LOW = 0.15;
+export const DENSE_RATIO_HIGH = 0.45;
+export const FEED_INSTRUCTIONS_BUDGET_TOKENS = 450;
+export const MAX_ACTIVE_FEED_INSTRUCTIONS = 20;
+
+/**
+ * Density-aware UTF-8 bytes-per-token estimator matching backend `smartrss.llm.prompts` (GD-01).
+ * Iterates Unicode code points so surrogate-pair emoji match Python `len(text)` identically.
+ */
+export function estimateBytesPerToken(text: string): number {
+  if (!text) return PROSE_BYTES_PER_TOKEN;
+  let totalChars = 0;
+  let denseChars = 0;
+  for (const ch of text) {
+    totalChars += 1;
+    const code = ch.codePointAt(0) ?? 0;
+    const isAsciiLetterOrSpace =
+      code === 0x20 || (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
+    if (!isAsciiLetterOrSpace) {
+      denseChars += 1;
+    }
+  }
+  if (totalChars === 0) return PROSE_BYTES_PER_TOKEN;
+  const ratio = denseChars / totalChars;
+  if (ratio <= DENSE_RATIO_LOW) return PROSE_BYTES_PER_TOKEN;
+  if (ratio >= DENSE_RATIO_HIGH) return DENSE_BYTES_PER_TOKEN;
+  const span = DENSE_RATIO_HIGH - DENSE_RATIO_LOW;
+  return (
+    PROSE_BYTES_PER_TOKEN -
+    ((ratio - DENSE_RATIO_LOW) / span) * (PROSE_BYTES_PER_TOKEN - DENSE_BYTES_PER_TOKEN)
+  );
+}
+
 export function estimateTokens(text: string): number {
   if (!text) return 0;
-  return Math.ceil(utf8Encoder.encode(text).length / 3.5);
+  const bpt = estimateBytesPerToken(text);
+  return Math.ceil(utf8Encoder.encode(text).length / bpt);
+}
+
+/**
+ * Exact client mirror of backend `format_feed_instructions_section` (`smartrss.llm.prompts`, GD-01).
+ */
+export function formatFeedInstructionsSection(
+  curationInstructions: string,
+  activeNotes: readonly string[] = [],
+): string {
+  const standing = curationInstructions.trim();
+  const notes = activeNotes.map((n) => n.trim()).filter((n) => n.length > 0);
+  if (standing && notes.length > 0) {
+    const bulletBlock = notes.map((note) => `- ${note}`).join("\n");
+    return `Standing instructions:\n${standing}\n\nActive feed notes:\n${bulletBlock}`;
+  }
+  if (standing) return standing;
+  if (notes.length > 0) {
+    const bulletBlock = notes.map((note) => `- ${note}`).join("\n");
+    return `Active feed notes:\n${bulletBlock}`;
+  }
+  return "";
+}
+
+export function estimateEffectiveFeedInstructionsTokens(
+  curationInstructions: string,
+  activeNotes: readonly string[] = [],
+): number {
+  return estimateTokens(formatFeedInstructionsSection(curationInstructions, activeNotes));
 }
 
 export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_at"> = {
@@ -75,6 +148,8 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   research_max_pdf_pages: 50,
   research_max_hops_cap: 1,
   research_timeout_seconds: 30,
+  calibration_enabled: true,
+  calibration_max_examples: 6,
 };
 
 function normalizeResearchSource(dto: ResearchSourceDTO): ResearchSourceDTO {
@@ -115,9 +190,28 @@ function normalizeItemEnrichment(
       ? dto.inherited_from_item_id.toLowerCase()
       : null,
     takeaways: dto.takeaways ?? [],
+    calibration_examples_count: dto.calibration_examples_count ?? 0,
     error_summary: dto.error_summary ?? null,
     created_at: toCanonicalIsoOrNull(dto.created_at),
   };
+}
+
+function normalizeUserFeedback(dto: UserFeedbackDTO | null | undefined): UserFeedbackDTO | null {
+  if (!dto) return null;
+  return {
+    ...dto,
+    created_at: toCanonicalIso(dto.created_at),
+  };
+}
+
+function normalizeActiveFeedInstructions(
+  list: ActiveFeedInstructionDTO[] | undefined,
+): ActiveFeedInstructionDTO[] {
+  return (list ?? []).map((note) => ({
+    ...note,
+    id: note.id.toLowerCase(),
+    created_at: toCanonicalIso(note.created_at),
+  }));
 }
 
 export function toCanonicalIso(raw: string): string {
@@ -243,6 +337,9 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
     research_max_hops_cap: dto.research_max_hops_cap ?? DEFAULT_APP_SETTINGS.research_max_hops_cap,
     research_timeout_seconds:
       dto.research_timeout_seconds ?? DEFAULT_APP_SETTINGS.research_timeout_seconds,
+    calibration_enabled: dto.calibration_enabled ?? DEFAULT_APP_SETTINGS.calibration_enabled,
+    calibration_max_examples:
+      dto.calibration_max_examples ?? DEFAULT_APP_SETTINGS.calibration_max_examples,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -308,6 +405,9 @@ function normalizePushItemSnapshot(snap: SyncPushItemSnapshot): SyncPushItemSnap
     unexpired_at: toCanonicalIsoOrNull(snap.unexpired_at),
     read_state_updated_at: toCanonicalIso(snap.read_state_updated_at),
     starred_updated_at: toCanonicalIso(snap.starred_updated_at),
+    ...(snap.user_feedback !== undefined
+      ? { user_feedback: normalizeUserFeedback(snap.user_feedback) }
+      : {}),
     updated_at: toCanonicalIso(snap.updated_at),
   };
 }
@@ -317,6 +417,9 @@ function normalizePushFeedSnapshot(snap: SyncPushFeedSnapshot): SyncPushFeedSnap
     ...snap,
     id: snap.id.toLowerCase(),
     category_id: snap.category_id ? snap.category_id.toLowerCase() : null,
+    ...(snap.active_feed_instructions !== undefined
+      ? { active_feed_instructions: normalizeActiveFeedInstructions(snap.active_feed_instructions) }
+      : {}),
     field_updated_at: normalizeTimestampMap(snap.field_updated_at),
     updated_at: toCanonicalIso(snap.updated_at),
   };
@@ -371,6 +474,7 @@ export function normalizeSearchItem(dto: SearchItemDTO): SearchItemDTO {
     enrichment: normalizeItemEnrichment(dto.enrichment),
     tags: dto.tags ?? [],
     research_sources: (dto.research_sources ?? []).map(normalizeResearchSource),
+    user_feedback: normalizeUserFeedback(dto.user_feedback),
   };
 }
 
@@ -389,6 +493,7 @@ export function normalizeFeedResponse(dto: FeedResponse): FeedResponse {
     ...dto,
     id: dto.id.toLowerCase(),
     category_id: dto.category_id ? dto.category_id.toLowerCase() : null,
+    active_feed_instructions: normalizeActiveFeedInstructions(dto.active_feed_instructions),
     last_fetched_at: toCanonicalIsoOrNull(dto.last_fetched_at),
     last_success_at: toCanonicalIsoOrNull(dto.last_success_at),
     next_fetch_at: toCanonicalIsoOrNull(dto.next_fetch_at),
@@ -546,5 +651,73 @@ export function normalizeDeadLetterList(dto: DeadLetterListResponse): DeadLetter
   return {
     ...dto,
     jobs: dto.jobs.map(normalizeDeadLetterJob),
+  };
+}
+
+export function normalizeItemFeedbackResponse(dto: ItemFeedbackResponse): ItemFeedbackResponse {
+  return {
+    item_id: dto.item_id.toLowerCase(),
+    event_id: dto.event_id.toLowerCase(),
+    user_feedback: normalizeUserFeedback(dto.user_feedback),
+  };
+}
+
+export function normalizeFeedbackEvent(dto: FeedbackEventResponse): FeedbackEventResponse {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    target_id: dto.target_id.toLowerCase(),
+    effective_ts: toCanonicalIso(dto.effective_ts),
+    archived_at: toCanonicalIsoOrNull(dto.archived_at),
+    created_at: toCanonicalIso(dto.created_at),
+  };
+}
+
+export function normalizeFeedbackList(dto: FeedbackListResponse): FeedbackListResponse {
+  return {
+    ...dto,
+    events: dto.events.map(normalizeFeedbackEvent),
+  };
+}
+
+export function normalizeFeedInstructionDetail(
+  dto: FeedInstructionDetailDTO,
+): FeedInstructionDetailDTO {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    effective_ts: toCanonicalIso(dto.effective_ts),
+    archived_at: toCanonicalIsoOrNull(dto.archived_at),
+    created_at: toCanonicalIso(dto.created_at),
+  };
+}
+
+export function normalizeFeedInstructionsList(
+  dto: FeedInstructionsListResponse,
+): FeedInstructionsListResponse {
+  return {
+    ...dto,
+    feed_id: dto.feed_id.toLowerCase(),
+    instructions: dto.instructions.map(normalizeFeedInstructionDetail),
+  };
+}
+
+export function normalizeFeedInstructionArchiveResponse(
+  dto: FeedInstructionArchiveResponse,
+): FeedInstructionArchiveResponse {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    feed_id: dto.feed_id.toLowerCase(),
+    archived_at: toCanonicalIso(dto.archived_at),
+  };
+}
+
+export function normalizePromoteFeedInstructionsResponse(
+  dto: PromoteFeedInstructionsResponse,
+): PromoteFeedInstructionsResponse {
+  return {
+    ...dto,
+    feed: normalizeFeedResponse(dto.feed),
   };
 }

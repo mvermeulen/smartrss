@@ -54,6 +54,14 @@ export interface DbStateSnapshot {
   >;
   jobs: Record<string, { status: string; job_type: string; item_id?: string | null }>;
   devices: Record<string, { name: string; revoked_at: string | null }>;
+  feedback_events?: Array<{
+    id: string;
+    target_type: string;
+    target_id: string;
+    feedback_type: string;
+    reason_text: string | null;
+    archived_at: string | null;
+  }>;
 }
 
 function runBackendHelper<T>(args: string[]): T {

@@ -35,10 +35,15 @@ from smartrss.domain.clustering import (
     has_distinct_commentary,
     is_dedupable_canonical_url,
 )
+from smartrss.domain.feedback import select_calibration_examples
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.domain.research import (
     compute_research_sources_fingerprint,
     should_auto_research_async,
+)
+from smartrss.feedback.service import (
+    load_active_feed_instruction_texts,
+    load_calibration_candidates,
 )
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
@@ -60,9 +65,11 @@ from smartrss.llm.prompts import (
     MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
     BuiltEnrichmentPrompt,
+    CalibrationExamplePromptInput,
     PromptConfigOverflowError,
     ResearchSourcePromptInput,
     build_enrichment_prompt,
+    compute_feed_instructions_hash,
     compute_overflow_retry_article_budget,
     compute_overflow_retry_research_budget,
     resolve_effective_model,
@@ -78,12 +85,12 @@ BACKFILL_CHUNK_SIZE = 500
 
 @dataclass(frozen=True, slots=True)
 class EnrichInputFingerprint:
-    """Snapshot of enrichment inputs before LLM I/O for stale-read detection (C1, W-02, 1f)."""
+    """Snapshot of enrichment inputs before LLM I/O for stale-read detection (C1, W-02, 1g)."""
 
     entry_hash: str | None
     content_hash: str | None
     extraction_status: str
-    feed_curation_instructions: str
+    feed_instructions_hash: str | None
     interest_profile_version: int | None
     system_prompt_id: uuid.UUID
     user_prompt_id: uuid.UUID
@@ -360,6 +367,17 @@ async def _try_lazy_inherit_enrichment(
             await session.rollback()
             return None
 
+        # Q-2: Re-verify duplicate feed instructions hash matches primary under lock
+        dup_feed = await session.get(Feed, locked_b.feed_id)
+        dup_notes = await load_active_feed_instruction_texts(session, locked_b.feed_id)
+        dup_feed_hash = compute_feed_instructions_hash(
+            dup_feed.curation_instructions if dup_feed is not None else "",
+            dup_notes,
+        )
+        if dup_feed_hash != primary_enr.feed_instructions_hash:
+            await session.rollback()
+            return None
+
         db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
 
         if on_before_lock_clusters is not None:
@@ -448,6 +466,8 @@ async def _try_lazy_inherit_enrichment(
                 relevance_rationale=primary_enr.relevance_rationale,
                 research_context=primary_enr.research_context,
                 feed_instructions_hash=primary_enr.feed_instructions_hash,
+                calibration_examples_hash=primary_enr.calibration_examples_hash,
+                calibration_example_item_ids=list(primary_enr.calibration_example_item_ids or []),
                 prompt_truncated=primary_enr.prompt_truncated,
                 prompt_eval_ms=0,
                 generation_ms=0,
@@ -568,8 +588,16 @@ async def run_enrich_item(
         inherit_candidate: tuple[uuid.UUID, bool] | None = None
         primary_has_active_job = False
         ok_research_rows: list[ResearchSource] = []
+        active_feed_notes: list[str] = []
+        step2_feed_instructions_hash: str | None = None
+        calibration_prompt_inputs: list[CalibrationExamplePromptInput] = []
         if item_feed is not None:
             cur_item_row, cur_feed_row = item_feed
+            app_settings_row = await session.get(AppSettings, 1)
+            active_feed_notes = await load_active_feed_instruction_texts(session, cur_feed_row.id)
+            step2_feed_instructions_hash = compute_feed_instructions_hash(
+                cur_feed_row.curation_instructions, active_feed_notes
+            )
             ok_research_rows = list(
                 (
                     await session.execute(
@@ -598,7 +626,7 @@ async def run_enrich_item(
                 job_payload_dict.get("skip_inheritance") or job_payload_dict.get("force")
             )
 
-            # Lazy exact-URL inheritance check (J-01, 1e §5.3, 1f F-05)
+            # Lazy exact-URL inheritance check (J-01, 1e §5.3, 1f F-05, 1g Q-2)
             if (
                 job.priority != 10
                 and not skip_inherit_flag
@@ -611,7 +639,38 @@ async def run_enrich_item(
                 inherit_candidate = await _find_inheritance_primary(session, item_row=cur_item_row)
                 if inherit_candidate is not None:
                     primary_id, primary_completed = inherit_candidate
-                    app_settings_row = await session.get(AppSettings, 1)
+                    # Q-2: Require matching feed_instructions_hash before inheriting
+                    primary_feed_hash: str | None = None
+                    if primary_completed:
+                        primary_feed_hash = (
+                            await session.execute(
+                                sa.select(ItemEnrichment.feed_instructions_hash).where(
+                                    ItemEnrichment.item_id == primary_id,
+                                    ItemEnrichment.is_current.is_(True),
+                                    ItemEnrichment.status == "completed",
+                                )
+                            )
+                        ).scalar_one_or_none()
+                    else:
+                        prim_feed_row = (
+                            await session.execute(
+                                sa.select(Feed)
+                                .join(Item, Item.feed_id == Feed.id)
+                                .where(Item.id == primary_id)
+                            )
+                        ).scalar_one_or_none()
+                        if prim_feed_row is not None:
+                            prim_notes = await load_active_feed_instruction_texts(
+                                session, prim_feed_row.id
+                            )
+                            primary_feed_hash = compute_feed_instructions_hash(
+                                prim_feed_row.curation_instructions, prim_notes
+                            )
+                    if step2_feed_instructions_hash != primary_feed_hash:
+                        inherit_candidate = None
+
+                if inherit_candidate is not None:
+                    primary_id, primary_completed = inherit_candidate
                     dup_needs_research, _ = await should_auto_research_async(
                         item_raw_url=cur_item_row.raw_url,
                         item_canonical_url=cur_item_row.canonical_url,
@@ -669,6 +728,17 @@ async def run_enrich_item(
                             )
                         ).scalar_one_or_none()
                         primary_has_active_job = active_id is not None
+
+            # Capture calibration settings; candidates are loaded right before LLM prompt
+            # assembly so fall-throughs from lazy inheritance still receive calibration (L-02).
+            cal_enabled = (
+                bool(app_settings_row.calibration_enabled) if app_settings_row is not None else True
+            )
+            cal_max = (
+                int(app_settings_row.calibration_max_examples)
+                if app_settings_row is not None
+                else 6
+            )
 
     if item_feed is None:
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
@@ -775,6 +845,34 @@ async def run_enrich_item(
                 lease_lost=not deferred_ok,
             )
 
+    # L-02: Load calibration examples on every path that actually reaches an LLM call
+    # (including lazy-inheritance fall-throughs: unenriched primary, under-lock reject, defer cap).
+    if cal_enabled and cal_max > 0:
+        async with session_factory() as session:
+            cal_pool = await load_calibration_candidates(
+                session,
+                target_item_id=item_id,
+                target_feed_id=feed_row.id,
+            )
+        selected_cal = select_calibration_examples(
+            cal_pool,
+            target_feed_id=feed_row.id,
+            target_item_id=item_id,
+            max_examples=cal_max,
+        )
+        calibration_prompt_inputs = [
+            CalibrationExamplePromptInput(
+                item_id=str(c.item_id),
+                feed_title=c.feed_title,
+                item_title=c.item_title,
+                is_same_feed=(c.feed_id == feed_row.id),
+                feedback_type=c.feedback_type,
+                reason_text=c.reason_text,
+                snapshot_tier=c.snapshot_tier,
+            )
+            for c in selected_cal
+        ]
+
     profile_version = profile.version if profile is not None else None
     profile_md = profile.profile_markdown if profile is not None else ""
     research_prompt_inputs: list[ResearchSourcePromptInput] = [
@@ -798,7 +896,7 @@ async def run_enrich_item(
         entry_hash=item_row.entry_hash,
         content_hash=item_row.content_hash,
         extraction_status=item_row.extraction_status,
-        feed_curation_instructions=feed_row.curation_instructions,
+        feed_instructions_hash=step2_feed_instructions_hash,
         interest_profile_version=profile_version,
         system_prompt_id=sys_prompt.id,
         user_prompt_id=usr_prompt.id,
@@ -828,6 +926,8 @@ async def run_enrich_item(
                 user_template=usr_prompt.template_text,
                 feed_title=feed_row.title,
                 feed_curation_instructions=feed_row.curation_instructions,
+                active_feed_notes=active_feed_notes,
+                calibration_example_items=calibration_prompt_inputs,
                 interest_profile_markdown=profile_md,
                 item_title=item_row.title,
                 item_author=item_row.author,
@@ -1124,6 +1224,24 @@ async def run_enrich_item(
             .values(is_current=False),
             lambda _res: [SyncEvent("item", item_id, "upsert")],
         )
+        saved_research_context = output.research_context if built.has_research_sources else None
+        if built.has_research_sources and not (
+            saved_research_context and saved_research_context.strip()
+        ):
+            # TR-03 diagnostic log when model omits research_context despite ok sources
+            logger.info(
+                "enrich_research_context_omitted",
+                extra={
+                    "item_id": str(item_id),
+                    "feed_id": str(locked_item.feed_id),
+                    "model_name": metrics.model_name,
+                    "ok_source_count": len(research_prompt_inputs),
+                    "source_types": [s.source_type for s in research_prompt_inputs],
+                    "source_excerpt_chars": sum(len(s.excerpt) for s in research_prompt_inputs),
+                    "prompt_truncated": built.prompt_truncated,
+                    "fallback_mode": built.fallback_mode,
+                },
+            )
         session.add(
             ItemEnrichment(
                 id=uuid.uuid4(),
@@ -1139,8 +1257,10 @@ async def run_enrich_item(
                 depth_type=output.depth_type,
                 relevance_tier=output.relevance_tier,
                 relevance_rationale=output.relevance_rationale,
-                research_context=output.research_context if built.has_research_sources else None,
+                research_context=saved_research_context,
                 feed_instructions_hash=built.feed_instructions_hash,
+                calibration_examples_hash=built.calibration_examples_hash,
+                calibration_example_item_ids=list(built.calibration_example_item_ids),
                 prompt_truncated=built.prompt_truncated,
                 prompt_eval_ms=metrics.prompt_eval_ms,
                 generation_ms=metrics.generation_ms,
@@ -1154,7 +1274,6 @@ async def run_enrich_item(
         saved_slugs = await _upsert_tags_and_replace_item_tags(
             session, item_id=item_id, tag_pairs=call_result.tags
         )
-        saved_research_context = output.research_context if built.has_research_sources else None
         own_titles_map = await load_research_source_titles_batch(session, [item_id])
         own_source_titles = own_titles_map.get(item_id, ())
 
@@ -1177,7 +1296,8 @@ async def run_enrich_item(
 
         sync_events: list[SyncEvent] = [SyncEvent("item", item_id, "upsert")]
 
-        # Refresh already-inherited peers still in the same cluster (1e §5.3)
+        # Refresh already-inherited peers still in the same cluster (1e §5.3, 1g Q-2)
+        diverged_peer_jobs: list[tuple[uuid.UUID, uuid.UUID]] = []
         if locked_item.cluster_id is not None and inherited_peer_ids:
             for peer_id in sorted(set(inherited_peer_ids)):
                 if peer_id == item_id:
@@ -1196,6 +1316,22 @@ async def run_enrich_item(
                     )
                 ).scalar_one_or_none()
                 if still_inherited is None:
+                    continue
+
+                # Q-2: Skip refreshing peer if its feed instructions diverged from primary
+                peer_feed = await session.get(Feed, peer_item.feed_id)
+                peer_notes = await load_active_feed_instruction_texts(session, peer_item.feed_id)
+                peer_feed_hash = compute_feed_instructions_hash(
+                    peer_feed.curation_instructions if peer_feed is not None else "",
+                    peer_notes,
+                )
+                if peer_feed_hash != built.feed_instructions_hash:
+                    if (
+                        peer_item.state == "unread"
+                        and peer_feed is not None
+                        and peer_feed.status == "active"
+                    ):
+                        diverged_peer_jobs.append((peer_id, peer_item.feed_id))
                     continue
 
                 def _peer_evt(_res: object, _pid: uuid.UUID = peer_id) -> list[SyncEvent]:
@@ -1226,6 +1362,8 @@ async def run_enrich_item(
                         relevance_rationale=output.relevance_rationale,
                         research_context=saved_research_context,
                         feed_instructions_hash=built.feed_instructions_hash,
+                        calibration_examples_hash=built.calibration_examples_hash,
+                        calibration_example_item_ids=list(built.calibration_example_item_ids),
                         prompt_truncated=built.prompt_truncated,
                         prompt_eval_ms=0,
                         generation_ms=0,
@@ -1268,8 +1406,28 @@ async def run_enrich_item(
             if cluster_ev is not None:
                 sync_events.append(cluster_ev)
 
-        # Re-check input fingerprint & completed_payload.rerun_requested (W-02, C1, 1f §7.4.1)
+        # Enqueue independent enrichment for any diverged inherited peers (jobs tier after clusters)
+        for div_peer_id, div_feed_id in diverged_peer_jobs:
+            await enqueue_job(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{div_peer_id}",
+                feed_id=div_feed_id,
+                item_id=div_peer_id,
+                run_id=job.run_id,
+                priority=90,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": False, "skip_inheritance": True},
+                bump_existing=False,
+            )
+
+        # Re-check input fingerprint & completed_payload.rerun_requested (W-02, C1, 1g §5.3)
         cur_feed = await session.get(Feed, locked_item.feed_id)
+        cur_feed_notes = await load_active_feed_instruction_texts(session, locked_item.feed_id)
+        cur_feed_instructions_hash = compute_feed_instructions_hash(
+            cur_feed.curation_instructions if cur_feed is not None else "",
+            cur_feed_notes,
+        )
         cur_sys, cur_usr = await _load_active_prompts(session)
         cur_profile = await _load_active_interest_profile(session)
         cur_ok_res = (
@@ -1291,10 +1449,7 @@ async def run_enrich_item(
             locked_item.entry_hash != step2_fingerprint.entry_hash
             or locked_item.content_hash != step2_fingerprint.content_hash
             or locked_item.extraction_status != step2_fingerprint.extraction_status
-            or (
-                cur_feed is not None
-                and cur_feed.curation_instructions != step2_fingerprint.feed_curation_instructions
-            )
+            or cur_feed_instructions_hash != step2_fingerprint.feed_instructions_hash
             or (
                 (cur_profile.version if cur_profile is not None else None)
                 != step2_fingerprint.interest_profile_version

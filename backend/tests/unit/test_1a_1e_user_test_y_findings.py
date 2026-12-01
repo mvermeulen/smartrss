@@ -687,7 +687,8 @@ def test_y09_classify_schema_revisions_ok_behind_ahead() -> None:
     )
 
     heads, known = load_expected_alembic_revisions()
-    assert "0007_milestone_1f_mini_research" in heads
+    assert "0008_milestone_1g_feedback" in heads
+    assert "0007_milestone_1f_mini_research" in known
     assert "0006_extracted_body_hash" in known
     assert "0005_milestone_1e_clustering" in known
 

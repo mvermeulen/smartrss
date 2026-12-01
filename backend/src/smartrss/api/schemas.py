@@ -9,13 +9,19 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from smartrss.domain.clustering import validate_cluster_model_thresholds
-from smartrss.llm.prompts import FEED_INSTRUCTIONS_BUDGET_TOKENS, estimate_tokens
+from smartrss.llm.prompts import (
+    FEED_INSTRUCTIONS_BUDGET_TOKENS,
+    estimate_tokens,
+    format_feed_instructions_section,
+)
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
 from smartrss.sync.schemas import (
+    ActiveFeedInstructionDTO,
     ItemEnrichmentDTO,
     ResearchSourceDTO,
     SyncClusterDTO,
     SyncItemDTO,
+    UserFeedbackDTO,
 )
 
 
@@ -100,7 +106,7 @@ class FeedCreateRequest(BaseModel):
     expiration_days_override: int | None = Field(default=None, ge=0, le=3650)
     fetch_full_text: bool = True
     research_policy: ResearchPolicySchema | None = None
-    curation_instructions: str = ""
+    curation_instructions: str = Field(default="", max_length=4000)
 
 
 class FeedUpdateRequest(BaseModel):
@@ -112,7 +118,7 @@ class FeedUpdateRequest(BaseModel):
     expiration_days_override: int | None = Field(default=None, ge=0, le=3650)
     fetch_full_text: bool | None = None
     research_policy: ResearchPolicySchema | None = None
-    curation_instructions: str | None = None
+    curation_instructions: str | None = Field(default=None, max_length=4000)
     expected_config_version: int | None = None
 
 
@@ -137,6 +143,7 @@ class FeedResponse(BaseModel):
     fetch_full_text: bool
     research_policy: dict[str, Any]
     curation_instructions: str
+    active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     field_updated_at: dict[str, str]
     config_version: int
     created_at: datetime
@@ -146,6 +153,15 @@ class FeedResponse(BaseModel):
     @property
     def curation_instructions_estimated_tokens(self) -> int:
         return estimate_tokens(self.curation_instructions)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def effective_instructions_estimated_tokens(self) -> int:
+        merged = format_feed_instructions_section(
+            self.curation_instructions,
+            [n.reason_text for n in self.active_feed_instructions],
+        )
+        return estimate_tokens(merged)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -341,6 +357,8 @@ class AppSettingsResponse(BaseModel):
     research_max_pdf_pages: int = 50
     research_max_hops_cap: int = 1
     research_timeout_seconds: int = 30
+    calibration_enabled: bool = True
+    calibration_max_examples: int = 6
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
 
@@ -370,6 +388,8 @@ class AppSettingsUpdateRequest(BaseModel):
     research_max_pdf_pages: int | None = Field(default=None, ge=5, le=200)
     research_max_hops_cap: int | None = Field(default=None, ge=1, le=2)
     research_timeout_seconds: int | None = Field(default=None, ge=5, le=120)
+    calibration_enabled: bool | None = None
+    calibration_max_examples: int | None = Field(default=None, ge=0, le=12)
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -467,7 +487,7 @@ class ReEnrichItemResponse(BaseModel):
 
 class TriggerResearchRequest(BaseModel):
     force_refetch: bool = True
-    include_pdfs: bool = False
+    include_pdfs: bool = True  # TR-04 Option B: explicit Dig Deeper defaults to PDFs for this item
 
 
 class TriggerResearchResponse(BaseModel):
@@ -532,7 +552,7 @@ class SearchItemDTO(BaseModel):
     enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
     research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
-    user_feedback: Any | None = None
+    user_feedback: UserFeedbackDTO | None = None
     updated_at: datetime
 
 
@@ -549,3 +569,123 @@ class SearchResponse(BaseModel):
     limit: int
     offset: int
     results: list[SearchResultDTO]
+
+
+class ItemFeedbackRequest(BaseModel):
+    feedback_type: Literal["thumbs_up", "thumbs_down", "clear_vote"]
+    reason_text: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            return value.strip() or None
+        return value
+
+
+class ItemFeedbackResponse(BaseModel):
+    item_id: uuid.UUID
+    user_feedback: UserFeedbackDTO | None = None
+    event_id: uuid.UUID
+
+
+class FeedbackEventResponse(BaseModel):
+    id: uuid.UUID
+    target_type: Literal["item", "feed", "cluster"]
+    target_id: uuid.UUID
+    target_title: str | None = None
+    feedback_type: str
+    reason_text: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    effective_ts: datetime
+    archived_at: datetime | None = None
+    created_at: datetime
+
+
+class FeedbackListResponse(BaseModel):
+    events: list[FeedbackEventResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class FeedbackSummaryResponse(BaseModel):
+    labeled_items_total: int
+    thumbs_up_items: int
+    thumbs_down_items: int
+    items_with_reason: int
+    active_feed_instructions: int
+    archived_feed_instructions: int
+    split_cluster_events: int
+    fetch_pdfs_audit_events: int
+
+
+class FeedInstructionDetailDTO(BaseModel):
+    id: uuid.UUID
+    reason_text: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    effective_ts: datetime
+    archived_at: datetime | None = None
+    created_at: datetime
+
+
+class FeedInstructionsListResponse(BaseModel):
+    feed_id: uuid.UUID
+    curation_instructions: str
+    config_version: int
+    effective_instructions_estimated_tokens: int
+    budget_tokens: int = FEED_INSTRUCTIONS_BUDGET_TOKENS
+    instructions: list[FeedInstructionDetailDTO]
+
+
+class FeedInstructionCreateRequest(BaseModel):
+    reason_text: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("reason_text must not be empty")
+            return cleaned
+        return value
+
+
+class FeedInstructionArchiveResponse(BaseModel):
+    id: uuid.UUID
+    feed_id: uuid.UUID
+    archived_at: datetime
+    already_archived: bool = False
+
+
+class PromoteFeedInstructionsRequest(BaseModel):
+    expected_config_version: int = Field(ge=1)
+    instruction_ids: list[uuid.UUID] = Field(min_length=1, max_length=20)
+    curation_instructions: str = Field(max_length=4000)
+    re_enrich_unread: bool = False
+    re_enrich_limit: int = Field(default=50, ge=1, le=200)
+
+
+class PromoteFeedInstructionsResponse(BaseModel):
+    feed: FeedResponse
+    promoted_count: int
+    re_enrich_enqueued_count: int
+    re_enrich_already_active_count: int
+
+
+class ResearchRecentFeedRequest(BaseModel):
+    limit: int = Field(default=10, ge=1, le=50)
+    include_read: bool = True
+    force_refetch: bool = False
+
+
+class ResearchRecentFeedResponse(BaseModel):
+    feed_id: uuid.UUID
+    enqueued_count: int
+    already_active_count: int
+    skipped_existing_count: int

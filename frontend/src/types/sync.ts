@@ -57,6 +57,7 @@ export interface ItemEnrichmentDTO {
   relevance_tier: number | null;
   relevance_rationale: string | null;
   research_context: string | null;
+  calibration_examples_count?: number;
   model_name?: string | null;
   error_summary?: string | null;
   created_at?: string | null;
@@ -76,8 +77,9 @@ export interface ResearchSourceDTO {
 }
 
 export interface UserFeedbackDTO {
-  feedback_type: string;
+  feedback_type: "thumbs_up" | "thumbs_down";
   reason_text: string | null;
+  /** Effective vote timestamp (`effective_ts` from server / `client_timestamp` when offline, GD-13). */
   created_at: string;
 }
 
@@ -155,6 +157,8 @@ export interface SyncAppSettingsDTO {
   research_max_pdf_pages?: number;
   research_max_hops_cap?: number;
   research_timeout_seconds?: number;
+  calibration_enabled?: boolean;
+  calibration_max_examples?: number;
   updated_at: string;
 }
 
@@ -254,12 +258,38 @@ export interface SplitClusterMutation extends BaseMutation {
   source_cluster_id: string;
 }
 
+export type ItemVoteFeedbackType = "thumbs_up" | "thumbs_down" | "clear_vote";
+
+export interface ItemFeedbackMutation extends BaseMutation {
+  type: "item_feedback";
+  item_id: string;
+  feedback_type: ItemVoteFeedbackType;
+  reason_text: string | null;
+  client_seq: number;
+}
+
+export interface FeedInstructionAddMutation extends BaseMutation {
+  type: "feed_instruction_add";
+  feed_id: string;
+  instruction_id: string;
+  reason_text: string;
+}
+
+export interface FeedInstructionArchiveMutation extends BaseMutation {
+  type: "feed_instruction_archive";
+  feed_id: string;
+  feedback_event_id: string;
+}
+
 export type SyncMutationInput =
   | ItemSetStateMutation
   | ItemSetStarredMutation
   | ItemMarkBulkReadMutation
   | FeedSetFieldMutation
-  | SplitClusterMutation;
+  | SplitClusterMutation
+  | ItemFeedbackMutation
+  | FeedInstructionAddMutation
+  | FeedInstructionArchiveMutation;
 
 export interface SyncPushRequest {
   mutations: SyncMutationInput[];
@@ -276,6 +306,7 @@ export interface SyncPushItemSnapshot {
   unexpired_at: string | null;
   read_state_updated_at: string;
   starred_updated_at: string;
+  user_feedback?: UserFeedbackDTO | null;
   updated_at: string;
 }
 
@@ -285,6 +316,7 @@ export interface SyncPushFeedSnapshot {
   category_id: string | null;
   expiration_days_override: number | null;
   research_policy: ResearchPolicy;
+  active_feed_instructions?: ActiveFeedInstructionDTO[];
   config_version: number;
   field_updated_at: Record<string, string>;
   updated_at: string;

@@ -21,6 +21,7 @@ from smartrss.db.models import (
     Category,
     Cluster,
     Feed,
+    FeedbackEvent,
     InterestProfile,
     Item,
     ItemEnrichment,
@@ -116,6 +117,8 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "research_max_pdf_pages",
         "research_max_hops_cap",
         "research_timeout_seconds",
+        "calibration_enabled",
+        "calibration_max_examples",
     }
 )
 
@@ -143,6 +146,7 @@ SYNCED_TABLES: frozenset[str] = frozenset(
         "item_enrichments",
         "item_tags",
         "research_sources",
+        "feedback_events",
     }
 )
 
@@ -310,6 +314,16 @@ def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | 
         return ("item", obj.item_id)
     if isinstance(obj, ResearchSource):
         return ("item", obj.item_id)
+    if isinstance(obj, FeedbackEvent):
+        if obj.target_type == "item" and obj.feedback_type in (
+            "thumbs_up",
+            "thumbs_down",
+            "clear_vote",
+        ):
+            return ("item", obj.target_id)
+        if obj.target_type == "feed" and obj.feedback_type == "feed_instruction":
+            return ("feed", obj.target_id)
+        return None
     return None
 
 

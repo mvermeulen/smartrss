@@ -2,7 +2,7 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e` & `1f` (`Implemented & Approved`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), and Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)). Next: Feedback & Evaluation ([`1g`](docs/design/README.md)) — pending design.
+> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f` & `1g` (`Implemented & Approved`) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)), and Explicit Feedback Loop, Feed Instructions & Offline Relevance Evaluation ([`1g`](docs/design/1g-feedback-and-evaluation.md)).
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -96,7 +96,7 @@ docker compose exec -T api smartrss feeds import-opml - < ./feeds.opml
 docker compose exec -T api smartrss feeds export-opml > ./feeds-export.opml
 ```
 
-## Settings & Mini-Research CLI (`1a` / `1d` / `1f`)
+## Settings, Mini-Research & Offline Evaluation CLI (`1a` / `1d` / `1f` / `1g`)
 
 Initial `DEFAULT_*` env vars seed `app_settings` only during the first migration; the database is authoritative thereafter:
 ```bash
@@ -121,11 +121,23 @@ docker compose exec api smartrss settings set research_max_pdf_mb 20
 docker compose exec api smartrss settings set research_max_html_mb 5
 docker compose exec api smartrss settings set research_max_pdf_pages 50
 docker compose exec api smartrss settings set research_max_hops_cap 1
+# research_timeout_seconds is the per-source download stall timeout (resets while bytes arrive;
+# wall-clock ceilings remain bounded at 60–180 s for HTML, up to 180 s for PDF, and 300 s/item).
 docker compose exec api smartrss settings set research_timeout_seconds 30
-docker compose exec api smartrss research run <item_id> --force-refetch --include-pdfs
+# Milestone 1g feedback calibration controls (calibration_enabled defaults to true, 0..12 examples)
+docker compose exec api smartrss settings set calibration_enabled true
+docker compose exec api smartrss settings set calibration_max_examples 6
+# On-demand "Dig Deeper" defaults to --include-pdfs for that item without mutating feed fetch_pdfs
+docker compose exec api smartrss research run <item_id> --force-refetch
 # Worker-container-only immediate execution (`--execute` launches parser subprocesses; never pass on `api`)
-docker compose run --rm -T worker smartrss research run <item_id> --include-pdfs --execute
+docker compose run --rm -T worker smartrss research run <item_id> --execute
 docker compose run --rm -T worker smartrss worker run-once --stage research --json
+# Milestone 1g explicit feedback summary & zero-mutation offline relevance evaluation
+docker compose exec api smartrss feedback summary
+docker compose exec api smartrss eval export --out /tmp/eval-dataset.json
+docker compose exec api smartrss eval run --dataset /tmp/eval-dataset.json --calibration-mode off --out /tmp/baseline.json
+docker compose exec api smartrss eval run --dataset /tmp/eval-dataset.json --calibration-mode leave_one_out --out /tmp/calibrated.json
+docker compose exec api smartrss eval compare /tmp/baseline.json /tmp/calibrated.json
 ```
 
 ## Local LLM Enrichment Setup (`1d`)

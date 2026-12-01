@@ -36,6 +36,9 @@ import {
   dismissFailedMutation,
   enqueueBulkMarkRead,
   enqueueFeedField,
+  enqueueFeedInstructionAdd,
+  enqueueFeedInstructionArchive,
+  enqueueItemFeedback,
   enqueueItemStarred,
   enqueueItemState,
   enqueueMarkClusterRead,
@@ -47,6 +50,7 @@ import { applyOutboxToSearchItem } from "./sync/reconciliation";
 import type { SearchResultDTO } from "./types/api";
 import type {
   FeedMutableField,
+  ItemVoteFeedbackType,
   SyncAppSettingsDTO,
   SyncClusterDTO,
   SyncFeedDTO,
@@ -600,6 +604,39 @@ export function App() {
     [db],
   );
 
+  const [feedNotesOpenTrigger, setFeedNotesOpenTrigger] = useState(0);
+
+  const handleSubmitItemFeedback = useCallback(
+    async (
+      entry: DisplayListEntry | null,
+      feedbackType: ItemVoteFeedbackType,
+      reasonText: string | null,
+    ) => {
+      if (!entry) return;
+      await enqueueItemFeedback(db, entry.item.id, feedbackType, reasonText, entry.item.title);
+      const updated = await db.items.get(entry.item.id);
+      if (updated) searchIndexRef.current?.upsert(updated);
+      engineRef.current?.notifyOutboxEnqueued();
+    },
+    [db],
+  );
+
+  const handleAddFeedNote = useCallback(
+    async (feed: SyncFeedDTO, reasonText: string) => {
+      await enqueueFeedInstructionAdd(db, feed.id, reasonText, `${feed.title} note`);
+      engineRef.current?.notifyOutboxEnqueued();
+    },
+    [db],
+  );
+
+  const handleArchiveFeedNote = useCallback(
+    async (feed: SyncFeedDTO, noteId: string) => {
+      await enqueueFeedInstructionArchive(db, feed.id, noteId, `${feed.title} note`);
+      engineRef.current?.notifyOutboxEnqueued();
+    },
+    [db],
+  );
+
   const toggleClusterExpanded = useCallback((clusterId: string) => {
     setExpandedClusterIds((prev) => {
       const next = new Set(prev);
@@ -701,6 +738,27 @@ export function App() {
         onToggleStar: () => {
           if (activeView === "reader") void toggleItemStar(selectedEntry);
         },
+        onToggleThumbsUp: () => {
+          if (activeView !== "reader" || !selectedEntry) return;
+          const next: ItemVoteFeedbackType =
+            selectedEntry.item.user_feedback?.feedback_type === "thumbs_up"
+              ? "clear_vote"
+              : "thumbs_up";
+          void handleSubmitItemFeedback(selectedEntry, next, null);
+        },
+        onToggleThumbsDown: () => {
+          if (activeView !== "reader" || !selectedEntry) return;
+          const next: ItemVoteFeedbackType =
+            selectedEntry.item.user_feedback?.feedback_type === "thumbs_down"
+              ? "clear_vote"
+              : "thumbs_down";
+          void handleSubmitItemFeedback(selectedEntry, next, null);
+        },
+        onOpenFeedNotes: () => {
+          if (activeView === "reader" && selectedEntry) {
+            setFeedNotesOpenTrigger((n) => n + 1);
+          }
+        },
         onOpenExternal: () => {
           if (activeView === "reader") openSelectedExternal();
         },
@@ -726,6 +784,7 @@ export function App() {
       [
         activeView,
         handleMarkClusterRead,
+        handleSubmitItemFeedback,
         openSelectedExternal,
         scopeLabel,
         selectedCluster?.title,
@@ -908,6 +967,12 @@ export function App() {
             onSplitFromCluster={(itemId, cid, title) =>
               void handleSplitFromCluster(itemId, cid, title)
             }
+            onSubmitFeedback={(fbType, reason) =>
+              void handleSubmitItemFeedback(selectedEntry, fbType, reason)
+            }
+            onAddFeedNote={(f, text) => void handleAddFeedNote(f, text)}
+            onArchiveFeedNote={(f, noteId) => void handleArchiveFeedNote(f, noteId)}
+            feedNotesOpenTrigger={feedNotesOpenTrigger}
             onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
           />
         </div>
@@ -920,6 +985,8 @@ export function App() {
           categories={categories}
           feeds={feeds}
           appSettings={appSettings}
+          onAddFeedNote={(f, text) => void handleAddFeedNote(f, text)}
+          onArchiveFeedNote={(f, noteId) => void handleArchiveFeedNote(f, noteId)}
           onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
         />
       )}

@@ -29,6 +29,27 @@ class SyncCategoryDTO(BaseModel):
     updated_at: datetime
 
 
+class ActiveFeedInstructionDTO(BaseModel):
+    """Active per-feed natural-language instruction note synced to clients (1g §4.2)."""
+
+    id: uuid.UUID
+    reason_text: str
+    created_at: datetime
+
+
+class UserFeedbackDTO(BaseModel):
+    """Current winning explicit user vote on an item (1g §4.2, GD-13).
+
+    Note: `created_at` carries the effective vote timestamp (clamped client_timestamp
+    or monotonic online timestamp), NOT server insert time — retained as `created_at`
+    for 1c wire/normalizer compatibility.
+    """
+
+    feedback_type: Literal["thumbs_up", "thumbs_down"]
+    reason_text: str | None = None
+    created_at: datetime
+
+
 class SyncFeedDTO(BaseModel):
     """Canonical synced feed DTO (omits online-only last_fetched_at/last_success_at; P-06)."""
 
@@ -48,7 +69,7 @@ class SyncFeedDTO(BaseModel):
     fetch_full_text: bool
     research_policy: dict[str, Any]
     curation_instructions: str
-    active_feed_instructions: list[Any] = Field(default_factory=list)
+    active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int
     field_updated_at: dict[str, str]
     updated_at: datetime
@@ -67,6 +88,7 @@ class ItemEnrichmentDTO(BaseModel):
     research_context: str | None = None
     model_name: str | None = None
     error_summary: str | None = None
+    calibration_examples_count: int = 0
     created_at: datetime
 
 
@@ -135,7 +157,7 @@ class SyncItemDTO(BaseModel):
     enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
     research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
-    user_feedback: Any | None = None
+    user_feedback: UserFeedbackDTO | None = None
     updated_at: datetime
 
 
@@ -166,6 +188,8 @@ class SyncAppSettingsDTO(BaseModel):
     research_max_pdf_pages: int = 50
     research_max_hops_cap: int = 1
     research_timeout_seconds: int = 30
+    calibration_enabled: bool = True
+    calibration_max_examples: int = 6
     updated_at: datetime
 
 
@@ -303,16 +327,52 @@ class SplitClusterMutation(_BaseMutation):
     source_cluster_id: uuid.UUID
 
 
-class ReservedFutureMutation(_BaseMutation):
-    """Reserved future milestone mutation types rejected gracefully per §6.4."""
+class ItemFeedbackMutation(_BaseMutation):
+    type: Literal["item_feedback"]
+    item_id: uuid.UUID
+    feedback_type: Literal["thumbs_up", "thumbs_down", "clear_vote"]
+    reason_text: str | None = Field(default=None, max_length=500)
+    client_seq: int | None = Field(default=None, ge=0)
 
-    model_config = ConfigDict(extra="allow")
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            return value.strip() or None
+        return value
 
-    type: Literal[
-        "item_feedback",
-        "feed_instruction_add",
-        "feed_instruction_archive",
-    ]
+    @model_validator(mode="after")
+    def _normalize_reason(self) -> ItemFeedbackMutation:
+        if self.feedback_type == "clear_vote":
+            self.reason_text = None
+        return self
+
+
+class FeedInstructionAddMutation(_BaseMutation):
+    type: Literal["feed_instruction_add"]
+    feed_id: uuid.UUID
+    instruction_id: uuid.UUID
+    reason_text: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason_text", mode="before")
+    @classmethod
+    def _strip_reason_before(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("reason_text must not contain NUL bytes")
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("reason_text must not be empty")
+            return cleaned
+        return value
+
+
+class FeedInstructionArchiveMutation(_BaseMutation):
+    type: Literal["feed_instruction_archive"]
+    feed_id: uuid.UUID
+    feedback_event_id: uuid.UUID
 
 
 SyncMutationInput = Annotated[
@@ -321,7 +381,9 @@ SyncMutationInput = Annotated[
     | ItemMarkBulkReadMutation
     | FeedSetFieldMutation
     | SplitClusterMutation
-    | ReservedFutureMutation,
+    | ItemFeedbackMutation
+    | FeedInstructionAddMutation
+    | FeedInstructionArchiveMutation,
     Field(discriminator="type"),
 ]
 
@@ -361,6 +423,7 @@ class SyncPushItemSnapshot(BaseModel):
     unexpired_at: datetime | None
     read_state_updated_at: datetime
     starred_updated_at: datetime
+    user_feedback: UserFeedbackDTO | None = None
     updated_at: datetime
 
 
@@ -374,6 +437,7 @@ class SyncPushFeedSnapshot(BaseModel):
     category_id: uuid.UUID | None
     expiration_days_override: int | None
     research_policy: dict[str, Any]
+    active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int
     field_updated_at: dict[str, str]
     updated_at: datetime

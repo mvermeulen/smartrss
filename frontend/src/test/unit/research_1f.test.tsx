@@ -157,7 +157,7 @@ describe("1f-T14: ReadingPane Dig Deeper, rich source pills, XSS safety & inline
     await waitFor(() => {
       expect(triggerItemResearch).toHaveBeenCalledWith(item.id, {
         force_refetch: true,
-        include_pdfs: false,
+        include_pdfs: true,
       });
     });
     expect(screen.getByTestId("re-enrich-toast").textContent).toContain("Research queued");
