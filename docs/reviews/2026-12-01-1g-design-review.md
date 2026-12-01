@@ -15,7 +15,7 @@
   - **Also checked against:** the live `1f` trial findings ([`2026-11-30-1f-user-trial-review.md`](2026-11-30-1f-user-trial-review.md), branch `review/1f-user-trial`) and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request
 - **Finding prefix**: `GD-`
-- **Status**: `Addressed (2026-12-01) — awaiting verification` (owner decisions recorded 2026-12-01: `Q-1`–`Q-5` Option A; `OQ-1` keep `calibration_enabled = TRUE`; `OQ-2` fold the `1f` trial findings into `1g`)
+- **Status**: `Addressed (2026-12-01, pass 2) — awaiting verification` (verification pass 1 resolved 12 of 14; follow-ups `GD-01-F1`, `GD-15`, `GD-03-F1`, `GD-16`, `GD-17` addressed 2026-12-01; owner decisions recorded 2026-12-01: `Q-1`–`Q-5` Option A; `OQ-1` keep `calibration_enabled = TRUE`; `OQ-2` fold the `1f` trial findings into `1g`; `TR-04` Option B)
 
 ## Review outcome
 
@@ -324,5 +324,83 @@ All 14 design findings (`GD-01`–`GD-14`) and all recorded owner decisions (`Q-
 - **`GD-13` (Nit)** — **Resolved.** Documented `UserFeedbackDTO.created_at` explicitly in both Python and TypeScript schemas as the effective vote timestamp (clamped client or monotonic online timestamp, not server insert time, retaining the wire key for `1c` compatibility) and specified `"Rated <time>"` UI copy (`1g` §4.2, §8.1–§8.2).
 - **`GD-14` (Nit)** — **Resolved.** Structured the adversarial thumbs-down item in `eval_corpus.json` on a unique feed with explicit `reason_text`, `baseline_tier = 5` (`is_corrective = 1`), and newest `feedback_effective_ts`, and required `1g-T16` to assert directly that its UUID appears in `prediction.calibration_example_item_ids` for `>= 1` evaluated case with zero tier-5 injection (`1g` §6.3, §10.2).
 - **Owner decisions (`Q-1`–`Q-5`, `OQ-1`, `OQ-2`, `TR-01`–`TR-07`)** — **Incorporated.** Recorded all owner decisions in `1g` §9 and dropped "awaiting owner decisions" from the design status header; kept `calibration_enabled = TRUE` with prominent Settings status + copyable `--calibration-mode off` vs `leave_one_out` comparison commands (`OQ-1`, `1g` §8.2); added `1f` live-trial findings `TR-01`, `TR-02` (`1g-v1` non-filler system prompt), `TR-03` (`enrich_research_context_omitted` log), `TR-04` (Option B: Dig Deeper defaults to `include_pdfs = True` per item without changing feed policy), `TR-05` (Add Feed `research_policy` toggles + `POST /api/v1/feeds/{id}/research-recent` including `read` items), `TR-06` (stall/idle-read timeout + throughput-scaled overall ceiling + descriptive timeout error messages), and `TR-07` (`"Re-summarize"` vs `"Dig Deeper"` labels + failed-source retry hints) across `1g` §1, §5.1, §5.3, §7.1–§7.3, §8.2, and test matrix rows `1g-T17`–`1g-T21`.
+
+*`make check` not run (design-only documentation revision; zero application code modified).*
+
+---
+
+## Verification pass (2026-12-01)
+
+- **Verified by:** Claude Code (Opus 5.5).
+- **Scope:** the resolution commit `28532e0` on `milestone/1g`. I re-read the whole revised design (761 lines) and the `data-model.md` diff, and checked the code each fix touches on `main`:
+  - `feeds/service.py` (`create_or_reactivate_feed`, `_apply_opml_reactivation`, `import_opml_subscriptions`);
+  - `jobs/queue.py` `enqueue_or_merge_research_job`;
+  - `worker/stages/{mini_research,enrich_item}.py`;
+  - `worker/llm_slot.py`;
+  - `api/routes/items.py` (`/re-enrich`, `/research`);
+  - `api/schemas.py` `TriggerResearchRequest`;
+  - `db/models.py` `Device`;
+  - `frontend/src/components/reader/ReadingPane.tsx`.
+- **`make check` not run:** the branch changes documentation only.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `GD-01` (Major) | ⚠️ partially resolved | The invariant is stated (§2.2), with one validator for push add, REST add, `POST`/`PATCH` feeds and promote. Notes are checked first for idempotency, then the cap, then the budget. The client mirrors the estimate and the drawer disables at the budget. At prompt time, legacy standing text is truncated and notes are kept. **Gap:** reactivating a feed (`feeds/service.py:239–241`, reached from `POST /feeds` and CLI `feeds add`) overwrites `curation_instructions` on a feed that may still have active notes. The feed row is only locked inside the service (`:329`), but the design places the check at the route. See `GD-01-F1`. |
+| `GD-02` | ✅ | `device_id` + `client_seq` with a two-stage rule (§4.1). Within one device, `effective_ts` stays monotonic: the client timestamp strictly increases, the clamp keeps order, and later pushes have a later `server_now`. Stage 1 therefore follows `client_seq`, and Stage 2 never compares sequences across devices. Devices are never hard-deleted (no delete path in the code), so `ON DELETE SET NULL` is harmless. Test cases are in `1g-T03`/`T14`. |
+| `GD-03` | ⚠️ partially resolved | §3.5 now has `clusters → feedback_events → jobs`, which matches `sync_push`. **Gap:** `1g-T09` asserts the lock order `feeds → clusters → feedback_events → jobs → sync_state` for **promote**, but promote never locks `clusters` (§7.1.7 lists `feeds → feedback_events → jobs → sync_state`). As written, the test can't pass. See `GD-03-F1`. |
+| `GD-04` | ✅ | An identical `(id, feed, type, text)` returns `superseded` with a hydrated snapshot (active or archived). A mismatch returns `instruction_id_conflict`. This check runs before the cap and budget checks, so a re-send never hits a budget rejection. Tests in `1g-T02`/`T14`. |
+| `GD-05` | ✅ | `canonical_url`/`cluster_id` added to `EvalCase` and `CalibrationCandidate`; `is_same_story_or_self` in both eval modes; production keeps excluding only the item itself, as now stated (§5.2); the corpus pair is asserted in `1g-T12`. |
+| `GD-06` | ✅ | The lock is now taken per case (0.5 s polling, 60 s wait per case), with `--exclusive`, `--max-duration-seconds`, a partial `EvalReport` and exit codes `75`/`130`. Starvation under worker backlog is documented, consistent with the worker's per-cycle try-lock (`llm_slot.py:846`). |
+| `GD-07` | ✅ | Columns with a `CHECK` (§3.2), migration steps (§3.3), copied onto inherited peers and into the feedback payload, `calibration_examples_count` on the DTO, the UI footer, and the eval prediction fields. |
+| `GD-08` | ✅ | "Re-enrich this item + unread" uses the existing `POST /items/{id}/re-enrich` (priority 10, `items.py:89`) plus `re-enrich-unread`, with a count toast. The feedback strip is separated from the action bar. Tests in `1g-T15`. |
+| `GD-09` | ✅ (text nit `GD-17`) | One shared `maybe_record_fetch_pdfs_audit` covers push, `PATCH` and create/reactivate. OPML import creates feeds with `DEFAULT_RESEARCH_POLICY` (`fetch_pdfs = false`), so it never makes a transition and the invariant holds. The claim that OPML goes through `create_or_reactivate_feed` is inaccurate, though. |
+| `GD-10` | ✅ | `data-model.md` §4.6/§4.8/§4.9/§5.2 updated in the same commit: `clear_vote`, `device_id`/`client_seq`, the two-stage rule, the audit rules, calibration columns, the replay journal, and `feed_set_field` (no longer `feed_config_update`). |
+| `GD-11` | ✅ | Validated against the longest suffix (§2.2, §5.1), tested in `1g-T08`. |
+| `GD-12` | ✅ | `'note'` removed from the `CHECK` constraint and from `data-model.md`. |
+| `GD-13` | ✅ | Documented in the Python/TS types; the UI shows "Rated <time>". |
+| `GD-14` | ✅ | The adversarial item is on a unique feed, with a reason, `baseline_tier = 5` and the newest timestamp. Pass 1 takes at most 2 same-feed negatives out of a quota of 3, so Pass 2 always picks the top `other_neg`. `1g-T16` also asserts this directly. |
+| `OQ-2`/`TR-*` incorporation | ⚠️ (new `GD-15`) | `TR-01`/`02`/`03`/`04`/`06`/`07` specified with invariants and tests `1g-T17`–`T21`. `TR-05` "Research Recent" depends on a `force_enrich` option that doesn't exist. See `GD-15`. |
+
+### Follow-ups
+
+- **`GD-01-F1` (Minor): the budget check must also cover reactivation, inside the service and under the feed lock.**
+  - **Problem:** `create_or_reactivate_feed` → `_reactivate_or_raise` sets `existing.curation_instructions = curation_instructions` (`feeds/service.py:239–241`) on a previously unsubscribed feed whose `feed_instruction` notes are still active. The `Feed` row is locked inside the service (`:329`, `:388`), so a check at the route can't see those notes under the lock.
+  - **Fix:** move `validate_feed_instructions_budget(new_standing, active_notes)` into the shared service write paths (`create_or_reactivate_feed`/`_reactivate_or_raise`, and the `PATCH` handler's apply step), after the `FOR UPDATE` lock, loading that feed's active notes. The invariant stays "every write path to `curation_instructions` validates the combined total under the parent `Feed` lock".
+  - **Test:** add to `1g-T10`. An unsubscribed feed with active notes, reactivated through `POST /api/v1/feeds` with standing text that would exceed 450 tokens in total, returns `422` and writes nothing. The CLI `feeds add` reactivation path gets the same check.
+- **`GD-03-F1` (Nit): fix the expected lock order in `1g-T09`.**
+  - Promote's expected order should be `feeds → feedback_events → jobs → sync_state`.
+  - Assert `clusters → feedback_events` separately on a `sync/push` batch that contains `split_cluster` and `item_feedback`, which is the path where both locks are taken.
+- **`GD-15` (Minor): "Research Recent" (`TR-05`) needs a new force-enrich option on research jobs that the design doesn't specify.**
+  - **Problem:** §7.1.9 calls `enqueue_or_merge_research_job(..., force_enrich=True)`, but that function has no such parameter (`jobs/queue.py:399`). Nor does its `F-02` merge path into queued or running jobs.
+  - **Why it matters:** when a `feed_policy` research job finishes, it chains `enrich_item` at priority 50 (or 90 for backfill) without `force` (`mini_research.py:1410–1429`). `enrich_item` then skips priority ≥ 50 jobs for non-`unread` items (`enrich_item.py:717`). The case `TR-05` exists for, already-`read` first-batch items, would therefore get research sources but no researched summary.
+  - **Fix:** specify the new payload flag:
+    - `force_enrich` on `mini_research` jobs, with an OR-merge into existing queued and running jobs, like `include_pdfs_override` (`F-02`);
+    - when it's set, the completion branch chains `enrich_item` with `force: True` at priority 30, as the `cluster_item` `force_enrich` path does (`cluster_item.py:1181–1217`);
+    - add `jobs/queue.py` to the Slice 2/3 file list.
+  - **Invariant:** *every item queued by Research Recent ends with a current enrichment built from its new sources, whatever its read state.* `1g-T19(b)` should assert the final `research_context` on a `read` item, not only that the job was enqueued.
+- **`GD-16` (Nit): `research_timeout_seconds` changes meaning, so its label and docs need to change too.** `TR-06` turns `app_settings.research_timeout_seconds` from a total time limit per source into a limit on how long a download may stall. The owner's live value is 90 s (set during the trial as a total-time workaround). Update the Settings label and help text ("stall timeout"), the `data-model.md` comment and the env/setup docs, and give the new overall limits from §7.3.3 in the help text.
+- **`GD-17` (Nit): correct the OPML statement in §4.5.2.** OPML import (`import_opml_subscriptions`) doesn't go through `create_or_reactivate_feed`. It creates feeds with the default research policy, so it writes no audit row. State that, and add an audit call if OPML ever imports `research_policy`.
+
+### Owner notes (not findings)
+
+- **`TR-01` rejects link shorteners outright.** In the trial, the `lnkd.in` link was the relevant LinkedIn commentary. Rejecting shorteners loses some real sources. That's a reasonable trade-off, because the destination can't be known before fetching.
+- **`TR-01` also requires a positive content signal even for an explicit Dig Deeper.** A blog post that links only to another blog post may then find no sources at all. The UI should say "no primary sources found" rather than appear to do nothing.
+
+### Status
+
+**`Addressed — verification found follow-ups`.** There are 2 Minors (`GD-01-F1`, `GD-15`) and 3 Nits (`GD-03-F1`, `GD-16`, `GD-17`). All are small spec edits. Back to Antigravity (`address-review-findings`), then a second verification pass.
+
+---
+
+## Pass-2 Resolutions (2026-12-01, Antigravity)
+
+All 5 verification-pass follow-ups (`GD-01-F1`, `GD-03-F1`, `GD-15`, `GD-16`, `GD-17`) and the empty-sources UI owner note have been resolved in [`docs/design/1g-feedback-and-evaluation.md`](../design/1g-feedback-and-evaluation.md) and [`docs/data-model.md`](../data-model.md):
+
+- **`GD-01-F1` (Minor)** — **Resolved.** Moved write-time `validate_feed_instructions_budget(new_standing, active_notes) <= 450` into the shared service/apply write paths **after acquiring `Feed FOR UPDATE`**: `feeds/service.py` `create_or_reactivate_feed` / `_reactivate_or_raise` (loading existing active notes on reactivation and raising `FeedValidationError` → `422` on `POST /api/v1/feeds` and non-zero exit on CLI `smartrss feeds add`, writing nothing) and `PATCH /api/v1/feeds/{feed_id}` apply step (`1g` §2, §5.1, §7.1.8, §11 Slice 2). Added the unsubscribed-feed reactivation case (REST `POST /api/v1/feeds` + CLI `smartrss feeds add`) to `1g-T10`.
+- **`GD-03-F1` (Nit)** — **Resolved.** Updated `1g-T09` to split the lock-order assertions accurately: (a) `POST /api/v1/feeds/{id}/instructions/promote` asserts `feeds → feedback_events → jobs → sync_state`, and (b) a `sync/push` batch combining `split_cluster` + `item_feedback` asserts `items → clusters → feedback_events → sync_state`.
+- **`GD-15` (Minor)** — **Resolved.** Specified the new `force_enrich: bool = False` payload flag across `jobs/queue.py` (`enqueue_or_merge_research_job`, `_enqueue_or_merge_queued_research`, `mark_running_research_job_rerun` — OR-merging `force_enrich` into queued jobs and `rerun_force_enrich` into running jobs per `F-02`) and `worker/stages/mini_research.py` (when `trigger_reason != "user_request"` and `payload_force_enrich` is `True`, chains `enrich_item` at `priority = 30` with `force = True` and `bump_existing = True`, bypassing `enrich_item.py:717`'s unread-only guard) (`1g` §7.1.9, §11 Slice 3). Updated `1g-T19` to assert both end-to-end `research_context` on an already-`read` item and `force_enrich` OR-merge on queued and running jobs.
+- **`GD-16` (Nit)** — **Resolved.** Updated `research_timeout_seconds` documentation and Settings UX (`1g` §7.3.3, §8.2 item 4, `docs/data-model.md` §4.9) to label it **"Download stall timeout (s)"** with help text explaining the idle-stall semantics and overall per-source (`60–180 s` HTML / up to `180 s` PDF) and per-item (`<= 300 s`) ceilings.
+- **`GD-17` (Nit)** — **Resolved.** Corrected `1g` §4.5.2 to state accurately that `import_opml_subscriptions` does not route through `create_or_reactivate_feed`, creates feeds strictly with `DEFAULT_RESEARCH_POLICY` (`fetch_pdfs = False`), writes no audit row, and must invoke `maybe_record_fetch_pdfs_audit` if OPML ever imports `research_policy`.
+- **Owner note (zero sources on Dig Deeper)** — Added explicit UI guidance in `1g` §8.2 item 1 to display `"No primary sources found for this item"` when a user-triggered Dig Deeper finds 0 eligible candidates under `TR-01`.
 
 *`make check` not run (design-only documentation revision; zero application code modified).*
