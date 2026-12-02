@@ -13,7 +13,7 @@
   - `jobs/queue.py`, `worker/llm_slot.py`;
   - `scripts/check-critical-coverage.py`.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed (2026-12-02) — awaiting verification
+- **Status:** Addressed — verification found follow-ups (pass 1, 2026-12-02: 10 of 11 resolved; follow-up `HD-04-F1`)
 
 ## Review outcome
 
@@ -216,3 +216,49 @@ All findings (`HD-01`–`HD-11`) and owner decisions (`1h-Q1`–`Q3`, `Q-4`, `Q-
 - **HD-11** *(Nit)* — Fixed. Updated `1h-T09` to require barrier placement between the two lock acquisitions and mutation verification (`L-01`/`T6`); updated `1h` §5.1 telemetry & `1h-T06` so item-level metrics stay on `item_enrichments` / `stage_metrics(job_type="enrich_item")` while summed digest-batch metrics record in a separate `stage_metrics(job_type="enrich_digest_entries")` row so per-item model throughput stays comparable.
 
 *`make check`: N/A (design-only revision; no application code modified).*
+
+---
+
+## Verification pass (2026-12-02)
+
+- **Reviewer:** Claude Code (Opus 5.5).
+- **Checked:** resolution commit `fd46082` on `milestone/1h`, against the code paths and PostgreSQL behaviour the original findings cited.
+- **`make check`:** not run. `git diff --name-only main...milestone/1h` contains only Markdown files, so `make check` would exercise exactly the code on `main`.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| HD-01 | ✅ Resolved | §3.1 now states the scope invariant and audits all 13 `research_sources` sites (the 11 found by `grep`, plus the cross-item cache at `mini_research.py:986` and the FTS inherited-peer lookups). The existing `1f` upsert gets `index_where=ResearchSource.entry_id.is_(None)`. That is the form confirmed to work on PostgreSQL 16 against the two partial indexes, where the unqualified form fails. `1h-T01` re-runs the existing `1f` upsert after `0009`. `1h-T08` adds a static check that fails on an unscoped query. Checklist class `D10` is added. |
+| HD-02 | ✅ Resolved | §5.1 step 7.2 carries `research_context` and `dig_deeper` gists forward from the enrichment that is current at commit time, under `Item` `FOR UPDATE`. Both fingerprint queries (`enrich_item.py:606` and `:1440`) are scoped to `entry_id IS NULL`. `1h-T06` adds a mutation-verified barrier test. |
+| HD-03 | ✅ Resolved | §5.2 adds `refresh_digest_coverage`: two embedding-only passes at +12 h and +48 h, `priority = 80`, merged by `entry_id` under the `Item` lock, with a diff-gated sync event. Verified that the queue supports delayed jobs: `jobs.run_after`, merged with `LEAST(...)` on dedupe (`jobs/queue.py:127–152`). `1h-T07` covers an article arriving at +6 h and the no-change pass. |
+| HD-04 | ⚠️ Partially resolved | The split-both cascade, a notice in the Digest tab, and the new `digest_paywall_teaser` column are in place. **The detector would not fire on the known teasers** (`HD-04-F1`). |
+| HD-05 | ✅ Resolved | The sanitiser and discovery parsing move to a pure `extract/html_ops.py` module that runs inside the subprocess. It is listed in §10.1 for the ≥ 90 % gate, and `scripts/check-critical-coverage.py` gets the entry in Slice 2/4. |
+| HD-06 | ✅ Resolved | §4.1 and §8.1 make `suggested_content_kind` server-owned. Side effects are stamped with the triggering mutation's `effective_ts` on both the server and the client overlay. A two-device convergence test is added in `1h-T11`. |
+| HD-07 | ✅ Resolved | `also_in_feeds[]` stores only `{item_id, feed_id, match_type, similarity}`. Titles are filled in at sync time and on the client, and matches from unsubscribed feeds are hidden. |
+| HD-08 – HD-11 | ✅ Resolved | No draft text remains (0 matches for the three phrases quoted in HD-08). The index name is corrected. Parameter matching is case-insensitive, with `accessToken` in the fixtures. `1h-T09` requires the barrier between the two lock acquisitions and a mutation check. Digest-batch telemetry goes in its own `stage_metrics` row. |
+
+### Follow-up
+
+**HD-04-F1 (Minor): `detect_paywall_teaser` checks for markers that never appear in the feed HTML of the known teasers.**
+
+- **Measured on the exported production data.** In all 6 teaser issues of Last Week in AI (#341–#346, 546–3,486 characters):
+  - the feed HTML contains none of the §4.4 step 5 markers;
+  - its only truncation signal is a final `<a href="<the item's own URL>">Read more</a>`;
+  - none of the 14 full-content items end that way.
+- **Why the page markers won't fill the gap:**
+  - The page markers ("Continue reading this post for free", "Claim my free post", the "∙ Paid" byline) exist only on the fetched page.
+  - For #346 the new short-extraction fallback (§4.3 step 2: extracted text under 30 % of the feed's text) downgrades the item to `fallback_rss` and clears `extracted_html`, so the page markers are gone before the splitter runs.
+  - The allow-list sanitiser also drops `form` subtrees, which may remove the paywall call to action.
+- **Expected fix:**
+  - **Invariant:** *a digest item whose feed HTML is a truncated teaser is flagged, whether or not the page fetch succeeded.*
+  - Treat a final block that links back to the item's own canonical URL with "Read more" / "Continue reading" text as a feed-truncation signal.
+  - Compute the page-marker check from the raw fetched page inside the subprocess, before sanitising. Return it as a boolean that survives the `fallback_rss` downgrade.
+  - Word the notice as "Only a teaser is in the feed" unless a paid marker was actually seen.
+  - Add the real #344 and #346 shapes (feed teaser ending in a self-link "Read more"; page with the Substack paid markers) to the `1h-T03` fixtures.
+
+### Owner decisions recorded by the implementer
+
+The resolution records `Q-4` (keep page HTML, plus a paywall notice) and `Q-5` (a two-pass refresh) as owner decisions. They match the reviewer's suggestions. **The project owner confirmed both `Q-4` and `Q-5` on 2026-12-02**, after this verification pass.
+
+### Status
+
+Remains **Addressed — verification found follow-ups**, with one Minor follow-up (`HD-04-F1`) for Antigravity.
