@@ -1,0 +1,70 @@
+{
+  "_rules": "Hand-counted from the raw HTML structure (not from splitter output). An entry is a distinct story the digest points to: a headline with a Sources list, a paragraph or list item leading with an editorial link, a linked tool/item in a section list, a story heading with narrative body, or a timestamped podcast news segment. Excluded: intro banter, unlinked teaser bullets, sponsors, self-promotion, polls, sign-offs, podcast intro/preview/sponsor/listener segments. linked = entries with at least one editorial link. Podcast counts use the timestamp rule, with the no-link segments checked by eye.",
+  "items": {
+    "Last Week in AI #349": {
+      "entries": 16,
+      "linked": 16
+    },
+    "Last Week in AI #348": {
+      "entries": 21,
+      "linked": 21
+    },
+    "Last Week (Month) in AI #347": {
+      "entries": 22,
+      "linked": 22
+    },
+    "LWiAI Podcast #258": {
+      "entries": 17,
+      "linked": 17
+    },
+    "LWiAI Podcast #257": {
+      "entries": 21,
+      "linked": 21,
+      "revised": "was 7 by the timestamp-only rule; the show notes also list 14 untimestamped linked stories (found when X-1 over-counted; confirmed by reading the HTML)"
+    },
+    "LWiAI Podcast #256": {
+      "entries": 15,
+      "linked": 15
+    },
+    "LWiAI Podcast #255": {
+      "entries": 20,
+      "linked": 20
+    },
+    "LWiAI Podcast #253": {
+      "entries": 21,
+      "linked": 21
+    },
+    "LWiAI Podcast #252": {
+      "entries": 12,
+      "linked": 12
+    },
+    "LWiAI Podcast #249": {
+      "entries": 19,
+      "linked": 19
+    },
+    "LWiAI Podcast #248": {
+      "entries": 19,
+      "linked": 18
+    },
+    "LWiAI Podcast #247": {
+      "entries": 24,
+      "linked": 24
+    },
+    "😺 Google's free AI predicts cell reactions": {
+      "entries": 26,
+      "linked": 25
+    },
+    "😸 Schools are hiding Google’s AI search answers": {
+      "entries": 22,
+      "linked": 22
+    },
+    "Jensen Huang Is BACK! LIVE in 2 Minutes": {
+      "entries": 0,
+      "linked": 0
+    },
+    "Anthropic delays models 🤖, Google Search will be agent 🔎": {
+      "entries": 14,
+      "linked": 14
+    }
+  }
+}

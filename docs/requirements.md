@@ -1,6 +1,6 @@
 # Requirements
 
-> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27)*
+> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02)*
 
 ## 1. Problem Statement
 Standard RSS readers fetch raw feeds chronologically and leave all triage, organization, and enrichment to the user. High-volume or overlapping feeds create noise and duplication, RSS entries often contain only short teasers or commentary pointing to deeper primary sources (such as research papers or technical reports), and client-only readers repeat fetching/processing across devices without shared intelligence.
@@ -87,6 +87,60 @@ Standard RSS readers fetch raw feeds chronologically and leave all triage, organ
 - **`FR-UI-01` Classic RSS + Smart Metadata Views**: Category/feed navigation, grouped cluster list with TL;DR/takeaways/depth badge/tags/5-tier relevance + "why"/research context, one-click external browser handoff, and keyboard shortcuts (`j`/`k`, `m`, `s`, `o`, feedback shortcuts).
 - **`FR-UI-02` Flexible Sorting & Filtering**: Default relevance view sorts by **relevance tier descending, then newest first**; include **sort buttons/headers across item tables/lists** to re-sort quickly by relevance, date, feed, or depth, plus filters by category, feed, tag, depth, tier, and state (Unread / Starred / All / Expired).
 
+### 4.8 Digests, Newsletters & Podcasts *(Approved 2026-12-02 by project owner; milestone `1h`, with `FR-DIG-09` noted for `1i`)*
+Source: [digest support investigation](investigations/2026-12-02-digest-support.md), covering owner decisions §8.1 and §10.5 and experiments X-1 to X-4. A **digest** is one feed item that contains many sub-stories (**entries**), each with its own headline, text and outbound links. Examples are the Last Week in AI newsletter and podcast show notes, The Neuron, and TLDR.
+
+- **`FR-DIG-01` Digest Mode Per Feed**:
+  - **Content kind:** each feed has a content kind of `article` (the default), `digest` or `podcast`, which the owner sets in the Feeds tab and the feed CLI.
+  - **Suggestions:** the server may *suggest* digest or podcast mode when recent items look like digests (many editorial links, repeated list or heading blocks, timestamp lines). It never changes the mode by itself.
+- **`FR-DIG-02` Deterministic Entry Extraction**:
+  - **Splitting:** for `digest` and `podcast` feeds, the server splits each item into ordered entries without using an LLM.
+  - **Where the structure comes from:** the server uses the feed's HTML. If the feed carries only a teaser, it uses the fetched page's HTML, which is kept sanitised and size-capped for these feeds. Otherwise it uses the captured links.
+  - **Entry fields:** each entry has:
+    - a stable `entry_id`;
+    - a section;
+    - a headline;
+    - its own text;
+    - its editorial links, in source order, with exact URLs taken from the source;
+    - an optional podcast timestamp;
+    - a `sponsored` flag.
+  - **Filtering:** sponsor blocks, the publisher's own links and boilerplate are flagged or dropped. Tracking parameters and access tokens are stripped from stored links.
+  - **Caps:** entry and link counts are capped per item. Digest links aren't limited by the 30-link cap for articles.
+- **`FR-DIG-03` Per-Entry Gist & Relevance Tier**:
+  - **What the LLM produces:** a short gist and a relevance tier (1–5) for each entry. It uses the global Interest Profile and the feed's curation instructions.
+  - **Trust boundary:** the LLM refers to entries only by ID and never writes URLs. Its output is validated so that every entry gets exactly one result.
+  - **Scheduling:** the work is batched within the global LLM concurrency of `1` (`NFR-LLM-01`) and never blocks ingestion.
+  - **Unchanged:** the digest item keeps its normal TL;DR and its overall tier.
+- **`FR-DIG-04` Digest View**:
+  - **Layout:** the reading pane has a Digest tab that lists entries by section. Each entry shows its headline, gist, tier badge, source domains as links, and podcast timestamp.
+  - **Highlighting:** entries at or above a configurable threshold are highlighted. The default is **tier ≥ 4**. An "Only highlighted" filter is provided.
+  - **Sponsors:** sponsor entries are hidden by default.
+  - **Offline:** entries are synced metadata, so the view works detached (ADR 0005).
+  - **Read state:** entries share the digest item's read state.
+- **`FR-DIG-05` Per-Entry Dig Deeper**:
+  - **What it runs:** "Dig Deeper" on an entry runs mini-research (`FR-RES-*`, `1f`) using only that entry's links. The feed's research policy and the existing guardrails apply (`NFR-SEC-02`, `NFR-SEC-03`).
+  - **Result:** the result is attached to that entry.
+  - **Podcast entries:** for these, Dig Deeper fetches the linked article and writes the entry's gist from it.
+  - **Scope:** automatic research of entries is out of scope.
+- **`FR-DIG-06` "Also in Your Feeds"**:
+  - **When an entry is marked:** an entry is marked when one of its links matches the canonical URL of an existing item from another feed, or when its embedding similarity to that item reaches a threshold calibrated per model for entry-length text. The marker links to that item.
+  - **Display only:** it never changes clusters.
+  - **Filter:** a "hide stories already in my feeds" filter is provided.
+- **`FR-DIG-07` Feed Discovery on Subscribe**:
+  - **What is checked:** when the owner subscribes using a site URL, discovery also checks footer links and the known feed URL patterns of newsletter platforms (Substack, beehiiv, Ghost, Buttondown, WordPress).
+  - **Safety:** every fetch uses `SafeHttpClient` (`NFR-SEC-02`).
+- **`FR-DIG-08` Podcast Entries & Transcript-Ready Pipeline**:
+  - **Timestamps and audio:** podcast entries keep their timestamps. The item keeps its audio `enclosure` URL, so an entry can link to the audio at that time.
+  - **Pluggable text source:** the entry pipeline takes its text from a pluggable source (show notes in `1h`). A later transcript source can feed the same entries without a schema change.
+- **`FR-DIG-09` Podcast Audio Transcription** *(noted for milestone `1i`; not designed)*: Dig Deeper on a podcast entry may also download the episode audio and transcribe the relevant segment locally, to ground the entry's gist (see `FD-2`). This is recorded as a future requirement only; its scope, runtime, storage and isolation are left to a later requirements pass.
+- **Forward compatibility:** `entry_id`s stay stable across re-enrichment, so per-entry feedback and read state can be added later without changing the client's model of entries.
+- **Non-goals for `1h`:**
+  - per-entry votes, read state or stars;
+  - automatic research of entries;
+  - email ingestion and archive-page scraping;
+  - audio transcription (`1i`);
+  - turning entries into separate items.
+
 ## 5. Non-Functional Requirements
 
 ### Security & Isolation
@@ -114,7 +168,7 @@ Standard RSS readers fetch raw feeds chronologically and leave all triage, organ
 
 ## 6. Milestones / Phasing
 
-### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1g`)
+### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1h`; `1i` noted)
 | Milestone | Scope | Key Exit / Acceptance Criteria |
 | :--- | :--- | :--- |
 | **1a — Backend Foundation, Auth, Polling & Extraction** | Docker Compose (`db`, `api`, `worker`), Alembic migrations, Postgres job queue (dedupe, leases, reclaim, leader lock) + cron-friendly `worker run-once` batch CLI + `stage_metrics`/`pipeline_runs` timing capture, device pairing auth + `Host`/CORS, polite polling + feed health + OPML, SSRF-safe & isolated full-text extraction, backfill cap (`N=10`), expiration sweeper, backup script. | Real-Postgres integration tests & SSRF/auth/backoff/expiration/batch-idempotency invariants pass (`>= 90%` core coverage); 25 real feeds poll and extract cleanly via daemon or `worker run-once` with recorded per-stage timings. |
@@ -125,6 +179,8 @@ Standard RSS readers fetch raw feeds chronologically and leave all triage, organ
 | **1e — Deduplication & Story Clustering** | Versioned `item_embeddings`, pre-enrichment URL & embedding dedup/clustering, grouped cluster list UI, 1-click "Mark cluster read", "Split from cluster" action. | Cross-feed duplicates collapse pre-enrichment; cluster merge/split and tombstone sync tests pass. |
 | **1f — Mini-Research & Sandboxed PDFs** | Resource-isolated PyMuPDF/HTML extractor, per-feed `research_policy` & guardrails, link heuristics, "Dig Deeper" / "Fetch PDFs here" triggers, primary-source context display. | Hostile PDF/bomb/redirect/SSRF fixtures blocked cleanly; paper-heavy feeds synthesize primary-source context with direct PDF links. |
 | **1g — Explicit Feedback Loop, Feed Instructions & Evaluation** | Thumbs up/down + reasons UI, inline offline-capable per-feed written instruction notes (`feed_instruction`) + promote/archive management, same-feed prioritized calibration example selection, optional per-feed unread re-enrichment, offline relevance evaluation harness (`live_llm`) measuring tier alignment across prompt/profile/feed-instruction/model versions. | Item feedback and per-feed written instructions sync idempotently across devices; offline eval suite produces repeatable tier-accuracy metrics before/after prompt or instruction changes. |
+| **1h — Digests, Newsletters & Podcast Show Notes** | `FR-DIG-01`–`FR-DIG-08`: per-feed content kind (`article`/`digest`/`podcast`) plus suggestions, sanitised and capped page HTML kept for digest feeds, deterministic entry extraction (feed HTML, then page HTML, then captured links) with sponsor and boilerplate filtering, per-entry LLM gist and tier (ID-only references), Digest tab (highlight tier ≥ 4, only-highlighted filter, offline), per-entry Dig Deeper (podcast entries fetch the linked article), "Also in your feeds" (exact URL match plus a calibrated embedding threshold), and feed discovery on subscribe for newsletter platforms. | On a recorded fixture set from at least three publishers (Substack newsletter, Substack podcast notes, beehiiv), entry counts are within ±1 of hand counts and links are exact. Per-entry LLM output has no missing or extra IDs. The "Also in your feeds" threshold is calibrated on a labelled sample to ≥ 85 % precision. Digest entries sync and render offline. Discovery finds the beehiiv feed for a site URL that has no `<link rel=alternate>`. |
+| **1i — Podcast Audio Transcription** *(Noted only)* | `FR-DIG-09`: Dig Deeper on a podcast entry may download and locally transcribe the relevant audio segment to ground its gist (`FD-2`). | To be defined in a later requirements pass. |
 
 ### Phase 2 — Android Detached Client
 - Android client (Capacitor native-HTTP wrapper or native Kotlin) consuming `/api/v1/sync/*` with QR device pairing, `networkSecurityConfig` for LAN HTTP, `WorkManager` home-Wi-Fi background sync, detached reading, local search, browser link handoff, and queued offline mutations.

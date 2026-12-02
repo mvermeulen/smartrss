@@ -6,14 +6,14 @@ This directory holds the requirements, architecture, design specifications, ADRs
 
 | Document | Purpose | Status |
 | :--- | :--- | :--- |
-| [Requirements](requirements.md) | User stories, requirement IDs, acceptance criteria, non-goals, and milestones (`1a`–`1g`, plus `1d-ops`) | Approved (`NFR-OPS-02` & `1d-ops` approved 2026-11-27) |
+| [Requirements](requirements.md) | User stories, requirement IDs, acceptance criteria, non-goals, and milestones (`1a`–`1h`, plus `1d-ops`; `1i` noted) | Approved (`NFR-OPS-02` & `1d-ops` approved 2026-11-27; §4.8 `FR-DIG-01`–`09` and milestones `1h`/`1i` approved 2026-12-02) |
 | [Architecture](architecture.md) | Container topology, `LLMAdapter`, capacity budgets, security, and backup/restore ops | Approved |
 | [Data Model](data-model.md) | Entities, state machines, sync surface, per-field conflict rules, job queue, and lifecycle | Approved |
 | [Component Designs](design/README.md) | Milestone-sequenced detailed subsystem specifications (`1a`–`1g`, plus `1d-ops`) | In Progress (`1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f` & `1g` Implemented & Approved) |
 | [Decisions (ADRs)](decisions/README.md) | Architecture Decision Records (`0001`–`0006` Accepted) | Accepted |
 | [Development Process](development-process.md) | Testing standards, invariant matrix, coverage, regression policy, doc hygiene, and approvals | Approved |
 | [Review Checklist](review-checklist.md) | Recurring failure classes (security, concurrency, long-running processes, DB, encoding, tests/docs) used by reviewer and implementer | Living |
-| [Investigation: Digest Support (2026-12-02)](investigations/2026-12-02-digest-support.md) | Exploration of better handling for digest newsletters/podcasts (Last Week in AI, The Neuron): current behaviour measured on production, root causes, design space, end-to-end options, experiments, owner questions | Exploration (not a spec) |
+| [Investigation: Digest Support (2026-12-02)](investigations/2026-12-02-digest-support.md) | Exploration of better handling for digest newsletters/podcasts (Last Week in AI, The Neuron, TLDR): current behaviour measured on production, root causes, design space, options; owner decisions Q1–Q7 (2026-12-02: triage-first, M-a entries, on-demand Dig Deeper, feed discovery, podcasts with transcription in mind, new milestone `1h`); experiments X-1–X-4 run (splitting 98 % accurate, per-entry scoring 20–55 s/digest, ~10 % reliable coverage); §10.5 decisions (highlight tier ≥ 4, keep "Also in your feeds", store page HTML, podcast Dig Deeper fetches the article; transcription noted for `1i`); `FR-DIG-01`–`09` applied to requirements and approved by owner 2026-12-02 | Complete — `1h` requirements Approved (2026-12-02); next: `1h` component design |
 | [Claude Design Review (2026-11-22)](reviews/2026-11-22-initial-design-review.md) | Initial design review (`R-01`–`R-34`, `Q-01`–`Q-11`) with recorded resolutions | Addressed |
 | [Copilot Design Review (2026-11-22)](reviews/2026-11-22-high-level-design-review.md) | High-level design review (`B-01`–`B-05`, `M-01`–`M-14`, minors) with recorded resolutions | Addressed |
 | [Second-Pass Design Review (2026-11-23)](reviews/2026-11-23-second-pass-design-review.md) | Verification pass on prior resolutions; `S-01`/`S-02` addressed in ADRs 0004/0006, `S-03`–`S-07` carried into milestone component designs | Addressed |
