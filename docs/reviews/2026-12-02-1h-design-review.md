@@ -13,7 +13,7 @@
   - `jobs/queue.py`, `worker/llm_slot.py`;
   - `scripts/check-critical-coverage.py`.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed (2026-12-02, pass 2) — awaiting verification
+- **Status:** Verified (2026-12-02); `1h` design **Approved** by project owner 2026-12-02 — pass 1: 10 of 11 resolved, follow-up `HD-04-F1`; pass 2: resolved (detector re-implemented and checked on production data, 6 of 6 teasers flagged, 0 false positives)
 
 ## Review outcome
 
@@ -274,3 +274,40 @@ Remains **Addressed — verification found follow-ups**, with one Minor follow-u
   4. **Fixtures & Tests**: Added the real `#344` shape (feed teaser ending in self-link `"Read more"` + raw page `<form>` paywall CTAs & `"∙ Paid"` byline), `#346` shape (short-extraction `fallback_rss` clearing `extracted_html` while `items.page_paywall_detected = True` survives), feed-only teaser (failed page fetch → `'feed_teaser'`), and free full-content post with `<header>` `"Upgrade to paid"` button (zero false positive) to `1h-T02`, `1h-T03`, and `1h-T15`.
 
 *`make check`: N/A (design-only revision; no application code modified).*
+
+---
+
+## Verification pass 2 (2026-12-02)
+
+- **Reviewer:** Claude Code (Opus 5.5).
+- **Checked:** commit `261c9eb` on `milestone/1h`.
+- **`make check`:** not run. The branch diff against `main` still contains only Markdown files.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| HD-04-F1 | ✅ Resolved | See the three points below. |
+
+1. **Feed-truncation check (§4.4 step 5).** The rule flags the final block's link back to the item's own canonical URL, with "Read more" or "Continue reading" text.
+   - **Re-implemented independently** and run over the exported production data (64 items).
+   - It flags **exactly the 6 Last Week in AI teasers (#341–#346)**.
+   - It flags **0** of the 14 full Last Week in AI issues, **0** of the 20 issues of The Neuron and **0** of the 24 TLDR items, so there were no false positives.
+2. **Paid-marker check on the raw page.**
+   - `html_ops.detect_page_paywall_markers` runs inside the subprocess **before** the sanitiser removes `<form>`.
+   - It ignores `<nav>`, `<header>` and `<footer>`, so an "Upgrade to paid" button in the navigation doesn't count.
+   - Its result is stored as the server-only `items.page_paywall_detected`, which survives the short-extraction `fallback_rss` downgrade (§4.3 step 2) and is included in `EnrichInputFingerprint`.
+3. **Notice wording.** `item_enrichments.digest_teaser_kind` has two values:
+   - `paid_paywall` gives the notice "Paid post: only the teaser is available", and only when a paid marker was actually seen;
+   - `feed_teaser` gives "Only a teaser is in the feed".
+
+**Supporting changes:**
+- Migration `0009`, the sync guards (`page_paywall_detected` is server-only, `digest_teaser_kind` is synced) and `data-model.md` §4.5 and §4.6 are updated to match.
+- New fixtures for the #344 and #346 shapes, a feed-only teaser and a free issue with a header "Upgrade to paid" button are planned in `1h-T02`, `1h-T03` and `1h-T15`.
+
+### Status
+
+**Verified (2026-12-02).**
+- All of `HD-01`–`HD-11` and `HD-04-F1` are resolved, over two passes.
+- The owner decided `1h-Q1`–`Q3` and confirmed `Q-4` and `Q-5`.
+- The `1h` component design is ready for the owner's approval decision.
+
+**Owner decision (2026-12-02):** the project owner approved the `1h` component design after verification pass 2.
