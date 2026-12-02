@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-02
 - **Author:** Claude Code (Opus 5.5), at the project owner's request
-- **Status:** Exploration. This is not a spec or a requirement, and nothing here is approved. It is a starting point for the owner to decide the direction. After that, the normal path is a requirements update, then a component design, a design review, implementation, and an implementation review.
+- **Status:** Complete (2026-12-02). The owner answered §8 (see §8.1) and §10.5, experiments X-1 to X-4 ran (§10), and the resulting `FR-DIG-01`–`FR-DIG-09` (milestone `1h`, plus `1i` noted) were approved by the owner and applied to `requirements.md` §4.8. Next: the `1h` component design (Antigravity), then the normal design review.
 - **Examples:**
   - *Last Week in AI* (`lastweekin.ai`): the weekly newsletter plus the podcast show notes, for example [LWiAI Podcast #258](https://lastweekin.ai/p/lwiai-podcast-258-opus-55-sol-and).
   - *The Neuron* ([theneurondaily.com](https://www.theneurondaily.com/)): a daily newsletter.
@@ -204,8 +204,108 @@ These can all run with no schema change, as scripts or using the `smartrss eval`
 6. **Podcasts:** are timestamps and links enough, or should transcripts (`FD-2`) be in scope?
 7. **Phase:** should this be a Phase 1 follow-on milestone (`1h`) or Phase 3 work? A new requirement group (for example `FR-DIG-01…`) is needed either way.
 
+### 8.1 Owner decisions (2026-12-02)
+
+| # | Question | Decision | What it means for the requirements |
+| :--- | :--- | :--- | :--- |
+| Q1 | Goal | **Both, triage first** | Each entry gets a relevance tier and highlighting, and is also matched against your other feeds ("Also in your feeds"). The matching ships only if X-3 shows it's worth it. |
+| Q2 | Votes for each entry | **Not yet, but plan for it** | Entries are stored as a field on the enrichment (M-a), with stable `entry_id`s so M-b can take over later without changing the client. 👍/👎 stays on the digest as a whole. |
+| Q3 | Read state | **Entries are read when the digest is** | No read or star state for each entry. Highlighting is only a visual cue inside the digest. |
+| Q4 | Research | **On demand first** (R-a) | "Dig Deeper" on a single entry researches that entry's links. Automatic research of the top-K entries (R-b) is deferred until the per-entry tiers prove reliable. |
+| Q5 | Sources without RSS | **Better feed discovery** (F-a) | Subscribing from a site URL also checks footer links and platform patterns (Substack, beehiiv, Ghost, Buttondown, WordPress). Email ingestion (F-c) waits until there is an email-only newsletter you want. |
+| Q6 | Podcasts | **Show notes and timestamps now, designed with transcription in mind** | Entries carry a `timestamp`. The design keeps an audio `enclosure` reference and leaves room for a later transcript source (for example a local Whisper stage under `FD-2`) to feed the same entry pipeline, without changing the schema. |
+| Q7 | Phase | **New milestone `1h`** | A Phase 1 follow-on milestone with a new requirement group `FR-DIG-*`, and the normal design review and implementation review. |
+
 ## 9. Next steps
 
-1. The owner reads this, answers §8, and chooses which §7 experiments to run.
-2. Claude Code or Antigravity runs the chosen experiments and adds the results here.
-3. Update `requirements.md` with digest requirements, then write a component design (Antigravity) and run the normal design review.
+1. ~~The owner reads this, answers §8, and chooses which §7 experiments to run.~~ Done 2026-12-02 (§8.1).
+2. ~~Run the chosen experiments and add the results here.~~ Done 2026-12-02 (§10).
+3. **Now:** the owner looks at the X-4 mock-up, settles the open points in §10.5, and approves or edits the draft requirements in §11.
+4. Then apply §11 to `requirements.md` (milestone `1h`). After that, Antigravity writes the `1h` component design, followed by the normal design review.
+
+## 10. Experiment results (2026-12-02)
+
+- **Scripts:** [`experiments/digest/`](../../experiments/digest/README.md).
+- **Data:** a read-only export of production on 2026-12-02. It covers 64 items from the three digest feeds (Last Week in AI 20, The Neuron 20, TLDR 24), 2,763 item URLs, and 1,055 stored `nomic-embed-text` embeddings.
+- **What is committed:** the exported text and the per-entry outputs are git-ignored (publishers' copyright, plus the owner's reading data). Only counts and aggregates appear below.
+
+### 10.1 X-1: deterministic splitting (S-a)
+
+| Measure | Result |
+| :--- | :--- |
+| Hand-counted items | 16: 3 Last Week in AI newsletters, 9 podcasts, 3 issues of The Neuron (one of them a livestream notice that should give 0), 1 TLDR issue |
+| Entry count | **9 of 16 exact. Total \|Δ\| = 7 over 289 hand-counted entries (about 98 %).** Every item is within ±1. |
+| Platform rules needed | None. A single generic block walker handled Substack and beehiiv: headline plus "Sources:", timestamped list items, paragraphs that lead with a link, linked list items under a section heading, and story headings with a narrative body. TLDR (no feed HTML) used its captured links. |
+| Links found compared with the 30-link cap | Last Week in AI #348 has **50** editorial links and #347 has **57**, but only 30 are stored today. The 30 kept are sorted with arXiv first, not in the order the newsletter gives them. |
+| Sponsors | Last Week in AI's "SPONSORED BY" blocks and sponsor list, and The Neuron's "FROM OUR PARTNERS" blocks, were all flagged. **Missed:** The Neuron's sponsored first "Treats to Try" item, which is marked only with a leading `*`. |
+| Teaser feeds | **6 of 20** Last Week in AI items have only a teaser in the feed (546–3,486 characters) and give 0–4 entries. Splitting those needs the fetched page's HTML, which SmartRSS doesn't keep today; it keeps only trafilatura's text. |
+| Link capture history | TLDR has no feed HTML. Its stories exist only as `extracted_links`, which are captured only for items extracted since `1f` (2026-12-01). That covers 1 of the 24 TLDR items. |
+| Weak headlines | When a link covers only a short phrase (for example "Authorities in Belgium's Wallonia region"), the link text makes a poor headline. Use the first sentence instead. |
+| Ground-truth revision | Podcast #257 was revised from 7 to 21. The show notes have 14 more linked stories without timestamps, which X-1 found and the timestamp-only counting rule missed. This is recorded in `ground_truth.json`. |
+
+**Conclusion:** deterministic splitting is reliable enough to be the primary method (S-a inside S-c). The LLM doesn't need to find the entries; it only needs to describe and score them.
+
+### 10.2 X-2: gist and tier per entry (production model, `qwen3.5:35b-a3b-q8_0-ctx256k`)
+
+| Measure | Result |
+| :--- | :--- |
+| Scope | 6 digests, 114 entries, batches of 12 entries, `num_ctx` 8192, thinking off |
+| Validity | **114 of 114 scored.** No missing or extra IDs and no parse failures. The model only ever referred to entries by ID. |
+| Cost per digest | **20–55 s wall-clock** and 2–3 calls. About 1,300–2,700 prompt tokens and 900–1,650 output tokens per digest. Median per call: 17 s, 1,002 prompt tokens, 735 output tokens. |
+| Tier spread | 5: 10 · 4: 37 · 3: 41 · 2: 22 · 1: 4. For comparison, every digest gets a single tier of 3 or 4 today. |
+| Highlighting | Highlighting tier 4 and above shows **41 %** of entries (5–12 per digest). Tier 5 alone shows **9 %** (1–2 per digest). |
+| Quality of the gists | Good for newsletters, where the entry has its own text (the gist repeated the headline for 0–2 entries per digest). **Weak for podcast show notes: for 11 of 16 the gist only repeats the headline**, because there is no text beyond the headline. Better podcast gists need the linked article's text (from Dig Deeper) or a transcript (`FD-2`). |
+
+**Conclusion:** scoring each entry is affordable: one digest costs about as much as 3–6 ordinary enrichments. It produces a useful spread of tiers. The owner should judge the actual tiers in the X-4 mock-up.
+
+### 10.3 X-3: coverage by the owner's other feeds
+
+| Measure | Result |
+| :--- | :--- |
+| Scope | 16 digests published since 2026-11-20 (235 editorial entries), against other feeds' items in a window from 8 days before to 2 days after each digest |
+| Exact URL match | **4 entries (1.7 %)**: MIT Tech Review, Hacker News, Simon Willison and Ars Technica |
+| Embedding match, by band, with precision judged by hand on 8 samples each | **≥ 0.88: 20 entries, about 90 % same story** · 0.81–0.88: 51 entries, about 25 % · 0.75–0.81: 82 entries, 0 of 8 · 0.70–0.75: 73 entries, 1 of 8 |
+| Where the matches come from | Latent Space, Ars Technica, The Register, MIT Tech Review and TLDR |
+
+**Conclusion:** reliable "Also in your feeds" (an exact URL match, or a similarity of 0.88 or more) covers **about 10 %** of digest entries with the feeds subscribed now. Last Week in AI's main sources (TechCrunch, The Verge, NYT) aren't among your feeds. `1e`'s borderline threshold of 0.81 is **too loose** for headline-length entries. The marker is still cheap to compute, because the embeddings already exist and nothing is written. But its value is modest, and the threshold needs its own calibration.
+
+### 10.4 X-4: mock-up of the Digest tab
+
+The generator is `experiments/digest/x4_mockup.py`. It writes `experiments/digest/out/x4_mockup.html`, which is local and git-ignored.
+
+The mock-up shows the 6 digests from X-2. Each shows:
+- entries grouped by section, with the tier badge, the LLM gist and its reason, source domains as links, and podcast timestamps;
+- "Also in …" markers at a similarity of 0.88 or more;
+- a "Dig Deeper" placeholder;
+- two filters: "Only highlighted" (tier 4 and above) and "Hide stories already in my feeds".
+
+### 10.5 Open points the experiments raised (for the owner)
+
+1. **Highlight threshold:** tier ≥ 4 highlights about 41 % of entries and tier 5 about 9 %. A third option is "the top N per digest". Which feels right in the mock-up?
+2. **"Also in your feeds":** is it worth building, given it covers about 10 % of entries? It is cheap if the marker is display-only, with an exact URL match or a similarity of 0.88 or more.
+3. **Teaser feeds** (6 of 20 Last Week in AI items): should SmartRSS keep the fetched page HTML (sanitised and size-capped) for digest feeds, so that teaser feeds can be split as well?
+4. **Podcast entries with no text:** in `1h`, should Dig Deeper on a podcast entry fetch the linked article to write a proper gist? Or should the headline be enough until transcripts arrive?
+
+**Owner decisions (2026-12-02):**
+
+| # | Decision |
+| :--- | :--- |
+| 1 | **Highlight at tier ≥ 4** (the default; about 41 % of entries in X-2). |
+| 2 | **Keep "Also in your feeds"** in `1h`: useful even though the overlap is small. |
+| 3 | **Store the fetched page HTML** for digest and podcast feeds (sanitised and size-capped), so teaser feeds can be split. |
+| 4 | **Dig Deeper on a podcast entry fetches the linked article** and writes the entry's gist from it. Downloading and transcribing the episode audio is recorded only as a future requirement for milestone **`1i`**, with nothing designed beyond that note. |
+
+## 11. Requirements (applied and approved 2026-12-02)
+
+The draft has been updated with the §10.5 owner decisions and applied to [`requirements.md`](../requirements.md):
+- §4.8 "Digests, Newsletters & Podcasts": `FR-DIG-01`–`FR-DIG-08` for milestone `1h`, plus `FR-DIG-09` (audio transcription), noted for milestone `1i`;
+- §6: rows for milestones `1h` and `1i`.
+
+**The project owner approved them on 2026-12-02.** Next, Antigravity writes the `1h` component design (`docs/design/1h-…`), and the normal design review follows.
+
+Changes from the earlier draft:
+- `FR-DIG-02` now always keeps the page HTML for digest and podcast feeds (§10.5-3).
+- `FR-DIG-04` highlights tier ≥ 4 by default (§10.5-1).
+- `FR-DIG-05` fetches the linked article for podcast entries (§10.5-4).
+- `FR-DIG-06` is now a *Must* (§10.5-2).
+- `FR-DIG-09` is new and is for `1i` only.

@@ -1,0 +1,4 @@
+# Exported production data and outputs contain publishers' copyrighted
+# newsletter content and the owner's reading data: never commit them.
+data/
+out/
