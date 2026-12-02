@@ -13,7 +13,7 @@
   - `jobs/queue.py`, `worker/llm_slot.py`;
   - `scripts/check-critical-coverage.py`.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed — verification found follow-ups (pass 1, 2026-12-02: 10 of 11 resolved; follow-up `HD-04-F1`)
+- **Status:** Addressed (2026-12-02, pass 2) — awaiting verification
 
 ## Review outcome
 
@@ -262,3 +262,15 @@ The resolution records `Q-4` (keep page HTML, plus a paywall notice) and `Q-5` (
 ### Status
 
 Remains **Addressed — verification found follow-ups**, with one Minor follow-up (`HD-04-F1`) for Antigravity.
+
+---
+
+## Pass-2 Resolutions (2026-12-02)
+
+- **HD-04-F1** *(Minor)* — Fixed in [`docs/design/1h-digests-newsletters-and-podcasts.md`](../design/1h-digests-newsletters-and-podcasts.md) (§1.1, §1.3 `1h-D07`, §2 #1, §3.1–3.3, §4.3, §4.4 step 5, §5.1 steps 2 & 7, §8.1, §9.3, §10.1–10.3 `1h-T01`/`1h-T02`/`1h-T03`/`1h-T06`/`1h-T11`/`1h-T14`/`1h-T15`) and [`docs/data-model.md`](../data-model.md) (§4.5, §4.6):
+  1. **Feed-HTML truncation detection (`detect_feed_teaser_truncation`)**: Flags any digest item whose feed HTML ends with a final block linking back to the item's own canonical URL with `"Read more"` / `"Continue reading"` / `"Read the full post"` anchor text (matching all 6 of 6 real LWiAI teasers #341–#346 and 0 of 14 full-content issues, even when `fetch_full_text = False` or the page fetch fails).
+  2. **Pre-sanitization raw-page paywall detection (`html_ops.detect_page_paywall_markers`)**: Runs inside the isolated subprocess on the **raw** fetched page *before* `<form>` removal (while excluding `<nav>`/`<header>`/`<footer>` chrome so a navbar `"Upgrade to paid"` button never false-positives on free issues). Persists server-only `items.page_paywall_detected BOOLEAN NOT NULL DEFAULT FALSE` (included in `EnrichInputFingerprint`) **across short-extraction `fallback_rss` downgrades** so #346's paid markers survive clearing `extracted_html = None`.
+  3. **Accurate two-wording teaser classification (`item_enrichments.digest_teaser_kind` ∈ `('paid_paywall', 'feed_teaser') | NULL`, `D4`)**: Replaces boolean `digest_paywall_teaser` so the Digest tab displays **"Paid post: only the teaser is available. Open the original."** ONLY when a paid marker was actually observed (`'paid_paywall'`), and **"Only a teaser is in the feed. Open the original."** when feed truncation occurred without a paid marker (`'feed_teaser'`), returning `NULL` when full content is present or recovered by `page_html`.
+  4. **Fixtures & Tests**: Added the real `#344` shape (feed teaser ending in self-link `"Read more"` + raw page `<form>` paywall CTAs & `"∙ Paid"` byline), `#346` shape (short-extraction `fallback_rss` clearing `extracted_html` while `items.page_paywall_detected = True` survives), feed-only teaser (failed page fetch → `'feed_teaser'`), and free full-content post with `<header>` `"Upgrade to paid"` button (zero false positive) to `1h-T02`, `1h-T03`, and `1h-T15`.
+
+*`make check`: N/A (design-only revision; no application code modified).*

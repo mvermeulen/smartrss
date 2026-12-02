@@ -177,6 +177,7 @@ stateDiagram-v2
 | `raw_summary` | `TEXT` | Untrusted RSS HTML (sanitized on client) |
 | `extracted_text` | `TEXT` | Server-extracted plain text (`NULL` unless `extraction_status = 'ok'`; all downstream readers gate on `extraction_status = 'ok'`, `Y-05`) |
 | `extracted_html` | `TEXT` (NULL) | Server-only (never client-synced; `1h` `FR-DIG-02`). Structurally sanitized, byte-capped (`<= 256 KiB` UTF-8) page HTML produced inside the isolated extractor subprocess and kept only for `digest`/`podcast` feeds when `extraction_status = 'ok'`; cleared to `NULL` on `Y-05` or short-extraction `fallback_rss` downgrade. |
+| `page_paywall_detected` | `BOOLEAN` (NOT NULL DEFAULT FALSE) | Server-only (never client-synced; `1h` `HD-04-F1`). Detected pre-sanitization on the raw fetched page inside the isolated subprocess; preserved across short-extraction `fallback_rss` downgrades so paid-post markers survive clearing `extracted_html`. |
 | `enclosure_url` | `TEXT` (NULL) | Validated `http(s)` podcast audio enclosure URL (`<= 2048` chars; `1h` `FR-DIG-08`, synced) |
 | `enclosure_type` | `TEXT` (NULL) | Audio MIME type (e.g. `audio/mpeg`, `<= 128` chars; `1h` `FR-DIG-08`, synced) |
 | `extracted_body_hash` | `TEXT` (NULL, partial-indexed) | Server-only (never client-synced) SHA-256 of whitespace-normalized extracted body excluding title; retained across `fallback_rss` downgrades so repeated cross-item boilerplate/paywall/sidebar extractions are rejected on arrival (`Y-05`) |
@@ -216,7 +217,7 @@ stateDiagram-v2
 | `relevance_rationale` | `TEXT` | Concise "why" explanation |
 | `research_context` | `TEXT` (NULL) | Synthesized primary-source context |
 | `digest_entries` | `JSONB` (NULL) | Ordered digest/podcast sub-story array (`1h` `M-a`, `CHECK` array length `<= 80`, serialized `<= 128 KiB`): `[{entry_id, ordinal, section, headline, source_excerpt, gist, relevance_tier, relevance_rationale, links[{url, canonical_url, domain, anchor}], timestamp, timestamp_seconds, sponsored, text_source, gist_source, research_context, also_in_feeds[{item_id, feed_id, match_type, similarity}]}]`; `NULL` for `article` feeds (live coverage titles & entry `research_sources` hydrated on DTO projection, `HD-07`) |
-| `digest_paywall_teaser` | `BOOLEAN` (NOT NULL DEFAULT FALSE) | `TRUE` when paywall/paid-teaser markers were detected on the item (`1h` `HD-04`, `Q-4`); synced on `ItemEnrichmentDTO` |
+| `digest_teaser_kind` | `TEXT` (NULL) | `CHECK (digest_teaser_kind IS NULL OR digest_teaser_kind IN ('paid_paywall', 'feed_teaser'))` (`1h` `HD-04`, `HD-04-F1`, `Q-4`); synced on `ItemEnrichmentDTO` |
 | `feed_instructions_hash` | `TEXT` (NULL) | SHA-256 of effective `curation_instructions` + active `feed_instruction` notes used during enrichment (for UI transparency & offline eval) |
 | `calibration_examples_hash` | `TEXT` (NULL) | Canonical SHA-256 of the ordered calibration examples actually injected into the prompt (`NULL` when 0 examples used; `1g` `GD-07`) |
 | `calibration_example_item_ids` | `JSONB` (NOT NULL DEFAULT `'[]'`) | Ordered list of item UUID strings injected as calibration examples (`CHECK jsonb_array_length <= 12`; `1g` `GD-07`) |
