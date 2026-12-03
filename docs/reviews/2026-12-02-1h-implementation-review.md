@@ -10,7 +10,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-02) — awaiting verification` (pass 1 follow-ups `HI-02-F1`, `HI-05-F1` addressed)
+- **Status:** `Verified (2026-12-02)` — pass 1: 5 of 7 resolved, follow-ups `HI-02-F1`, `HI-05-F1`; pass 2: both resolved; owner approved the implementation 2026-12-02
 
 ## Review outcome
 
@@ -364,3 +364,42 @@ Both verification-pass follow-ups (`HI-02-F1` Minor, `HI-05-F1` Nit) have been f
   - Client-runner: **32 passed**, coverage **94.87%**.
   - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **100 passed** across 12 test files (`90.78%` lines), all critical & core gates passed.
 - **Status:** `Addressed (2026-12-02) — awaiting verification`.
+
+---
+
+## Verification pass 2 (2026-12-02)
+
+- **Verifier:** Claude Code (Opus 5.5), checking fix commit `810616a` on `milestone/1h` (follow-ups `HI-02-F1` and `HI-05-F1`).
+- **Result:** both follow-ups resolved. All findings `HI-01`–`HI-07` are now resolved.
+
+### Gates
+
+- **`make check`:** exit 0.
+  - Backend: 453 passed, 6 live deselected. That is 451 plus the 2 new follow-up tests, matching the resolution. Total coverage 91.28 %.
+  - Critical gate: 36 / 36 (`enrich_digest_entry.py` 90.13 %, `mini_research.py` 94.82 %, `discovery.py` 94.13 %, `domain/digest.py` 92.82 %).
+  - Runner: 32 passed. Frontend: 100 passed.
+- **`make test-e2e`:** exit 0, 13 passed.
+
+### Per-finding verdicts
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| `HI-02-F1` (Minor) | ✅ resolved | `mini_research` now chains synthesis unless the entry already has a non-empty `research_context` whose stored `research_sources_fp` equals the current `ok`-source fingerprint. This is the invariant stated in pass 1. For entries from before this change, which have no stored fingerprint, it falls back to "context exists and the sources didn't change". `enrich_digest_entry` records `research_sources_fp = cur_fp` only when it writes a non-null context. `cur_fp` is computed exactly like `mini_research`'s fingerprint (`ok` rows, `entry_id`-scoped, sorted). `carry_forward_entry_research` copies the fingerprint along with the context, so a full re-enrichment doesn't lose it. The fingerprint is internal and not exposed to clients: `sync/service.py` builds the entry DTO field by field. `test_hi02_f1_retry_after_failed_synthesis_and_fingerprint_tracking` covers my pass-1 reproduction (click, failed synthesis, identical retry → one job), a 404 after a successful synthesis (→ 0 jobs), and a failed v2 synthesis followed by a retry (→ chains because the stored v1 context is stale). **Reverts, one path at a time:** (a) chain rule back to the pass-1 rule (`post_fp != pre_fp`): **fails**; (b) chain rule set to `True`: both `test_hi02_failed_404_…` and `test_hi02_f1_…` **fail**, so the original `HI-02` gate is still proven; (c) `research_sources_fp` assignment in `enrich_digest_entry` removed: **fails**; (d) fingerprint copy in `carry_forward_entry_research` removed: **fails**. Everything passes once restored, and the tree is clean. |
+| `HI-05-F1` (Nit) | ✅ resolved | `test_hi05_f1_discovery_wall_deadline_returns_verified_candidates_before_later_probes` uses a per-request limit (5.0 s) longer than the wall limit (1.5 s) and 3 candidates. **Revert** (`break` → `raise FeedDiscoveryUnreachableError`): the new test **fails**; restored, it passes. `discovery.py:355` is no longer in the coverage `Missing` column. |
+
+### Drift checks
+
+- `docs/README.md`: a single `1h` implementation-review row, updated to `Verified` here.
+- Design §12 records the follow-ups and the new gate numbers.
+- The status lines (root `README.md`, `AGENTS.md`, `docs/design/README.md`) still say "In Implementation Review", which is correct until the owner decides.
+- Untracked files: only `.env.1a-1c` (old secrets; must stay out of git).
+
+### Residual risks for owner awareness (none blocking)
+
+- An entry whose synthesis keeps returning `research_context = null` never stores a fingerprint, so every Dig Deeper click on it makes one LLM call. Each call is user-initiated and at priority 10; acceptable.
+- With `clustering_enabled=False`, stored "Also in your feeds" embedding matches are kept rather than cleared (`HI-01` decision).
+- `1h-T17` (live Ollama) was not re-run by the verifier because the production worker shares the GPU. The implementer's passing run is recorded in design §12.
+
+**Status:** `Verified (2026-12-02)`. The milestone is ready for the owner's `Implementation Approved` decision.
+
+**Owner decision (2026-12-02):** the project owner approved the `1h` implementation after verification pass 2 (`1h` **Implementation Approved**).
