@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Claude Code (Opus 5.5), at the project owner's request
-- **Status:** Open. The owner decided the Group A and most Group B decision points on 2026-12-03 (§9.1): transcripts, not a player; worker stages; PDF-style controls; milestones `1i` and `1j`. Next: run experiments X-A2 to X-A6 (§10), then draft the `1i` requirements.
+- **Status:** Open. The owner decided the Group A and most Group B decision points on 2026-12-03 (§9.1). Experiments X-A2 to X-A6 ran the same day (§12). Next: the owner settles the open points in §12.7 (engine, publisher transcripts, tier drift); then the `1i` requirements get drafted.
 - **Starting points from the owner:**
   1. A **separate audio caching service** may make sense, as its own directory or even its own repository. It could run on a different machine with more disk and GPU. It would cache downloads, run transcription (for example `whisper.cpp`), and serve transcripts and audio files.
   2. There is a `whisper.cpp` build at `/home/mev/source/whisper.cpp`, with a branch customised for Ryzen.
@@ -321,7 +321,7 @@ These are for discussion. They replace the single `1i` note if the owner agrees.
 | Milestones | **Split into two:** `1i` covers on-demand transcripts, the audio cache, transcript-grounded digest gists, search and the transcript view. `1j` covers `auto` mode with its budget, chapters and whole-episode summaries for interview podcasts. | `1j`'s design uses real `1i` transcripts and the X-A4 results |
 | Experiments | **Run X-A2, X-A3, X-A4, X-A5 and X-A6** before drafting requirements. X-A1 (the 395 host) waits for access. | §10 |
 
-**Still open:** DP-11 (model, after X-A3), DP-12 (how to enrich long episodes; for `1j`, after X-A4), DP-13 (speakers; leaning: not in `1i`), DP-14 (English first).
+**Still open:** DP-11 and DP-12 (results and leanings in §12.7), DP-13 (speakers; leaning: not in `1i`), DP-14 (English first). The experiments added DP-16 and DP-17 (§12.7).
 
 ## 10. Suggested experiments
 
@@ -339,9 +339,150 @@ All of these can run as scripts, with no schema change, like the digest experime
 ## 11. Next steps
 
 1. ~~The owner reads this and answers the Group A decision points (§9), and chooses which §10 experiments to run.~~ Done 2026-12-03 (§9.1).
-2. **Now:** Run the chosen experiments and add their results here, as the digest investigation did.
-3. Draft requirements (a new `FR-AUD-*` group, or `FR-DIG-09` split into several requirements) and replace the `1i` note in `requirements.md` §6. If DP-2 picks A-2 or A-3, or DP-6 picks P-d, add an ADR as well.
-4. Then the `1i` component design (Antigravity), followed by the normal design review.
+2. ~~Run the chosen experiments and add their results here, as the digest investigation did.~~ Done 2026-12-03 (§12). X-A1, on the 395 host, is still to run.
+3. **Now:** the owner settles the open points in §12.7.
+4. Draft requirements (a new `FR-AUD-*` group, or `FR-DIG-09` split into several requirements) and replace the `1i` note in `requirements.md` §6. Add an ADR for the transcriber boundary (DP-2).
+5. Then the `1i` component design (Antigravity), followed by the normal design review.
+
+## 12. Experiment results (2026-12-03)
+
+- **Scripts:** [`experiments/audio/`](../../experiments/audio/README.md).
+- **Data:** the 21 production items with audio enclosures, exported read-only on 2026-12-03: 21 episodes, 1.3 GB, 27.9 hours.
+- **What is committed:** the audio, transcripts and exported show notes are git-ignored (publishers' copyright, plus the owner's reading data). Only counts and aggregates appear below.
+- **Host and model:** everything ran on loveland (Ryzen AI Max+ PRO 495). The LLM was the production `qwen3.5:35b-a3b-q8_0-ctx256k`, with thinking off. The production worker was running, with no LLM jobs queued.
+
+### 12.1 X-A6: downloading through `SafeHttpClient`
+
+| Measure | Result |
+| :--- | :--- |
+| Downloads | **21 of 21 succeeded:** 1,314 MB in 134 s (9.8 MB/s). Episodes are 28–85 MB and 29–107 minutes. Every file is an MP3 with an ID3 header. |
+| Hosts | Substack, 14 episodes: a 307 from `api.substack.com` to `substackcdn.com`, served as `binary/octet-stream`. beehiiv, 7 episodes: served directly as `audio/mpeg`, with no `Content-Length` header. The redirect was re-validated on every hop, as designed. |
+| Today's defaults | **The 5 MB default limit rejects every episode.** Substack's files fail on the `Content-Length` check. beehiiv's fail partway through streaming. |
+| Gaps for the design | 1. **`fetch()` holds the whole body in memory**, joining the chunks at the end: peak RSS was 203 MB for an 85 MB file. Audio needs a variant that streams straight to a file. 2. **`octet-stream` is only sniffed for PDFs.** Audio needs magic-byte sniffing (ID3 or MPEG frame sync, `ftyp`, `OggS`), and must accept the non-standard `binary/octet-stream`. 3. Audio needs its own size and time limits; §6.1 proposes 300 MB. |
+| Analytics prefixes (DP-9) | **None** in the current 21 enclosures. The prefix list protects future feeds. |
+
+**A finding outside the plan: publishers' own transcripts.**
+- **Interconnects (3 of 3 episodes) and Latent Space (1 of 7) put a full transcript with timestamps in the feed's show notes:** a "Transcript" heading, then paragraphs of the form "`HH:MM:SS` Speaker: …". The paragraph markup varies; one episode wraps text in `<span>`.
+- None of the three feeds uses the Podcasting 2.0 `<podcast:transcript>` tag.
+- A publisher's transcript is edited and speaker-labelled, and costs no GPU time. SmartRSS should use it when one exists (DP-16).
+
+### 12.2 X-A3: which engine and settings
+
+**Method:**
+- The three Interconnects episodes were compared against their publisher transcripts.
+- Each clip runs from the start to the first reference paragraph at or after 15 minutes: 903–954 s per clip, 2,300–2,630 reference words.
+- The reference is edited (fillers and false starts removed), so the "fillers removed" column takes "um", "uh", "you know", "I mean", "kind of", "sort of" and immediate repeats out of both sides.
+
+| Configuration | WER | WER, fillers removed | Proper-noun recall | Punctuation per 100 words | Speed |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`large-v3-turbo-q8_0` + Silero VAD** | **14.1 %** | **12.4 %** | 72 % | 14.7 | 45× |
+| `large-v3-turbo-q8_0` (no VAD) | 16.3 % | 13.5 % | 72 % | 11.8 | 50× |
+| `medium.en` | 14.3 % | 12.8 % | 72 % | 11.9 | 17× |
+| Parakeet TDT 0.6B v3 (`parakeet-cli`) | 17.6 % | 13.7 % | 73 % | 10.9 | **208×** |
+| `large-v3-turbo` f16 | 16.6 % | 13.7 % | 69 % | 11.8 | 39× |
+| turbo-q8 with `--max-context 0` | 16.0 % | 13.2 % | 70 % | 4.1 | 56× |
+| turbo-q8 with a names-only prompt (+ VAD) | 16.2 % | 14.1 % | 72 % | 15.2 | 44× |
+| turbo-q8 with the raw show notes as prompt | 22.2 % | 19.7 % | 70 % | 13.0 | 46× |
+
+**Findings:**
+- **Pick: `large-v3-turbo-q8_0` with Silero VAD.**
+  - It was the most accurate on average, and best or near-best on each episode.
+  - VAD also brought back the punctuation and capitals that the run without VAD dropped (§3.4).
+  - f16 weights are no better than q8.
+- **Parakeet is the fast alternative.** It has about the same accuracy after removing fillers (13.7 %) at 4.6× the speed of Whisper: a 100-minute episode in about 30 s. That would make GPU sharing (DP-4) a non-issue. Caveats: English only, and 1.26 GB of f16 weights.
+- **Don't use initial prompts:**
+  - The raw show notes contain chapter timestamps, and Whisper copied them into the transcript as text: 96 lines like "00 11 36 04" on one episode.
+  - A cleaned list of names fixed some names ("Kimi" was recognised 7 times instead of 2 out of 14 in the reference), but on another episode it caused a loop that duplicated about 50 words.
+  - Fixing names belongs in the LLM step, which sees the show notes anyway.
+- **Proper-noun recall stays near 70 %** whatever the settings: a property of the audio and the model. That's acceptable for gists and search, but names in a transcript can't be taken at face value.
+
+### 12.3 X-A5: do show-note timestamps line up with the audio?
+
+| Measure | Result |
+| :--- | :--- |
+| Scope | Last Week in AI #256, #257 and #258 (74–103 minutes): 38 timestamped stories, sponsors excluded |
+| Located | **37 of 38 within 30 s of the show-note timestamp. Median offset 1.0 s.** |
+| The miss | "OpenAI launches GPT-6 Sol and Luna": the transcript says "gb6 soul", so the keywords never matched. The story start is at the timestamp when read by hand. |
+
+**Conclusion:** the timestamp-window rule (§3.3) holds for this publisher. Dynamic ad insertion remains untested, because no current feed uses it.
+
+### 12.4 X-A4 (a): gists from the transcript
+
+**Method:**
+- The same 38 stories as X-A5.
+- Each story's transcript window runs from 10 s before its timestamp to the next story's timestamp, capped at 900 words (median 900).
+- The gists were written by the production `1h` digest-entry system prompt, in batches of 4.
+
+| Measure | Production gists (written from the headline) | Gists written from the transcript |
+| :--- | :--- | :--- |
+| Median novelty (share of the gist's content words not in the headline) | 0.50 | **0.81** |
+| Gists that mostly restate the headline (novelty < 0.34) | 9 of 38 | **1 of 38** |
+| Tiers | 2: 5 · 3: 12 · 4: 15 · 5: 6 | 3: 12 · 4: 17 · 5: 9; **15 went up, 3 down** |
+| Cost | — | **9 s per batch of 4** (about 4,000 prompt and 300 output tokens). About 40 s for a 16-story episode. |
+
+**Example (#258, 00:02:59):**
+- *Headline-based:* "Anthropic releases Opus 5.5, offering Fable-level performance at lower prices."
+- *Transcript-based:* "Anthropic releases Opus 5.5, a frontier model beating GPT-6 Astra on benchmarks while costing 40% less and running 30% faster."
+
+The side-by-side list for all 38 stories is in `experiments/audio/out/xa4_entries.md` (local only).
+
+**Findings:**
+- **Transcript gists are concrete:** numbers, mechanisms, and the hosts' own takes. This answers the digest X-2 finding that 11 of 16 podcast gists only repeat the headline.
+- **Tiers drift upward** with richer text: tier 4 and above goes from 55 % to 68 % of stories. Highlighting (tier ≥ 4) would light up more stories, so tiers need calibration or an evaluation before `1i` ships (DP-17).
+- **Transcription errors reach the gists:** for example "Besant" for Bessent, and a misheard incident name. Gists should say they come from the audio (`gist_source = "transcript"`), and the prompt can give the show-note headline as the authority for names.
+
+### 12.5 X-A4 (b): summarising a whole episode (for `1j`)
+
+| Episode | Length | E-a map-reduce | E-b one long call | E-c chapters, then summary |
+| :--- | :--- | :--- | :--- | :--- |
+| Latent Space: Gemini 4 (interview) | 29 min, 5.2 K words | 3 calls, 54 s | 1 call, 8 s* | 2 calls, 74 s, 11 chapters |
+| Latent Space: training data market (interview) | 32 min, 6.2 K words | 3 calls, 55 s | 1 call, 37 s | 2 calls, 82 s, 17 chapters |
+| LWiAI #258 (news) | 103 min, 18.5 K words | 6 calls, 95 s, 25 K prompt tokens | 1 call, **51 s**, 23.7 K prompt tokens | 2 calls, 104 s, 20 chapters |
+
+\* This run reused a prompt that Ollama had cached from an earlier failed attempt; the 32-minute episode's 37 s is the realistic figure.
+
+**Quality.** All three methods produced accurate, specific TL;DRs and takeaways, much richer than today's show-note enrichment for the interview podcasts. Examples: G2i's data spend "from 2–3 % to 4–6 % of compute budgets", and pricing by "Average Handling Time". The `experiments/audio/out/xa4_episodes.md` file (local only) has them side by side for the owner to judge.
+
+**Chapters (E-c):**
+- **Every chapter start was a real transcript mark** (48 of 48).
+- **On #258, 13 of the 16 show-note stories have an LLM chapter within 30 s** of the publisher's timestamp; the other 3 were merged into a neighbouring chapter.
+- So LLM chapters can give interview podcasts the same Digest-tab structure that LWiAI gets from its show notes.
+
+**The schema matters:**
+- With a bare schema, E-b's `tldr` ran away twice: over 5,600 characters, cut off at the output limit.
+- With the production `enrichment_json_schema()` (which sets `maxLength`), every call finished normally.
+- Any long-transcript prompt must use limit-bearing schemas.
+
+**Leaning for DP-12:**
+- **E-b for the episode summary.** It is cheapest, and the 256 K context model handles about 24 K tokens in under a minute.
+- **E-c's chapter call only for episodes without timestamped show notes**, so interview podcasts get chapters.
+- E-a adds calls without adding quality.
+
+### 12.6 X-A2: sharing the GPU
+
+**Method:** a 27.8-minute clip transcribed (turbo-q8 with VAD), with LLM requests at enrichment size (about 3,000 words in, up to 400 tokens out) sent back to back while it ran.
+
+| | Alone | Both at once |
+| :--- | ---: | ---: |
+| Whisper wall time | 37.8 s | **107.1 s (2.8×)** |
+| LLM prompt evaluation | 1,614 tokens/s | 1,218 tokens/s (−25 %) |
+| LLM generation | 47.8 tokens/s | 38.5 tokens/s (−19 %) |
+| LLM time per request | 10.1 s | 12.4 s (+23 %) |
+
+**Conclusion:**
+- Running both at once gets about 17 % more total work done than taking turns: 107 s against about 129 s.
+- But every enrichment is about a quarter slower while it happens, and transcription is almost 3× slower.
+- **Holding the global LLM slot (DP-4) is confirmed:** about 2 minutes per long episode with Whisper, or about 30 s with Parakeet.
+
+### 12.7 Open points the experiments raised (for the owner)
+
+| # | Question | Options | Leaning |
+| :--- | :--- | :--- | :--- |
+| DP-11 | **Engine** | `large-v3-turbo-q8_0` + VAD (most accurate, about 2 min per long episode) · Parakeet (similar accuracy, about 30 s, English only) | Whisper turbo-q8 + VAD as the default, with the engine name a setting so Parakeet can be switched on |
+| DP-12 | **Episode summaries in `1j`** | E-a · E-b · E-c | E-b for the summary, plus a chapter call when the show notes have no timestamps (§12.5) |
+| DP-16 | **Use publisher transcripts when present?** (Interconnects 3 of 3, Latent Space 1 of 7) | Yes, parsed from the show-notes HTML, with no download and no GPU · No, always transcribe | Yes, prefer them. Still offer "Transcribe episode" as an override |
+| DP-17 | **Tier drift with richer text** | Accept · recalibrate the digest-entry prompt for transcript input · evaluate against the owner's own ratings first | Evaluate against the owner's ratings in `1i` (the `1g` eval harness) before shipping the highlighting change |
+| — | **`SafeHttpClient` for audio** | A streaming-to-file fetch with audio sniffing and its own limits | A requirement for `1i` (§12.1). No new decision, but it touches a critical-coverage module. |
 
 ## Appendix: how the §3 numbers were produced
 
