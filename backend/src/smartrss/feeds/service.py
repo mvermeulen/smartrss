@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.db.models import DEFAULT_RESEARCH_POLICY, AppSettings, Category, Feed
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.digest import VALID_CONTENT_KINDS, ContentKind
 from smartrss.domain.feedback import (
     FeedInstructionsBudgetExceededError,
     validate_feed_instructions_budget,
@@ -213,6 +214,7 @@ async def _reactivate_or_raise(
     poll_interval_minutes: int | None,
     expiration_days_override: int | None,
     fetch_full_text: bool,
+    content_kind: ContentKind,
     research_policy: dict[str, Any] | None,
     curation_instructions: str,
     fields_set: Collection[str],
@@ -250,6 +252,36 @@ async def _reactivate_or_raise(
     if "fetch_full_text" in fields_set:
         existing.fetch_full_text = fetch_full_text
         stamp_online_lww(field_ts, "fetch_full_text", now, existing.created_at)
+    if "content_kind" in fields_set:
+        prev_kind = existing.content_kind
+        existing.content_kind = content_kind
+        if prev_kind != "article" and content_kind == "article":
+            # HD-06: Reverting digest/podcast -> article stamps both fields with single monotonic ts
+            stored_kind_ts = (
+                parse_field_timestamp(field_ts, "content_kind", existing.created_at)
+                if "content_kind" in field_ts
+                else None
+            )
+            stored_dismiss_ts = (
+                parse_field_timestamp(
+                    field_ts, "content_kind_suggestion_dismissed", existing.created_at
+                )
+                if "content_kind_suggestion_dismissed" in field_ts
+                else None
+            )
+            max_stored = max(
+                (t for t in (stored_kind_ts, stored_dismiss_ts) if t is not None),
+                default=None,
+            )
+            eff_ts_iso = compute_online_lww_timestamp(now, max_stored).isoformat()
+            field_ts["content_kind"] = eff_ts_iso
+            existing.content_kind_suggestion_dismissed = True
+            field_ts["content_kind_suggestion_dismissed"] = eff_ts_iso
+            existing.suggested_content_kind = None
+        else:
+            stamp_online_lww(field_ts, "content_kind", now, existing.created_at)
+            if content_kind != "article":
+                existing.suggested_content_kind = None
     if research_policy is not None:
         new_rp = dict(research_policy)
         stamp_research_policy_fields(
@@ -286,6 +318,7 @@ async def create_or_reactivate_feed(
     poll_interval_minutes: int | None = None,
     expiration_days_override: int | None = None,
     fetch_full_text: bool = True,
+    content_kind: ContentKind = "article",
     research_policy: dict[str, Any] | None = None,
     curation_instructions: str = "",
     fields_set: Collection[str] = (),
@@ -296,6 +329,8 @@ async def create_or_reactivate_feed(
     Returns `(feed, reactivated)` where `reactivated` is True when an existing `unsubscribed`
     row was reactivated and False when a new row was inserted.
     """
+    if content_kind not in VALID_CONTENT_KINDS:
+        raise FeedValidationError(f"Invalid content_kind: {content_kind!r}")
     if category_id is not None and category_name is not None:
         raise FeedValidationError("Pass either category_id or category_name, not both")
 
@@ -378,6 +413,7 @@ async def create_or_reactivate_feed(
             poll_interval_minutes=poll_interval_minutes,
             expiration_days_override=expiration_days_override,
             fetch_full_text=fetch_full_text,
+            content_kind=content_kind,
             research_policy=research_policy,
             curation_instructions=curation_instructions,
             fields_set=fields_set,
@@ -392,6 +428,8 @@ async def create_or_reactivate_feed(
             field_ts["title"] = now_iso
         else:
             final_title = default_title_from_url(cleaned_url)
+        if content_kind != "article" or "content_kind" in fields_set:
+            field_ts["content_kind"] = now_iso
 
         initial_rp = (
             dict(research_policy) if research_policy is not None else dict(DEFAULT_RESEARCH_POLICY)
@@ -409,6 +447,9 @@ async def create_or_reactivate_feed(
             initial_backfill_done=False,
             expiration_days_override=expiration_days_override,
             fetch_full_text=fetch_full_text,
+            content_kind=content_kind,
+            suggested_content_kind=None,
+            content_kind_suggestion_dismissed=False,
             research_policy=initial_rp,
             curation_instructions=curation_instructions,
             field_updated_at=field_ts,
@@ -450,6 +491,7 @@ async def create_or_reactivate_feed(
                 poll_interval_minutes=poll_interval_minutes,
                 expiration_days_override=expiration_days_override,
                 fetch_full_text=fetch_full_text,
+                content_kind=content_kind,
                 research_policy=research_policy,
                 curation_instructions=curation_instructions,
                 fields_set=fields_set,

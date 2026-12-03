@@ -36,6 +36,10 @@ NOFILE_LIMIT = 64
 MAX_DOM_DEPTH = 128
 MAX_EXTRACTED_LINKS = 30
 MAX_EXTRACTED_LINKS_BYTES = 32_768  # 32 KiB final serialized UTF-8 JSON cap (S6)
+MAX_DIGEST_EXTRACTED_LINKS = 120
+MAX_DIGEST_EXTRACTED_LINKS_BYTES = 131_072  # 128 KiB serialized links cap for digests (1h, S6)
+MAX_DIGEST_HTML_BYTES = 262_144  # 256 KiB sanitized structural HTML cap (1h, S6)
+MAX_DIGEST_TEXT_UTF8_BYTES = 500_000  # Ensures text + html + links stays < 1 MiB stdout cap (S6)
 MAX_ANCHOR_CHARS = 160
 MAX_CONTEXT_CHARS = 240
 MAX_TITLE_CHARS = 500
@@ -132,12 +136,17 @@ def _apply_rlimits(
         resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, target_nofile))
 
 
-def _truncate_text(text: str, max_chars: int = MAX_EXTRACTED_CHARS) -> str:
+def _truncate_text(
+    text: str,
+    max_chars: int = MAX_EXTRACTED_CHARS,
+    *,
+    max_utf8_bytes: int = MAX_EXTRACTED_UTF8_BYTES,
+) -> str:
     if len(text) > max_chars:
         text = text[:max_chars]
     encoded = text.encode("utf-8")
-    if len(encoded) > MAX_EXTRACTED_UTF8_BYTES:
-        text = encoded[:MAX_EXTRACTED_UTF8_BYTES].decode("utf-8", errors="ignore")
+    if len(encoded) > max_utf8_bytes:
+        text = encoded[:max_utf8_bytes].decode("utf-8", errors="ignore")
     return text
 
 
@@ -205,16 +214,20 @@ def _bound_links_serialized(
     *,
     max_links: int = MAX_EXTRACTED_LINKS,
     max_bytes: int = MAX_EXTRACTED_LINKS_BYTES,
+    preserve_link_order: bool = False,
 ) -> list[dict[str, str]]:
-    prioritized = [
-        link
-        for _idx, link in sorted(
-            enumerate(links),
-            key=lambda pair: _link_priority_key(pair[1], pair[0]),
-        )
-    ]
+    if preserve_link_order:
+        ordered = links
+    else:
+        ordered = [
+            link
+            for _idx, link in sorted(
+                enumerate(links),
+                key=lambda pair: _link_priority_key(pair[1], pair[0]),
+            )
+        ]
     bounded: list[dict[str, str]] = []
-    for item in prioritized[:max_links]:
+    for item in ordered[:max_links]:
         candidate = [*bounded, item]
         if (
             len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -230,6 +243,8 @@ def _extract_html_links_and_title(
     *,
     base_url: str | None,
     max_links: int = MAX_EXTRACTED_LINKS,
+    max_links_bytes: int = MAX_EXTRACTED_LINKS_BYTES,
+    preserve_link_order: bool = False,
     collect_links: bool = True,
 ) -> tuple[str | None, list[dict[str, str]]]:
     """Iteratively parse HTML via lxml.html.parse(BytesIO) with MAX_DOM_DEPTH cap (S1, S5, S6)."""
@@ -299,7 +314,12 @@ def _extract_html_links_and_title(
         for child in reversed(children):
             stack.append((child, depth + 1, elem))
 
-    return title, _bound_links_serialized(collected, max_links=max_links)
+    return title, _bound_links_serialized(
+        collected,
+        max_links=max_links,
+        max_bytes=max_links_bytes,
+        preserve_link_order=preserve_link_order,
+    )
 
 
 def _strip_trailing_references(text: str) -> str:
@@ -550,6 +570,13 @@ def _handle_html_mode(header: dict[str, Any], raw_bytes: bytes | None) -> dict[s
     max_chars = int(header.get("max_chars", MAX_EXTRACTED_CHARS))
     extract_links = bool(header.get("extract_links", False))
     max_links = int(header.get("max_links", MAX_EXTRACTED_LINKS))
+    max_links_bytes = int(header.get("max_links_bytes", MAX_EXTRACTED_LINKS_BYTES))
+    preserve_link_order = bool(header.get("preserve_link_order", False))
+    keep_digest_html = bool(header.get("keep_digest_html", False))
+    max_digest_html_bytes = min(
+        int(header.get("max_digest_html_bytes", MAX_DIGEST_HTML_BYTES)),
+        MAX_DIGEST_HTML_BYTES,
+    )
     charset = header.get("charset") if isinstance(header.get("charset"), str) else None
 
     filecontent: str | bytes
@@ -585,27 +612,65 @@ def _handle_html_mode(header: dict[str, Any], raw_bytes: bytes | None) -> dict[s
         include_tables=True,
         favor_recall=True,
     )
-    text = _truncate_text(extracted.strip(), max_chars=max_chars) if extracted else None
+    text_utf8_cap = MAX_DIGEST_TEXT_UTF8_BYTES if keep_digest_html else MAX_EXTRACTED_UTF8_BYTES
+    text = (
+        _truncate_text(extracted.strip(), max_chars=max_chars, max_utf8_bytes=text_utf8_cap)
+        if extracted
+        else None
+    )
     title: str | None = None
     links: list[dict[str, str]] = []
+    sanitized_html: str | None = None
+    page_paywall_detected = False
     if html_bytes_for_links:
         try:
             title, links = _extract_html_links_and_title(
                 html_bytes_for_links,
                 base_url=base_url,
                 max_links=max_links,
+                max_links_bytes=max_links_bytes,
+                preserve_link_order=preserve_link_order,
                 collect_links=extract_links,
             )
         except Exception:  # noqa: BLE001
             title, links = None, []
+
+        if keep_digest_html:
+            try:
+                from smartrss.extract.html_ops import (
+                    detect_page_paywall_markers,
+                    sanitize_digest_html_bytes,
+                )
+
+                # HD-04-F1: Detect paywall markers on RAW page BEFORE sanitization drops <form>
+                page_paywall_detected = detect_page_paywall_markers(html_bytes_for_links)
+                sanitized_html = sanitize_digest_html_bytes(
+                    html_bytes_for_links,
+                    base_url=base_url,
+                    max_bytes=max_digest_html_bytes,
+                )
+            except Exception:  # noqa: BLE001
+                sanitized_html = None
 
     return {
         "ok": bool(text),
         "text": text,
         "title": title,
         "links": links,
+        "sanitized_html": sanitized_html,
+        "page_paywall_detected": page_paywall_detected,
         "error": None if text else "No main content extracted",
     }
+
+
+def _handle_discover_links_mode(header: dict[str, Any], raw_bytes: bytes) -> dict[str, Any]:
+    from smartrss.extract.html_ops import extract_discovery_links_bytes
+
+    url = header.get("url")
+    if url is not None and not isinstance(url, str):
+        url = str(url)
+    base_url = header.get("base_url") if isinstance(header.get("base_url"), str) else url
+    return extract_discovery_links_bytes(raw_bytes, base_url=base_url)
 
 
 def main() -> int:
@@ -634,6 +699,11 @@ def main() -> int:
                     header.get("max_excerpt_chars", DEFAULT_MAX_PDF_EXCERPT_CHARS)
                 ),
             )
+        elif mode == "discover_links":
+            cpu_limit = int(header.get("cpu_limit_seconds", CPU_LIMIT_SECONDS))
+            _apply_rlimits(cpu_seconds=cpu_limit, memory_mib=HTML_RLIMIT_AS_MIB)
+            html_bytes = sys.stdin.buffer.read()
+            result = _handle_discover_links_mode(header, html_bytes)
         else:
             cpu_limit = int(header.get("cpu_limit_seconds", CPU_LIMIT_SECONDS))
             _apply_rlimits(cpu_seconds=cpu_limit, memory_mib=HTML_RLIMIT_AS_MIB)

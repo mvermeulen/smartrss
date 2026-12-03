@@ -67,12 +67,72 @@ class SyncFeedDTO(BaseModel):
     last_error: str | None
     expiration_days_override: int | None
     fetch_full_text: bool
+    content_kind: Literal["article", "digest", "podcast"] = "article"
+    suggested_content_kind: Literal["digest", "podcast"] | None = None
+    content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
     curation_instructions: str
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int
     field_updated_at: dict[str, str]
     updated_at: datetime
+
+
+class ResearchSourceDTO(BaseModel):
+    """Slim synced primary-source metadata DTO (omits extracted_excerpt; ADR 0005, 1f §8.2)."""
+
+    id: uuid.UUID
+    source_url: str
+    source_type: Literal["pdf", "arxiv", "html", "repo", "other"]
+    title: str | None = None
+    trigger_reason: Literal["feed_policy", "heuristic", "user_request"]
+    fetch_status: Literal["pending", "ok", "skipped_guardrail", "failed"]
+    page_count: int | None = None
+    content_bytes: int | None = None
+    truncated: bool = False
+    error_message: str | None = None
+
+
+class DigestEntryLinkDTO(BaseModel):
+    """Sanitized source link attached to a digest/podcast entry (1h §4.6)."""
+
+    url: str
+    canonical_url: str
+    domain: str
+    anchor: str
+
+
+class DigestCoverageMatchDTO(BaseModel):
+    """Hydrated 'Also in your feeds' match on a digest entry (1h §4.6, HD-07)."""
+
+    item_id: uuid.UUID
+    feed_id: uuid.UUID
+    feed_title: str
+    item_title: str
+    match_type: Literal["exact_url", "embedding"]
+    similarity: float | None = None
+
+
+class DigestEntryDTO(BaseModel):
+    """Single structured story/segment inside a digest or podcast show-notes item (1h §4.6)."""
+
+    entry_id: str
+    ordinal: int
+    section: str | None = None
+    headline: str
+    source_excerpt: str = ""
+    gist: str | None = None
+    relevance_tier: int | None = None
+    relevance_rationale: str | None = None
+    links: list[DigestEntryLinkDTO] = Field(default_factory=list)
+    timestamp: str | None = None
+    timestamp_seconds: int | None = None
+    sponsored: bool = False
+    text_source: str = "feed_html"
+    gist_source: str | None = None
+    research_context: str | None = None
+    research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
+    also_in_feeds: list[DigestCoverageMatchDTO] = Field(default_factory=list)
 
 
 class ItemEnrichmentDTO(BaseModel):
@@ -86,6 +146,8 @@ class ItemEnrichmentDTO(BaseModel):
     relevance_tier: int | None = None
     relevance_rationale: str | None = None
     research_context: str | None = None
+    digest_entries: list[DigestEntryDTO] | None = None
+    digest_teaser_kind: Literal["paid_paywall", "feed_teaser"] | None = None
     model_name: str | None = None
     error_summary: str | None = None
     calibration_examples_count: int = 0
@@ -114,21 +176,6 @@ class SyncInterestProfileDTO(BaseModel):
     profile_markdown: str
 
 
-class ResearchSourceDTO(BaseModel):
-    """Slim synced primary-source metadata DTO (omits extracted_excerpt; ADR 0005, 1f §8.2)."""
-
-    id: uuid.UUID
-    source_url: str
-    source_type: Literal["pdf", "arxiv", "html", "repo", "other"]
-    title: str | None = None
-    trigger_reason: Literal["feed_policy", "heuristic", "user_request"]
-    fetch_status: Literal["pending", "ok", "skipped_guardrail", "failed"]
-    page_count: int | None = None
-    content_bytes: int | None = None
-    truncated: bool = False
-    error_message: str | None = None
-
-
 class SyncItemDTO(BaseModel):
     """Metadata-only forward-compatible item aggregate (1b-D02, 1b-D06, 1d §7.1)."""
 
@@ -145,6 +192,8 @@ class SyncItemDTO(BaseModel):
     summary_truncated: bool = False
     lead_excerpt: str | None = None
     extraction_status: str
+    enclosure_url: str | None = None
+    enclosure_type: str | None = None
     state: str
     is_starred: bool
     read_at: datetime | None
@@ -190,6 +239,8 @@ class SyncAppSettingsDTO(BaseModel):
     research_timeout_seconds: int = 30
     calibration_enabled: bool = True
     calibration_max_examples: int = 6
+    digest_highlight_tier: int = Field(default=4, ge=1, le=5)
+    digest_coverage_model_thresholds: dict[str, float] = Field(default_factory=dict)
     updated_at: datetime
 
 
@@ -317,6 +368,8 @@ class FeedSetFieldMutation(_BaseMutation):
         "expiration_days_override",
         "research_policy.enabled",
         "research_policy.fetch_pdfs",
+        "content_kind",
+        "content_kind_suggestion_dismissed",
     ]
     value: Any
 
@@ -436,6 +489,9 @@ class SyncPushFeedSnapshot(BaseModel):
     status: str
     category_id: uuid.UUID | None
     expiration_days_override: int | None
+    content_kind: Literal["article", "digest", "podcast"] = "article"
+    suggested_content_kind: Literal["digest", "podcast"] | None = None
+    content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int

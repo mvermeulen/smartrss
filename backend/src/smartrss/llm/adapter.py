@@ -28,11 +28,17 @@ from smartrss.llm.profiles import (
 )
 from smartrss.llm.prompts import _escape_untrusted_text, estimate_tokens
 from smartrss.llm.schema import (
+    DigestEntryBatchOutput,
+    DigestEntryResearchOutput,
     EnrichmentOutput,
     NormalizedTag,
     borderline_cluster_json_schema,
+    digest_entries_json_schema,
+    digest_entry_research_json_schema,
     enrichment_json_schema,
     extract_and_validate_borderline_decision,
+    extract_and_validate_digest_batch,
+    extract_and_validate_digest_entry_research,
     extract_and_validate_enrichment,
     format_validation_errors,
 )
@@ -162,6 +168,22 @@ class EnrichmentCallResult:
 
     output: EnrichmentOutput
     tags: list[NormalizedTag]
+    metrics: LLMCallMetrics
+
+
+@dataclass(frozen=True, slots=True)
+class DigestBatchCallResult:
+    """Validated batched per-entry digest scoring output paired with metrics (1h §5.1)."""
+
+    output: DigestEntryBatchOutput
+    metrics: LLMCallMetrics
+
+
+@dataclass(frozen=True, slots=True)
+class DigestEntryResearchCallResult:
+    """Successful validated per-entry Dig Deeper synthesis paired with metrics (1h §6.3)."""
+
+    output: DigestEntryResearchOutput
     metrics: LLMCallMetrics
 
 
@@ -774,6 +796,195 @@ class LLMAdapter:
         metrics.finalize_tokens_per_sec(last_fallback_tps)
         raise EnrichmentParseError(
             f"Enrichment JSON validation failed after {MAX_PARSE_RETRIES} retries: "
+            f"{last_error_summary}",
+            parse_retries=MAX_PARSE_RETRIES,
+            metrics=metrics,
+        )
+
+    async def score_digest_entries(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        expected_ids: Sequence[str],
+        model: str | None = None,
+        max_parse_retries: int = MAX_PARSE_RETRIES,
+        estimated_prompt_tokens: int | None = None,
+        estimated_system_tokens: int | None = None,
+    ) -> DigestBatchCallResult:
+        """Score digest entries with strict 1-to-1 ID bijection & parse retries (1h §5.1)."""
+        eff_model = (model or self._settings.llm_chat_model).strip()
+        metrics = LLMCallMetrics(model_name=eff_model)
+        started = time.monotonic()
+        last_fallback_tps: float | None = None
+        last_error_summary = ""
+        req_schema = digest_entries_json_schema()
+        expected_tuple = tuple(expected_ids)
+        # Ensure sufficient output headroom for up to 12 entries while respecting effective_num_ctx
+        eff_max_output = min(
+            max(self._settings.llm_max_output_tokens, 2048),
+            max(256, self.effective_num_ctx // 2),
+        )
+
+        for attempt in range(max_parse_retries + 1):
+            turn_messages = list(messages)
+            if attempt > 0:
+                id_list = ", ".join(expected_tuple)
+                corrective = (
+                    "Your previous JSON did not match the required digest entries schema. "
+                    f"Error: {last_error_summary}. "
+                    f"Return ONLY valid JSON with key 'entries' containing EXACTLY one object "
+                    f"for each ID [{id_list}], with keys: id, gist, tier (integer 1-5), why."
+                )[:MAX_CORRECTIVE_TURN_CHARS]
+                turn_messages.append({"role": "user", "content": corrective})
+
+            (
+                content,
+                eval_prompt_tokens,
+                total_prompt_tokens,
+                comp_tokens,
+                p_ms,
+                g_ms,
+                fallback_tps,
+            ) = await self._single_chat_turn(
+                turn_messages,
+                model=eff_model,
+                schema=req_schema,
+                schema_name="digest_entry_batch",
+                max_output_tokens=eff_max_output,
+                estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
+            )
+
+            metrics.prompt_tokens = _sum_opt_int(metrics.prompt_tokens, eval_prompt_tokens)
+            metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
+            metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
+            metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            if fallback_tps is not None:
+                last_fallback_tps = fallback_tps
+
+            if attempt == 0:
+                est_sys = (
+                    estimated_system_tokens
+                    if estimated_system_tokens is not None
+                    else (
+                        estimate_tokens(messages[0]["content"])
+                        if messages and messages[0].get("role") == "system"
+                        else None
+                    )
+                )
+                self._verify_attempt0_prompt_tokens(
+                    total_prompt_tokens=total_prompt_tokens,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    estimated_system_tokens=est_sys,
+                )
+
+            try:
+                output = extract_and_validate_digest_batch(content, expected_tuple)
+                metrics.parse_retries = attempt
+                metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+                metrics.finalize_tokens_per_sec(last_fallback_tps)
+                return DigestBatchCallResult(output=output, metrics=metrics)
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_error_summary = format_validation_errors(exc)
+                metrics.parse_retries = attempt
+
+        metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        metrics.finalize_tokens_per_sec(last_fallback_tps)
+        raise EnrichmentParseError(
+            f"Digest batch JSON validation failed after {max_parse_retries} retries: "
+            f"{last_error_summary}",
+            parse_retries=max_parse_retries,
+            metrics=metrics,
+        )
+
+    async def synthesize_digest_entry_research(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        require_grounded_gist: bool = False,
+        model: str | None = None,
+        estimated_prompt_tokens: int | None = None,
+        estimated_system_tokens: int | None = None,
+    ) -> DigestEntryResearchCallResult:
+        """Synthesize per-entry Dig Deeper research_context & optional grounded_gist (1h §6.3)."""
+        eff_model = (model or self._settings.llm_chat_model).strip()
+        metrics = LLMCallMetrics(model_name=eff_model)
+        started = time.monotonic()
+        last_fallback_tps: float | None = None
+        last_error_summary = ""
+        req_schema = digest_entry_research_json_schema(require_grounded_gist=require_grounded_gist)
+
+        for attempt in range(MAX_PARSE_RETRIES + 1):
+            turn_messages = list(messages)
+            if attempt > 0:
+                gist_rule = (
+                    "grounded_gist MUST be a non-empty string (<= 300 chars)."
+                    if require_grounded_gist
+                    else "grounded_gist must be a string or null."
+                )
+                corrective = (
+                    "Your previous response did not match the required JSON schema. "
+                    f"Validation error: {last_error_summary}. "
+                    "Return ONLY a valid JSON object with keys: research_context (string or null) "
+                    f"and grounded_gist ({gist_rule})."
+                )[:MAX_CORRECTIVE_TURN_CHARS]
+                turn_messages.append({"role": "user", "content": corrective})
+
+            (
+                content,
+                eval_prompt_tokens,
+                total_prompt_tokens,
+                comp_tokens,
+                p_ms,
+                g_ms,
+                fallback_tps,
+            ) = await self._single_chat_turn(
+                turn_messages,
+                model=eff_model,
+                schema=req_schema,
+                schema_name="digest_entry_research",
+                estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
+            )
+
+            metrics.prompt_tokens = _sum_opt_int(metrics.prompt_tokens, eval_prompt_tokens)
+            metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
+            metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
+            metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            if fallback_tps is not None:
+                last_fallback_tps = fallback_tps
+
+            if attempt == 0:
+                est_sys = (
+                    estimated_system_tokens
+                    if estimated_system_tokens is not None
+                    else (
+                        estimate_tokens(messages[0]["content"])
+                        if messages and messages[0].get("role") == "system"
+                        else None
+                    )
+                )
+                self._verify_attempt0_prompt_tokens(
+                    total_prompt_tokens=total_prompt_tokens,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    estimated_system_tokens=est_sys,
+                )
+
+            try:
+                output = extract_and_validate_digest_entry_research(
+                    content,
+                    require_grounded_gist=require_grounded_gist,
+                )
+                metrics.parse_retries = attempt
+                metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+                metrics.finalize_tokens_per_sec(last_fallback_tps)
+                return DigestEntryResearchCallResult(output=output, metrics=metrics)
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_error_summary = format_validation_errors(exc)
+                metrics.parse_retries = attempt
+
+        metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        metrics.finalize_tokens_per_sec(last_fallback_tps)
+        raise EnrichmentParseError(
+            f"Digest entry research JSON validation failed after {MAX_PARSE_RETRIES} retries: "
             f"{last_error_summary}",
             parse_retries=MAX_PARSE_RETRIES,
             metrics=metrics,

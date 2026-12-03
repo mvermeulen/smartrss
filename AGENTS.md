@@ -1,7 +1,7 @@
 # SmartRSS — Agent Rules & Project Guide
 
 ## Project Status
-> **Current Phase: Phase 1 Implementation (Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g` implemented & approved; `1h` component design `Approved` 2026-12-02 — implementation may begin)**
+> **Current Phase: Phase 1 Implementation (Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g` implemented & approved; `1h` design `Approved` & implementation `In Implementation Review` 2026-12-02)**
 > Do **not** write application code for a milestone until the requirements, architecture, data model, ADRs, and that milestone's component design in `docs/` are marked **`Approved`** / **`Accepted`** by the project owner.
 
 ## Overview

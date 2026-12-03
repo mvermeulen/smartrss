@@ -26,6 +26,7 @@ interface IndexedDoc {
   tags_text: string;
   tldr: string;
   research_context: string;
+  digest_text: string;
   author: string;
   takeaways_text: string;
   research_source_titles: string;
@@ -49,6 +50,34 @@ export interface LocalSearchFilters {
   offset?: number;
 }
 
+function buildDigestText(item: LocalItemRecord): string {
+  const entries = item.enrichment?.digest_entries;
+  if (!entries || entries.length === 0) return "";
+  const parts: string[] = [];
+  for (const entry of entries) {
+    if (entry.sponsored) continue;
+    if (entry.headline) parts.push(entry.headline);
+    const body = entry.gist || entry.source_excerpt;
+    if (body) parts.push(body);
+    if (entry.research_context) parts.push(entry.research_context);
+  }
+  return parts.join(" ");
+}
+
+function collectResearchSourceTitles(item: LocalItemRecord): string {
+  const titles: string[] = [];
+  for (const s of item.research_sources ?? []) {
+    if (s.title) titles.push(s.title);
+  }
+  for (const entry of item.enrichment?.digest_entries ?? []) {
+    if (entry.sponsored) continue;
+    for (const s of entry.research_sources ?? []) {
+      if (s.title) titles.push(s.title);
+    }
+  }
+  return titles.join(" ");
+}
+
 function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
   const enriched = isItemEnriched(item);
   return {
@@ -57,12 +86,10 @@ function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
     tags_text: (item.tags ?? []).join(" "),
     tldr: enriched ? (item.enrichment?.tldr ?? "") : "",
     research_context: enriched ? (item.enrichment?.research_context ?? "") : "",
+    digest_text: enriched ? buildDigestText(item) : "",
     author: item.author ?? "",
     takeaways_text: enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
-    research_source_titles: (item.research_sources ?? [])
-      .map((s) => s.title ?? "")
-      .filter((t) => t.length > 0)
-      .join(" "),
+    research_source_titles: collectResearchSourceTitles(item),
     lead_excerpt: item.lead_excerpt ?? "",
   };
 }
@@ -80,6 +107,8 @@ function toSearchItemDTO(item: LocalItemRecord): SearchItemDTO {
     fetched_at: item.fetched_at,
     lead_excerpt: item.lead_excerpt,
     extraction_status: item.extraction_status,
+    enclosure_url: item.enclosure_url ?? null,
+    enclosure_type: item.enclosure_type ?? null,
     state: item.state,
     is_starred: item.is_starred,
     read_at: item.read_at,
@@ -220,8 +249,9 @@ function combinedSearchableLower(item: LocalItemRecord): string {
     (item.tags ?? []).join(" "),
     enriched ? (item.enrichment?.tldr ?? "") : "",
     enriched ? (item.enrichment?.research_context ?? "") : "",
+    enriched ? buildDigestText(item) : "",
     enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
-    (item.research_sources ?? []).map((s) => s.title ?? "").join(" "),
+    collectResearchSourceTitles(item),
     item.lead_excerpt ?? "",
   ]
     .join(" ")
@@ -244,6 +274,7 @@ export class LocalSearchIndex {
         "tags_text",
         "tldr",
         "research_context",
+        "digest_text",
         "author",
         "takeaways_text",
         "research_source_titles",
@@ -256,6 +287,7 @@ export class LocalSearchIndex {
           tags_text: 3.0,
           tldr: 3.0,
           research_context: 2.0,
+          digest_text: 2.0,
           author: 2.0,
           takeaways_text: 1.5,
           research_source_titles: 1.5,
@@ -368,13 +400,11 @@ export class LocalSearchIndex {
       let snippet: SnippetFragmentDTO[][] = [];
       if (!parsed.isEmpty) {
         const snippetCandidates = [
+          isItemEnriched(item) ? buildDigestText(item) : null,
           item.lead_excerpt,
           isItemEnriched(item) ? item.enrichment?.research_context : null,
           isItemEnriched(item) ? item.enrichment?.tldr : null,
-          (item.research_sources ?? [])
-            .map((s) => s.title ?? "")
-            .filter((t) => t.length > 0)
-            .join(" — "),
+          collectResearchSourceTitles(item),
           item.title,
         ];
         for (const candidate of snippetCandidates) {

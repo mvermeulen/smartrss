@@ -47,6 +47,8 @@ _PATCHABLE_FIELDS: tuple[str, ...] = (
     "research_timeout_seconds",
     "calibration_enabled",
     "calibration_max_examples",
+    "digest_highlight_tier",
+    "digest_coverage_model_thresholds",
 )
 
 

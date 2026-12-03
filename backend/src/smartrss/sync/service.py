@@ -33,6 +33,7 @@ from smartrss.db.models import (
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.clustering import ENRICHED_STATUSES
+from smartrss.domain.digest import VALID_CONTENT_KINDS
 from smartrss.domain.feedback import (
     MAX_ACTIVE_FEED_INSTRUCTIONS,
     FeedInstructionsBudgetExceededError,
@@ -66,6 +67,9 @@ from smartrss.jobs.queue import enqueue_job
 from smartrss.llm.schema import sanitize_error_summary
 from smartrss.sync.schemas import (
     ActiveFeedInstructionDTO,
+    DigestCoverageMatchDTO,
+    DigestEntryDTO,
+    DigestEntryLinkDTO,
     FeedInstructionAddMutation,
     FeedInstructionArchiveMutation,
     FeedSetFieldMutation,
@@ -124,6 +128,8 @@ def _item_hydration_columns() -> tuple[Any, ...]:
             "extracted_text_slice"
         ),
         Item.extraction_status,
+        Item.enclosure_url,
+        Item.enclosure_type,
         Item.state,
         Item.is_starred,
         Item.read_at,
@@ -164,6 +170,8 @@ def _row_to_sync_item_dto(
         summary_truncated=truncated,
         lead_excerpt=lead_excerpt,
         extraction_status=row.extraction_status,
+        enclosure_url=getattr(row, "enclosure_url", None),
+        enclosure_type=getattr(row, "enclosure_type", None),
         state=row.state,
         is_starred=row.is_starred,
         read_at=row.read_at,
@@ -197,23 +205,190 @@ def _research_source_row_to_dto(row: Any) -> ResearchSourceDTO:
     )
 
 
+def build_digest_entry_dtos_from_raw(
+    raw_entries: list[dict[str, Any]] | None,
+) -> list[DigestEntryDTO] | None:
+    """Parse stored item_enrichments.digest_entries JSONB into typed DTOs (pre-hydration)."""
+    if raw_entries is None:
+        return None
+    out: list[DigestEntryDTO] = []
+    for idx, raw in enumerate(raw_entries):
+        if not isinstance(raw, dict):
+            continue
+        entry_id = str(raw.get("entry_id") or "").strip()
+        headline = str(raw.get("headline") or "").strip()
+        if not entry_id or not headline:
+            continue
+        links_dtos: list[DigestEntryLinkDTO] = []
+        for lk in raw.get("links") or ():
+            if isinstance(lk, dict) and isinstance(lk.get("url"), str):
+                links_dtos.append(
+                    DigestEntryLinkDTO(
+                        url=str(lk["url"]),
+                        canonical_url=str(lk.get("canonical_url") or lk["url"]),
+                        domain=str(lk.get("domain") or ""),
+                        anchor=str(lk.get("anchor") or ""),
+                    )
+                )
+        also_dtos: list[DigestCoverageMatchDTO] = []
+        for m in raw.get("also_in_feeds") or ():
+            if not isinstance(m, dict):
+                continue
+            try:
+                m_item_id = uuid.UUID(str(m["item_id"]))
+                m_feed_id = uuid.UUID(str(m["feed_id"]))
+            except (KeyError, ValueError, TypeError):
+                continue
+            m_type = "exact_url" if m.get("match_type") == "exact_url" else "embedding"
+            sim_val = m.get("similarity")
+            also_dtos.append(
+                DigestCoverageMatchDTO(
+                    item_id=m_item_id,
+                    feed_id=m_feed_id,
+                    feed_title=str(m.get("feed_title") or ""),
+                    item_title=str(m.get("item_title") or ""),
+                    match_type=m_type,
+                    similarity=float(sim_val) if isinstance(sim_val, (int, float)) else None,
+                )
+            )
+        out.append(
+            DigestEntryDTO(
+                entry_id=entry_id,
+                ordinal=int(raw.get("ordinal", idx)),
+                section=raw.get("section") if isinstance(raw.get("section"), str) else None,
+                headline=headline,
+                source_excerpt=str(raw.get("source_excerpt") or ""),
+                gist=raw.get("gist") if isinstance(raw.get("gist"), str) else None,
+                relevance_tier=(
+                    int(raw["relevance_tier"])
+                    if isinstance(raw.get("relevance_tier"), int)
+                    and not isinstance(raw.get("relevance_tier"), bool)
+                    else None
+                ),
+                relevance_rationale=(
+                    raw.get("relevance_rationale")
+                    if isinstance(raw.get("relevance_rationale"), str)
+                    else None
+                ),
+                links=links_dtos,
+                timestamp=raw.get("timestamp") if isinstance(raw.get("timestamp"), str) else None,
+                timestamp_seconds=(
+                    int(raw["timestamp_seconds"])
+                    if isinstance(raw.get("timestamp_seconds"), int)
+                    and not isinstance(raw.get("timestamp_seconds"), bool)
+                    else None
+                ),
+                sponsored=bool(raw.get("sponsored", False)),
+                text_source=str(raw.get("text_source") or "feed_html"),
+                gist_source=(
+                    raw.get("gist_source") if isinstance(raw.get("gist_source"), str) else None
+                ),
+                research_context=(
+                    raw.get("research_context")
+                    if isinstance(raw.get("research_context"), str)
+                    else None
+                ),
+                research_sources=[],
+                also_in_feeds=also_dtos,
+            )
+        )
+    return out
+
+
+async def hydrate_digest_coverage_matches(
+    session: AsyncSession,
+    enrichments_by_item: dict[uuid.UUID, ItemEnrichmentDTO],
+) -> None:
+    """Batch-hydrate live feed_title & item_title onto DigestEntryDTO.also_in_feeds (HD-07).
+
+    Drops any match whose target item was deleted or whose feed is now `unsubscribed`.
+    """
+    target_item_ids: set[uuid.UUID] = set()
+    for enr in enrichments_by_item.values():
+        if not enr.digest_entries:
+            continue
+        for entry in enr.digest_entries:
+            for m in entry.also_in_feeds:
+                target_item_ids.add(m.item_id)
+
+    if not target_item_ids:
+        return
+
+    live_meta: dict[uuid.UUID, tuple[uuid.UUID, str, str]] = {}
+    id_list = sorted(target_item_ids)
+    for start in range(0, len(id_list), HYDRATION_CHUNK_SIZE):
+        chunk = id_list[start : start + HYDRATION_CHUNK_SIZE]
+        rows = (
+            await session.execute(
+                sa.select(
+                    Item.id,
+                    Item.feed_id,
+                    Item.title.label("item_title"),
+                    Feed.title.label("feed_title"),
+                    Feed.status.label("feed_status"),
+                )
+                .join(Feed, Feed.id == Item.feed_id)
+                .where(Item.id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))))
+            )
+        ).all()
+        for row in rows:
+            if row.feed_status != "unsubscribed":
+                live_meta[row.id] = (
+                    row.feed_id,
+                    str(row.feed_title or ""),
+                    str(row.item_title or ""),
+                )
+
+    for enr in enrichments_by_item.values():
+        if not enr.digest_entries:
+            continue
+        for entry in enr.digest_entries:
+            if not entry.also_in_feeds:
+                continue
+            hydrated: list[DigestCoverageMatchDTO] = []
+            for m in entry.also_in_feeds:
+                meta = live_meta.get(m.item_id)
+                if meta is None:
+                    continue
+                live_feed_id, live_feed_title, live_item_title = meta
+                hydrated.append(
+                    DigestCoverageMatchDTO(
+                        item_id=m.item_id,
+                        feed_id=live_feed_id,
+                        feed_title=live_feed_title,
+                        item_title=live_item_title,
+                        match_type=m.match_type,
+                        similarity=m.similarity,
+                    )
+                )
+            entry.also_in_feeds = hydrated
+
+
 async def _fetch_own_research_sources_chunked(
     session: AsyncSession,
     item_ids: Sequence[uuid.UUID],
-) -> dict[uuid.UUID, list[ResearchSourceDTO]]:
-    """Fetch slim ResearchSourceDTO lists for item_ids in 500-ID chunks (D3)."""
+) -> tuple[
+    dict[uuid.UUID, list[ResearchSourceDTO]], dict[tuple[uuid.UUID, str], list[ResearchSourceDTO]]
+]:
+    """Fetch slim ResearchSourceDTO lists partitioned by entry_id (HD-01, D3).
+
+    Rows with `entry_id IS NULL` route to SyncItemDTO.research_sources;
+    rows with `entry_id IS NOT NULL` route to DigestEntryDTO.research_sources.
+    """
     by_item: dict[uuid.UUID, list[ResearchSourceDTO]] = {}
+    by_entry: dict[tuple[uuid.UUID, str], list[ResearchSourceDTO]] = {}
     if not item_ids:
-        return by_item
+        return by_item, by_entry
 
     unique_ids = list(dict.fromkeys(item_ids))
     for start in range(0, len(unique_ids), HYDRATION_CHUNK_SIZE):
         chunk = unique_ids[start : start + HYDRATION_CHUNK_SIZE]
         rows = (
             await session.execute(
-                sa.select(
+                sa.select(  # research_source_scope: partitioned
                     ResearchSource.id,
                     ResearchSource.item_id,
+                    ResearchSource.entry_id,
                     ResearchSource.source_url,
                     ResearchSource.source_type,
                     ResearchSource.title,
@@ -233,8 +408,12 @@ async def _fetch_own_research_sources_chunked(
             )
         ).all()
         for row in rows:
-            by_item.setdefault(row.item_id, []).append(_research_source_row_to_dto(row))
-    return by_item
+            dto = _research_source_row_to_dto(row)
+            if row.entry_id is None:
+                by_item.setdefault(row.item_id, []).append(dto)
+            else:
+                by_entry.setdefault((row.item_id, str(row.entry_id)), []).append(dto)
+    return by_item, by_entry
 
 
 async def load_research_sources_for_items(
@@ -243,32 +422,46 @@ async def load_research_sources_for_items(
     *,
     enrichments_by_item: dict[uuid.UUID, ItemEnrichmentDTO] | None = None,
 ) -> dict[uuid.UUID, list[ResearchSourceDTO]]:
-    """Batch-hydrate ResearchSourceDTO[] with read-only inherited primary fallback (F-06)."""
+    """Batch-hydrate item/entry ResearchSourceDTO[] & live coverage titles (F-06, HD-01, HD-07)."""
     if not item_ids:
         return {}
 
-    own_map = await _fetch_own_research_sources_chunked(session, item_ids)
+    own_map, entry_map = await _fetch_own_research_sources_chunked(session, item_ids)
+    if enrichments_by_item:
+        # Hydrate per-entry research_sources strictly from entry_id IS NOT NULL rows (HD-01)
+        for iid, enr in enrichments_by_item.items():
+            if not enr.digest_entries:
+                continue
+            for entry in enr.digest_entries:
+                entry.research_sources = list(entry_map.get((iid, entry.entry_id), []))
+        # Hydrate live feed_title & item_title onto also_in_feeds[] (HD-07)
+        await hydrate_digest_coverage_matches(session, enrichments_by_item)
+
     if not enrichments_by_item:
         return own_map
 
-    # Identify inherited items with zero own rows and resolve their primary sources in one batch
+    # Identify inherited items with zero own item-level rows and resolve their primary sources
     inherited_target_by_item: dict[uuid.UUID, uuid.UUID] = {}
     missing_primary_ids: list[uuid.UUID] = []
     for iid in item_ids:
         if own_map.get(iid):
             continue
-        enr = enrichments_by_item.get(iid)
-        if enr is not None and enr.status == "inherited" and enr.inherited_from_item_id is not None:
-            primary_id = enr.inherited_from_item_id
+        item_enr = enrichments_by_item.get(iid)
+        if (
+            item_enr is not None
+            and item_enr.status == "inherited"
+            and item_enr.inherited_from_item_id is not None
+        ):
+            primary_id = item_enr.inherited_from_item_id
             inherited_target_by_item[iid] = primary_id
             if primary_id not in own_map:
                 missing_primary_ids.append(primary_id)
 
-    primary_extra_map = (
-        await _fetch_own_research_sources_chunked(session, missing_primary_ids)
-        if missing_primary_ids
-        else {}
-    )
+    primary_extra_map: dict[uuid.UUID, list[ResearchSourceDTO]] = {}
+    if missing_primary_ids:
+        primary_extra_map, _ = await _fetch_own_research_sources_chunked(
+            session, missing_primary_ids
+        )
 
     result: dict[uuid.UUID, list[ResearchSourceDTO]] = {
         iid: list(srcs) for iid, srcs in own_map.items()
@@ -314,6 +507,10 @@ async def _hydrate_items_enrichments_and_tags(
                 relevance_tier=enr.relevance_tier,
                 relevance_rationale=enr.relevance_rationale,
                 research_context=enr.research_context,
+                digest_entries=build_digest_entry_dtos_from_raw(enr.digest_entries),
+                digest_teaser_kind=cast(
+                    Literal["paid_paywall", "feed_teaser"] | None, enr.digest_teaser_kind
+                ),
                 model_name=enr.model_name,
                 error_summary=(
                     sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
@@ -354,6 +551,11 @@ def _feed_to_sync_dto(
         last_error=feed.last_error,
         expiration_days_override=feed.expiration_days_override,
         fetch_full_text=feed.fetch_full_text,
+        content_kind=cast(Literal["article", "digest", "podcast"], feed.content_kind),
+        suggested_content_kind=cast(
+            Literal["digest", "podcast"] | None, feed.suggested_content_kind
+        ),
+        content_kind_suggestion_dismissed=bool(feed.content_kind_suggestion_dismissed),
         research_policy=dict(feed.research_policy or {}),
         curation_instructions=feed.curation_instructions,
         active_feed_instructions=list(active_feed_instructions or []),
@@ -384,6 +586,30 @@ async def _build_push_feed_snapshot(
     snap = SyncPushFeedSnapshot.model_validate(feed)
     snap.active_feed_instructions = list(instr_map.get(feed.id, []))
     return snap
+
+
+async def load_sync_item_view(
+    session: AsyncSession,
+    item_id: uuid.UUID,
+) -> SyncItemDTO | None:
+    """Hydrate a single SyncItemDTO for GET /api/v1/items/{id}/sync-view (1h §8.2, HD-08)."""
+    row = (
+        await session.execute(sa.select(*_item_hydration_columns()).where(Item.id == item_id))
+    ).one_or_none()
+    if row is None:
+        return None
+    enr_map, tags_map = await _hydrate_items_enrichments_and_tags(session, [item_id])
+    research_map = await load_research_sources_for_items(
+        session, [item_id], enrichments_by_item=enr_map
+    )
+    feedback_map = await load_user_feedback_for_items(session, [item_id])
+    return _row_to_sync_item_dto(
+        row,
+        enrichment=enr_map.get(item_id),
+        tags=tags_map.get(item_id),
+        research_sources=research_map.get(item_id),
+        user_feedback=feedback_map.get(item_id),
+    )
 
 
 async def _begin_repeatable_read_ro(session: AsyncSession) -> None:
@@ -737,20 +963,23 @@ def _mutation_payload_sha256(mutation: SyncMutationInput) -> str:
     elif isinstance(mutation, FeedInstructionArchiveMutation):
         payload["feed_id"] = str(mutation.feed_id)
         payload["feedback_event_id"] = str(mutation.feedback_event_id)
-    elif (
-        isinstance(mutation, FeedSetFieldMutation)
-        and mutation.field == "category_id"
-        and mutation.value is not None
-    ):
-        try:
-            parsed_uuid = (
-                mutation.value
-                if isinstance(mutation.value, uuid.UUID)
-                else uuid.UUID(str(mutation.value))
-            )
-            payload["value"] = str(parsed_uuid)
-        except (ValueError, TypeError):
-            pass
+    elif isinstance(mutation, FeedSetFieldMutation):
+        if mutation.field == "category_id" and mutation.value is not None:
+            try:
+                parsed_uuid = (
+                    mutation.value
+                    if isinstance(mutation.value, uuid.UUID)
+                    else uuid.UUID(str(mutation.value))
+                )
+                payload["value"] = str(parsed_uuid)
+            except (ValueError, TypeError):
+                pass
+        elif mutation.field == "content_kind" and isinstance(mutation.value, str):
+            payload["value"] = mutation.value.strip().lower()
+        elif mutation.field == "content_kind_suggestion_dismissed" and isinstance(
+            mutation.value, bool
+        ):
+            payload["value"] = bool(mutation.value)
     return compute_payload_sha256(payload)
 
 
@@ -809,6 +1038,16 @@ def _validate_feed_field_value(
         return True, value, None
 
     if field in ("research_policy.enabled", "research_policy.fetch_pdfs"):
+        if not isinstance(value, bool):
+            return False, None, "invalid_field_value"
+        return True, value, None
+
+    if field == "content_kind":
+        if not isinstance(value, str) or value not in VALID_CONTENT_KINDS:
+            return False, None, "invalid_field_value"
+        return True, value, None
+
+    if field == "content_kind_suggestion_dismissed":
         if not isinstance(value, bool):
             return False, None, "invalid_field_value"
         return True, value, None
@@ -1655,6 +1894,10 @@ def _get_feed_field_value(feed: Feed, field: str) -> Any:
         return bool(rp.get("enabled", False))
     if field == "research_policy.fetch_pdfs":
         return bool(rp.get("fetch_pdfs", False))
+    if field == "content_kind":
+        return feed.content_kind
+    if field == "content_kind_suggestion_dismissed":
+        return bool(feed.content_kind_suggestion_dismissed)
     raise ValueError(f"Unsupported field: {field}")
 
 
@@ -1667,6 +1910,8 @@ def _apply_feed_field_value(
     server_now: datetime,
 ) -> bool:
     should_poll = False
+    updated_ts = dict(feed.field_updated_at or {})
+
     if field == "status":
         should_poll = apply_feed_status_transition(feed, str(value), server_now)
     elif field == "category_id":
@@ -1678,8 +1923,34 @@ def _apply_feed_field_value(
         rp = dict(feed.research_policy or {})
         rp[subkey] = bool(value)
         feed.research_policy = rp
+    elif field == "content_kind":
+        prev_kind = feed.content_kind
+        new_kind = str(value)
+        feed.content_kind = new_kind
+        if new_kind != "article":
+            feed.suggested_content_kind = None
+        elif prev_kind != "article":
+            # HD-06: Side-effect LWW merge stamped with the triggering mutation's effective_ts
+            dismiss_stored_ts = parse_field_timestamp(
+                updated_ts, "content_kind_suggestion_dismissed", feed.created_at
+            )
+            dismiss_out, dismiss_val, dismiss_ts = merge_feed_field(
+                field="content_kind_suggestion_dismissed",
+                current_value=bool(feed.content_kind_suggestion_dismissed),
+                stored_ts=dismiss_stored_ts,
+                new_value=True,
+                effective_ts=ts,
+            )
+            if dismiss_out == "applied":
+                feed.content_kind_suggestion_dismissed = bool(dismiss_val)
+                updated_ts["content_kind_suggestion_dismissed"] = dismiss_ts.isoformat()
+                if feed.content_kind_suggestion_dismissed:
+                    feed.suggested_content_kind = None
+    elif field == "content_kind_suggestion_dismissed":
+        feed.content_kind_suggestion_dismissed = bool(value)
+        if feed.content_kind_suggestion_dismissed:
+            feed.suggested_content_kind = None
 
-    updated_ts = dict(feed.field_updated_at or {})
     updated_ts[field] = ts.isoformat()
     feed.field_updated_at = updated_ts
     feed.updated_at = server_now

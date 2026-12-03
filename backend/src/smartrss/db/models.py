@@ -221,6 +221,13 @@ class Feed(Base):
     initial_backfill_done: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=False)
     expiration_days_override: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     fetch_full_text: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, default=True)
+    content_kind: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="article", server_default=sa.text("'article'")
+    )
+    suggested_content_kind: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    content_kind_suggestion_dismissed: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
     research_policy: Mapped[dict[str, Any]] = mapped_column(
         postgresql.JSONB(astext_type=sa.Text()),
         nullable=False,
@@ -264,6 +271,12 @@ class Item(Base):
     fetched_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
     raw_summary: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_text: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    extracted_html: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    page_paywall_detected: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
+    enclosure_url: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    enclosure_type: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_body_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_links: Mapped[list[dict[str, str]]] = mapped_column(
         postgresql.JSONB(astext_type=sa.Text()),
@@ -494,6 +507,15 @@ class AppSettings(Base):
     calibration_max_examples: Mapped[int] = mapped_column(
         sa.SmallInteger(), nullable=False, default=6, server_default=sa.text("6")
     )
+    digest_highlight_tier: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=4, server_default=sa.text("4")
+    )
+    digest_coverage_model_thresholds: Mapped[dict[str, float]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=dict,
+        server_default=sa.text("'{}'::jsonb"),
+    )
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -570,6 +592,10 @@ class ItemEnrichment(Base):
     relevance_tier: Mapped[int | None] = mapped_column(sa.SmallInteger(), nullable=True)
     relevance_rationale: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     research_context: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    digest_entries: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text(), none_as_null=True), nullable=True
+    )
+    digest_teaser_kind: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     feed_instructions_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     calibration_examples_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     calibration_example_item_ids: Mapped[list[str]] = mapped_column(
@@ -691,6 +717,7 @@ class ResearchSource(Base):
         sa.ForeignKey("items.id", ondelete="CASCADE"),
         nullable=False,
     )
+    entry_id: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     source_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     canonical_source_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     source_type: Mapped[str] = mapped_column(sa.Text(), nullable=False)

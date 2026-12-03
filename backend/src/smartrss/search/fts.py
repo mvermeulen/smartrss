@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, ResearchSource, Tag
 from smartrss.db.sync_log import execute_synced
 from smartrss.domain.clustering import ENRICHED_STATUSES
+from smartrss.domain.digest import build_digest_entries_fts_text
 from smartrss.domain.fts_text import (
     MAX_FTS_BODY_CHARS,
     SnippetFragment,
@@ -47,6 +48,7 @@ class SearchVectorInput:
     tags: Sequence[str] = ()
     research_context: str | None = None
     research_source_titles: Sequence[str] = ()
+    digest_entries_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +80,8 @@ class SearchResultRow:
     snippet: list[list[SnippetFragment]]
     enrichment: dict[str, Any] | None = None
     tags: list[str] = field(default_factory=list)
+    enclosure_url: str | None = None
+    enclosure_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +123,14 @@ def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, An
     summary_plain = strip_html_to_plain_text(entry.raw_summary)
     source_titles = " ".join(t for t in entry.research_source_titles if t and t.strip())
     weight_c_parts = [
-        p for p in (" ".join(entry.takeaways), source_titles, summary_plain) if p.strip()
+        p
+        for p in (
+            " ".join(entry.takeaways),
+            source_titles,
+            entry.digest_entries_text or "",
+            summary_plain,
+        )
+        if p.strip()
     ]
     return {
         "fts_cfg": fts_cfg,
@@ -183,6 +194,7 @@ async def rebuild_item_search_vector(
     tags: Sequence[str] = (),
     research_context: str | None = None,
     research_source_titles: Sequence[str] = (),
+    digest_entries_text: str | None = None,
     fts_language: str = "english",
 ) -> None:
     """Rebuild items.search_vector for a single item without emitting a sync_changes event."""
@@ -198,6 +210,7 @@ async def rebuild_item_search_vector(
         tags=tuple(tags),
         research_context=research_context,
         research_source_titles=tuple(research_source_titles),
+        digest_entries_text=digest_entries_text,
     )
     params = await asyncio.to_thread(_build_vector_params, entry, fts_cfg)
     await execute_synced(session, _UPDATE_SEARCH_VECTOR_SQL.bindparams(**params), lambda _res: [])
@@ -215,7 +228,7 @@ async def load_research_source_titles_batch(
 
     own_rows = (
         await session.execute(
-            sa.select(ResearchSource.item_id, ResearchSource.title)
+            sa.select(ResearchSource.item_id, ResearchSource.title)  # research_source_scope: all
             .where(
                 ResearchSource.item_id == sa.any_(sa.cast(list(item_ids), sa.ARRAY(sa.UUID()))),
                 ResearchSource.title.is_not(None),
@@ -228,7 +241,7 @@ async def load_research_source_titles_batch(
         if title and title.strip():
             titles_map.setdefault(iid, []).append(title.strip())
 
-    # Hydrate primary source titles for inherited peers that have zero own research_sources rows
+    # Hydrate primary source titles for inherited peers that have zero own item-level rows (HD-01)
     if inherited_from_by_item:
         missing_peer_to_primary: dict[uuid.UUID, uuid.UUID] = {
             peer_id: primary_id
@@ -236,7 +249,7 @@ async def load_research_source_titles_batch(
             if peer_id not in titles_map
         }
         if missing_peer_to_primary:
-            # Check which peers actually have zero own rows (even untitled ones)
+            # Check which peers actually have zero own item-level rows (even untitled ones)
             own_any_ids = set(
                 (
                     await session.execute(
@@ -245,7 +258,8 @@ async def load_research_source_titles_batch(
                             ResearchSource.item_id
                             == sa.any_(
                                 sa.cast(list(missing_peer_to_primary.keys()), sa.ARRAY(sa.UUID()))
-                            )
+                            ),
+                            ResearchSource.entry_id.is_(None),
                         )
                         .distinct()
                     )
@@ -264,6 +278,7 @@ async def load_research_source_titles_batch(
                         .where(
                             ResearchSource.item_id
                             == sa.any_(sa.cast(primary_ids, sa.ARRAY(sa.UUID()))),
+                            ResearchSource.entry_id.is_(None),
                             ResearchSource.title.is_not(None),
                         )
                         .order_by(ResearchSource.created_at.asc(), ResearchSource.id.asc())
@@ -336,6 +351,8 @@ async def _load_batch_enrichment_and_tags(
                 sanitize_error_summary(enr.error_message) if enr.status == "failed" else None
             ),
             "calibration_examples_count": len(enr.calibration_example_item_ids or []),
+            "digest_entries": enr.digest_entries,
+            "digest_teaser_kind": enr.digest_teaser_kind,
             "created_at": enr.created_at,
         }
 
@@ -416,6 +433,11 @@ async def reindex_all_items(
                         if is_ok and enr is not None
                         else None,
                         research_source_titles=src_titles_map.get(r.id, ()),
+                        digest_entries_text=(
+                            build_digest_entries_fts_text(enr.get("digest_entries"))
+                            if is_ok and enr is not None
+                            else None
+                        ),
                     )
                 )
             await rebuild_items_search_vectors_batch(session, entries, fts_language=fts_cfg)
@@ -570,6 +592,8 @@ async def search_items(
         Item.starred_updated_at,
         Item.ingest_sync_seq,
         Item.updated_at,
+        Item.enclosure_url,
+        Item.enclosure_type,
         rank_col.label("rank"),
     )
     if category_id is not None:
@@ -663,6 +687,8 @@ async def search_items(
                 snippet=snippet,
                 enrichment=enr_map.get(row.id),
                 tags=tags_map.get(row.id, []),
+                enclosure_url=row.enclosure_url,
+                enclosure_type=row.enclosure_type,
             )
         )
 

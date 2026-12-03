@@ -26,7 +26,14 @@ from smartrss.db.recanonicalize import recanonicalize_all_items
 from smartrss.db.schema_version import find_alembic_ini as _find_alembic_ini
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.domain.clustering import validate_cluster_model_thresholds
+from smartrss.domain.digest import (
+    VALID_CONTENT_KINDS,
+    ContentKind,
+    validate_digest_coverage_thresholds,
+)
 from smartrss.domain.evaluation import EvalDataset, EvalReport
+from smartrss.domain.sync_merge import compute_online_lww_timestamp, parse_field_timestamp
+from smartrss.feeds.discovery import FeedDiscoveryUnreachableError, discover_feeds
 from smartrss.feeds.service import (
     MAX_OPML_BYTES,
     FeedAlreadySubscribedError,
@@ -37,6 +44,7 @@ from smartrss.feeds.service import (
     export_opml_xml,
     import_opml_subscriptions,
     list_feeds_query,
+    stamp_online_lww,
 )
 from smartrss.llm.adapter import LLMAdapter
 from smartrss.llm.prompts import ensure_default_prompts
@@ -64,6 +72,7 @@ cluster_app = typer.Typer(help="Story clustering and embedding commands", no_arg
 research_app = typer.Typer(help="Mini-research and PDF commands", no_args_is_help=True)
 eval_app = typer.Typer(help="Offline relevance evaluation commands", no_args_is_help=True)
 feedback_app = typer.Typer(help="Explicit user feedback summary commands", no_args_is_help=True)
+digest_app = typer.Typer(help="Digest and podcast curation commands", no_args_is_help=True)
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -77,6 +86,7 @@ app.add_typer(cluster_app, name="cluster")
 app.add_typer(research_app, name="research")
 app.add_typer(eval_app, name="eval")
 app.add_typer(feedback_app, name="feedback")
+app.add_typer(digest_app, name="digest")
 
 EX_CONFIG = 78
 EX_TEMPFAIL = 75
@@ -97,6 +107,7 @@ VALID_SETTINGS_MIN: dict[str, int] = {
     "research_max_hops_cap": 1,
     "research_timeout_seconds": 5,
     "calibration_max_examples": 0,
+    "digest_highlight_tier": 1,
 }
 VALID_SETTINGS_MAX: dict[str, int] = {
     "backfill_cap": 500,
@@ -114,6 +125,7 @@ VALID_SETTINGS_MAX: dict[str, int] = {
     "research_max_hops_cap": 2,
     "research_timeout_seconds": 120,
     "calibration_max_examples": 12,
+    "digest_highlight_tier": 5,
 }
 BOOL_SETTING_KEYS: frozenset[str] = frozenset(
     {
@@ -129,7 +141,9 @@ BOOL_SETTING_KEYS: frozenset[str] = frozenset(
 STR_SETTING_KEYS: frozenset[str] = frozenset(
     {"enrichment_schedule_mode", "enrichment_cron_expression", "enrichment_timezone"}
 )
-JSON_SETTING_KEYS: frozenset[str] = frozenset({"cluster_model_thresholds"})
+JSON_SETTING_KEYS: frozenset[str] = frozenset(
+    {"cluster_model_thresholds", "digest_coverage_model_thresholds"}
+)
 ALL_SETTING_KEYS: frozenset[str] = (
     frozenset(VALID_SETTINGS_MIN) | BOOL_SETTING_KEYS | STR_SETTING_KEYS | JSON_SETTING_KEYS
 )
@@ -306,7 +320,7 @@ def worker_run_once_cmd(
 
 def _parse_and_validate_setting(
     key: str, raw_value: str | int | bool | Mapping[str, object]
-) -> int | bool | str | dict[str, dict[str, float]]:
+) -> int | bool | str | dict[str, dict[str, float]] | dict[str, float]:
     if key not in ALL_SETTING_KEYS:
         raise ValueError(f"Unsupported key {key!r}. Allowed: {', '.join(sorted(ALL_SETTING_KEYS))}")
     if key in JSON_SETTING_KEYS:
@@ -317,6 +331,8 @@ def _parse_and_validate_setting(
                 raise ValueError(f"{key} must be valid JSON: {exc}") from exc
         else:
             parsed_json = raw_value
+        if key == "digest_coverage_model_thresholds":
+            return validate_digest_coverage_thresholds(parsed_json)
         return validate_cluster_model_thresholds(parsed_json)
     if key in BOOL_SETTING_KEYS:
         if isinstance(raw_value, bool):
@@ -390,6 +406,12 @@ def settings_get() -> None:
                             "research_max_pdf_pages": row.research_max_pdf_pages,
                             "research_max_hops_cap": row.research_max_hops_cap,
                             "research_timeout_seconds": row.research_timeout_seconds,
+                            "calibration_enabled": row.calibration_enabled,
+                            "calibration_max_examples": row.calibration_max_examples,
+                            "digest_highlight_tier": row.digest_highlight_tier,
+                            "digest_coverage_model_thresholds": (
+                                row.digest_coverage_model_thresholds
+                            ),
                             "last_retention_cleanup_at": (
                                 row.last_retention_cleanup_at.isoformat()
                                 if row.last_retention_cleanup_at
@@ -700,9 +722,66 @@ def feeds_list(
         )
 
 
+@feeds_app.command("discover")
+def feeds_discover(
+    url: str = typer.Argument(..., help="Site or feed URL to discover RSS/Atom feeds from"),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Discover RSS/Atom feeds from a site URL via SafeHttpClient (FR-DIG-07, 1h §8.3)."""
+    cfg = get_settings()
+
+    async def _run() -> tuple[int, list[dict[str, object]], str | None]:
+        policy = SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
+        async with SafeHttpClient(policy=policy) as http_client:
+            try:
+                cands = await discover_feeds(http_client, url)
+            except FeedValidationError as exc:
+                return 2, [], str(exc)
+            except FeedDiscoveryUnreachableError as exc:
+                return EX_TEMPFAIL, [], str(exc)
+        return (
+            0,
+            [
+                {
+                    "feed_url": c.feed_url,
+                    "title": c.title,
+                    "feed_type": c.feed_type,
+                    "source": c.source,
+                    "platform": c.platform,
+                    "suggested_content_kind": c.suggested_content_kind,
+                }
+                for c in cands
+            ],
+            None,
+        )
+
+    code, cands, err_msg = asyncio.run(_run())
+    if err_msg is not None:
+        if json_output:
+            typer.echo(json.dumps({"input_url": url.strip(), "error": err_msg, "candidates": []}))
+        else:
+            typer.echo(f"ERROR: {err_msg}", err=True)
+        raise typer.Exit(code=code)
+
+    if json_output:
+        typer.echo(json.dumps({"input_url": url.strip(), "candidates": cands}, indent=2))
+        return
+    if not cands:
+        typer.echo(f"No RSS or Atom feeds found at {url.strip()}")
+        return
+    for c in cands:
+        plat = f" [{c['platform']}]" if c.get("platform") else ""
+        sug = (
+            f" (suggested: {c['suggested_content_kind']})"
+            if c.get("suggested_content_kind")
+            else ""
+        )
+        typer.echo(f"{c['feed_url']}  {c.get('title') or '(untitled)'}{plat} ({c['source']}){sug}")
+
+
 @feeds_app.command("add")
 def feeds_add(
-    url: str = typer.Argument(..., help="Feed URL (http/https)"),
+    url: str = typer.Argument(..., help="Feed URL (or site URL with --discover)"),
     title: str | None = typer.Option(None, "--title", help="Optional display title"),
     category: str | None = typer.Option(
         None, "--category", help="Category UUID or existing category name"
@@ -718,6 +797,16 @@ def feeds_add(
     no_full_text: bool = typer.Option(
         False, "--no-full-text", help="Disable full-text extraction for this feed"
     ),
+    content_kind: str = typer.Option(
+        "article",
+        "--content-kind",
+        help="Feed content kind: article | digest | podcast (FR-DIG-01)",
+    ),
+    discover: bool = typer.Option(
+        False,
+        "--discover",
+        help="Auto-discover RSS/Atom feed from a bare site URL before subscribing (FR-DIG-07)",
+    ),
     if_not_exists: bool = typer.Option(
         False,
         "--if-not-exists",
@@ -726,6 +815,16 @@ def feeds_add(
     json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
 ) -> None:
     """Subscribe to a feed (or reactivate an unsubscribed feed) headlessly (1d-ops, E-11)."""
+    cleaned_kind = content_kind.strip().lower()
+    if cleaned_kind not in VALID_CONTENT_KINDS:
+        msg = f"Invalid --content-kind {content_kind!r}; expected article | digest | podcast"
+        if json_output:
+            typer.echo(json.dumps({"error": msg}))
+        else:
+            typer.echo(f"ERROR: {msg}", err=True)
+        raise typer.Exit(code=2)
+    typed_kind: ContentKind = cleaned_kind  # type: ignore[assignment]
+
     cfg = get_settings()
     cat_id: uuid.UUID | None = None
     cat_name: str | None = None
@@ -738,24 +837,59 @@ def feeds_add(
     fields_set: set[str] = set()
     if no_full_text:
         fields_set.add("fetch_full_text")
+    if typed_kind != "article":
+        fields_set.add("content_kind")
 
     async def _run() -> tuple[int, dict[str, object], str | None]:
+        policy = SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
+        target_url = url
+        target_title = title
+        if discover:
+            async with SafeHttpClient(policy=policy) as http_client:
+                try:
+                    cands = await discover_feeds(http_client, url)
+                except FeedValidationError as exc:
+                    return 2, {"error": str(exc)}, str(exc)
+                except FeedDiscoveryUnreachableError as exc:
+                    return EX_TEMPFAIL, {"error": str(exc)}, str(exc)
+            if len(cands) == 0:
+                return (
+                    2,
+                    {"error": "No RSS or Atom feed found at the provided URL"},
+                    ("No RSS or Atom feed found at the provided URL"),
+                )
+            if len(cands) > 1:
+                return (
+                    2,
+                    {
+                        "error": "Multiple feeds discovered; select one to subscribe",
+                        "candidates": [c.feed_url for c in cands],
+                    },
+                    (
+                        "Multiple feeds discovered; pass the exact feed URL from "
+                        "`smartrss feeds discover`"
+                    ),
+                )
+            target_url = cands[0].feed_url
+            if not target_title and cands[0].title:
+                target_title = cands[0].title
+
         engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
         factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
-        policy = SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
         try:
             async with factory() as session:
                 try:
                     feed, reactivated = await create_or_reactivate_feed(
                         session,
                         policy,
-                        feed_url=url,
-                        title=title,
+                        feed_url=target_url,
+                        title=target_title,
                         category_id=cat_id,
                         category_name=cat_name,
                         create_category_if_missing=create_category,
                         poll_interval_minutes=poll_interval,
                         fetch_full_text=not no_full_text,
+                        content_kind=typed_kind,
                         fields_set=fields_set,
                     )
                     await session.commit()
@@ -780,6 +914,7 @@ def feeds_add(
                     "feed_url": feed.feed_url,
                     "title": feed.title,
                     "status": feed.status,
+                    "content_kind": feed.content_kind,
                     "category_id": str(feed.category_id) if feed.category_id else None,
                     "created": not reactivated,
                     "reactivated": reactivated,
@@ -811,6 +946,211 @@ def feeds_add(
 
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
+
+
+async def _enqueue_digest_reprocess(
+    session: AsyncSession,
+    *,
+    feed_id: uuid.UUID,
+    limit: int,
+) -> dict[str, int]:
+    from smartrss.db.models import Feed, Item
+    from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
+
+    feed = (
+        await session.execute(sa.select(Feed).where(Feed.id == feed_id).with_for_update())
+    ).scalar_one_or_none()
+    if feed is None:
+        raise ValueError(f"Feed {feed_id} not found")
+    if feed.content_kind == "article":
+        raise RuntimeError("Feed content_kind must be 'digest' or 'podcast' to reprocess")
+
+    recent_items = list(
+        (
+            await session.execute(
+                sa.select(Item.id, Item.extracted_html)
+                .where(Item.feed_id == feed_id, Item.state.in_(("unread", "read")))
+                .order_by(
+                    sa.func.coalesce(Item.published_at, Item.fetched_at).desc(), Item.id.desc()
+                )
+                .limit(limit)
+            )
+        ).all()
+    )
+    queued_extract = 0
+    queued_enrich = 0
+    skipped = 0
+    for row in recent_items:
+        if feed.fetch_full_text and row.extracted_html is None:
+            job_id, rerun_id = await enqueue_or_mark_rerun(
+                session,
+                job_type="extract_content",
+                dedupe_key=f"item:{row.id}",
+                feed_id=feed.id,
+                item_id=row.id,
+                priority=30,
+                payload={"is_backfill": False, "force_enrich": True},
+                bump_existing=True,
+            )
+            if job_id is not None or rerun_id is not None:
+                queued_extract += 1
+            else:
+                skipped += 1
+        else:
+            job_id, rerun_id = await enqueue_or_mark_rerun(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{row.id}",
+                feed_id=feed.id,
+                item_id=row.id,
+                priority=30,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": False, "force": True},
+                bump_existing=True,
+            )
+            if job_id is not None or rerun_id is not None:
+                queued_enrich += 1
+            else:
+                skipped += 1
+    return {
+        "queued_extract": queued_extract,
+        "queued_enrich": queued_enrich,
+        "skipped": skipped,
+    }
+
+
+@feeds_app.command("set-kind")
+def feeds_set_kind(
+    feed_id: uuid.UUID = typer.Argument(..., help="UUID of the feed to update"),
+    content_kind: str = typer.Argument(..., help="New content kind: article | digest | podcast"),
+    reprocess_recent: int = typer.Option(
+        0,
+        "--reprocess-recent",
+        min=0,
+        max=50,
+        help="Optionally enqueue digest reprocessing for N newest items (when digest/podcast)",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Update feeds.content_kind with C7 monotonic LWW stamping & sync event (1h §8.3)."""
+    from smartrss.db.models import Feed
+
+    cleaned = content_kind.strip().lower()
+    if cleaned not in VALID_CONTENT_KINDS:
+        typer.echo(
+            f"ERROR: Invalid content_kind {content_kind!r}; expected article | digest | podcast",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                feed = (
+                    await session.execute(
+                        sa.select(Feed).where(Feed.id == feed_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if feed is None:
+                    raise ValueError(f"Feed {feed_id} not found")
+                now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+                field_ts = dict(feed.field_updated_at or {})
+                prev_kind = feed.content_kind
+                feed.content_kind = cleaned
+                if prev_kind != "article" and cleaned == "article":
+                    stored_kind_ts = (
+                        parse_field_timestamp(field_ts, "content_kind", feed.created_at)
+                        if "content_kind" in field_ts
+                        else None
+                    )
+                    stored_dismiss_ts = (
+                        parse_field_timestamp(
+                            field_ts, "content_kind_suggestion_dismissed", feed.created_at
+                        )
+                        if "content_kind_suggestion_dismissed" in field_ts
+                        else None
+                    )
+                    max_stored = max(
+                        (t for t in (stored_kind_ts, stored_dismiss_ts) if t is not None),
+                        default=None,
+                    )
+                    eff_ts_iso = compute_online_lww_timestamp(now, max_stored).isoformat()
+                    field_ts["content_kind"] = eff_ts_iso
+                    feed.content_kind_suggestion_dismissed = True
+                    field_ts["content_kind_suggestion_dismissed"] = eff_ts_iso
+                    feed.suggested_content_kind = None
+                else:
+                    stamp_online_lww(field_ts, "content_kind", now, feed.created_at)
+                    if cleaned != "article":
+                        feed.suggested_content_kind = None
+                feed.field_updated_at = field_ts
+                feed.updated_at = now
+                await sync_log.record(session, [SyncEvent("feed", feed.id, "upsert")])
+
+                reprocess_counts: dict[str, int] | None = None
+                if reprocess_recent > 0 and cleaned in ("digest", "podcast"):
+                    reprocess_counts = await _enqueue_digest_reprocess(
+                        session, feed_id=feed.id, limit=reprocess_recent
+                    )
+                await session.commit()
+                return {
+                    "feed_id": str(feed.id),
+                    "content_kind": feed.content_kind,
+                    "content_kind_suggestion_dismissed": feed.content_kind_suggestion_dismissed,
+                    "reprocess": reprocess_counts,
+                }
+        finally:
+            await engine.dispose()
+
+    try:
+        out = asyncio.run(_run())
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(out))
+    else:
+        typer.echo(f"Updated feed {out['feed_id']} content_kind={out['content_kind']}")
+
+
+@digest_app.command("reprocess")
+def digest_reprocess_cmd(
+    feed: uuid.UUID = typer.Option(..., "--feed", help="UUID of the digest/podcast feed"),
+    limit: int = typer.Option(10, "--limit", min=1, max=50, help="Number of recent items"),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Enqueue extraction / forced enrichment for recent items of a digest feed (1h §8.3)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                counts = await _enqueue_digest_reprocess(session, feed_id=feed, limit=limit)
+                await session.commit()
+                return {"feed_id": str(feed), **counts}
+        finally:
+            await engine.dispose()
+
+    try:
+        out = asyncio.run(_run())
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(out))
+    else:
+        typer.echo(
+            f"feed_id={out['feed_id']} queued_extract={out['queued_extract']} "
+            f"queued_enrich={out['queued_enrich']} skipped={out['skipped']}"
+        )
 
 
 def _read_bounded_opml_source(source: str) -> str:
@@ -1190,6 +1530,11 @@ def cluster_re_embed_cmd(
 @research_app.command("run")
 def research_run(
     item_id: uuid.UUID = typer.Argument(..., help="UUID of the item to research"),
+    entry_id: str | None = typer.Option(
+        None,
+        "--entry-id",
+        help="Optional digest entry_id for per-entry Dig Deeper research (1h §8.3)",
+    ),
     force_refetch: bool = typer.Option(
         True,
         "--force-refetch/--no-force-refetch",
@@ -1212,10 +1557,11 @@ def research_run(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output to stdout"),
 ) -> None:
-    """Enqueue priority-10 mini-research for one item (1f §8.3, F-02; --execute is worker-only)."""
-    from smartrss.db.models import Item
+    """Enqueue priority-10 mini-research for an item or digest entry (1f §8.3, 1h §8.3)."""
+    from smartrss.db.models import Item, ItemEnrichment
     from smartrss.jobs.queue import enqueue_or_merge_research_job
 
+    cleaned_entry_id = entry_id.strip() if isinstance(entry_id, str) and entry_id.strip() else None
     cfg = get_settings()
 
     async def _run() -> dict[str, object]:
@@ -1229,10 +1575,42 @@ def research_run(
                 item = await session.get(Item, item_id)
                 if item is None:
                     raise ValueError(f"Item {item_id} not found")
+                if cleaned_entry_id is not None:
+                    cur_enr = (
+                        await session.execute(
+                            sa.select(ItemEnrichment).where(
+                                ItemEnrichment.item_id == item_id,
+                                ItemEnrichment.is_current.is_(True),
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    matched = (
+                        next(
+                            (
+                                e
+                                for e in (cur_enr.digest_entries or ())
+                                if isinstance(e, dict) and e.get("entry_id") == cleaned_entry_id
+                            ),
+                            None,
+                        )
+                        if cur_enr is not None
+                        else None
+                    )
+                    if matched is None:
+                        raise ValueError(
+                            f"Digest entry {cleaned_entry_id!r} not found on current enrichment"
+                        )
+                    raw_links = matched.get("links")
+                    if not isinstance(raw_links, list) or not any(
+                        isinstance(lk, dict) and str(lk.get("url") or "").strip()
+                        for lk in raw_links
+                    ):
+                        raise ValueError("Digest entry has no outbound links to research")
                 enq_id, rerun_id = await enqueue_or_merge_research_job(
                     session,
                     item_id=item.id,
                     feed_id=item.feed_id,
+                    entry_id=cleaned_entry_id,
                     trigger_reason="user_request",
                     force_refetch=force_refetch,
                     include_pdfs_override=include_pdfs,
@@ -1242,6 +1620,7 @@ def research_run(
 
             result: dict[str, object] = {
                 "item_id": str(item_id),
+                "entry_id": cleaned_entry_id,
                 "job_id": enq_id or rerun_id,
                 "status": "rerun_marked" if rerun_id is not None else "queued",
                 "force_refetch": force_refetch,

@@ -55,6 +55,7 @@ import type {
   SyncClusterDTO,
   SyncFeedDTO,
   SyncInterestProfileDTO,
+  SyncItemDTO,
   SyncPushItemSnapshot,
 } from "./types/sync";
 import type { AppView, ReaderScope, SortDir, SortKey, ThemeMode, UiPrefs } from "./types/ui";
@@ -99,6 +100,8 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [localSearchForced, setLocalSearchForced] = useState(false);
   const [archiveResults, setArchiveResults] = useState<SearchResultDTO[]>([]);
+  const [archivePreviewItem, setArchivePreviewItem] = useState<SyncItemDTO | null>(null);
+  const [evictedItemNotice, setEvictedItemNotice] = useState<string | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
@@ -509,8 +512,45 @@ export function App() {
     if (cached) {
       return { id: cached.id, item: cached, isArchiveOnly: false };
     }
+    if (archivePreviewItem && archivePreviewItem.id === selectedId) {
+      return {
+        id: archivePreviewItem.id,
+        item: applyOutboxToSearchItem(archivePreviewItem, outboxRows),
+        isArchiveOnly: true,
+      };
+    }
     return null;
-  }, [itemsById, listEntries, selectedId]);
+  }, [archivePreviewItem, itemsById, listEntries, outboxRows, selectedId]);
+
+  const handleSelectItemId = useCallback(
+    (targetId: string) => {
+      const normalized = targetId.toLowerCase();
+      setEvictedItemNotice(null);
+      if (itemsById.has(normalized) || listEntries.some((e) => e.id === normalized)) {
+        setArchivePreviewItem(null);
+        setSelectedId(normalized);
+        return;
+      }
+      if (isOnline && apiClient) {
+        void apiClient
+          .getItemSyncView(normalized)
+          .then((dto) => {
+            setArchivePreviewItem(dto);
+            setSelectedId(dto.id);
+          })
+          .catch(() => {
+            setEvictedItemNotice(
+              "Could not load that article from the server archive. It may have been deleted.",
+            );
+          });
+        return;
+      }
+      setEvictedItemNotice(
+        "That article is outside your local offline cache. Reconnect to home LAN to open it.",
+      );
+    },
+    [apiClient, isOnline, itemsById, listEntries],
+  );
 
   const { selectedCluster, selectedClusterMembers } = useMemo(() => {
     const cid = selectedEntry?.item.cluster_id ?? null;
@@ -940,6 +980,7 @@ export function App() {
             onReadStateFilterChange={(next) =>
               void setUiPrefs(db, { ...uiPrefs, scope_read_filter: next })
             }
+            digestHighlightTier={appSettings?.digest_highlight_tier ?? 4}
           />
 
           <ReadingPane
@@ -962,7 +1003,7 @@ export function App() {
             }}
             onMutateFeedField={(f, field, val) => void mutateFeedField(f, field, val)}
             onSelectTag={handleTagFilterChange}
-            onSelectItemId={setSelectedId}
+            onSelectItemId={handleSelectItemId}
             onMarkClusterRead={(ids, title) => void handleMarkClusterRead(ids, title)}
             onSplitFromCluster={(itemId, cid, title) =>
               void handleSplitFromCluster(itemId, cid, title)
@@ -973,6 +1014,8 @@ export function App() {
             onAddFeedNote={(f, text) => void handleAddFeedNote(f, text)}
             onArchiveFeedNote={(f, noteId) => void handleArchiveFeedNote(f, noteId)}
             feedNotesOpenTrigger={feedNotesOpenTrigger}
+            evictedItemNotice={evictedItemNotice}
+            onDismissEvictedNotice={() => setEvictedItemNotice(null)}
             onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
           />
         </div>
@@ -987,6 +1030,7 @@ export function App() {
           appSettings={appSettings}
           onAddFeedNote={(f, text) => void handleAddFeedNote(f, text)}
           onArchiveFeedNote={(f, noteId) => void handleArchiveFeedNote(f, noteId)}
+          onMutateFeedField={(f, field, val) => void mutateFeedField(f, field, val)}
           onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
         />
       )}

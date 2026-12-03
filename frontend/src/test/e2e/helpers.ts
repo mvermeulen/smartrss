@@ -26,6 +26,11 @@ export interface SeedResult {
   item_ids: string[];
   cluster_ids?: string[];
   dead_letter_job_ids: number[];
+  digest_feed_id?: string;
+  suggested_feed_id?: string;
+  digest_item_id?: string;
+  teaser_item_id?: string;
+  suggested_item_id?: string;
 }
 
 export interface DbStateSnapshot {
@@ -44,6 +49,9 @@ export interface DbStateSnapshot {
       category_id: string | null;
       config_version: number;
       curation_instructions: string;
+      content_kind?: "article" | "digest" | "podcast";
+      suggested_content_kind?: "digest" | "podcast" | null;
+      content_kind_suggestion_dismissed?: boolean;
       research_policy?: {
         enabled: boolean;
         fetch_pdfs: boolean;
@@ -86,6 +94,7 @@ export function resetAndSeed(opts?: {
   enrichedFixtures?: boolean;
   clusterFixtures?: boolean;
   researchFixtures?: boolean;
+  digestFixtures?: boolean;
 }): SeedResult {
   const args = ["reset-and-seed", "--items", String(opts?.items ?? 6)];
   if (opts?.hostile) args.push("--hostile");
@@ -94,6 +103,7 @@ export function resetAndSeed(opts?: {
   if (opts?.enrichedFixtures) args.push("--enriched-fixtures");
   if (opts?.clusterFixtures) args.push("--cluster-fixtures");
   if (opts?.researchFixtures) args.push("--research-fixtures");
+  if (opts?.digestFixtures) args.push("--digest-fixtures");
   return runBackendHelper<SeedResult>(args);
 }
 

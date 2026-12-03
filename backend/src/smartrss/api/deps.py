@@ -14,7 +14,7 @@ from smartrss.security.auth import (
     GlobalSlidingWindowRateLimiter,
     authenticate_bearer_token,
 )
-from smartrss.security.safe_http import SSRFPolicy
+from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
 
 
 def get_engine(request: Request) -> AsyncEngine:
@@ -30,6 +30,11 @@ def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
 def get_ssrf_policy(request: Request) -> SSRFPolicy:
     policy: SSRFPolicy = request.app.state.ssrf_policy
     return policy
+
+
+def get_safe_http_client(request: Request) -> SafeHttpClient:
+    client: SafeHttpClient = request.app.state.safe_http_client
+    return client
 
 
 def get_pair_rate_limiter(request: Request) -> GlobalSlidingWindowRateLimiter:

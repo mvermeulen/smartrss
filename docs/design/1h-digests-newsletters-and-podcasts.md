@@ -1,6 +1,6 @@
 # Component Design 1h: Digests, Newsletters & Podcast Show Notes
 
-> **Status:** **Approved** *(by the project owner 2026-12-02; drafted 2026-12-02 on branch `milestone/1h`; design review [`HD-01`–`HD-11`](../reviews/2026-12-02-1h-design-review.md) and follow-up `HD-04-F1` Verified 2026-12-02 over two passes; requirements `FR-DIG-01`–`09` approved by the project owner 2026-12-02)*
+> **Status:** **In Implementation Review** *(implementation complete on branch `milestone/1h` 2026-12-02; design **Approved** by the project owner 2026-12-02 after design review [`HD-01`–`HD-11`](../reviews/2026-12-02-1h-design-review.md) and follow-up `HD-04-F1` Verified over two passes; requirements `FR-DIG-01`–`09` approved by the project owner 2026-12-02)*
 > **Milestone:** `1h` — Digests, Newsletters & Podcast Show Notes ([Requirements §4.8 & §6](../requirements.md#48-digests-newsletters--podcasts-approved-2026-12-02-by-project-owner-milestone-1h-with-fr-dig-09-noted-for-1i))
 > **Requirements Covered:** `FR-DIG-01`, `FR-DIG-02`, `FR-DIG-03`, `FR-DIG-04`, `FR-DIG-05`, `FR-DIG-06`, `FR-DIG-07`, `FR-DIG-08` *(and forward-compatible boundary for `FR-DIG-09` in `1i`)*, `FR-FEED-01`, `FR-RES-01`–`03`, `FR-LLM-01`–`03`, `FR-STATE-04`, `FR-SYNC-01`–`04`, `FR-UI-01`, `NFR-SEC-02`, `NFR-SEC-03`, `NFR-SYNC-01`, `NFR-SYNC-02`, `NFR-LLM-01`, `NFR-OPS-01`
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](../decisions/0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md)
@@ -771,3 +771,27 @@ Note: [`docs/data-model.md`](../data-model.md) §4.4, §4.5, §4.6, §4.8, §4.9
    - `llm/schema.py`, `llm/prompts.py`, `llm/adapter.py` (`score_digest_entries`, `synthesize_digest_entry_research`), `worker/stages/enrich_item.py` (digest scoring + commit-time carry-forward `HD-02` + `enrich_digest_entries` telemetry `HD-11` + two-signal coverage + `+12h`/`+48h` refresh scheduling `HD-03` + `C1` fingerprint), `domain/research.py` (`discover_entry_candidates`) + `jobs/queue.py` (`entry_id` merge) + `worker/stages/mini_research.py` (all 13 `ResearchSource` scope fixes `HD-01`, entry mode, skip auto-research on digests, entry dead-letter guard) + `worker/stages/enrich_digest_entry.py` (`enrich_digest_entry` + `refresh_digest_coverage`), `worker/llm_slot.py` + `worker/runner.py`, `search/fts.py` (`D7` digest entry indexing + `HD-01` scope), `sync/schemas.py` + `sync/service.py` (`HD-01` partitioned research hydration + `HD-07` live coverage title hydration) + `domain/sync_merge.py` (`HD-06` side-effect LWW stamping), REST routes (`feeds.py`, `items.py`, `settings.py`, `search.py`, `clusters.py`), `cli.py`, and `1h-T05`–`1h-T09`, `1h-T11`–`1h-T14`, `1h-T17`, `1h-T18`.
 4. **Slice 4 — Frontend Local-First Overlay, Digest Tab, Discovery UI, E2E & Doc Sync**:
    - `types/sync.ts`, `types/api.ts`, `api/normalize.ts`, `api/client.ts`, `sync/reconciliation.ts` (`HD-06` side-effect stamping), `sync/outbox.ts`, `search/localSearch.ts`, `ReadingPane.tsx` (Digest tab + paywall banner `HD-04` + per-entry Dig Deeper + live `"Also in ..."` `HD-07` + podcast `#t=` + suggestion banner), `ItemList.tsx`, `FeedManagerView.tsx` (content kind + discovery picker + reprocess), `CurationSettingsPanel.tsx`, `App.tsx`, `1h-T15`, `1h-T16`, `scripts/check-critical-coverage.py` update (adding `domain/digest.py`, `extract/html_ops.py`, `feeds/discovery.py`, `worker/stages/enrich_digest_entry.py`), doc sync (`docs/architecture.md`, `docs/README.md`, `docs/design/README.md`, `AGENTS.md`, `README.md`), and full `make check` + `make test-e2e` + `pytest -m live_llm`.
+
+---
+
+## 12. Implementation Verification Record (2026-12-02)
+
+- **Quality Gate (`make check`)**: **PASS**
+  - Backend lint/typecheck: `ruff check` & `ruff format --check` (162 files) OK; `mypy src` (82 files) OK.
+  - Backend tests: **`445 passed`** (6 live deselected), total branch+line coverage **`91.28%`** (`>= 80%` gate).
+  - Backend critical coverage gate (`scripts/check-critical-coverage.py`): **36 / 36 modules `>= 90%`** (lowest: `poll_feed.py` `90.25%`, `enrich_digest_entry.py` `90.30%`; new `1h` modules: `domain/digest.py` `92.71%`, `extract/html_ops.py` `96.29%`, `feeds/discovery.py` `94.50%`, `worker/stages/enrich_digest_entry.py` `90.30%`).
+  - Client-runner tests: **`32 passed`**, coverage **`94.87%`** (`>= 90%`).
+  - Frontend lint/typecheck/tests: `eslint`, `prettier --check`, `tsc --noEmit` OK; **`100 passed`** across 12 test files (`digest_1h.test.tsx` `1h-T15`), total line coverage **`90.78%`**, all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
+- **Browser E2E (`make test-e2e`)**: **PASS** — **`13 passed`** in 46.8s (including `frontend/src/test/e2e/digest_1h.spec.ts` `1h-T16`: Digest tab default/filters, live `"Also in ..."` jump, paid teaser banner, offline Service Worker reload survival, offline suggestion accept & reconnect flush to PostgreSQL, Feed Manager discovery/badge, and Settings form).
+- **Live Local Ollama Suite (`pytest -m live_llm tests/live/test_1h_live_digest.py -s`, `1h-T17`)**: **PASS** (local `http://127.0.0.1:11434`, `nomic-embed-text:latest` + `qwen3.5:35b-a3b-q8_0-ctx256k`, 8.78s):
+  - 40-pair coverage calibration corpus (`coverage_calibration_corpus.json`, calibrated threshold `0.88`): **`TP=16, FP=0, FN=0, TN=24` → `precision = 1.000`, `recall = 1.000`** (`>= 0.85` gate; positive cosine range `[0.938, 0.983]`, hard-negative max `0.781`).
+  - Batched per-entry scoring (`5329 ms`): **100% strict 1-to-1 `entry_id` bijection** (`E0=T5, E1=T5, E2=T1`), zero URLs in output.
+  - Podcast per-entry Dig Deeper `grounded_gist` rewrite (`2758 ms`): non-empty article-grounded gist produced cleanly.
+- **Test Matrix Mapping (`1h-T01`–`1h-T18`)**:
+  - `1h-T01`, `1h-T04`, `1h-T06`, `1h-T07`, `1h-T08`, `1h-T09`, `L7`/`L8` slot dispatch & enclosure/short-fallback: `backend/tests/integration/test_1h_digest_pipeline.py`
+  - `1h-T02` (subprocess), `1h-T05` (`LLMAdapter` HTTP boundary), `1h-T10`: `backend/tests/boundary/test_1h_extract_and_discovery.py`
+  - `1h-T02` (`html_ops.py` unit), `1h-T03`, `1h-T05` (schema/prompt), `1h-T08` (static `D10` `ResearchSource` scope guard): `backend/tests/unit/test_1h_digest_domain.py`
+  - `1h-T11`, `1h-T12`, `1h-T13`, `1h-T14`, `1h-T18`: `backend/tests/integration/test_1h_sync_fts_api_cli.py`
+  - `1h-T15`: `frontend/src/test/unit/digest_1h.test.tsx`
+  - `1h-T16`: `frontend/src/test/e2e/digest_1h.spec.ts`
+  - `1h-T17`: `backend/tests/live/test_1h_live_digest.py`

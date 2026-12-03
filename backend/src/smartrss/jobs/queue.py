@@ -273,9 +273,10 @@ async def _enqueue_or_merge_queued_research(
     is_backfill: bool,
     skip_inheritance: bool,
     force_enrich: bool = False,
+    entry_id: str | None = None,
 ) -> tuple[int | None, bool]:
     """Insert a queued mini_research job or atomically merge options into an existing one (F-02,
-    GD-15).
+    GD-15, 1h §6.1).
 
     Returns ``(job_id, was_inserted)`` where ``was_inserted`` is True iff PostgreSQL inserted a new
     row (``xmax = 0``) rather than updating an already-queued row via ``ON CONFLICT DO UPDATE``.
@@ -288,6 +289,8 @@ async def _enqueue_or_merge_queued_research(
         "skip_inheritance": skip_inheritance,
         "force_enrich": force_enrich,
     }
+    if entry_id is not None:
+        payload["entry_id"] = entry_id
     stmt = postgresql.insert(Job).values(
         job_type="mini_research",
         dedupe_key=dedupe_key,
@@ -435,18 +438,19 @@ async def enqueue_or_merge_research_job_detailed(
     is_backfill: bool = False,
     skip_inheritance: bool = False,
     force_enrich: bool = False,
+    entry_id: str | None = None,
     run_id: uuid.UUID | None = None,
     priority: int = 50,
     max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
 ) -> tuple[int | None, int | None, bool]:
     """Enqueue mini_research or atomically merge options into any active queued/running job
-    (F-02, GD-15, L-07).
+    (F-02, GD-15, L-07, 1h §6.1).
 
     Returns ``(queued_or_merged_job_id, rerun_marked_running_job_id, was_inserted)``.
     ``was_inserted`` is True only when a brand-new queued row was inserted (not merged into an
     already-queued row).
     """
-    dedupe_key = f"item:{item_id}"
+    dedupe_key = f"item:{item_id}:entry:{entry_id}" if entry_id is not None else f"item:{item_id}"
     queued_id, was_inserted = await _enqueue_or_merge_queued_research(
         session,
         dedupe_key=dedupe_key,
@@ -461,6 +465,7 @@ async def enqueue_or_merge_research_job_detailed(
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
         force_enrich=force_enrich,
+        entry_id=entry_id,
     )
     if queued_id is not None:
         return queued_id, None, was_inserted
@@ -493,6 +498,7 @@ async def enqueue_or_merge_research_job_detailed(
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
         force_enrich=force_enrich,
+        entry_id=entry_id,
     )
     return retry_id, None, retry_inserted
 
@@ -508,12 +514,13 @@ async def enqueue_or_merge_research_job(
     is_backfill: bool = False,
     skip_inheritance: bool = False,
     force_enrich: bool = False,
+    entry_id: str | None = None,
     run_id: uuid.UUID | None = None,
     priority: int = 50,
     max_attempts: int = DEFAULT_RESEARCH_MAX_ATTEMPTS,
 ) -> tuple[int | None, int | None]:
     """Enqueue mini_research or atomically merge options into any active queued/running job
-    (F-02, GD-15).
+    (F-02, GD-15, 1h §6.1).
 
     Returns (queued_or_merged_job_id, rerun_marked_running_job_id).
     """
@@ -527,6 +534,7 @@ async def enqueue_or_merge_research_job(
         is_backfill=is_backfill,
         skip_inheritance=skip_inheritance,
         force_enrich=force_enrich,
+        entry_id=entry_id,
         run_id=run_id,
         priority=priority,
         max_attempts=max_attempts,
@@ -1229,6 +1237,7 @@ async def reap_stale_leases(
                         JOIN feeds f ON f.id = i.feed_id
                         WHERE j.job_type = 'mini_research'
                           AND j.status = 'failed'
+                          AND j.payload->>'entry_id' IS NULL
                           AND f.status = 'active'
                           AND i.state = 'unread'
                           AND NOT (j.item_id = ANY(CAST(:handled_ids AS uuid[])))

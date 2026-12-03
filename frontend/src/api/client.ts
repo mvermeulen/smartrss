@@ -22,6 +22,7 @@ import type {
   DeadLetterListResponse,
   DeviceResponse,
   FeedCreateRequest,
+  FeedDiscoverResponse,
   FeedbackListResponse,
   FeedbackSummaryResponse,
   FeedInstructionArchiveResponse,
@@ -51,17 +52,20 @@ import type {
   PromptVersionResponse,
   ReEnrichFeedResponse,
   ReEnrichItemResponse,
+  ReprocessDigestFeedResponse,
   ResearchRecentFeedRequest,
   ResearchRecentFeedResponse,
   SearchResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
+  TriggerEntryResearchResponse,
   TriggerResearchRequest,
   TriggerResearchResponse,
 } from "../types/api";
 import type {
   SyncAppSettingsDTO,
   SyncBootstrapResponse,
+  SyncItemDTO,
   SyncPullResponse,
   SyncPushRequest,
   SyncPushResponse,
@@ -90,6 +94,7 @@ import {
   normalizePushResponse,
   normalizeSearchResponse,
   normalizeSyncAppSettings,
+  normalizeSyncItem,
   normalizeSystemHealth,
   normalizeSystemMetrics,
   toCanonicalIso,
@@ -406,6 +411,14 @@ export class SmartRSSApiClient {
     return normalizeItemResponse(res);
   }
 
+  async getItemSyncView(itemId: string): Promise<SyncItemDTO> {
+    const res = await this.requestJson<SyncItemDTO>(
+      "GET",
+      `/api/v1/items/${encodeURIComponent(itemId)}/sync-view`,
+    );
+    return normalizeSyncItem(res);
+  }
+
   async getCluster(clusterId: string): Promise<ClusterDetailResponse> {
     const res = await this.requestJson<ClusterDetailResponse>(
       "GET",
@@ -460,9 +473,28 @@ export class SmartRSSApiClient {
     return rows.map(normalizeFeedResponse);
   }
 
+  async discoverFeeds(url: string): Promise<FeedDiscoverResponse> {
+    return this.requestJson<FeedDiscoverResponse>("POST", "/api/v1/feeds/discover", {
+      body: { url },
+      timeoutMs: 20_000,
+    });
+  }
+
   async createFeed(body: FeedCreateRequest): Promise<FeedResponse> {
-    const res = await this.requestJson<FeedResponse>("POST", "/api/v1/feeds", { body });
+    const res = await this.requestJson<FeedResponse>("POST", "/api/v1/feeds", {
+      body,
+      timeoutMs: body.discover ? 20_000 : 15_000,
+    });
     return normalizeFeedResponse(res);
+  }
+
+  async reprocessDigestFeed(feedId: string, limit = 10): Promise<ReprocessDigestFeedResponse> {
+    const res = await this.requestJson<ReprocessDigestFeedResponse>(
+      "POST",
+      `/api/v1/feeds/${encodeURIComponent(feedId)}/reprocess-digest`,
+      { body: { limit } },
+    );
+    return { ...res, feed_id: res.feed_id.toLowerCase() };
   }
 
   async updateFeed(feedId: string, body: FeedUpdateRequest): Promise<FeedResponse> {
@@ -522,6 +554,19 @@ export class SmartRSSApiClient {
     const res = await this.requestJson<TriggerResearchResponse>(
       "POST",
       `/api/v1/items/${encodeURIComponent(itemId)}/research`,
+      { body },
+    );
+    return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async triggerDigestEntryResearch(
+    itemId: string,
+    entryId: string,
+    body: TriggerResearchRequest = { force_refetch: true, include_pdfs: true },
+  ): Promise<TriggerEntryResearchResponse> {
+    const res = await this.requestJson<TriggerEntryResearchResponse>(
+      "POST",
+      `/api/v1/items/${encodeURIComponent(itemId)}/entries/${encodeURIComponent(entryId)}/research`,
       { body },
     );
     return { ...res, item_id: res.item_id.toLowerCase() };
@@ -627,10 +672,14 @@ export class SmartRSSApiClient {
     return normalizePromoteFeedInstructionsResponse(res);
   }
 
-  async getItemResearchSources(itemId: string): Promise<ItemResearchSourcesResponse> {
+  async getItemResearchSources(
+    itemId: string,
+    entryId?: string | null,
+  ): Promise<ItemResearchSourcesResponse> {
+    const qs = entryId ? `?entry_id=${encodeURIComponent(entryId)}` : "";
     const res = await this.requestJson<ItemResearchSourcesResponse>(
       "GET",
-      `/api/v1/items/${encodeURIComponent(itemId)}/research-sources`,
+      `/api/v1/items/${encodeURIComponent(itemId)}/research-sources${qs}`,
     );
     return normalizeItemResearchSources(res);
   }

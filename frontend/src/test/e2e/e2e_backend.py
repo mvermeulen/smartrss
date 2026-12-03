@@ -119,6 +119,8 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                         "research_max_html_mb = 5, research_max_pdf_pages = 50, "
                         "research_max_hops_cap = 1, research_timeout_seconds = 30, "
                         "calibration_enabled = TRUE, calibration_max_examples = 6, "
+                        "digest_highlight_tier = 4, "
+                        "digest_coverage_model_thresholds = '{}'::jsonb, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -505,6 +507,232 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 await session.flush()
 
+            if getattr(args, "digest_fixtures", False):
+                feed_digest = Feed(
+                    id=uuid.uuid4(),
+                    category_id=cat_tech.id,
+                    feed_url="https://digest.example.com/rss.xml",
+                    site_url="https://digest.example.com",
+                    title="Daily Tech Digest",
+                    status="active",
+                    health_state="healthy",
+                    poll_interval_minutes=60,
+                    last_fetched_at=now - timedelta(minutes=5),
+                    last_success_at=now - timedelta(minutes=5),
+                    curation_instructions="Highlight systems and database breakthroughs.",
+                    content_kind="digest",
+                    config_version=1,
+                )
+                feed_suggested = Feed(
+                    id=uuid.uuid4(),
+                    category_id=cat_science.id,
+                    feed_url="https://suggested.example.com/feed.xml",
+                    site_url="https://suggested.example.com",
+                    title="Weekly Links Dispatch",
+                    status="active",
+                    health_state="healthy",
+                    poll_interval_minutes=60,
+                    last_fetched_at=now - timedelta(minutes=12),
+                    last_success_at=now - timedelta(minutes=12),
+                    curation_instructions="",
+                    content_kind="article",
+                    suggested_content_kind="digest",
+                    content_kind_suggestion_dismissed=False,
+                    config_version=1,
+                )
+                session.add_all([feed_digest, feed_suggested])
+                await session.flush()
+                events.append(SyncEvent("feed", feed_digest.id, "upsert"))
+                events.append(SyncEvent("feed", feed_suggested.id, "upsert"))
+
+                matched_alpha_item = items_to_add[0] if items_to_add else None
+                digest_item = Item(
+                    id=uuid.uuid4(),
+                    feed_id=feed_digest.id,
+                    guid="digest-issue-101",
+                    raw_url="https://digest.example.com/issues/101",
+                    canonical_url="https://digest.example.com/issues/101",
+                    title="Daily Tech Digest #101: Storage & Compilers",
+                    author="Digest Editors",
+                    published_at=now - timedelta(seconds=30),
+                    fetched_at=now - timedelta(seconds=30),
+                    raw_summary="<p>Issue #101 covering storage engines, compilers, and sponsor.</p>",
+                    extracted_text="Issue #101 full digest text.",
+                    extraction_status="ok",
+                    state="unread",
+                    is_starred=False,
+                    read_state_updated_at=now - timedelta(seconds=30),
+                    starred_updated_at=now - timedelta(seconds=30),
+                )
+                teaser_item = Item(
+                    id=uuid.uuid4(),
+                    feed_id=feed_digest.id,
+                    guid="digest-issue-102-paid",
+                    raw_url="https://digest.example.com/issues/102-paid",
+                    canonical_url="https://digest.example.com/issues/102-paid",
+                    title="Daily Tech Digest #102 (Paid Subscriber Edition)",
+                    author="Digest Editors",
+                    published_at=now - timedelta(seconds=45),
+                    fetched_at=now - timedelta(seconds=45),
+                    raw_summary="<p>Preview only — this post is for paid subscribers.</p>",
+                    extracted_text="Preview only.",
+                    extraction_status="ok",
+                    state="unread",
+                    is_starred=False,
+                    read_state_updated_at=now - timedelta(seconds=45),
+                    starred_updated_at=now - timedelta(seconds=45),
+                )
+                suggested_item = Item(
+                    id=uuid.uuid4(),
+                    feed_id=feed_suggested.id,
+                    guid="suggested-issue-1",
+                    raw_url="https://suggested.example.com/issues/1",
+                    canonical_url="https://suggested.example.com/issues/1",
+                    title="Weekly Links Dispatch #1",
+                    author="Links Team",
+                    published_at=now - timedelta(seconds=60),
+                    fetched_at=now - timedelta(seconds=60),
+                    raw_summary="<p>Ten links from across engineering blogs.</p>",
+                    extracted_text="Ten links from across engineering blogs.",
+                    extraction_status="ok",
+                    state="unread",
+                    is_starred=False,
+                    read_state_updated_at=now - timedelta(seconds=60),
+                    starred_updated_at=now - timedelta(seconds=60),
+                )
+                session.add_all([digest_item, teaser_item, suggested_item])
+                await session.flush()
+                items_to_add.extend([digest_item, teaser_item, suggested_item])
+
+                also_in_payload: list[dict[str, Any]] = []
+                if matched_alpha_item is not None:
+                    also_in_payload.append(
+                        {
+                            "item_id": str(matched_alpha_item.id),
+                            "feed_id": str(feed_alpha.id),
+                            "feed_title": feed_alpha.title,
+                            "item_title": matched_alpha_item.title,
+                            "match_type": "exact_url",
+                            "similarity": None,
+                        }
+                    )
+
+                session.add_all(
+                    [
+                        ItemEnrichment(
+                            item_id=digest_item.id,
+                            model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                            status="completed",
+                            tldr="Roundup of storage engines and compiler benchmarks.",
+                            takeaways=[
+                                "Zero-copy NVMe storage engine halves p99 latency.",
+                                "Incremental linker cuts Rust rebuild times.",
+                            ],
+                            depth_type="news-brief",
+                            relevance_tier=5,
+                            relevance_rationale="High-signal storage & systems stories.",
+                            digest_entries=[
+                                {
+                                    "entry_id": "e_storage",
+                                    "ordinal": 0,
+                                    "section": "Systems",
+                                    "headline": "Zero-Copy NVMe Storage Engine",
+                                    "source_excerpt": "New io_uring storage engine achieves 2x throughput.",
+                                    "gist": "io_uring zero-copy engine doubles sustained write throughput.",
+                                    "relevance_tier": 5,
+                                    "relevance_rationale": "Core database systems breakthrough.",
+                                    "links": [
+                                        {
+                                            "url": "https://storage.example.org/nvme-paper",
+                                            "canonical_url": "https://storage.example.org/nvme-paper",
+                                            "domain": "storage.example.org",
+                                            "anchor": "Read the paper",
+                                        }
+                                    ],
+                                    "timestamp": None,
+                                    "timestamp_seconds": None,
+                                    "sponsored": False,
+                                    "text_source": "feed_html",
+                                    "gist_source": "digest_llm",
+                                    "research_context": None,
+                                    "also_in_feeds": also_in_payload,
+                                },
+                                {
+                                    "entry_id": "e_linker",
+                                    "ordinal": 1,
+                                    "section": "Tooling",
+                                    "headline": "Minor CSS Grid Tweak",
+                                    "source_excerpt": "Small layout tip for marketing banners.",
+                                    "gist": "Quick CSS grid alignment tip.",
+                                    "relevance_tier": 2,
+                                    "relevance_rationale": "Low relevance to backend systems.",
+                                    "links": [
+                                        {
+                                            "url": "https://css.example.org/grid-tip",
+                                            "canonical_url": "https://css.example.org/grid-tip",
+                                            "domain": "css.example.org",
+                                            "anchor": "CSS tip",
+                                        }
+                                    ],
+                                    "timestamp": None,
+                                    "timestamp_seconds": None,
+                                    "sponsored": False,
+                                    "text_source": "feed_html",
+                                    "gist_source": "digest_llm",
+                                    "research_context": None,
+                                    "also_in_feeds": [],
+                                },
+                                {
+                                    "entry_id": "e_sponsor",
+                                    "ordinal": 2,
+                                    "section": "Sponsors",
+                                    "headline": "Acme Cloud Observability (Sponsor)",
+                                    "source_excerpt": "Start your 14-day free trial with Acme Cloud.",
+                                    "gist": None,
+                                    "relevance_tier": None,
+                                    "relevance_rationale": None,
+                                    "links": [
+                                        {
+                                            "url": "https://acme.example.org/trial",
+                                            "canonical_url": "https://acme.example.org/trial",
+                                            "domain": "acme.example.org",
+                                            "anchor": "Try Acme",
+                                        }
+                                    ],
+                                    "timestamp": None,
+                                    "timestamp_seconds": None,
+                                    "sponsored": True,
+                                    "text_source": "feed_html",
+                                    "gist_source": None,
+                                    "research_context": None,
+                                    "also_in_feeds": [],
+                                },
+                            ],
+                            digest_teaser_kind=None,
+                            is_current=True,
+                        ),
+                        ItemEnrichment(
+                            item_id=teaser_item.id,
+                            model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                            status="completed",
+                            tldr="Paid subscriber issue preview.",
+                            takeaways=["Preview only available in RSS feed."],
+                            depth_type="news-brief",
+                            relevance_tier=3,
+                            relevance_rationale="Paywalled digest teaser.",
+                            digest_entries=[],
+                            digest_teaser_kind="paid_paywall",
+                            is_current=True,
+                        ),
+                    ]
+                )
+                await session.flush()
+                out["digest_feed_id"] = str(feed_digest.id)
+                out["suggested_feed_id"] = str(feed_suggested.id)
+                out["digest_item_id"] = str(digest_item.id)
+                out["teaser_item_id"] = str(teaser_item.id)
+                out["suggested_item_id"] = str(suggested_item.id)
+
             for item in items_to_add:
                 events.append(SyncEvent("item", item.id, "upsert"))
 
@@ -729,6 +957,9 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
                         "category_id": str(f.category_id) if f.category_id else None,
                         "config_version": f.config_version,
                         "curation_instructions": f.curation_instructions,
+                        "content_kind": f.content_kind,
+                        "suggested_content_kind": f.suggested_content_kind,
+                        "content_kind_suggestion_dismissed": f.content_kind_suggestion_dismissed,
                         "research_policy": dict(f.research_policy or {}),
                     }
                     for f in feeds
@@ -805,6 +1036,7 @@ def main() -> int:
     p_seed.add_argument("--enriched-fixtures", action="store_true")
     p_seed.add_argument("--cluster-fixtures", action="store_true")
     p_seed.add_argument("--research-fixtures", action="store_true")
+    p_seed.add_argument("--digest-fixtures", action="store_true")
 
     p_pair = sub.add_parser("pair-code")
     p_pair.add_argument("--name", default="Second Device")

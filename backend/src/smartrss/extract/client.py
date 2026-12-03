@@ -17,8 +17,10 @@ from smartrss.extract.runner import (
     DEFAULT_MAX_PDF_PAGES,
     HARD_MAX_PDF_PAGES,
     HTML_RLIMIT_AS_MIB,
+    MAX_DIGEST_HTML_BYTES,
     MAX_EXTRACTED_CHARS,
     MAX_EXTRACTED_LINKS,
+    MAX_EXTRACTED_LINKS_BYTES,
     MAX_PDF_EXTRACTED_CHARS,
     PDF_RLIMIT_AS_MIB,
 )
@@ -96,6 +98,19 @@ class ExtractionResult:
     error: str | None = None
     title: str | None = None
     links: tuple[dict[str, str], ...] = ()
+    sanitized_html: str | None = None
+    page_paywall_detected: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryLinksResult:
+    ok: bool
+    page_title: str | None = None
+    link_alternates: tuple[dict[str, Any], ...] = ()
+    anchor_candidates: tuple[dict[str, Any], ...] = ()
+    platforms: tuple[str, ...] = ()
+    beehiiv_feed_urls: tuple[str, ...] = ()
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +248,10 @@ async def extract_html_isolated(
     charset: str | None = None,
     extract_links: bool = False,
     max_links: int = MAX_EXTRACTED_LINKS,
+    max_links_bytes: int = MAX_EXTRACTED_LINKS_BYTES,
+    preserve_link_order: bool = False,
+    keep_digest_html: bool = False,
+    max_digest_html_bytes: int = MAX_DIGEST_HTML_BYTES,
     max_chars: int = MAX_EXTRACTED_CHARS,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_stdout_bytes: int = DEFAULT_MAX_STDOUT_BYTES,
@@ -247,6 +266,10 @@ async def extract_html_isolated(
         "charset": charset,
         "extract_links": extract_links,
         "max_links": max_links,
+        "max_links_bytes": max_links_bytes,
+        "preserve_link_order": preserve_link_order,
+        "keep_digest_html": keep_digest_html,
+        "max_digest_html_bytes": max_digest_html_bytes,
         "max_chars": max_chars,
         "cpu_limit_seconds": max(1, min(int(timeout_seconds), 15)),
     }
@@ -280,6 +303,10 @@ async def extract_html_isolated(
     text = data.get("text") if isinstance(data.get("text"), str) else None
     title = data.get("title") if isinstance(data.get("title"), str) else None
     error = data.get("error") if isinstance(data.get("error"), str) else None
+    sanitized_html = (
+        data.get("sanitized_html") if isinstance(data.get("sanitized_html"), str) else None
+    )
+    page_paywall_detected = bool(data.get("page_paywall_detected", False))
     raw_links = data.get("links")
     links: list[dict[str, str]] = []
     if isinstance(raw_links, list):
@@ -292,7 +319,73 @@ async def extract_html_isolated(
                         "context_snippet": str(entry.get("context_snippet") or ""),
                     }
                 )
-    return ExtractionResult(ok=ok, text=text, error=error, title=title, links=tuple(links))
+    return ExtractionResult(
+        ok=ok,
+        text=text,
+        error=error,
+        title=title,
+        links=tuple(links),
+        sanitized_html=sanitized_html,
+        page_paywall_detected=page_paywall_detected,
+    )
+
+
+async def extract_discovery_links_isolated(
+    *,
+    url: str,
+    html: str | bytes,
+    base_url: str | None = None,
+    timeout_seconds: float = 15.0,
+    max_stdout_bytes: int = 262_144,
+    runner_module: str = "smartrss.extract.runner",
+) -> DiscoveryLinksResult:
+    """Inspect HTML in isolated subprocess to discover RSS/Atom links & platform hints (1h §7)."""
+    raw_body = html if isinstance(html, bytes) else html.encode("utf-8", errors="replace")
+    header: dict[str, Any] = {
+        "mode": "discover_links",
+        "url": url,
+        "base_url": base_url or url,
+        "cpu_limit_seconds": max(1, min(int(timeout_seconds), 15)),
+    }
+    returncode, stdout_bytes, proc_error = await _run_isolated_subprocess(
+        header=header,
+        raw_body=raw_body,
+        timeout_seconds=timeout_seconds,
+        max_stdout_bytes=max_stdout_bytes,
+        runner_module=runner_module,
+        semaphore=_get_html_semaphore(),
+    )
+    if proc_error is not None:
+        return DiscoveryLinksResult(ok=False, error=proc_error)
+    if returncode != 0 or stdout_bytes is None:
+        return DiscoveryLinksResult(
+            ok=False,
+            error=f"Discovery subprocess exited with code {returncode}",
+        )
+    try:
+        data = json.loads(stdout_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return DiscoveryLinksResult(
+            ok=False,
+            error=f"Invalid JSON from discovery subprocess: {exc}",
+        )
+    if not isinstance(data, dict):
+        return DiscoveryLinksResult(ok=False, error="Unexpected discovery subprocess output")
+    return DiscoveryLinksResult(
+        ok=bool(data.get("ok")),
+        page_title=data.get("page_title") if isinstance(data.get("page_title"), str) else None,
+        link_alternates=tuple(
+            x for x in (data.get("link_alternates") or []) if isinstance(x, dict)
+        ),
+        anchor_candidates=tuple(
+            x for x in (data.get("anchor_candidates") or []) if isinstance(x, dict)
+        ),
+        platforms=tuple(str(x) for x in (data.get("platforms") or []) if isinstance(x, str)),
+        beehiiv_feed_urls=tuple(
+            str(x) for x in (data.get("beehiiv_feed_urls") or []) if isinstance(x, str)
+        ),
+        error=data.get("error") if isinstance(data.get("error"), str) else None,
+    )
 
 
 async def extract_pdf_isolated(

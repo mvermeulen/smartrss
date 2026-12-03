@@ -286,8 +286,15 @@ def test_1f_t03_static_pymupdf_lxml_and_uv_lock_pin_guards() -> None:
     """1f-T03: Forbid pymupdf.open/fitz.open/lxml outside extract/runner.py & verify uv.lock pin."""
     pymupdf_open_re = re.compile(r"\b(?:pymupdf|fitz)\.open\s*\(")
     lxml_import_re = re.compile(r"^\s*(?:from\s+lxml\b|import\s+lxml\b)", re.MULTILINE)
+    html_ops_import_re = re.compile(
+        r"^\s*(?:from\s+smartrss\.extract\.html_ops\b|import\s+smartrss\.extract\.html_ops\b|"
+        r"from\s+\.html_ops\b)",
+        re.MULTILINE,
+    )
 
     runner_path = SRC_ROOT / "extract" / "runner.py"
+    html_ops_path = SRC_ROOT / "extract" / "html_ops.py"
+    lxml_allowed = {runner_path, html_ops_path}
     found_runner_open = False
 
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
@@ -296,10 +303,15 @@ def test_1f_t03_static_pymupdf_lxml_and_uv_lock_pin_guards() -> None:
             assert not pymupdf_open_re.search(source), (
                 f"{py_file}: pymupdf.open / fitz.open is forbidden outside extract/runner.py (S1)"
             )
+            assert not html_ops_import_re.search(source), (
+                f"{py_file}: extract/html_ops.py uses lxml and must only be imported by "
+                "isolated extract/runner.py subprocess (F-12, HD-05)"
+            )
+        if py_file not in lxml_allowed:
             assert not lxml_import_re.search(source), (
                 f"{py_file}: lxml must stay inside isolated extract/runner.py subprocess (F-12)"
             )
-        else:
+        if py_file == runner_path:
             for match in pymupdf_open_re.finditer(source):
                 found_runner_open = True
                 call_slice = source[match.start() : match.start() + 120]

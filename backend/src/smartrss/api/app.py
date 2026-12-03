@@ -37,7 +37,7 @@ from smartrss.security.middleware import (
     NoStoreResponseHeaderMiddleware,
     SchemaVersionGuardMiddleware,
 )
-from smartrss.security.safe_http import SSRFPolicy
+from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
 
 
 def create_app(
@@ -46,6 +46,7 @@ def create_app(
     engine: AsyncEngine | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     ssrf_policy: SSRFPolicy | None = None,
+    safe_http_client: SafeHttpClient | None = None,
     pair_rate_limiter: GlobalSlidingWindowRateLimiter | None = None,
     llm_adapter: LLMAdapter | None = None,
     schema_checker: SchemaVersionChecker | None = None,
@@ -72,6 +73,9 @@ def create_app(
     owns_adapter = llm_adapter is None
     app_llm_adapter = llm_adapter or LLMAdapter(cfg)
     app_schema_checker = schema_checker or SchemaVersionChecker(cache_seconds=schema_cache_seconds)
+    app_ssrf_policy = ssrf_policy or SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
+    owns_http = safe_http_client is None
+    app_http_client = safe_http_client or SafeHttpClient(policy=app_ssrf_policy)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -79,6 +83,8 @@ def create_app(
         try:
             yield
         finally:
+            if owns_http:
+                await app.state.safe_http_client.aclose()
             if owns_adapter:
                 await app.state.llm_adapter.aclose()
             if owns_engine:
@@ -93,7 +99,8 @@ def create_app(
     app.state.settings = cfg
     app.state.engine = app_engine
     app.state.session_factory = app_session_factory
-    app.state.ssrf_policy = ssrf_policy or SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
+    app.state.ssrf_policy = app_ssrf_policy
+    app.state.safe_http_client = app_http_client
     app.state.pair_rate_limiter = pair_rate_limiter or GlobalSlidingWindowRateLimiter()
     app.state.llm_adapter = app_llm_adapter
     app.state.schema_checker = app_schema_checker

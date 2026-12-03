@@ -1,0 +1,365 @@
+{
+  "description": "40-pair labeled digest-entry to standalone-article calibration corpus for FR-DIG-06 (1h-T17). Positives represent the exact same underlying story/event; hard negatives share a topic or entity but cover a distinct story/event; unrelated negatives cover different domains.",
+  "pairs": [
+    {
+      "id": "pos-01",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "DeepSeek-V4.1-Flash Cuts Long-Context KV Cache Memory by 4x",
+      "entry_text": "Researchers introduced a low-rank KV projection head in DeepSeek-V4.1-Flash that trims 128K context memory by 4x while preserving math and coding accuracy.",
+      "article_title": "DeepSeek Releases V4.1-Flash With 4x Smaller 128K KV Cache",
+      "article_text": "DeepSeek unveiled V4.1-Flash featuring a new low-rank key-value cache compression mechanism that cuts long-context VRAM usage fourfold at 128K tokens with minimal quality loss on coding and math benchmarks."
+    },
+    {
+      "id": "pos-02",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Linux Kernel 7.2 Adds Zero-Copy io_uring Page Cache Splicing",
+      "entry_text": "A new io_uring opcode in Linux 7.2 streams cold database checkpoint pages directly to NVMe namespaces without bouncing through userspace buffers.",
+      "article_title": "Zero-Copy Page Cache Splicing Lands in Linux 7.2 via io_uring",
+      "article_text": "Linux 7.2 merges a new io_uring opcode enabling database storage engines to splice cold page-cache blocks directly to NVMe storage without userspace buffer copies."
+    },
+    {
+      "id": "pos-03",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "PostgreSQL 17.4 Fixes Parallel Hash Join Memory Accounting Leak",
+      "entry_text": "The PostgreSQL 17.4 minor release patches a long-standing parallel hash join memory accounting bug that caused unexpected OOM kills on large analytical queries.",
+      "article_title": "PostgreSQL 17.4 Released With Fix for Parallel Hash Join OOM Bug",
+      "article_text": "The PostgreSQL Global Development Group shipped version 17.4 resolving a memory-accounting leak in parallel hash joins that triggered out-of-memory failures during analytical workloads."
+    },
+    {
+      "id": "pos-04",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Firefox Enables Dedicated WebGPU Shader Sandbox Process on Linux",
+      "entry_text": "Mozilla shipped a dedicated OS-isolated helper process for WebGPU shader compilation in Firefox on Linux to harden browser graphics drivers against memory corruption.",
+      "article_title": "Mozilla Moves Linux WebGPU Shader Compilation Into Isolated Sandbox Process",
+      "article_text": "Firefox on Linux now isolates WebGPU shader compilers inside a separate sandboxed helper process to contain graphics driver vulnerabilities."
+    },
+    {
+      "id": "pos-05",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Rust 1.94 Stabilizes Structured Async Task Graph Diagnostics",
+      "entry_text": "Rust 1.94 introduces built-in structured async task graph inspection so developers can pinpoint deadlocks in multi-threaded Tokio executors.",
+      "article_title": "Rust 1.94 Arrives With Native Async Task Graph Deadlock Diagnostics",
+      "article_text": "The Rust team released Rust 1.94, stabilizing structured task-graph diagnostic hooks that help trace deadlocked futures across multi-threaded Tokio runtimes."
+    },
+    {
+      "id": "pos-06",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "SQLite Adds Atomic Checksum Verification Mode for WAL Snapshots",
+      "entry_text": "SQLite 3.51 introduces an opt-in page checksum extension for write-ahead log snapshots that detects silent NVMe bit flips before reads return corrupt rows.",
+      "article_title": "SQLite 3.51 Introduces Built-In WAL Page Checksum Verification",
+      "article_text": "SQLite version 3.51 adds an opt-in write-ahead log checksum mode that verifies page integrity on read to catch silent storage bit rot."
+    },
+    {
+      "id": "pos-07",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "llama.cpp Standardizes GGUF Speculative Draft Model Cache Format",
+      "entry_text": "llama.cpp merged a standardized draft-model cache layout in GGUF that nearly doubles single-GPU token decode speed on 30B quantized models.",
+      "article_title": "llama.cpp Merges Standardized GGUF Draft Cache for Speculative Decoding",
+      "article_text": "A new llama.cpp update defines a unified GGUF speculative draft cache format, delivering close to 2x decode throughput gains on single-GPU 30B quantized inference."
+    },
+    {
+      "id": "pos-08",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Belgium's Wallonia Region Approves Autonomous Overnight Freight Rail Trial",
+      "entry_text": "Regulators in Belgium's Wallonia region authorized a two-year pilot of driverless overnight cargo locomotives running between inland depots and the port of Antwerp.",
+      "article_title": "Wallonia Greenlights Two-Year Autonomous Night Freight Locomotive Pilot to Antwerp",
+      "article_text": "Belgian transport authorities in Wallonia approved a 24-month trial operating autonomous overnight freight trains connecting inland rail yards to Antwerp port terminals."
+    },
+    {
+      "id": "pos-09",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Chromium and Firefox Align on Origin-Scoped Storage Quota Telemetry API",
+      "entry_text": "Browser vendors agreed on a standard quota diagnostics API allowing offline-first web apps to inspect IndexedDB storage pressure and eviction risk.",
+      "article_title": "Browser Engines Standardize Origin-Scoped IndexedDB Quota Diagnostics API",
+      "article_text": "Engineers from Chromium and Firefox published a shared specification for origin-scoped storage quota telemetry so offline PWAs can monitor IndexedDB eviction pressure."
+    },
+    {
+      "id": "pos-10",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Open Firmware Patch Re-Enables PCIe P2P DMA on Dual Consumer GPUs",
+      "entry_text": "Community firmware patches unlock peer-to-peer PCIe DMA transfers on dual consumer graphics cards, cutting tensor-parallel synchronization overhead in half.",
+      "article_title": "Open-Source Firmware Unlock Restores PCIe P2P DMA Between Consumer GPUs",
+      "article_text": "Developers released an open firmware patch that restores direct PCIe peer-to-peer DMA across dual workstation GPUs, halving tensor-parallel all-reduce latency."
+    },
+    {
+      "id": "pos-11",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "CERN LHCb Experiment Measures Rare B-Meson Decay Asymmetry With Record Precision",
+      "entry_text": "Physicists at CERN's LHCb detector announced the most precise measurement yet of CP-violation asymmetry in rare B-meson decays using Run 3 collision data.",
+      "article_title": "LHCb Reports Record-Precision CP Violation Measurement in Rare B-Meson Decays",
+      "article_text": "Using Run 3 data from the Large Hadron Collider, the LHCb collaboration achieved unprecedented precision in measuring matter-antimatter asymmetry in rare B-meson decay channels."
+    },
+    {
+      "id": "pos-12",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "MIT Team Fabricates Room-Temperature Photonic Matrix Multiplier on Silicon",
+      "entry_text": "MIT researchers demonstrated a silicon-photonics optical matrix multiplier operating at room temperature that cuts inference energy by 10x on vision backbones.",
+      "article_title": "MIT Engineers Build Room-Temperature Silicon Photonic Matrix Accelerator",
+      "article_text": "A research group at MIT fabricated a CMOS-compatible silicon photonic chip performing optical matrix multiplication at room temperature with an order-of-magnitude lower inference energy."
+    },
+    {
+      "id": "pos-13",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "ESA Euclid Telescope Releases Deep-Field Weak Lensing Map of 14 Million Galaxies",
+      "entry_text": "The European Space Agency published Euclid's first deep-field dark matter weak lensing catalog spanning 14 million galaxies across the southern sky.",
+      "article_title": "ESA's Euclid Mission Publishes Weak-Lensing Dark Matter Catalog of 14 Million Galaxies",
+      "article_text": "ESA released the inaugural Euclid deep-field weak gravitational lensing dataset mapping dark matter filaments across 14 million southern-sky galaxies."
+    },
+    {
+      "id": "pos-14",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "pgvector 0.9 Reduces HNSW Index Build Memory Footprint by 60%",
+      "entry_text": "pgvector 0.9 ships streaming neighbor-graph compaction that cuts HNSW index build RAM usage by 60% on single-node PostgreSQL servers.",
+      "article_title": "pgvector 0.9 Cuts HNSW Index Construction Memory by 60 Percent",
+      "article_text": "The newly released pgvector 0.9 introduces streaming graph compaction during HNSW construction, reducing peak build memory requirements by 60% on PostgreSQL."
+    },
+    {
+      "id": "pos-15",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "OpenSSH 10.2 Deprecates Legacy SHA-1 Host Keys and Enables Post-Quantum KEX Default",
+      "entry_text": "OpenSSH 10.2 makes hybrid ML-KEM post-quantum key exchange the default handshake while removing remaining support for legacy SHA-1 host keys.",
+      "article_title": "OpenSSH 10.2 Defaults to Hybrid Post-Quantum Key Exchange and Drops SHA-1",
+      "article_text": "OpenSSH 10.2 has been released with hybrid ML-KEM post-quantum key exchange enabled by default and final removal of deprecated SHA-1 host key algorithms."
+    },
+    {
+      "id": "pos-16",
+      "label": true,
+      "category": "same_story",
+      "entry_headline": "Wayland 1.25 Finalizes HDR Color Management Protocol for Desktop Compositors",
+      "entry_text": "Wayland 1.25 ratifies the color-management protocol extension enabling accurate wide-gamut HDR rendering across GNOME, KDE, and wlroots compositors.",
+      "article_title": "Wayland 1.25 Ratifies Official HDR Color Management Extension",
+      "article_text": "The Wayland project finalized version 1.25 with a stable color-management protocol allowing Linux desktop compositors to deliver calibrated HDR output."
+    },
+    {
+      "id": "neg-hard-01",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "DeepSeek-V4.1-Flash Cuts Long-Context KV Cache Memory by 4x",
+      "entry_text": "Researchers introduced a low-rank KV projection head in DeepSeek-V4.1-Flash that trims 128K context memory by 4x while preserving math and coding accuracy.",
+      "article_title": "Anthropic Expands Claude Enterprise Compliance Certifications for Healthcare",
+      "article_text": "Anthropic announced HIPAA BAA expansion and new audit logging controls for hospital networks deploying Claude Enterprise for clinical documentation."
+    },
+    {
+      "id": "neg-hard-02",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Linux Kernel 7.2 Adds Zero-Copy io_uring Page Cache Splicing",
+      "entry_text": "A new io_uring opcode in Linux 7.2 streams cold database checkpoint pages directly to NVMe namespaces without bouncing through userspace buffers.",
+      "article_title": "Ubuntu 26.04 LTS Switches Default Desktop Installer to Subiquity Hardware Profiles",
+      "article_text": "Canonical confirmed that Ubuntu 26.04 LTS will bundle declarative hardware profiles inside its desktop installer to streamline OEM laptop provisioning."
+    },
+    {
+      "id": "neg-hard-03",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "PostgreSQL 17.4 Fixes Parallel Hash Join Memory Accounting Leak",
+      "entry_text": "The PostgreSQL 17.4 minor release patches a long-standing parallel hash join memory accounting bug that caused unexpected OOM kills on large analytical queries.",
+      "article_title": "MySQL 9.3 Introduces Native JSON Schema Foreign Key Validation",
+      "article_text": "Oracle shipped MySQL 9.3 with support for declarative JSON schema constraints and virtual column indexing for document-relational hybrid tables."
+    },
+    {
+      "id": "neg-hard-04",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Firefox Enables Dedicated WebGPU Shader Sandbox Process on Linux",
+      "entry_text": "Mozilla shipped a dedicated OS-isolated helper process for WebGPU shader compilation in Firefox on Linux to harden browser graphics drivers against memory corruption.",
+      "article_title": "Safari Adds CSS Scroll-Driven Timeline Animations and View Transitions Level 2",
+      "article_text": "Apple updated WebKit in Safari Technology Preview with full support for CSS scroll-driven animation timelines and cross-document view transitions."
+    },
+    {
+      "id": "neg-hard-05",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Rust 1.94 Stabilizes Structured Async Task Graph Diagnostics",
+      "entry_text": "Rust 1.94 introduces built-in structured async task graph inspection so developers can pinpoint deadlocks in multi-threaded Tokio executors.",
+      "article_title": "Go 1.26 Replaces Default Garbage Collector Mark Queue With Lock-Free Ring Buffers",
+      "article_text": "The Go runtime team redesigned heap mark queues in Go 1.26 using per-core lock-free ring buffers to lower tail pause latency on 128-core servers."
+    },
+    {
+      "id": "neg-hard-06",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "SQLite Adds Atomic Checksum Verification Mode for WAL Snapshots",
+      "entry_text": "SQLite 3.51 introduces an opt-in page checksum extension for write-ahead log snapshots that detects silent NVMe bit flips before reads return corrupt rows.",
+      "article_title": "DuckDB 1.4 Ships Parquet v2 Dictionary Pushdown for S3 Iceberg Tables",
+      "article_text": "DuckDB 1.4 improves analytical scan throughput over remote Apache Iceberg catalogs by pushing dictionary filters directly into Parquet v2 row-group metadata."
+    },
+    {
+      "id": "neg-hard-07",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "llama.cpp Standardizes GGUF Speculative Draft Model Cache Format",
+      "entry_text": "llama.cpp merged a standardized draft-model cache layout in GGUF that nearly doubles single-GPU token decode speed on 30B quantized models.",
+      "article_title": "vLLM Adds Multi-Node Pipeline Parallelism Autoscaler for Kubernetes Clusters",
+      "article_text": "The vLLM maintainers unveiled a Kubernetes operator that dynamically scales multi-node tensor and pipeline parallel replicas based on queue depth."
+    },
+    {
+      "id": "neg-hard-08",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Open Firmware Patch Re-Enables PCIe P2P DMA on Dual Consumer GPUs",
+      "entry_text": "Community firmware patches unlock peer-to-peer PCIe DMA transfers on dual consumer graphics cards, cutting tensor-parallel synchronization overhead in half.",
+      "article_title": "TSMC Begins Risk Production of 2nm Backside-Power Mobile SoC Wafers",
+      "article_text": "TSMC started early risk production on its N2P process node featuring backside power delivery networks targeted at flagship smartphone processors."
+    },
+    {
+      "id": "neg-hard-09",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "OpenSSH 10.2 Deprecates Legacy SHA-1 Host Keys and Enables Post-Quantum KEX Default",
+      "entry_text": "OpenSSH 10.2 makes hybrid ML-KEM post-quantum key exchange the default handshake while removing remaining support for legacy SHA-1 host keys.",
+      "article_title": "Let's Encrypt Shortens Default TLS Certificate Lifetimes to 45 Days",
+      "article_text": "Let's Encrypt announced a phased migration to 45-day ACME TLS certificates with automated ARI renewal windows to shrink revocation blast radius."
+    },
+    {
+      "id": "neg-hard-10",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "pgvector 0.9 Reduces HNSW Index Build Memory Footprint by 60%",
+      "entry_text": "pgvector 0.9 ships streaming neighbor-graph compaction that cuts HNSW index build RAM usage by 60% on single-node PostgreSQL servers.",
+      "article_title": "Elasticsearch 9.1 Introduces Binary Quantized Disk-Backed Vector Segments",
+      "article_text": "Elastic added disk-backed 1-bit quantized vector segments to Lucene in Elasticsearch 9.1 to lower cloud memory spend on billion-scale search indices."
+    },
+    {
+      "id": "neg-hard-11",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Wayland 1.25 Finalizes HDR Color Management Protocol for Desktop Compositors",
+      "entry_text": "Wayland 1.25 ratifies the color-management protocol extension enabling accurate wide-gamut HDR rendering across GNOME, KDE, and wlroots compositors.",
+      "article_title": "Mesa 26.1 Delivers Vulkan Ray-Tracing Performance Boost for RDNA4 GPUs",
+      "article_text": "The Mesa graphics stack 26.1 improves BVH traversal shaders in the RADV Vulkan driver, boosting ray-traced frame rates on AMD RDNA4 cards."
+    },
+    {
+      "id": "neg-hard-12",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "ESA Euclid Telescope Releases Deep-Field Weak Lensing Map of 14 Million Galaxies",
+      "entry_text": "The European Space Agency published Euclid's first deep-field dark matter weak lensing catalog spanning 14 million galaxies across the southern sky.",
+      "article_title": "NASA James Webb Telescope Detects Carbon Dioxide Ice on Distant Kuiper Belt Dwarf Planet",
+      "article_text": "Spectroscopic readings from the James Webb Space Telescope revealed fresh carbon dioxide and methanol frost deposits across a distant trans-Neptunian object."
+    },
+    {
+      "id": "neg-hard-13",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "MIT Team Fabricates Room-Temperature Photonic Matrix Multiplier on Silicon",
+      "entry_text": "MIT researchers demonstrated a silicon-photonics optical matrix multiplier operating at room temperature that cuts inference energy by 10x on vision backbones.",
+      "article_title": "Stanford Lab Unveils Solid-State Sodium-Ion Battery Cathode With 1,500-Cycle Stability",
+      "article_text": "Materials scientists at Stanford synthesized a cobalt-free sodium-ion solid electrolyte cathode retaining 92 percent capacity after 1,500 fast-charge cycles."
+    },
+    {
+      "id": "neg-hard-14",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Belgium's Wallonia Region Approves Autonomous Overnight Freight Rail Trial",
+      "entry_text": "Regulators in Belgium's Wallonia region authorized a two-year pilot of driverless overnight cargo locomotives running between inland depots and the port of Antwerp.",
+      "article_title": "Japan Tests Hydrogen-Electric Commuter Ferries Across Tokyo Bay",
+      "article_text": "Maritime operators in Tokyo Bay launched commercial sea trials for dual-hull passenger ferries powered by liquid hydrogen fuel cells."
+    },
+    {
+      "id": "neg-hard-15",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "Chromium and Firefox Align on Origin-Scoped Storage Quota Telemetry API",
+      "entry_text": "Browser vendors agreed on a standard quota diagnostics API allowing offline-first web apps to inspect IndexedDB storage pressure and eviction risk.",
+      "article_title": "Node.js 24 Ships Built-In TypeScript Type-Stripping and Permission Model v2",
+      "article_text": "Node.js 24 enables zero-config TypeScript execution by stripping type annotations natively and stabilizes fine-grained filesystem permission flags."
+    },
+    {
+      "id": "neg-hard-16",
+      "label": false,
+      "category": "hard_same_topic",
+      "entry_headline": "CERN LHCb Experiment Measures Rare B-Meson Decay Asymmetry With Record Precision",
+      "entry_text": "Physicists at CERN's LHCb detector announced the most precise measurement yet of CP-violation asymmetry in rare B-meson decays using Run 3 collision data.",
+      "article_title": "ITER Fusion Consortium Completes Cryostat Base Assembly in Southern France",
+      "article_text": "Engineers at the ITER tokamak site finished welding the stainless-steel cryostat lower cylinder required to house the superconducting toroidal field coils."
+    },
+    {
+      "id": "neg-unrel-01",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "DeepSeek-V4.1-Flash Cuts Long-Context KV Cache Memory by 4x",
+      "entry_text": "Researchers introduced a low-rank KV projection head in DeepSeek-V4.1-Flash that trims 128K context memory by 4x while preserving math and coding accuracy.",
+      "article_title": "Mediterranean Olive Harvest Rebounds After Cooler Spring Rainfall",
+      "article_text": "Agricultural cooperatives in Andalusia and Crete forecast a 35 percent recovery in extra-virgin olive oil yields following timely spring rains."
+    },
+    {
+      "id": "neg-unrel-02",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "Linux Kernel 7.2 Adds Zero-Copy io_uring Page Cache Splicing",
+      "entry_text": "A new io_uring opcode in Linux 7.2 streams cold database checkpoint pages directly to NVMe namespaces without bouncing through userspace buffers.",
+      "article_title": "Archaeologists Uncover Bronze Age Harbor Warehouse Along Aegean Coast",
+      "article_text": "Excavations near a submerged Aegean inlet revealed stone storage amphorae and maritime trade weights dating back 3,400 years."
+    },
+    {
+      "id": "neg-unrel-03",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "PostgreSQL 17.4 Fixes Parallel Hash Join Memory Accounting Leak",
+      "entry_text": "The PostgreSQL 17.4 minor release patches a long-standing parallel hash join memory accounting bug that caused unexpected OOM kills on large analytical queries.",
+      "article_title": "World Athletics Approves Standardized Carbon-Plate Shoe Stack Rules for Road Marathons",
+      "article_text": "Track and road-running officials updated sole-thickness inspection protocols ahead of the upcoming international marathon championship season."
+    },
+    {
+      "id": "neg-unrel-04",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "OpenSSH 10.2 Deprecates Legacy SHA-1 Host Keys and Enables Post-Quantum KEX Default",
+      "entry_text": "OpenSSH 10.2 makes hybrid ML-KEM post-quantum key exchange the default handshake while removing remaining support for legacy SHA-1 host keys.",
+      "article_title": "Botanists Map Rare High-Altitude Orchid Pollinators in the Colombian Andes",
+      "article_text": "Field ecologists documented three previously unknown nocturnal moth species responsible for pollinating cloud-forest orchids above 3,000 meters."
+    },
+    {
+      "id": "neg-unrel-05",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "Rust 1.94 Stabilizes Structured Async Task Graph Diagnostics",
+      "entry_text": "Rust 1.94 introduces built-in structured async task graph inspection so developers can pinpoint deadlocks in multi-threaded Tokio executors.",
+      "article_title": "Nordic Timber Architects Complete 22-Story Cross-Laminated Wood Office Tower",
+      "article_text": "Structural engineers in Gothenburg topped out a 22-story mass-timber commercial building engineered to sequester carbon over a 100-year service life."
+    },
+    {
+      "id": "neg-unrel-06",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "Wayland 1.25 Finalizes HDR Color Management Protocol for Desktop Compositors",
+      "entry_text": "Wayland 1.25 ratifies the color-management protocol extension enabling accurate wide-gamut HDR rendering across GNOME, KDE, and wlroots compositors.",
+      "article_title": "Marine Biologists Track Blue Whale Acoustic Migration Corridors Off Chile",
+      "article_text": "Hydrophone arrays deployed along the Patagonian shelf captured seasonal blue whale feeding calls that will guide voluntary commercial shipping slowdowns."
+    },
+    {
+      "id": "neg-unrel-07",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "SQLite Adds Atomic Checksum Verification Mode for WAL Snapshots",
+      "entry_text": "SQLite 3.51 introduces an opt-in page checksum extension for write-ahead log snapshots that detects silent NVMe bit flips before reads return corrupt rows.",
+      "article_title": "Classical Violin Makers Test Acoustic Resonance of Heat-Treated Alpine Spruce",
+      "article_text": "Luthiers in Cremona measured tonal sustain in thermally aged spruce soundboards designed to emulate centuries-old concert instruments."
+    },
+    {
+      "id": "neg-unrel-08",
+      "label": false,
+      "category": "unrelated",
+      "entry_headline": "ESA Euclid Telescope Releases Deep-Field Weak Lensing Map of 14 Million Galaxies",
+      "entry_text": "The European Space Agency published Euclid's first deep-field dark matter weak lensing catalog spanning 14 million galaxies across the southern sky.",
+      "article_title": "Central Banks Review Instant Cross-Border Retail Settlement Pilots in Southeast Asia",
+      "article_text": "Monetary authorities across ASEAN expanded QR-code retail payment linkages to lower remittance fees for cross-border small businesses."
+    }
+  ]
+}

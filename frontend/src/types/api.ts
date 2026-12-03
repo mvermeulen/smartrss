@@ -4,6 +4,7 @@ import type {
   ActiveFeedInstructionDTO,
   ClusterModelThresholdEntry,
   ExtractionStatus,
+  FeedContentKind,
   FeedHealthState,
   FeedStatus,
   ItemEnrichmentDTO,
@@ -80,6 +81,24 @@ export interface CategoryResponse {
   updated_at: string;
 }
 
+export interface FeedDiscoverRequest {
+  url: string;
+}
+
+export interface DiscoveredFeedCandidateDTO {
+  feed_url: string;
+  title: string | null;
+  feed_type: string;
+  source: string;
+  platform: string | null;
+  suggested_content_kind: "digest" | "podcast" | null;
+}
+
+export interface FeedDiscoverResponse {
+  input_url: string;
+  candidates: DiscoveredFeedCandidateDTO[];
+}
+
 export interface FeedCreateRequest {
   feed_url: string;
   title?: string | null;
@@ -87,6 +106,8 @@ export interface FeedCreateRequest {
   poll_interval_minutes?: number | null;
   expiration_days_override?: number | null;
   fetch_full_text?: boolean;
+  content_kind?: FeedContentKind;
+  discover?: boolean;
   research_policy?: ResearchPolicy | null;
   curation_instructions?: string;
 }
@@ -99,6 +120,8 @@ export interface FeedUpdateRequest {
   poll_interval_minutes?: number;
   expiration_days_override?: number | null;
   fetch_full_text?: boolean;
+  content_kind?: FeedContentKind;
+  content_kind_suggestion_dismissed?: boolean;
   research_policy?: ResearchPolicy;
   curation_instructions?: string;
   expected_config_version?: number;
@@ -121,6 +144,9 @@ export interface FeedResponse {
   initial_backfill_done: boolean;
   expiration_days_override: number | null;
   fetch_full_text: boolean;
+  content_kind?: FeedContentKind;
+  suggested_content_kind?: "digest" | "podcast" | null;
+  content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
   curation_instructions: string;
   active_feed_instructions?: ActiveFeedInstructionDTO[];
@@ -164,6 +190,8 @@ export interface ItemResponse {
   raw_summary: string | null;
   extracted_text: string | null;
   extraction_status: ExtractionStatus;
+  enclosure_url?: string | null;
+  enclosure_type?: string | null;
   entry_hash: string | null;
   content_hash: string | null;
   state: ItemState;
@@ -367,6 +395,8 @@ export interface AppSettingsUpdateRequest {
   research_timeout_seconds?: number;
   calibration_enabled?: boolean;
   calibration_max_examples?: number;
+  digest_highlight_tier?: number;
+  digest_coverage_model_thresholds?: Record<string, number>;
 }
 
 export interface AppSettingsResponse {
@@ -396,6 +426,8 @@ export interface AppSettingsResponse {
   research_timeout_seconds: number;
   calibration_enabled: boolean;
   calibration_max_examples: number;
+  digest_highlight_tier?: number;
+  digest_coverage_model_thresholds?: Record<string, number>;
   updated_at: string;
   llm_unload?: LLMUnloadResponse | null;
 }
@@ -473,6 +505,25 @@ export interface TriggerResearchResponse {
   force_refetch: boolean;
 }
 
+export interface TriggerEntryResearchResponse {
+  item_id: string;
+  entry_id: string;
+  job_id: number | null;
+  status: "queued" | "rerun_marked";
+  force_refetch: boolean;
+}
+
+export interface ReprocessDigestFeedRequest {
+  limit?: number;
+}
+
+export interface ReprocessDigestFeedResponse {
+  feed_id: string;
+  queued_extract: number;
+  queued_enrich: number;
+  skipped: number;
+}
+
 export interface ResearchSourceDetailDTO extends ResearchSourceDTO {
   hop_depth: number;
   fetched_at: string | null;
@@ -508,6 +559,8 @@ export interface SearchItemDTO {
   fetched_at: string;
   lead_excerpt: string | null;
   extraction_status: ExtractionStatus;
+  enclosure_url?: string | null;
+  enclosure_type?: string | null;
   state: ItemState;
   is_starred: boolean;
   read_at: string | null;

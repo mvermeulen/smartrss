@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
@@ -26,6 +28,7 @@ from smartrss.db.models import (
     Job,
     PromptConfig,
     ResearchSource,
+    StageMetric,
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
@@ -34,6 +37,15 @@ from smartrss.domain.clustering import (
     MAX_INHERIT_DEFERRALS,
     has_distinct_commentary,
     is_dedupable_canonical_url,
+)
+from smartrss.domain.digest import (
+    DIGEST_COVERAGE_REFRESH_DELAYS_HOURS,
+    DigestEntryDraft,
+    DigestSourceContext,
+    bound_digest_entries_serialized,
+    build_digest_entries_fts_text,
+    carry_forward_entry_research,
+    extract_digest_entries,
 )
 from smartrss.domain.feedback import select_calibration_examples
 from smartrss.domain.fts_text import strip_html_to_plain_text
@@ -54,6 +66,7 @@ from smartrss.jobs.queue import (
 )
 from smartrss.llm.adapter import (
     EnrichmentCallResult,
+    EnrichmentParseError,
     LLMAdapter,
     LLMCallMetrics,
     LLMConfigOverflowError,
@@ -66,26 +79,242 @@ from smartrss.llm.prompts import (
     SUMMARY_FALLBACK_MAX_TOKENS,
     BuiltEnrichmentPrompt,
     CalibrationExamplePromptInput,
+    DigestEntryPromptInput,
     PromptConfigOverflowError,
     ResearchSourcePromptInput,
+    build_digest_entries_prompt,
     build_enrichment_prompt,
     compute_feed_instructions_hash,
     compute_overflow_retry_article_budget,
     compute_overflow_retry_research_budget,
     resolve_effective_model,
 )
-from smartrss.llm.schema import NormalizedTag
+from smartrss.llm.schema import DigestEntryScoreItem, NormalizedTag
 from smartrss.search.fts import load_research_source_titles_batch, rebuild_item_search_vector
 from smartrss.worker.stages.cluster_item import recompute_cluster_metadata
+from smartrss.worker.stages.enrich_digest_entry import compute_digest_coverage_matches
 
 logger = logging.getLogger(__name__)
 
 BACKFILL_CHUNK_SIZE = 500
+DIGEST_LLM_BATCH_SIZE = 12
+
+
+def _hash_extracted_html(extracted_html: str | None, extraction_status: str) -> str | None:
+    if extraction_status != "ok" or not extracted_html:
+        return None
+    return hashlib.sha256(extracted_html.encode("utf-8")).hexdigest()
+
+
+@dataclass(slots=True)
+class _DigestBatchTelemetry:
+    """Summed metrics for digest per-entry scoring written to separate stage_metrics (HD-11)."""
+
+    model_name: str
+    calls: int = 0
+    duration_ms: int = 0
+    prompt_eval_ms: int = 0
+    generation_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    has_prompt_ms: bool = False
+    has_gen_ms: bool = False
+    has_prompt_tok: bool = False
+    has_comp_tok: bool = False
+
+    def add(self, m: LLMCallMetrics) -> None:
+        self.calls += 1
+        self.duration_ms += max(0, m.total_latency_ms)
+        if m.prompt_eval_ms is not None:
+            self.prompt_eval_ms += m.prompt_eval_ms
+            self.has_prompt_ms = True
+        if m.generation_ms is not None:
+            self.generation_ms += m.generation_ms
+            self.has_gen_ms = True
+        if m.prompt_tokens is not None:
+            self.prompt_tokens += m.prompt_tokens
+            self.has_prompt_tok = True
+        if m.completion_tokens is not None:
+            self.completion_tokens += m.completion_tokens
+            self.has_comp_tok = True
+
+
+async def _score_digest_batch_recursive(
+    llm_adapter: LLMAdapter,
+    drafts: list[DigestEntryDraft],
+    *,
+    digest_title: str,
+    feed_title: str,
+    feed_instructions: str,
+    active_feed_notes: list[str],
+    profile_md: str,
+    content_kind: Literal["digest", "podcast"],
+    effective_model: str,
+    max_output_tokens: int,
+    telemetry: _DigestBatchTelemetry,
+    source_excerpt_max_chars: int = 320,
+    allow_parse_split: bool = True,
+    max_parse_retries: int = 2,
+) -> dict[str, DigestEntryScoreItem]:
+    """Score editorial digest drafts with parse-split & Y-10 overflow halving (1h §5.1)."""
+    if not drafts:
+        return {}
+
+    prompt_inputs: list[DigestEntryPromptInput] = []
+    batch_id_to_entry_id: dict[str, str] = {}
+    for idx, d in enumerate(drafts):
+        bid = f"E{idx}"
+        batch_id_to_entry_id[bid] = d.entry_id
+        prompt_inputs.append(
+            DigestEntryPromptInput(
+                batch_id=bid,
+                section=d.section,
+                headline=d.headline,
+                source_excerpt=d.source_excerpt,
+                domains=tuple(lk.domain for lk in d.links),
+            )
+        )
+
+    eff_max_out = min(max(max_output_tokens, 2048), max(256, llm_adapter.effective_num_ctx // 2))
+    try:
+        built = build_digest_entries_prompt(
+            entries=prompt_inputs,
+            digest_title=digest_title,
+            feed_title=feed_title,
+            feed_curation_instructions=feed_instructions,
+            interest_profile_markdown=profile_md,
+            active_feed_notes=active_feed_notes,
+            content_kind=content_kind,
+            source_excerpt_max_chars=source_excerpt_max_chars,
+            effective_num_ctx=llm_adapter.effective_num_ctx,
+            max_output_tokens=eff_max_out,
+        )
+    except PromptConfigOverflowError as exc:
+        raise LLMConfigOverflowError(str(exc)) from exc
+
+    try:
+        res = await llm_adapter.score_digest_entries(
+            built.messages,
+            expected_ids=built.expected_ids,
+            model=effective_model,
+            max_parse_retries=max_parse_retries,
+            estimated_prompt_tokens=built.estimated_prompt_tokens,
+            estimated_system_tokens=built.estimated_system_tokens,
+        )
+        telemetry.add(res.metrics)
+        return {batch_id_to_entry_id[item.id]: item for item in res.output.entries}
+    except EnrichmentParseError:
+        if allow_parse_split and len(drafts) >= 2:
+            mid = len(drafts) // 2
+            left = await _score_digest_batch_recursive(
+                llm_adapter,
+                drafts[:mid],
+                digest_title=digest_title,
+                feed_title=feed_title,
+                feed_instructions=feed_instructions,
+                active_feed_notes=active_feed_notes,
+                profile_md=profile_md,
+                content_kind=content_kind,
+                effective_model=effective_model,
+                max_output_tokens=max_output_tokens,
+                telemetry=telemetry,
+                source_excerpt_max_chars=source_excerpt_max_chars,
+                allow_parse_split=False,
+                max_parse_retries=1,
+            )
+            right = await _score_digest_batch_recursive(
+                llm_adapter,
+                drafts[mid:],
+                digest_title=digest_title,
+                feed_title=feed_title,
+                feed_instructions=feed_instructions,
+                active_feed_notes=active_feed_notes,
+                profile_md=profile_md,
+                content_kind=content_kind,
+                effective_model=effective_model,
+                max_output_tokens=max_output_tokens,
+                telemetry=telemetry,
+                source_excerpt_max_chars=source_excerpt_max_chars,
+                allow_parse_split=False,
+                max_parse_retries=1,
+            )
+            return {**left, **right}
+        raise
+    except (LLMContextLengthError, LLMContextTruncatedError) as exc:
+        logger.warning(
+            "llm_prompt_token_estimate_drift",
+            extra={
+                "stage": "enrich_digest_entries",
+                "batch_size": len(drafts),
+                "source_excerpt_max_chars": source_excerpt_max_chars,
+                "estimated_prompt_tokens": built.estimated_prompt_tokens,
+                "actual_prompt_tokens": exc.actual_prompt_tokens,
+            },
+        )
+        if len(drafts) >= 2:
+            mid = len(drafts) // 2
+            left = await _score_digest_batch_recursive(
+                llm_adapter,
+                drafts[:mid],
+                digest_title=digest_title,
+                feed_title=feed_title,
+                feed_instructions=feed_instructions,
+                active_feed_notes=active_feed_notes,
+                profile_md=profile_md,
+                content_kind=content_kind,
+                effective_model=effective_model,
+                max_output_tokens=max_output_tokens,
+                telemetry=telemetry,
+                source_excerpt_max_chars=source_excerpt_max_chars,
+                allow_parse_split=allow_parse_split,
+                max_parse_retries=max_parse_retries,
+            )
+            right = await _score_digest_batch_recursive(
+                llm_adapter,
+                drafts[mid:],
+                digest_title=digest_title,
+                feed_title=feed_title,
+                feed_instructions=feed_instructions,
+                active_feed_notes=active_feed_notes,
+                profile_md=profile_md,
+                content_kind=content_kind,
+                effective_model=effective_model,
+                max_output_tokens=max_output_tokens,
+                telemetry=telemetry,
+                source_excerpt_max_chars=source_excerpt_max_chars,
+                allow_parse_split=allow_parse_split,
+                max_parse_retries=max_parse_retries,
+            )
+            return {**left, **right}
+        if source_excerpt_max_chars > 120:
+            next_excerpt = 120
+        elif source_excerpt_max_chars > 0:
+            next_excerpt = 0
+        else:
+            raise LLMConfigOverflowError(
+                f"Single headline-only digest entry overflows context: {exc}"
+            ) from exc
+        return await _score_digest_batch_recursive(
+            llm_adapter,
+            drafts,
+            digest_title=digest_title,
+            feed_title=feed_title,
+            feed_instructions=feed_instructions,
+            active_feed_notes=active_feed_notes,
+            profile_md=profile_md,
+            content_kind=content_kind,
+            effective_model=effective_model,
+            max_output_tokens=max_output_tokens,
+            telemetry=telemetry,
+            source_excerpt_max_chars=next_excerpt,
+            allow_parse_split=allow_parse_split,
+            max_parse_retries=max_parse_retries,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class EnrichInputFingerprint:
-    """Snapshot of enrichment inputs before LLM I/O for stale-read detection (C1, W-02, 1g)."""
+    """Snapshot of enrichment inputs before LLM I/O for stale-read detection (C1, W-02, 1g, 1h)."""
 
     entry_hash: str | None
     content_hash: str | None
@@ -95,6 +324,9 @@ class EnrichInputFingerprint:
     system_prompt_id: uuid.UUID
     user_prompt_id: uuid.UUID
     research_sources_fingerprint: str = ""
+    feed_content_kind: str = "article"
+    extracted_html_hash: str | None = None
+    page_paywall_detected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,8 +791,10 @@ async def run_enrich_item(
     settings: Settings | None = None,
     context_holder: list[EnrichContextMetadata] | None = None,
     on_before_lazy_inherit: Callable[[], Awaitable[None]] | None = None,
+    on_before_commit_lock: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
+    embed_breaker_open: bool = False,
 ) -> EnrichItemOutcome:
     """Execute one enrich_item job with lazy inheritance, lock-free LLM I/O, and atomic write tx.
 
@@ -604,6 +838,7 @@ async def run_enrich_item(
                         sa.select(ResearchSource)
                         .where(
                             ResearchSource.item_id == item_id,
+                            ResearchSource.entry_id.is_(None),
                             ResearchSource.fetch_status == "ok",
                         )
                         .order_by(ResearchSource.created_at.asc(), ResearchSource.id.asc())
@@ -626,9 +861,11 @@ async def run_enrich_item(
                 job_payload_dict.get("skip_inheritance") or job_payload_dict.get("force")
             )
 
-            # Lazy exact-URL inheritance check (J-01, 1e §5.3, 1f F-05, 1g Q-2)
+            # Lazy exact-URL inheritance check (J-01, 1e §5.3, 1f F-05, 1g Q-2, 1h §5.1)
+            # Digests and podcasts never inherit enrichment.
             if (
                 job.priority != 10
+                and cur_feed_row.content_kind == "article"
                 and not skip_inherit_flag
                 and not ok_research_rows
                 and not item_has_completed
@@ -738,6 +975,14 @@ async def run_enrich_item(
                 int(app_settings_row.calibration_max_examples)
                 if app_settings_row is not None
                 else 6
+            )
+            clustering_enabled_snap = (
+                bool(app_settings_row.clustering_enabled) if app_settings_row is not None else True
+            )
+            digest_coverage_thresholds_snap = (
+                dict(app_settings_row.digest_coverage_model_thresholds or {})
+                if app_settings_row is not None
+                else {}
             )
 
     if item_feed is None:
@@ -901,6 +1146,11 @@ async def run_enrich_item(
         system_prompt_id=sys_prompt.id,
         user_prompt_id=usr_prompt.id,
         research_sources_fingerprint=step2_research_fp,
+        feed_content_kind=feed_row.content_kind,
+        extracted_html_hash=_hash_extracted_html(
+            item_row.extracted_html, item_row.extraction_status
+        ),
+        page_paywall_detected=bool(item_row.page_paywall_detected),
     )
 
     # Step 3: Prompt assembly & lock-free LLM I/O with overflow recovery (Y-10, 1f F-07)
@@ -1102,6 +1352,119 @@ async def run_enrich_item(
 
     metrics: LLMCallMetrics = call_result.metrics
     output = call_result.output
+
+    # Step 3b (1h §5.1): Digest/podcast deterministic entry extraction, batched scoring & coverage
+    digest_entries_raw: list[dict[str, Any]] | None = None
+    digest_teaser_kind: Literal["paid_paywall", "feed_teaser"] | None = None
+    digest_telemetry: _DigestBatchTelemetry | None = None
+    digest_editorial_count = 0
+
+    if feed_row.content_kind in ("digest", "podcast"):
+        digest_kind: Literal["digest", "podcast"] = (
+            "podcast" if feed_row.content_kind == "podcast" else "digest"
+        )
+        source_ctx = DigestSourceContext(
+            item_url=item_row.raw_url,
+            content_kind=digest_kind,
+            raw_summary=item_row.raw_summary,
+            extracted_html=(
+                item_row.extracted_html if item_row.extraction_status == "ok" else None
+            ),
+            extracted_links=(
+                tuple(item_row.extracted_links or ()) if item_row.extraction_status == "ok" else ()
+            ),
+            page_paywall_detected=bool(item_row.page_paywall_detected),
+            enclosure_url=item_row.enclosure_url,
+        )
+        extraction_res = await asyncio.to_thread(extract_digest_entries, source_ctx)
+        digest_teaser_kind = extraction_res.teaser_kind
+        drafts = extraction_res.entries
+
+        if not drafts:
+            digest_entries_raw = []
+        else:
+            editorial_drafts = [d for d in drafts if not d.sponsored]
+            digest_editorial_count = len(editorial_drafts)
+            scores_by_entry_id: dict[str, DigestEntryScoreItem] = {}
+            if editorial_drafts:
+                digest_telemetry = _DigestBatchTelemetry(model_name=effective_model)
+                for batch_start in range(0, len(editorial_drafts), DIGEST_LLM_BATCH_SIZE):
+                    batch_slice = editorial_drafts[
+                        batch_start : batch_start + DIGEST_LLM_BATCH_SIZE
+                    ]
+                    batch_scores = await _score_digest_batch_recursive(
+                        llm_adapter,
+                        batch_slice,
+                        digest_title=item_row.title,
+                        feed_title=feed_row.title,
+                        feed_instructions=feed_row.curation_instructions or "",
+                        active_feed_notes=active_feed_notes,
+                        profile_md=profile_md,
+                        content_kind=digest_kind,
+                        effective_model=effective_model,
+                        max_output_tokens=cfg.llm_max_output_tokens,
+                        telemetry=digest_telemetry,
+                    )
+                    scores_by_entry_id.update(batch_scores)
+
+            # Build canonical JSONB dicts (sponsored entries have null scoring fields)
+            assembled_entries: list[dict[str, Any]] = []
+            for d in drafts:
+                score_obj = scores_by_entry_id.get(d.entry_id) if not d.sponsored else None
+                assembled_entries.append(
+                    {
+                        "entry_id": d.entry_id,
+                        "ordinal": d.ordinal,
+                        "section": d.section,
+                        "headline": d.headline,
+                        "source_excerpt": d.source_excerpt,
+                        "gist": score_obj.gist if score_obj is not None else None,
+                        "relevance_tier": score_obj.tier if score_obj is not None else None,
+                        "relevance_rationale": score_obj.why if score_obj is not None else None,
+                        "links": [
+                            {
+                                "url": lk.url,
+                                "canonical_url": lk.canonical_url,
+                                "domain": lk.domain,
+                                "anchor": lk.anchor,
+                            }
+                            for lk in d.links
+                        ],
+                        "timestamp": d.timestamp,
+                        "timestamp_seconds": d.timestamp_seconds,
+                        "sponsored": d.sponsored,
+                        "text_source": d.text_source,
+                        "gist_source": "llm_batch" if score_obj is not None else None,
+                        "research_context": None,
+                        "also_in_feeds": [],
+                    }
+                )
+
+            # Step 3c: "Also in Your Feeds" two-signal coverage matcher (FR-DIG-06, HD-07)
+            editorial_dicts = [e for e in assembled_entries if not e["sponsored"]]
+            if editorial_dicts:
+                matches_by_entry, _embed_skipped = await compute_digest_coverage_matches(
+                    session_factory,
+                    llm_adapter,
+                    digest_feed_id=feed_row.id,
+                    anchor_ts=item_row.published_at or item_row.fetched_at,
+                    editorial_entries=editorial_dicts,
+                    clustering_enabled=clustering_enabled_snap,
+                    embed_model=cfg.llm_embed_model,
+                    model_thresholds=digest_coverage_thresholds_snap,
+                    embed_breaker_open=embed_breaker_open,
+                )
+                for entry_dict in assembled_entries:
+                    if not entry_dict["sponsored"]:
+                        entry_dict["also_in_feeds"] = matches_by_entry.get(
+                            entry_dict["entry_id"], []
+                        )
+
+            digest_entries_raw = assembled_entries
+
+    if on_before_commit_lock is not None:
+        await on_before_commit_lock()
+
     duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
 
     # Step 4: Atomic lease-fenced write tx (items -> clusters -> jobs -> app_settings -> sync_state)
@@ -1217,6 +1580,43 @@ async def run_enrich_item(
             )
 
         # Step C: Persist enrichment, tags, FTS, refresh inherited peers, recompute cluster & sync
+        # HD-02: Carry forward per-entry Dig Deeper research_context & podcast grounded gist
+        # STRICTLY at commit time under Item FOR UPDATE so concurrent enrich_digest_entry commits
+        # during the 20-55s LLM calls are never lost!
+        final_digest_entries: list[dict[str, Any]] | None = None
+        if digest_entries_raw is not None:
+            prev_current_entries = (
+                await session.execute(
+                    sa.select(ItemEnrichment.digest_entries).where(
+                        ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            ok_entry_ids = set(
+                (
+                    await session.execute(
+                        sa.select(ResearchSource.entry_id)
+                        .where(
+                            ResearchSource.item_id == item_id,
+                            ResearchSource.entry_id.is_not(None),
+                            ResearchSource.fetch_status == "ok",
+                        )
+                        .distinct()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            carried = carry_forward_entry_research(
+                digest_entries_raw,
+                prev_entries=(
+                    prev_current_entries if isinstance(prev_current_entries, list) else None
+                ),
+                ok_entry_ids={eid for eid in ok_entry_ids if isinstance(eid, str)},
+            )
+            final_digest_entries = bound_digest_entries_serialized(carried)
+
         await execute_synced(
             session,
             sa.update(ItemEnrichment)
@@ -1258,6 +1658,8 @@ async def run_enrich_item(
                 relevance_tier=output.relevance_tier,
                 relevance_rationale=output.relevance_rationale,
                 research_context=saved_research_context,
+                digest_entries=final_digest_entries,
+                digest_teaser_kind=digest_teaser_kind,
                 feed_instructions_hash=built.feed_instructions_hash,
                 calibration_examples_hash=built.calibration_examples_hash,
                 calibration_example_item_ids=list(built.calibration_example_item_ids),
@@ -1271,6 +1673,38 @@ async def run_enrich_item(
                 error_message=None,
             )
         )
+        # HD-11: Record summed digest entry batch telemetry in its own stage_metrics row
+        if digest_telemetry is not None and digest_telemetry.calls > 0:
+            session.add(
+                StageMetric(
+                    run_id=job.run_id,
+                    job_type="enrich_digest_entries",
+                    feed_id=locked_item.feed_id,
+                    item_id=item_id,
+                    model_name=digest_telemetry.model_name,
+                    prompt_config_id=sys_prompt.id,
+                    user_prompt_config_id=usr_prompt.id,
+                    interest_profile_version=profile_version,
+                    prompt_truncated=False,
+                    status="ok",
+                    queue_wait_ms=0,
+                    duration_ms=digest_telemetry.duration_ms,
+                    llm_prompt_ms=(
+                        digest_telemetry.prompt_eval_ms if digest_telemetry.has_prompt_ms else None
+                    ),
+                    llm_gen_ms=(
+                        digest_telemetry.generation_ms if digest_telemetry.has_gen_ms else None
+                    ),
+                    prompt_tokens=(
+                        digest_telemetry.prompt_tokens if digest_telemetry.has_prompt_tok else None
+                    ),
+                    completion_tokens=(
+                        digest_telemetry.completion_tokens
+                        if digest_telemetry.has_comp_tok
+                        else None
+                    ),
+                )
+            )
         saved_slugs = await _upsert_tags_and_replace_item_tags(
             session, item_id=item_id, tag_pairs=call_result.tags
         )
@@ -1291,6 +1725,7 @@ async def run_enrich_item(
             tags=saved_slugs,
             research_context=saved_research_context,
             research_source_titles=own_source_titles,
+            digest_entries_text=build_digest_entries_fts_text(final_digest_entries),
             fts_language=cfg.fts_language,
         )
 
@@ -1438,12 +1873,17 @@ async def run_enrich_item(
                     ResearchSource.extracted_excerpt,
                 ).where(
                     ResearchSource.item_id == item_id,
+                    ResearchSource.entry_id.is_(None),
                     ResearchSource.fetch_status == "ok",
                 )
             )
         ).all()
         cur_research_fp = compute_research_sources_fingerprint(
             [(r.canonical_source_url, r.fetch_status, r.extracted_excerpt) for r in cur_ok_res]
+        )
+        cur_feed_kind = cur_feed.content_kind if cur_feed is not None else "article"
+        cur_html_hash = _hash_extracted_html(
+            locked_item.extracted_html, locked_item.extraction_status
         )
         fingerprint_changed = (
             locked_item.entry_hash != step2_fingerprint.entry_hash
@@ -1457,6 +1897,9 @@ async def run_enrich_item(
             or (cur_sys is not None and cur_sys.id != step2_fingerprint.system_prompt_id)
             or (cur_usr is not None and cur_usr.id != step2_fingerprint.user_prompt_id)
             or cur_research_fp != step2_fingerprint.research_sources_fingerprint
+            or cur_feed_kind != step2_fingerprint.feed_content_kind
+            or cur_html_hash != step2_fingerprint.extracted_html_hash
+            or bool(locked_item.page_paywall_detected) != step2_fingerprint.page_paywall_detected
         )
         rerun_requested = bool((completed_payload or {}).get("rerun_requested"))
         if fingerprint_changed or rerun_requested:
@@ -1479,6 +1922,32 @@ async def run_enrich_item(
                 bump_existing=True,
             )
             rerun_enqueued = True
+
+        # HD-03 / Q-5: Schedule +12h & +48h embedding-only coverage refresh passes for recent
+        # digests/podcasts that have >= 1 editorial entry (jobs lock tier, before sync_state).
+        if (
+            cur_feed_kind in ("digest", "podcast")
+            and digest_editorial_count > 0
+            and not rerun_enqueued
+        ):
+            anchor_ts = locked_item.published_at or locked_item.fetched_at
+            if anchor_ts >= db_now - timedelta(hours=48):
+                for pass_num, delay_hours in enumerate(
+                    DIGEST_COVERAGE_REFRESH_DELAYS_HOURS, start=1
+                ):
+                    await enqueue_job(
+                        session,
+                        job_type="refresh_digest_coverage",
+                        dedupe_key=f"item:{item_id}:pass:{pass_num}",
+                        feed_id=locked_item.feed_id,
+                        item_id=item_id,
+                        run_id=job.run_id,
+                        priority=80,
+                        run_after=db_now + timedelta(hours=delay_hours),
+                        max_attempts=2,
+                        payload={"pass_number": pass_num},
+                        bump_existing=False,
+                    )
 
         # Clear worker-owned outage markers on success (internal columns, zero sync events)
         await execute_synced(

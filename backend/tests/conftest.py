@@ -147,6 +147,8 @@ async def _clean_db_for_integration(
                     "research_max_html_mb = 5, research_max_pdf_pages = 50, "
                     "research_max_hops_cap = 1, research_timeout_seconds = 30, "
                     "calibration_enabled = TRUE, calibration_max_examples = 6, "
+                    "digest_highlight_tier = 4, "
+                    "digest_coverage_model_thresholds = '{}'::jsonb, "
                     "updated_at = now() WHERE id = 1"
                 )
             )
