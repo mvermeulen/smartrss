@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Claude Code (Opus 5.5), at the project owner's request
-- **Status:** Complete (2026-12-03). The owner decided the Group A and Group B points (§9.1). Experiments X-A2 to X-A6 ran (§12). The owner settled the open points they raised (§9.2). The `1i` requirements are drafted in §13 and **await owner approval**. X-A1 (on the 395 host) is still to run.
+- **Status:** Complete (2026-12-03). The owner decided the Group A and Group B points (§9.1). Experiments X-A2 to X-A6 ran (§12). The owner settled the open points they raised (§9.2). The `1i` requirements (§13) were **approved by the owner and applied to `requirements.md` §4.9, §5 and §6 on 2026-12-03**. Next: the `1i` component design (Antigravity), with an ADR for the transcriber boundary. X-A1 (on the 395 host) is still to run.
 - **Starting points from the owner:**
   1. A **separate audio caching service** may make sense, as its own directory or even its own repository. It could run on a different machine with more disk and GPU. It would cache downloads, run transcription (for example `whisper.cpp`), and serve transcripts and audio files.
   2. There is a `whisper.cpp` build at `/home/mev/source/whisper.cpp`, with a branch customised for Ryzen.
@@ -352,8 +352,8 @@ All of these can run as scripts, with no schema change, like the digest experime
 1. ~~The owner reads this and answers the Group A decision points (§9), and chooses which §10 experiments to run.~~ Done 2026-12-03 (§9.1).
 2. ~~Run the chosen experiments and add their results here, as the digest investigation did.~~ Done 2026-12-03 (§12). X-A1, on the 395 host, is still to run.
 3. ~~The owner settles the open points in §12.7.~~ Done 2026-12-03 (§9.2).
-4. ~~Draft the requirements.~~ Drafted 2026-12-03 (§13). **Now:** the owner reviews §13. Once it's approved, apply it to `requirements.md` (§4.9, §5, §6) and add an ADR for the transcriber boundary (DP-2) with the `1i` design.
-5. Then the `1i` component design (Antigravity), followed by the normal design review.
+4. ~~Draft the requirements.~~ Drafted (§13), then approved by the owner and applied to `requirements.md` on 2026-12-03.
+5. **Now:** the `1i` component design (Antigravity), including an ADR for the transcriber boundary (DP-2), followed by the normal design review.
 
 ## 12. Experiment results (2026-12-03)
 
@@ -497,7 +497,7 @@ The side-by-side list for all 38 stories is in `experiments/audio/out/xa4_entrie
 
 ## 13. Draft requirements for milestone `1i` (for owner approval)
 
-**Draft (2026-12-03), not yet approved.** Once the owner approves (or edits) it, this section is applied to [`requirements.md`](../requirements.md):
+**Approved by the owner on 2026-12-03 and applied** to [`requirements.md`](../requirements.md):
 - a new §4.9, "Podcast Audio & Transcripts";
 - new non-functional requirements in §5;
 - the `1i` row in §6 replaced, and a `1j` row added (noted only);
