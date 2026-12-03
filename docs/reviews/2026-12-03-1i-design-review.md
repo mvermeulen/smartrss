@@ -11,7 +11,7 @@
   - `alembic/versions/0009_milestone_1h_digests.py`, `frontend/src/db/schema.ts`;
   - `whisper.cpp` at `2747e205`: `examples/server/server.cpp`, `examples/server/httplib.h`.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed (2026-12-03) — awaiting verification
+- **Status:** Verified (2026-12-03) — 14 of 14 resolved; implementation notes N-1–N-3 carried to the implementation review; `1i` design **Approved** by project owner 2026-12-03
 
 ## Review outcome
 
@@ -347,3 +347,63 @@ All 14 findings (`ID-01`–`ID-14`: 3 Major, 9 Minor, 2 Nits) and all 5 owner de
   - Backend `pytest`: **453 passed**, 6 deselected (`91%` overall coverage; all critical core modules `>= 90%`)
   - Client runner `pytest`: **32 passed** (`95%` coverage)
   - Frontend `vitest`: **100 passed** (12 test files, `90.78%` statements / `88.45%` branches; all critical `>= 90%` and core `>= 80%` gates passed)
+
+---
+
+## Verification pass (2026-12-03)
+
+- **Verifier:** Claude Code (Opus 5.5), in a fresh pass over the design at `88cd730`.
+- **Diff checked:** `02e44ce..88cd730` across the design, ADR 0007, `architecture.md`, `docs/README.md` and `design/README.md`.
+- **Nature of the review:** this is a design review, so there is no code to revert. Each resolution was checked against the design text, and the load-bearing claims were reproduced where that was cheap.
+
+### `make check`
+
+- **Result:** exit 0.
+  - Backend: 453 passed, 6 deselected, 91 % total coverage; critical gates passed.
+  - Client runner: 32 passed, 95 %.
+  - Frontend: 100 passed; 90.78 % statements, 88.45 % branches; critical and core gates passed.
+- **Comparison:** these match the numbers recorded in the resolution exactly. As expected, the diff changes only docs.
+
+### Verdicts
+
+| ID | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `ID-01` | ✅ | §5.4 adds `TranscriberItemTimeoutError` (Class 2: a post-upload read timeout while `/health` is `200`). It uses separate connect, write and read timeouts and an `upload_completed` flag. §5.5's `L10` guard now covers timeouts and keeps the breaker closed. `1i-T08` has the hang-after-upload fixture. Remaining text issue: see implementation note **N-1**. |
+| `ID-02` | ✅ | §2.3 item 2 and ADR 0007 decision 3 specify a fail-closed seccomp filter installed before `exec`. **Reproduced independently:** I built the described filter (arch check, then `socket`, then both halves of `args[0]` must be `AF_UNIX`) inside `smartrss-backend:local` as uid 1000. `AF_INET` and `AF_INET6` returned `EPERM`, `AF_UNIX` was allowed, and a child process inherited the filter: `create_connection(("172.17.0.1", 8178))` raised `PermissionError`. The `/load` residual risk is recorded in ADR 0007. See note **N-2**. |
+| `ID-03` | ✅ | New §5.6 has a transition table covering all 19 exit paths, plus the universal invariant. §5.3 and §5.5 step 1 now transition the status. The `SIGTERM` release resets the status to `queued`. `1i-T08` has a table-driven invariant test. |
+| `ID-04` | ✅ | `fetch_audio` is in `IO_JOB_TYPES` (§5.3); `ground_digest_transcript` is in `LLM_JOB_TYPES` (§5.5); §7.4 defines `STAGE_TO_JOB_TYPES["audio"]` and the split. `1i-T16` has a static test that each job type is in exactly one tuple. |
+| `ID-05` | ✅ | Chunking and `MAX_SINGLE_REQUEST_SECONDS` are removed. `grep` finds no stale "chunk" references beyond the 64 KiB streaming chunks. §5.4 cites the per-socket-operation semantics correctly. |
+| `ID-06` | ✅ | The limits are now derived (§2.3, §4.5, ADR 0007): about 303 s CPU and 606 s wall at 240 min, 600 s and 900 s at 720 min. That is more than 7× the measured requirement (about 80 s CPU extrapolated at 720 min). `1i-T04` covers a long decode. |
+| `ID-07` | ✅ | §2.1 rechecks free space every 16 MiB while streaming; §2.3 step 4 and §5.2 check before decoding, using the probed duration capped by `RLIMIT_FSIZE`. `1i-T06` covers both. |
+| `ID-08` | ✅ | Rule 3 now exempts active `fetch_audio`/`transcribe_audio` jobs. Expired items are evicted after their transcription commits. `MAX_VANISHED_FILE_REFETCHES = 1` is carried in the payload, and the table includes the second-miss `failed` row. |
+| `ID-09` | ✅ | §6.2 specifies a fence: snapshot `target_enrichment_id`, then at commit time re-read under `FOR UPDATE`, skip if the enrichment was replaced, merge by `entry_id`, skip entries with `gist_source == "dig_deeper"`, and drop entries that were removed. There is now one carry-forward rule: `enrich_item` always reruns `TranscriptDigestSource`. `1i-T12` has a barrier test. |
+| `ID-10` | ✅ | The `content_kind` restriction is removed from all call sites (§5.1). Parse-before-lock is explicit, with a re-check under the lock. `1i-T05` has an `article`-kind fixture. |
+| `ID-11` | ✅ | The unit gains `--public` pointing at an empty directory, `Restart=on-failure`/`RestartSec`/start limits and no `--convert`. The missing auth is stated in §2.4, §7.4 and ADR 0007. `1i-T16` statically checks the rendered unit. |
+| `ID-12` | ✅ | The client caps indexed text at 100 k chars (§8.2), `ts_headline` uses a 32 KiB slice only when there is no other match, and `1i-T13` measures latency. The conclusion that duplicate indexing is negligible is **correct, but the stated reason isn't**. See note **N-3**. |
+| `ID-13` | ✅ | All five text fixes are present: "Set", `enqueue_or_mark_rerun`, the 300 s lease, 8 modules, and the §2.3 heading. |
+| `ID-14` | ✅ | New §4.5 lists the fixed and derived constants. |
+| Owner decisions | ✅ | `Q-A` and `1i-Q1`–`Q4` are applied consistently in §1.4, §2.3, §2.4, §5.4, §6.2–6.3, §7.4 and ADR 0007. |
+
+**Drift checks:**
+- Each review row appears once in `docs/README.md`, and the design index has one `1i` row.
+- The design header, the design index, the review header and ADR 0007 (`Proposed`) all agree.
+- `CRITICAL_MODULES` is unchanged, as expected before implementation.
+- `.env.1a-1c` is still untracked (pre-existing; it should not be committed).
+
+### Implementation notes (non-blocking; carry into the `1i` implementation review)
+
+None of these leaves a finding unresolved. They are small precision points to settle while implementing.
+
+- **N-1 (`ID-01`): pick one attempt rule for `TranscriberItemTimeoutError`.** The resolution says it "consumes an attempt … `failed` once `max_attempts` is exhausted". §5.4 says it "fast-fails the item", and the §5.6 table maps Class 2 straight to `failed`. The table also mentions an undefined "Class-3 final dead-letter". Recommendation: fail on the first timeout. Each retry would cost up to `audio_transcribe_wall_seconds` of GPU slot. Then define or remove "Class-3".
+- **N-2 (`ID-02`): make the filter self-sufficient.** Two other ways to create network sockets, `io_uring` (`IORING_OP_SOCKET`) and the x32 syscall range (`nr | 0x40000000`, which passes the `AUDIT_ARCH_X86_64` check), are blocked today only by things outside the design:
+  - `io_uring`: Docker's default profile (`io_uring_setup` returned `EPERM` in `smartrss-backend:local` on Docker 29.1.3). It is enabled on the host (`io_uring_disabled = 0`).
+  - x32: this host kernel (`CONFIG_X86_X32_ABI` not set).
+
+  Add two instructions to the filter: return `EPERM` for `io_uring_setup` (425 on x86_64 and aarch64), and for any `nr >= 0x40000000` on x86_64. Assert both in `1i-T04`, so the guarantee holds outside Docker and on other kernels.
+- **N-3 (`ID-12`): reword the reason in §7.1.** It says a `tsvector` "deduplicates lexemes (retaining the single highest weight `'C'`)". That is not how PostgreSQL works: `||` keeps both position sets with their own weights (`'alpha':1C,4`). Measured on a real 100-min local transcript (102,935 chars): the `tsvector` is 41,180 bytes alone and 44,040 bytes when indexed twice (+7 %). The overhead is small because of the 256-positions-per-lexeme cap, so the conclusion stands. Separately, and pre-existing: `raw_summary` goes into weight `'C'` uncapped (`fts.py:123`, unlike the 64 KB slice used in the batch path at `:582`). §7.1's "safely under 1 MB" budget should either include it or cap it.
+
+### Status
+
+All 14 findings are resolved, and all five owner decisions are applied. **Review status: Verified (2026-12-03).** The `1i` design is ready for the owner's approval decision; ADR 0007 stays `Proposed` until then.
+
+**Owner decision (2026-12-03):** the project owner approved the `1i` component design, and ADR 0007 is now `Accepted`.

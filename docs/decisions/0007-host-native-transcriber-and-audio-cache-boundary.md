@@ -1,6 +1,6 @@
 # 0007: Host-Native Transcriber Boundary, Isolated Audio Decoding & Rebuildable Audio Cache
 
-- **Status**: Proposed
+- **Status**: Accepted (2026-12-03, by project owner)
 - **Date**: 2026-12-03
 
 ## Context
