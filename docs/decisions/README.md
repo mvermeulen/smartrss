@@ -11,6 +11,7 @@ Record significant architectural and design choices here as numbered files (`000
 - [0004: Committed Sync Watermark, Aggregate Sync Surface & Restore Epoch](0004-sync-watermark-aggregates-and-restore-epoch.md) — Accepted
 - [0005: Phase 1 Client Origin, Frontend Stack & Offline Shell](0005-phase1-client-origin-and-offline-shell.md) — Accepted
 - [0006: LAN Security, SSRF Prevention & Untrusted Content Isolation](0006-lan-security-ssrf-and-content-isolation.md) — Accepted
+- [0007: Host-Native Transcriber Boundary, Isolated Audio Decoding & Rebuildable Audio Cache](0007-host-native-transcriber-and-audio-cache-boundary.md) — Proposed
 
 ## Template
 ```markdown
