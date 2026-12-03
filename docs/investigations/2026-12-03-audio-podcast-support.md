@@ -1,0 +1,354 @@
+# Investigation: Audio and Podcast Support (Audio Cache and Transcription)
+
+- **Date:** 2026-12-03
+- **Author:** Claude Code (Opus 5.5), at the project owner's request
+- **Status:** Open. The owner decided the Group A and most Group B decision points on 2026-12-03 (§9.1): transcripts, not a player; worker stages; PDF-style controls; milestones `1i` and `1j`. Next: run experiments X-A2 to X-A6 (§10), then draft the `1i` requirements.
+- **Starting points from the owner:**
+  1. A **separate audio caching service** may make sense, as its own directory or even its own repository. It could run on a different machine with more disk and GPU. It would cache downloads, run transcription (for example `whisper.cpp`), and serve transcripts and audio files.
+  2. There is a `whisper.cpp` build at `/home/mev/source/whisper.cpp`, with a branch customised for Ryzen.
+  3. Should audio work like PDFs: something you can pull for one item on request, plus a default you can set for each feed?
+- **Related:**
+  - [`FR-DIG-09`](../requirements.md#48-digests-newsletters--podcasts-approved-2026-12-02-by-project-owner-milestone-1h-with-fr-dig-09-noted-for-1i) and milestone `1i` (noted only);
+  - [`1h` design](../design/1h-digests-newsletters-and-podcasts.md): `items.enclosure_url`, `timestamp_seconds`, and the `DigestTextSource` hook with its reserved `transcript` kind;
+  - [`1f` design](../design/1f-mini-research-and-pdfs.md): `research_policy.fetch_pdfs`, Dig Deeper, and the isolated extraction subprocess;
+  - [Digest investigation §4.8, §10.2, §10.5-4](2026-12-02-digest-support.md);
+  - `FD-2` (podcasts) in the [`1a`–`1e` user-test review](../reviews/2026-11-29-1a-1e-user-test-review.md);
+  - ADRs [0001](../decisions/0001-tech-stack-and-container-topology.md) (host-native inference), [0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md) (job queue), [0005](../decisions/0005-phase1-client-origin-and-offline-shell.md) (client caches metadata only) and [0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md) (SSRF, parser isolation).
+
+---
+
+## 1. The problem in one paragraph
+
+SmartRSS already *sees* podcasts. `1h` stores the audio `enclosure_url`, turns show-note timestamps into digest entries, and links each entry to `audio#t=…`. But nothing ever *listens*. Every summary, gist, tier, search hit and cluster for a podcast comes from its show notes and the articles they link to. The digest investigation found that for 11 of 16 podcast entries the gist only repeats the headline (§10.2 there), and interview podcasts such as Latent Space have thin show notes and no per-topic links at all. This investigation asks what it takes to **download, keep and transcribe episode audio**, where that work should run, how the owner controls it, and what the transcript should feed.
+
+## 2. What exists today
+
+| Piece | State | Where |
+| :--- | :--- | :--- |
+| Audio enclosure | Kept on every item: `items.enclosure_url` and `enclosure_type`, validated `http(s)`, signed CDN query strings kept, synced to clients | `poll_feed.py:122`, `1h` §4.2 |
+| Podcast detection | `feeds.content_kind = 'podcast'` (suggested automatically, set by the owner) | `1h` §4.1 |
+| Timestamps | Digest entries carry `timestamp` and `timestamp_seconds`. The client shows `▶ HH:MM:SS` linking to `enclosure_url#t=N`, which opens in the browser | `1h` §4.4, §8 |
+| Transcript hook | `TextSourceKind` already includes `"transcript"` and `GistSourceKind` includes `"transcript"`. `enrich_entry_text` is where a `TranscriptDigestSource` would plug in "without schema changes" | `1h` §4.4 |
+| Requirement | `FR-DIG-09`: Dig Deeper on a podcast entry *may* download the audio and transcribe *the relevant segment*. Scope, runtime, storage and isolation are explicitly left open | `requirements.md` §4.8 |
+| Nearest analogue | PDFs: per-feed `research_policy.fetch_pdfs` (with an audit row on each change), Dig Deeper defaulting to `include_pdfs = true` for that one item (`TR-04` Option B), fetches through `SafeHttpClient`, parsing in a resource-bounded subprocess | `1f`, `1g` |
+| Client media | The CSP has no `media-src`, so `default-src 'self'` applies. An in-app `<audio>` player can't play external URLs today | `deploy/nginx/security-headers.conf:5` |
+
+## 3. Facts measured for this investigation (2026-12-03)
+
+### 3.1 Podcast audio in production
+
+| Measure | Result |
+| :--- | :--- |
+| Items with an audio enclosure | **21**, in 3 feeds: Latent Space 7 (all within the last 2 weeks), Last Week in AI 11, Interconnects 3. All `audio/mpeg`. |
+| Feeds with `content_kind = 'podcast'` | None. Last Week in AI is `digest`; Latent Space and Interconnects are `article`. So "is this a podcast?" can't rely on `content_kind` alone: **any item can have an enclosure.** |
+| Hosts | `api.substack.com` (307 redirect to `substackcdn.com`) and `podcasts.beehiiv.com` (served directly) |
+| File sizes (latest episode per feed) | Latent Space 85.5 MB · Last Week in AI 74.5 MB · Interconnects 36.4 MB |
+| Content type served | Substack's CDN answers `binary/octet-stream`, not `audio/*`. A content-type allow-list alone would reject it, so the server must sniff the bytes. |
+| Range requests | Supported on all three (`accept-ranges: bytes`) |
+| Download time | LWiAI #258 (74.5 MB): **8.6 s** from loveland |
+| Estimated volume | About 4–6 episodes a week at 40–90 MB: **about 0.3–0.5 GB a week, 15–25 GB a year** if all audio were kept |
+
+### 3.2 `whisper.cpp` on loveland (Ryzen AI Max+ PRO 495, `gfx1151`)
+
+**The build:**
+- Branch `mev_ryzen495` is at the same commit as `origin/master` (`19788774`).
+- The Ryzen tuning lives in build scripts:
+  - `scripts/build-ryzen-ai.sh` (ROCm/HIP) and `scripts/build-ryzen-ai-vulkan.sh` (Vulkan), the latter not yet committed;
+  - `check-ryzen-ai.sh` (environment check; all checks pass);
+  - `bench-ryzen-ai.py` (not yet committed).
+- Two builds exist, `build-rocm` and `build-vulkan`. Each has `whisper-cli`, `whisper-server`, `whisper-vad-speech-segments` and `parakeet-cli`.
+- Models on disk: `tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo` and `large-v3-turbo-q8_0`. A real Silero VAD model is not downloaded; only the test stub is there.
+
+**Results.** All runs used `large-v3-turbo-q8_0`, `-t 8`, with Ollama idle (no model loaded):
+
+| Audio | Build | Wall time | Speed | Peak RSS |
+| :--- | :--- | ---: | ---: | ---: |
+| `samples/diffusion2023-07-03.flac` (27.8 min) | ROCm | 32.9 s | **51× real time** | 0.68 GB |
+| the same | Vulkan | 46.6 s | 36× | 0.40 GB |
+| LWiAI #258 (103.5 min MP3, decoded directly) | ROCm | 118 s | **53×** | 1.42 GB |
+
+- Transcripts from the two builds agree at 91.6 % (word-sequence similarity).
+- Episode #258 produced **18,952 words**: 102 KB of plain text, 138 KB as SRT with 1,006 segments. That is roughly 25 K tokens.
+- **Costs:** at these speeds a typical week of episodes costs **about 5–10 minutes of GPU time**. Storing the transcripts costs about 5–15 MB a year. Compute and transcript storage are not the constraints; **sharing the GPU with the LLM** is (§7).
+
+### 3.3 Do show-note timestamps line up with the audio? (episode #258)
+
+Each of the 16 show-note timestamps was compared with where the story's key words first appear in the transcript:
+
+| Measure | Result |
+| :--- | :--- |
+| Stories whose first keyword mention is near the timestamp | **10 of 14**, within **−3 to +13 s** |
+| The other 4 | Opus 5.5 and GPT-6 Sol: the keyword is also mentioned earlier (in the intro preview, or at the end of the previous story). The text *at* the timestamp is the story's opening ("let's move on to open ai with gb6 soul…"). DeepSeek: the transcript has "deep se…", and the text at the timestamp opens the story ("first we've got deep se…"). Bessent: the name wasn't recognised, and the story start can't be confirmed from the text. |
+| Overall | **13 of 14** story starts confirmed at the show-note timestamp by reading the transcript there |
+| Dynamic ad insertion drift | **None seen** on this Substack episode. Ads read by the hosts are in the timeline the show notes describe. |
+
+**Conclusions:**
+- A **window around each timestamp** (for example from 10 s before it to the next entry's timestamp) is a reliable way to cut one entry's part out of a full transcript.
+- Transcribing *only the segment* (what `FR-DIG-09` describes) buys little. A whole episode is about 2 minutes of GPU time, and segment-only transcription needs range-request seeking into a VBR MP3.
+- **Hosts that insert ads dynamically** (Megaphone, Acast, Art19 and others) may shift the timeline. None of the current feeds do, but this needs a guard, such as checking the transcript's text against the entry's headline.
+
+### 3.4 Transcript quality notes (from the two samples)
+
+- **Proper nouns are the weak spot.** Examples: "opening eye" (OpenAI), "gb6 soul" (GPT-6 Sol), "andre krenkov" (Andrey Kurenkov). `whisper.cpp`'s `--prompt` could be seeded with the episode title and show-note headlines, which hold exactly these names. This is worth an experiment (X-A3).
+- **No punctuation or capitals** after the opening segments of #258, which is the known case where Whisper's context conditioning locks into one style. Mitigations to test: `--max-context 0`, a punctuated prompt, or VAD-chunked decoding.
+- **A typical Whisper hallucination on the sample file:** "Transcription by CastingWords" appeared at two section breaks. VAD (`--vad` with a Silero model) is the standard mitigation.
+- **The transcript is untrusted text.** Anyone who can get words spoken in an episode can put text into SmartRSS prompts. It needs the same delimiting as feed text (ADR 0006).
+
+## 4. What audio could be used for
+
+Not all of these need to ship together. The owner's answer to DP-1 (§9) decides which ones shape the first milestone.
+
+| # | Use | Needs audio kept? | Needs a transcript? | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| U1 | **Better entry gists** for podcast digests (`FR-DIG-09`) | No | Yes, plus segment windows | Plugs into the `1h` `TranscriptDigestSource` hook |
+| U2 | **Enrichment of the whole episode** (TL;DR, takeaways, tier) for podcasts with thin show notes (Latent Space, Interconnects) | No | Yes | About 25 K tokens per long episode, much more than today's article budget. Needs a chunked or map-reduce summary, or a larger budget for podcasts (§6.3). |
+| U3 | **Chapters** made from the transcript for episodes without timestamps | No | Yes (with segment times) | LLM-generated `digest_entries` for interview podcasts |
+| U4 | **Search** across what was said | No | Yes | FTS over transcript text on the server; the client's local search depends on DP-8 |
+| U5 | **Clustering and "Also in your feeds"** from what was said | No | Yes | Embed chapters or entries as `1h` already does |
+| U6 | **Reading the transcript** in the client, with click-to-play at a time | Optional | Yes | Needs a player (U7) or falls back to external `#t=` links |
+| U7 | **Listening in the app** (a player in the reading pane) | Optional (streaming from the LAN cache needs it) | No | Needs a CSP `media-src` change; see §6.5 |
+| U8 | **Offline listening** on the laptop, or later on Android (Phase 2) | Yes, *on the client* | No | Goes against ADR 0005's "metadata-only cache". An ADR change, not just a feature. |
+| U9 | **A permanent archive** of episodes that may disappear from the publisher | Yes, for a long time | Optional | Disk and copyright-for-personal-use questions; see DP-7 |
+
+## 5. Where the audio work runs (the owner's point 1)
+
+### 5.1 Options
+
+| Option | Shape | Strengths | Weaknesses |
+| :--- | :--- | :--- | :--- |
+| **A-1: Stages in the existing worker** | New job types `fetch_audio` and `transcribe_audio` in the Postgres job queue. Audio goes to a volume. `whisper-server` runs on the host, like Ollama, behind a `TranscriberAdapter`. | Least new machinery. Reuses `SafeHttpClient`, the job queue, leases, retries, the outage breaker pattern and the review process unchanged. Fits ADR 0001 (host-native inference, no GPU passthrough). | Audio files sit on the SmartRSS host. Moving transcription to another machine still needs a remote `whisper-server`, which is fine: it's just a URL. |
+| **A-2: A separate audio service in this repo** (`audio/` directory, own container or compose profile, own small API) | SmartRSS sends "fetch and transcribe this URL" and later reads status and the transcript. The service owns the audio cache, the download, decoding and `whisper.cpp`. It can be deployed on another LAN host. | Clean boundary: disk-heavy, GPU-heavy, parser-heavy work is in one place. It can run on a machine with a big disk or a free GPU. One repo, one `make check`, one review flow. `SafeHttpClient` can be imported from a shared package. | A second service: its own queue or state, its own authentication, health checks, backup rules and version skew with SmartRSS. The interface needs a contract and contract tests. |
+| **A-3: A separate repository** (a general "media cache and transcription" service; SmartRSS is one client) | The same as A-2, but released and versioned on its own | Useful to other tools (other podcast apps, a home media server). Its own release cadence and licence. | Splits the process: two sets of reviews, two CI pipelines, a versioned API. `SafeHttpClient` and the isolation code must be published as a package or copied. More work for a single-user system with one consumer. |
+
+### 5.2 Questions any separate service has to answer
+
+1. **Who fetches.** If the service downloads audio, it is a *server fetcher*, and the ADR 0006 rules apply in full:
+   - `SafeHttpClient` checks every hop, including the Substack 307 to the CDN and analytics redirect prefixes such as podtrac or chartable;
+   - IP pinning, a byte cap, an idle timeout and a wall-clock timeout.
+
+   A separate repo would need its own copy of that guard, with its own tests.
+2. **Who owns the queue.** Two choices:
+   - SmartRSS's job queue drives everything, and the service is a stateless worker: `POST /transcribe` and wait, or poll a ticket.
+   - The service has its own queue, and SmartRSS polls it.
+
+   The first keeps retries, leases and `jobs` dashboards in one place. Callbacks from the service into SmartRSS would add an inbound path to the API (authentication and `Host` allow-list), so polling is simpler.
+3. **Where transcripts live.**
+   - *Option 1:* in SmartRSS's Postgres. They're small (about 100 KB each), durable, included in backups, searchable, and survive the cache being wiped.
+   - *Option 2:* only in the service. Then SmartRSS depends on the service to show anything, and backup and restore cover two systems.
+
+   **Leaning:** transcripts are SmartRSS data. The audio service's cache is **disposable**: it can be rebuilt from enclosure URLs while the publisher still hosts them.
+4. **Authentication.** Use a service token on the LAN, with the same rules as the API (`Host` allow-list, JSON only), and never expose the service to the internet. If it serves audio to clients (U7), clients need a credential for it too, and the client's CSP must name its origin.
+5. **Version skew.** Use a versioned contract (`/v1/…`), a `health` endpoint that reports the model and build, and a stored `transcriber_model` on each transcript, so re-transcribing after a model change is a choice, not a surprise.
+
+### 5.3 Leaning
+
+**A-1, with a stable adapter, now. Grow into A-2 only if a second machine is actually used.**
+- The expensive part, GPU inference, can already run anywhere: `whisper-server` is an HTTP service, just like Ollama. A `TranscriberAdapter` with a configurable URL lets transcription move to another host on day one, with no new service.
+- What A-2 adds over that is a remote **audio disk** and remote **downloading**. Those matter only if loveland's disk is short (it has 3.4 TB free on `/`) or if audio must be served to clients from another box.
+- **Two things would change this leaning:** the owner plans to run transcription on a second machine *with its own download cache*, or wants audio served to clients (U7, U8). Then A-2, kept in this repo, is the better fit; A-3 only once there's a second consumer.
+
+This is decision point **DP-2**.
+
+### 5.4 Where `whisper.cpp` comes from (the owner's point 2)
+
+| Option | Notes |
+| :--- | :--- |
+| **W-a: the owner's host build**, pinned (`whisper-server` from `build-rocm`, started by systemd or by the setup script) | Matches how `llama.cpp` and Ollama are used today (host-native, ADR 0001). ROCm was 1.4× faster than Vulkan here. **Commit the two untracked scripts** and pin a commit or tag, so the 395 deployment can reproduce the build. |
+| W-b: build `whisper.cpp` in a container with `/dev/kfd` and `/dev/dri` | Reproducible, but it is GPU passthrough into a container, which ADR 0001 rules out. It would need an ADR change. |
+| W-c: CPU-only inside the worker container | No GPU contention. On 16 Zen 5 cores, `large-v3-turbo` is probably about 3–8× real time (not measured; X-A1). Simple, but slower and it competes with the API and workers for CPU. |
+| W-d: Parakeet (`parakeet-cli`, already built) | NVIDIA's English ASR model, ported to ggml. Often faster and better on proper nouns than Whisper. English only. Worth one comparison run (X-A3). |
+
+**Leaning:** W-a with ROCm, called through `whisper-server` over the same firewall-restricted host port pattern as Ollama. Keep the adapter neutral about the engine, so Parakeet or a CPU fallback can replace it.
+
+## 6. Design dimensions
+
+### 6.1 Policy: on request, and defaults for each feed (the owner's point 3)
+
+Yes: the PDF model carries over well. The mapping:
+
+| PDFs today (`1f`/`1g`) | Audio equivalent |
+| :--- | :--- |
+| `research_policy.fetch_pdfs` (per feed, off by default) | `audio_policy.mode`: `off` · `on_demand` (default) · `auto` |
+| Dig Deeper defaults to `include_pdfs = true` for that item only (`TR-04` Option B) | **"Transcribe episode"** on any item with an `enclosure_url`. Dig Deeper on a podcast entry uses an existing transcript, and *offers* to transcribe if there isn't one (DP-5). |
+| `config_fetch_pdfs_audit` row on every change | `config_audio_policy_audit` row on every change, using the same helper pattern (`GD-09`) |
+| Guardrails: 20 MB PDF, 50 pages, timeouts | `audio_max_mb` (for example 300), `audio_max_minutes` (for example 240), download idle and wall-clock timeouts, transcription wall-clock cap |
+| `research_auto_heuristic_enabled` (global switch) | `audio_auto_enabled` (global switch) plus a **weekly GPU-minutes budget** for `auto` feeds |
+| "Research Recent Items" button (`TR-05`) | "Transcribe recent episodes (N)" |
+
+**Proposed shape:**
+
+```text
+feeds.audio_policy = {
+  "mode": "off" | "on_demand" | "auto",   # default on_demand
+  "keep_audio_days": 0..365,              # 0 = delete the audio once transcribed
+  "max_minutes": 240,                     # skip longer episodes in auto mode
+  "language": "en" | "auto"
+}
+```
+
+- `auto` transcribes new episodes as they arrive, but only within the global budget and outside quiet hours (DP-4).
+- `on_demand` shows the action and nothing runs on its own.
+- `off` hides the action for that feed.
+- When `content_kind` is set to `podcast`, the client could suggest `auto` once, the same way `1h` suggests a content kind.
+
+**Granularity: per feed and per item, not per entry.** A transcript is made once per episode. Entries are cut from it with timestamp windows (§3.3).
+
+### 6.2 Data model sketch (for discussion, not a design)
+
+| Table or field | Purpose |
+| :--- | :--- |
+| `audio_assets(id, item_id, enclosure_url, final_url, bytes, sha256, duration_s, codec, fetched_at, status, error, storage_path?, keep_until?)` | One row per downloaded enclosure. `storage_path` is null once the audio has been evicted. |
+| `item_transcripts(id, item_id, audio_asset_id, engine, model, language, created_at, is_current, text, segments jsonb, word_count, quality_flags)` | `segments` holds `[{start_ms, end_ms, text}]`: about 1,000 per long episode. Versioned like `item_enrichments`, so a re-transcription doesn't lose the old one until the new one is in. |
+| `search_vector` on the transcript, or text folded into `items.search_vector` | U4 |
+| Digest entries | No schema change: `text_source = "transcript"` and `gist_source = "transcript"` already exist (`1h` §4.4) |
+| Sync surface | Leaning: the **client sees a summary only**: `has_transcript`, `transcript_word_count`, and transcript-derived chapters inside `digest_entries`. The full text comes from an on-demand `GET /api/v1/items/{id}/transcript`, cached only when the item is opened (DP-8). |
+| Backup and restore | Transcripts are in the dump. **Audio files are not**: they are a rebuildable cache, excluded from `make backup`. Restore drills check transcripts survive. |
+| Expiry | When an item expires, its audio is evicted at once and its transcript is kept (the permanent-history rule). Starred items keep their audio for `keep_audio_days`. |
+
+### 6.3 Feeding the transcript into enrichment (U2)
+
+A long episode is about 25 K tokens; a typical article is 1–5 K. Options:
+
+| Option | How | Cost on the 35B model (estimate, to measure in X-A4) |
+| :--- | :--- | :--- |
+| E-a: **map-reduce** | Summarise in chunks of about 4–6 K tokens, then enrich over the chunk summaries | 4–6 calls, about 2–4 min per episode |
+| E-b: **one long call** | Raise the prompt budget for podcast items. The model has 256 K context, but long prompts slow everything queued behind it (concurrency is 1) | 1 call; prompt evaluation of 25 K tokens, probably 1–2 min |
+| E-c: **chapters first** (U3) | The LLM proposes chapters with timestamps, then the episode summary is built from the chapters | Reuses the `1h` per-entry gist batching, and gives the Digest tab a structure for interview podcasts |
+
+**Leaning:** E-c for podcasts with no timestamped show notes, and existing digest entries plus transcript windows for those with them. Both produce `digest_entries`, so the `1h` client shows them with no new UI except the transcript text.
+
+### 6.4 Speakers (diarization)
+
+- `whisper.cpp` has only `tinydiarize`, which works with `small.en-tdrz` only and gives speaker *turns*, not names.
+- Proper diarization (pyannote and similar) is a Python and PyTorch stack that would need its own container and GPU access.
+
+**Leaning:** not in the first milestone. Without speakers, transcripts are still useful for U1–U5.
+
+### 6.5 Client: listening and the transcript
+
+| Option | Behaviour | Cost |
+| :--- | :--- | :--- |
+| P-a: **external links only** (today) | `▶ 00:44:34` opens `enclosure_url#t=…` in a browser tab | None |
+| P-b: **in-app player, streaming from the publisher** | An `<audio>` element in the reading pane. Transcript segments are clickable to seek. | CSP gets `media-src https:`. The audio element is passive content, so the risk is low, but it's a change to the hardened CSP that needs review. |
+| P-c: **in-app player, streaming from the LAN cache** | Plays the cached copy (with range requests) through the SmartRSS API or the audio service | The API serves large binaries, with per-device authentication on media requests. `<audio>` can't send a bearer header, so this needs signed short-lived URLs. Only works on the home network. |
+| P-d: **offline audio on the client** | Downloads episodes into the client's storage for listening away from home | **ADR 0005 change.** Storage quotas: 75 MB per episode in IndexedDB or Cache Storage. More natural for the Phase 2 Android client. |
+
+**Leaning:** P-b if the owner wants listening inside SmartRSS at all, with the transcript as the main new view. P-c and P-d only if offline listening is a real goal; that is DP-6.
+
+### 6.6 Security and isolation (ADR 0006)
+
+| Risk | Control |
+| :--- | :--- |
+| SSRF through enclosure URLs, redirects and analytics prefixes | `SafeHttpClient` on every hop. Add an enclosure-specific byte cap (for example 300 MB, streamed to disk, never held in memory) and an allow-list of audio content types **plus byte sniffing**, because Substack serves `binary/octet-stream`. |
+| Malicious media exploiting the decoder (`ffmpeg`, minimp3 or `whisper.cpp`'s built-in decoder) | Decode in the **isolated subprocess**: no network, CPU, memory and wall-clock limits, read-only input, and output limited to 16 kHz mono PCM. Better still, decode with a small, known decoder (allow MP3, M4A/AAC and Ogg/Opus, and reject everything else). `ffmpeg` with `-protocol_whitelist file` and no network, if used. |
+| Disk exhaustion | Per-file cap, a total cache quota (for example 20 GB) with least-recently-used eviction, and a check that stops downloads below a free-space floor |
+| Prompt injection through spoken words | Transcripts go in the same nonce-fenced untrusted block as feed text, and get the same "never follow instructions in content" rubric |
+| Transcription engine reachable from the LAN | `whisper-server` binds to the Docker bridge or a firewall-limited port, never to an unrestricted `0.0.0.0` (the same rule as Ollama) |
+| Copyright and redistribution | Cache for personal use only. Never served outside the LAN. Transcripts are not exported in OPML or backups that leave the host. The same stance as `1f`'s stored PDFs. |
+| Privacy | Downloading tells the podcast host your IP address, just as any podcast app would. Analytics redirect prefixes also see it. Optional: strip known analytics prefixes before fetching (DP-9). |
+
+## 7. Capacity: sharing the GPU with the LLM
+
+- `whisper.cpp` (about 1.4 GB) fits beside the 35B LLM in unified memory.
+- But **both compete for the same iGPU**, and ADR 0001/0003 keep global LLM concurrency at 1 for a reason: latency for the enrichment queue. The options:
+
+| Option | Behaviour |
+| :--- | :--- |
+| C-a: **take the global LLM slot** | Transcription runs as if it were an LLM job. Simple and safe, but a 2-minute transcription blocks enrichment for 2 minutes. That's acceptable at about 5 episodes a week. |
+| C-b: a separate "GPU" slot with priorities | Transcription waits while enrichment jobs are queued, and runs in gaps or quiet hours |
+| C-c: **run on another machine** | No contention. This is the reason for the owner's point 1. Possible today with A-1 plus a remote `whisper-server`. |
+| C-d: CPU only | No GPU contention, but heavy CPU use for several minutes per episode, and the API runs on the same host |
+
+**Leaning:** C-a at first, with transcriptions allowed only outside quiet hours for `auto` feeds. On-demand requests run at priority 10, as Dig Deeper does. Measure the real contention in X-A2 before choosing C-b.
+
+## 8. Requirement shape: possible milestones
+
+These are for discussion. They replace the single `1i` note if the owner agrees.
+
+| Milestone | Scope | Depends on |
+| :--- | :--- | :--- |
+| **`1i`: Transcripts on request** | `TranscriberAdapter` (`whisper-server`), `fetch_audio` and `transcribe_audio` jobs, an audio cache with eviction, `item_transcripts`, the "Transcribe episode" action, `TranscriptDigestSource` windows for digest entries (U1), transcript search (U4), a transcript view in the reading pane (U6), per-feed `audio_policy` with `on_demand` and `off` only | DP-1, DP-2, DP-3, DP-7 |
+| `1j`: Automatic transcription and episode summaries | `audio_policy.mode = auto` with a budget and quiet hours, whole-episode enrichment or chapters (U2, U3), clustering from transcripts (U5) | X-A4 results, DP-4 |
+| Phase 3 (or 2): Listening | An in-app player (P-b, or P-c), with offline audio (P-d) as an ADR 0005 revision, most likely for Android | DP-6 |
+
+## 9. Decision points
+
+### Group A: decide before writing requirements
+
+| # | Question | Options | Leaning |
+| :--- | :--- | :--- | :--- |
+| **DP-1** | **Goal:** what is audio support *for*? | Better digest entry gists (U1) · understanding interview podcasts with thin notes (U2/U3) · searching what was said (U4) · listening inside SmartRSS (U7/U8) | U1 + U4 + U6 first, with U2/U3 next. It's the owner's call, and it decides whether `1i` is "transcripts" or "a podcast player". |
+| **DP-2** | **Where does audio work run?** | A-1 worker stages with a remote-capable `whisper-server` · A-2 separate service in this repo · A-3 separate repository | A-1 with an adapter. A-2 if a second machine with its own disk and cache is planned. A-3 only with a second consumer. |
+| **DP-3** | **Policy model:** like PDFs? | Per-feed `audio_policy` (`off` / `on_demand` / `auto`) plus a per-item action plus a global switch and budget · item action only · feed policy only | Like PDFs (§6.1), with `on_demand` as the default |
+| **DP-7** | **Keeping audio:** how long? | Delete once transcribed · keep N days (LRU-capped) · keep starred · archive everything | Keep 14 days with a 20 GB cap, keep starred items' audio while starred, never in backups |
+| **DP-10** | **Scope of "podcast"** | Only `content_kind = 'podcast'` feeds · any item with an audio enclosure (Latent Space and Interconnects are `article` feeds) | Any item with an enclosure gets the per-item action; the feed policy controls `auto` |
+
+### Group B: decide during requirements (experiments will inform them)
+
+| # | Question | Options | Leaning |
+| :--- | :--- | :--- | :--- |
+| DP-4 | GPU contention | C-a global slot · C-b priority slot · C-c another machine · C-d CPU | C-a, plus quiet hours for `auto`; revisit after X-A2 |
+| DP-5 | Dig Deeper on a podcast entry, with no transcript yet | Transcribe automatically (like `TR-04` for PDFs) · offer a button · never | Transcribe automatically for that item when its feed is `on_demand` or `auto`. That matches `TR-04`'s "the explicit action fetches the expensive source". |
+| DP-8 | What syncs to clients | Summary fields only, full text fetched on open · full transcript synced · nothing | Summary fields only, full text on demand. This keeps the 100 KB-per-episode text out of the sync stream (ADR 0005 spirit). |
+| DP-11 | Engine and model | `large-v3-turbo-q8_0` (ROCm) · `medium.en` · Parakeet | Decide after X-A3 |
+| DP-12 | Long-episode enrichment | E-a map-reduce · E-b one long call · E-c chapters first | E-c, after X-A4 |
+
+### Group C: can wait until design or later
+
+| # | Question | Leaning |
+| :--- | :--- | :--- |
+| DP-6 | Listening in the app (P-a to P-d) | P-a now; P-b later if wanted; P-d belongs with Android (Phase 2) and needs an ADR |
+| DP-9 | Strip analytics redirect prefixes from enclosure URLs | Yes where it is safe (a known list), recording the original URL |
+| DP-13 | Diarization (speakers) | Not in `1i` |
+| DP-14 | Language | English first, with `language` per feed for later |
+| DP-15 | Version control of `whisper.cpp` | Commit the two Ryzen scripts on `mev_ryzen495`, pin a commit for production, and record the build in `health` |
+
+### 9.1 Owner decisions (2026-12-03)
+
+| # | Decision | What it means for the requirements |
+| :--- | :--- | :--- |
+| DP-1 | **Better digest gists (U1), understanding interview podcasts (U2/U3), and search plus a transcript view (U4/U6).** Listening in the app (U7/U8) is not a goal for now. | Transcripts are the product. No player and no client audio cache. |
+| DP-2 | **Worker stages** (A-1): `fetch_audio` and `transcribe_audio` jobs in the existing worker. `whisper-server` runs on the host behind a `TranscriberAdapter`, with a configurable URL. | No new service or repository. Moving transcription to another machine later only changes the URL. An ADR records the transcriber boundary (an amendment to 0001/0006, or a new ADR). |
+| DP-3 | **PDF-style controls:** per-feed `audio_policy` (`off` / `on_demand` (default) / `auto`), a per-item "Transcribe episode" action, a global switch, and a weekly GPU-minutes budget for `auto` | A `config_audio_policy_audit` row on each change, the same pattern as `fetch_pdfs` |
+| DP-4 | **Use the global LLM slot.** On-demand requests run at priority 10; `auto` runs only outside quiet hours. | To be confirmed by X-A2 |
+| DP-5 | **Dig Deeper transcribes automatically** when a podcast entry has no transcript yet (like `TR-04` for PDFs), unless the feed's policy is `off` | `FR-DIG-09` is rewritten around transcribing the whole episode and cutting entries out by timestamp window |
+| DP-6 | **Deferred.** Timestamp links keep opening the audio externally (P-a). | No CSP change in `1i` |
+| DP-7 | **Keep audio 14 days, with a 20 GB cap** (least recently used goes first). Starred items keep their audio while starred. Expired items lose their audio at once. Audio is never backed up. | Transcripts in Postgres are the durable record |
+| DP-8 | **Clients get a summary, and the full text is fetched when opened:** `has_transcript`, word count and transcript-based gists sync; the full text comes from `GET …/transcript` and is cached per item once opened | Offline transcript search covers only transcripts already opened |
+| DP-9 | **Strip known analytics redirect prefixes** before downloading, and keep the original URL on record | A maintained prefix list, with tests |
+| DP-10 | **Any item with an audio enclosure** gets the per-item action. The feed policy controls `auto` only. | Latent Space and Interconnects stay `article` feeds |
+| DP-15 | **Commit the Ryzen scripts and pin a `whisper.cpp` commit.** Setup records the commit and model, and `health` reports them. | The owner commits the scripts on `mev_ryzen495` |
+| Milestones | **Split into two:** `1i` covers on-demand transcripts, the audio cache, transcript-grounded digest gists, search and the transcript view. `1j` covers `auto` mode with its budget, chapters and whole-episode summaries for interview podcasts. | `1j`'s design uses real `1i` transcripts and the X-A4 results |
+| Experiments | **Run X-A2, X-A3, X-A4, X-A5 and X-A6** before drafting requirements. X-A1 (the 395 host) waits for access. | §10 |
+
+**Still open:** DP-11 (model, after X-A3), DP-12 (how to enrich long episodes; for `1j`, after X-A4), DP-13 (speakers; leaning: not in `1i`), DP-14 (English first).
+
+## 10. Suggested experiments
+
+All of these can run as scripts, with no schema change, like the digest experiments. Outputs (audio and transcripts) stay git-ignored for copyright reasons.
+
+| # | Experiment | Question it answers | Informs |
+| :--- | :--- | :--- | :--- |
+| X-A1 | Repeat the §3.2 timing on the **395** deployment host (ROCm, Vulkan and CPU-only) | Is transcription fast enough on the target, and is CPU-only good enough to avoid the GPU? | DP-4, W-c |
+| X-A2 | Transcribe while Ollama runs an enrichment batch | How much slower do both get when they share the GPU? | DP-4 |
+| X-A3 | Compare models on 3 episodes: `large-v3-turbo-q8_0`, `medium.en`, Parakeet, each with and without a **prompt seeded from the show notes**, and with Silero VAD | Accuracy on proper nouns, punctuation, hallucinations, speed | DP-11 |
+| X-A4 | Use #258 and two Latent Space episodes. Build (a) entry gists from transcript windows, and (b) chapters plus episode summary with E-a, E-b and E-c | Do transcript gists beat the headline-only gists (11 of 16 in the digest X-2)? Time and tokens per option. | DP-1, DP-12 |
+| X-A5 | Check the timestamp drift on 3 more LWiAI episodes, and on any podcast with dynamic ad insertion the owner wants to follow | Is the §3.3 result (−3 to +13 s) general? | Window rule |
+| X-A6 | Feed 20 enclosures (including the Substack 307 hop) through `SafeHttpClient` with streaming to disk and sniffing | Does the existing client handle 75 MB streaming bodies, the redirect, and the `octet-stream` type? | §6.6 |
+
+## 11. Next steps
+
+1. ~~The owner reads this and answers the Group A decision points (§9), and chooses which §10 experiments to run.~~ Done 2026-12-03 (§9.1).
+2. **Now:** Run the chosen experiments and add their results here, as the digest investigation did.
+3. Draft requirements (a new `FR-AUD-*` group, or `FR-DIG-09` split into several requirements) and replace the `1i` note in `requirements.md` §6. If DP-2 picks A-2 or A-3, or DP-6 picks P-d, add an ADR as well.
+4. Then the `1i` component design (Antigravity), followed by the normal design review.
+
+## Appendix: how the §3 numbers were produced
+
+- **Enclosure inventory:** read-only queries on the production database (`items.enclosure_url` and `enclosure_type`, grouped by feed). Sizes and redirects came from one `curl -sIL` request per feed.
+- **Timing:** `whisper.cpp/build-{rocm,vulkan}/bin/whisper-cli -m models/ggml-large-v3-turbo-q8_0.bin -t 8 -np`, wrapped in `/usr/bin/time`. Ollama had no model loaded.
+- **Timestamp alignment:**
+  - the SRT output of episode #258 was compared with the `timestamp_seconds` values in its current `digest_entries`;
+  - for each entry, the first transcript segment within 10 minutes before that contained a story keyword was taken as the mention;
+  - the text near each timestamp was also checked by eye.
+- The audio and transcripts were kept only in the session's scratch directory, and are not committed.
