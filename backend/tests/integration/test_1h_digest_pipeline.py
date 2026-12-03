@@ -2825,3 +2825,274 @@ async def test_hi02_failed_404_refetch_skips_llm_and_preserves_research_context(
             enr_final.digest_entries[0]["research_context"]
             == "Existing high-value primary context."
         )
+
+
+async def test_hi02_f1_retry_after_failed_synthesis_and_fingerprint_tracking(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """HI-02-F1: Retrying Dig Deeper after a failed synthesis (with identical HTML) must chain
+    enrich_digest_entry; once synthesized, a 404 re-fetch still queues 0; and if v2 synthesis fails
+    while v1 context remains, retrying identical v2 still chains because research_sources_fp != v2.
+    Also verifies carry_forward_entry_research preserves research_sources_fp."""
+    from smartrss.domain.digest import carry_forward_entry_research
+    from smartrss.worker.stages.extract_content import DomainRateLimiter
+
+    fid, iid = await _seed_feed_and_item(session_factory, content_kind="digest")
+    src_url = "https://hi02f1.example.org/paper"
+    v1_html = (
+        b"<html><head><title>Paper v1</title></head><body><article>"
+        b"<p>Version one benchmark details with 2.1x lower tail latency on io_uring queues "
+        b"under mixed read/write database workloads across NVMe namespaces.</p>"
+        b"</article></body></html>"
+    )
+    v2_html = (
+        b"<html><head><title>Paper v2</title></head><body><article>"
+        b"<p>Version two benchmark errata reports 3.8x speedup after kernel 7.2 patchset "
+        b"enabled zero-copy ring buffer submission for concurrent SQLite and Postgres pages.</p>"
+        b"</article></body></html>"
+    )
+
+    async with session_factory() as session, session.begin():
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=iid,
+                is_current=True,
+                status="completed",
+                tldr="HI-02-F1 Digest",
+                takeaways=["A"],
+                depth_type="news-brief",
+                relevance_tier=4,
+                relevance_rationale="Fit",
+                digest_entries=[
+                    {
+                        "entry_id": "e_f1",
+                        "ordinal": 0,
+                        "section": "Systems",
+                        "headline": "Storage Errata",
+                        "source_excerpt": "Short blurb.",
+                        "gist": "Storage errata gist.",
+                        "relevance_tier": 4,
+                        "relevance_rationale": "Fit",
+                        "links": [
+                            {
+                                "url": src_url,
+                                "canonical_url": src_url,
+                                "domain": "hi02f1.example.org",
+                                "anchor": "Read paper",
+                            }
+                        ],
+                        "timestamp": None,
+                        "timestamp_seconds": None,
+                        "sponsored": False,
+                        "text_source": "feed_html",
+                        "gist_source": "digest_llm",
+                        "research_context": None,
+                        "also_in_feeds": [],
+                    }
+                ],
+            )
+        )
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02f1:{iid}:click1",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_f1",
+                },
+            )
+        )
+        await sync_log.record(session, [SyncEvent("item", iid, "upsert")])
+
+    # 1. Click 1: HTTP 200 -> chains one enrich_digest_entry
+    j_mr1 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_mr1 is not None
+    out_mr1 = await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (200, "text/html", v1_html)}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_mr1,
+        worker_id="w1",
+        claimed_attempt=j_mr1.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_mr1.metric_status == "ok"
+    j_ede1 = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert j_ede1 is not None
+
+    # 2. Chained enrich_digest_entry FAILS -> research_context stays None
+    async with session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(Job).where(Job.id == j_ede1.id).values(status="failed", last_error="parse")
+        )
+
+    # 3. Click 2: force_refetch=True with IDENTICAL v1 HTML -> MUST chain enrich_digest_entry!
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02f1:{iid}:click2",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_f1",
+                },
+            )
+        )
+    j_mr2 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_mr2 is not None
+    out_mr2 = await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (200, "text/html", v1_html)}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_mr2,
+        worker_id="w1",
+        claimed_attempt=j_mr2.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_mr2.metric_status == "ok"
+    j_ede2 = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert j_ede2 is not None, "HI-02-F1: retry after failed synthesis must queue synthesis"
+
+    # 4. Run j_ede2 to success -> sets research_context + research_sources_fp
+    out_ede2 = await run_enrich_digest_entry(
+        session_factory,
+        _StubDigestLLMAdapter(),  # type: ignore[arg-type]
+        job=j_ede2,
+        worker_id="w1",
+        claimed_attempt=j_ede2.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_ede2.metric_status == "ok"
+    async with session_factory() as session:
+        enr_v1 = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == iid, ItemEnrichment.is_current.is_(True)
+                )
+            )
+        ).scalar_one()
+        assert enr_v1.digest_entries is not None
+        fp_v1 = enr_v1.digest_entries[0].get("research_sources_fp")
+        assert isinstance(fp_v1, str) and len(fp_v1) > 0
+        assert enr_v1.digest_entries[0]["research_context"] is not None
+
+        # Verify carry_forward_entry_research preserves research_sources_fp across re-enrichment
+        carried = carry_forward_entry_research(
+            [{"entry_id": "e_f1", "research_context": None}],
+            prev_entries=enr_v1.digest_entries,
+            ok_entry_ids={"e_f1"},
+        )
+        assert carried[0]["research_sources_fp"] == fp_v1
+
+    # 5. Click 3: permanent 404 re-fetch after successful synthesis -> MUST queue 0 jobs
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02f1:{iid}:click3_404",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_f1",
+                },
+            )
+        )
+    j_mr3 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_mr3 is not None
+    out_mr3 = await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (404, "text/html", b"Not Found")}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_mr3,
+        worker_id="w1",
+        claimed_attempt=j_mr3.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_mr3.metric_status == "ok"
+    assert await _claim(session_factory, job_types=["enrich_digest_entry"]) is None
+
+    # 6. Click 4: updated v2 HTML -> chains; v2 synthesis fails (leaving v1 context + fp_v1);
+    #    Click 5: identical v2 HTML -> STILL chains because synthesized_fp (fp_v1) != fp_v2!
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02f1:{iid}:click4_v2",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_f1",
+                },
+            )
+        )
+    j_mr4 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_mr4 is not None
+    await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (200, "text/html", v2_html)}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_mr4,
+        worker_id="w1",
+        claimed_attempt=j_mr4.attempts,
+        queue_wait_ms=1,
+    )
+    j_ede_v2_fail = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert j_ede_v2_fail is not None
+    async with session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(Job).where(Job.id == j_ede_v2_fail.id).values(status="failed")
+        )
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02f1:{iid}:click5_v2_retry",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_f1",
+                },
+            )
+        )
+    j_mr5 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_mr5 is not None
+    await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (200, "text/html", v2_html)}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_mr5,
+        worker_id="w1",
+        claimed_attempt=j_mr5.attempts,
+        queue_wait_ms=1,
+    )
+    j_ede_v2_retry = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert j_ede_v2_retry is not None, (
+        "Stale v1 context with research_sources_fp != fp_v2 must chain synthesis on v2 retry"
+    )

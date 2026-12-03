@@ -10,7 +10,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-02) — awaiting verification`
+- **Status:** `Addressed (2026-12-02) — awaiting verification` (pass 1 follow-ups `HI-02-F1`, `HI-05-F1` addressed)
 
 ## Review outcome
 
@@ -275,3 +275,92 @@ All 7 findings (`HI-01`–`HI-05` Minor, `HI-06`–`HI-07` Nit) have been fixed 
   - Client-runner: **32 passed**, coverage **94.87%**.
   - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **100 passed** across 12 test files (`90.78%` lines), all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
 - **`make test-e2e`**: **PASS** — **13 passed** in 53.3s (including expanded `digest_1h.spec.ts` covering beehiiv discovery + Digest subscribe, online per-entry Dig Deeper + `research_context`, and offline sub-story search).
+
+---
+
+## Verification pass (2026-12-02)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh pass over fix commit `7c5ad17` on `milestone/1h`.
+- **Result:** 5 of 7 resolved; 2 partially resolved, with follow-ups `HI-02-F1` (Minor, a regression introduced by the `HI-02` fix) and `HI-05-F1` (Nit, a fix path with no test).
+
+### Gates
+
+- **`make check`:** exit 0.
+  - Backend: 451 passed, 6 live deselected. This matches the resolution's count: the 445 tests from the review plus 6 new regression tests. Total coverage 91.26 %.
+  - Critical gate: 36 / 36. Relevant modules: `enrich_digest_entry.py` 90.11 %, `mini_research.py` 94.98 %, `discovery.py` 93.55 %, `html_ops.py` 96.20 %, `domain/digest.py` 92.71 %.
+  - Runner: 32 passed, 94.87 %. Frontend: 100 passed; critical and core gates OK.
+- **`make test-e2e`:** exit 0, 13 passed, including the expanded `digest_1h.spec.ts`.
+
+### Per-finding verdicts
+
+Each revert was done by copying the file to the scratchpad, making a minimal edit that disables one fixed path, running the cited test with `-k`, then restoring and confirming `git diff --quiet`. The tree was clean after every case.
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| `HI-01` (Minor) | ✅ resolved | `run_refresh_digest_coverage` merges stored `embedding` matches whenever `embed_skipped` (now `not signal2_ran`, so it also covers the breaker-open and `clustering_enabled=False` paths). Revert (`if embed_skipped:` → `if False:`): `test_hi01_…` **fails**; restored, it passes. Invariant met: a refresh replaces only the matches of a signal that ran. Note: with `clustering_enabled=False`, stored embedding matches are now kept indefinitely. That is a reasonable choice, recorded only in the resolution notes. |
+| `HI-02` (Minor) | ⚠️ partially resolved | The original 404 reproduction no longer chains a job. Path (a), the fingerprint gate (`should_chain_entry_enrich = True`): `test_hi02_…` **fails**. Path (b), the non-null `research_context` preserve (`if True or …`): **fails**. Both pass when restored. **But the fingerprint gate opens a new route to a permanently empty `research_context`; see `HI-02-F1`.** |
+| `HI-03` (Minor) | ✅ resolved | With `ResearchSource.entry_id.is_(None)` removed at `enrich_item.py:1876`, **both** `test_1h_t05_t06_…hd02_carry_forward` (`rerun_enqueued is False`) and `test_1h_t08_static_research_source_entry_id_scope_guard` (now per call expression) fail; restored, both pass. No `select_from(ResearchSource)` or `join(ResearchSource)` forms exist in `src/` that the AST guard could miss. |
+| `HI-04` (Minor) | ✅ resolved | `test_hi04_1h_t14_restore_drill_preserves_digest_columns` runs real `pg_dump -Fc`, `restore-drill.sh` and `pg_restore`, with no skip path, and asserts all 5 columns. `1h-T16` now covers discovery and Digest subscribe (checked in PG), online Dig Deeper (real `mini_research` job checked in PG; the worker's completion is simulated by `e2e_backend.py complete-entry-dig-deeper`, then sync renders `research_context` and the source pill), and offline search on an entry-only term. The `FeedManagerView` change (`discover` only for bare site URLs) matches design §9 and `1h-D06`. |
+| `HI-05` (Minor) | ⚠️ partially resolved | The fix is correct by reading: every fetch gets `min(8 s, remaining)`, the initial fetch alone can 502, and the probe loop `break`s and returns the verified candidates. The per-request path is revert-proven (`probe_timeout = remaining`: `test_hi05_…` **fails**). The wall-deadline path is **not tested**; see `HI-05-F1`. |
+| `HI-06` (Nit) | ✅ resolved | Reverting `html_ops.py` to `4d54def`: `test_hi06_…` **fails**; restored, it passes. |
+| `HI-07` (Nit) | ✅ resolved | Revert (`if cur_feed_kind not in (…)` → `if False:`): `test_hi07_…` **fails**; restored, it passes. |
+
+### Follow-ups
+
+#### `HI-02-F1` (Minor) — a Dig Deeper retry after a failed synthesis never re-synthesizes
+
+- **Location:** `backend/src/smartrss/worker/stages/mini_research.py:1606-1635`. Step 3 chains `enrich_digest_entry` only when `post_entry_ok_fp != pre_entry_ok_fp`.
+- **Problem:** the fingerprint covers `(canonical_source_url, fetch_status, extracted_excerpt)`. When the first `enrich_digest_entry` fails, the entry has `ok` sources but `research_context` is still null. Failures include `EnrichmentParseError` / `LLMResponseTooLargeError` / `LLMClientError` → `fail_job_with_payload` → `failed` after `max_attempts`. When the user then clicks Dig Deeper again, the re-fetch returns the same page (or the 7-day cache hit), so the fingerprint is unchanged and **no** synthesis is queued. The story can never get a research context unless the source page itself changes. This holds even with `force_refetch=True`. The UI shows the source pills without a context, and retrying does nothing.
+- **Reproduced:** a temporary integration test (since deleted):
+  1. Click 1: `mini_research` with HTTP 200 chains one `enrich_digest_entry`.
+  2. That job is marked `failed`.
+  3. Click 2: `mini_research` with `force_refetch=True` and identical HTML leaves **0** queued `enrich_digest_entry` jobs.
+
+  The same test **passes** against `mini_research.py` at `4d54def`, so the regression comes from the `HI-02` fix. (The original review's suggested fix — "chain only when the fingerprint changed" — was itself too narrow.)
+- **Invariant for the fix:** *a Dig Deeper run must chain synthesis whenever the entry has at least one `ok` source and does not already have a `research_context` produced from the current `ok`-source set.* Skip only when the sources are unchanged **and** a context already exists for them. For example: chain if the fingerprint changed **or** the entry's `research_context` is null. Better still, store the source fingerprint that produced the context on the entry (for example `research_sources_fp`) and compare against it.
+- **Regression test:** the scenario above (click → chained job fails → click again with identical content → exactly one queued `enrich_digest_entry`), plus the existing 404 case, which must still queue 0 when a context exists.
+- **Related:** path (b) keeps the old `research_context` when a re-synthesis over **changed** sources returns `None`, so the context can describe v1 sources while the pills show v2. With a stored source fingerprint, the UI or the stage could tell that the context is stale. Decide alongside `HI-02-F1`.
+
+#### `HI-05-F1` (Nit) — the wall-deadline partial-result path is untested
+
+- **Location:** `backend/src/smartrss/feeds/discovery.py:354-355` (`if remaining <= 0: break`). Coverage reports line 355 as missing.
+- **Problem:** `test_hi05_…` sets the per-request limit to 0.25 s and the wall limit to 2.0 s. The slow probe therefore always times out on its per-request limit and the loop ends normally. The wall-deadline branch never runs. Replacing the `break` with `raise FeedDiscoveryUnreachableError(...)` (the original `HI-05` behaviour of discarding verified feeds) leaves the test **green**.
+- **Fix:** add a test whose wall deadline expires before a later probe starts, with a per-request limit greater than the wall limit and at least 3 candidates. Assert that the already-verified candidate is returned and that the `break` line is covered.
+
+### Drift checks
+
+- `docs/README.md`: a single `1h` implementation-review row; it is updated with this pass.
+- The status lines agree: root `README.md` `Current Implementation`, `AGENTS.md`, and `docs/design/README.md` all say `1h` is "In Implementation Review".
+- `CRITICAL_MODULES` includes `domain/digest.py`, `extract/html_ops.py`, `feeds/discovery.py` and `enrich_digest_entry.py`, matching design §10.1.
+- Untracked files: only `.env.1a-1c` (old secrets; must stay out of git).
+
+**Status:** `Addressed — verification found follow-ups (HI-02-F1, HI-05-F1)`. Hand back to Antigravity (`address-review-findings`).
+
+---
+
+## Follow-up Resolutions (2026-12-02)
+
+Both verification-pass follow-ups (`HI-02-F1` Minor, `HI-05-F1` Nit) have been fixed on branch `milestone/1h` with independent revert-proven regression tests and verified line coverage:
+
+- **`HI-02-F1` (Minor)** — Fixed.
+  1. `enrich_digest_entry.py:699-705`: whenever synthesis produces a non-null `research_context`, it writes both `entry["research_context"]` and internal JSONB metadata `entry["research_sources_fp"] = cur_fp` (ignored by `build_digest_entry_dtos_from_raw` in `sync/service.py`, so zero wire/DTO churn). When synthesis returns `None`, any existing non-null `research_context` is preserved **without** advancing `research_sources_fp` (explicit decision on the *Related* note: avoids blanking verified context on a spurious local-LLM `None` while accurately keeping `research_sources_fp` at `fp_v1 != fp_v2` so a future retry over updated v2 sources still chains synthesis).
+  2. `domain/digest.py:1480-1484`: `carry_forward_entry_research` carries forward `research_sources_fp` alongside `research_context` across full re-enrichments (`HD-02`).
+  3. `mini_research.py:1390-1406` & `:1611-1650`: Step 3 inspects the locked entry dict (`cur_entry_dict`) and chains priority-10 `enrich_digest_entry` whenever the entry has `>= 1` `ok` source and does **not** already have a non-null `research_context` whose `research_sources_fp == post_entry_ok_fp` (for legacy/pre-fingerprint rows without `research_sources_fp`, falls back to `has_research_context and post_entry_ok_fp == pre_entry_ok_fp`). Retrying Dig Deeper after a failed synthesis (with identical HTML or cache hit) or after a stale v1 context over v2 sources now always chains synthesis, while permanent 404 re-fetches after successful synthesis still queue `0` jobs.
+  - **Test:** `test_hi02_f1_retry_after_failed_synthesis_and_fingerprint_tracking` (`backend/tests/integration/test_1h_digest_pipeline.py`) covering: (1) click → HTTP 200 → chained `enrich_digest_entry` marked `failed` → click again with `force_refetch=True` and identical HTML → queues 1 `enrich_digest_entry`; (2) successful synthesis records `research_sources_fp` and `carry_forward_entry_research` preserves it; (3) subsequent permanent 404 re-fetch still queues `0` jobs; (4) updated v2 HTML → v2 synthesis fails (leaving v1 context + `fp_v1`) → retry with identical v2 HTML still queues 1 `enrich_digest_entry`.
+  - **Evidence:** Independently revert-proven on all 3 paths:
+    1. Reverted `mini_research.py` chaining to `7c5ad17` (`post_entry_ok_fp != pre_entry_ok_fp`) → FAILED (`AssertionError: HI-02-F1: retry after failed synthesis must queue synthesis`).
+    2. Disabled `entry["research_sources_fp"] = cur_fp` in `enrich_digest_entry.py` → FAILED (`assert isinstance(None, str)`).
+    3. Disabled the `synthesized_fp` check branch (`if False:`) in `mini_research.py` → FAILED (`AssertionError: Stale v1 context with research_sources_fp != fp_v2 must chain synthesis on v2 retry`).
+    Restored all → PASSED. Fixed lines covered in all three modules (`mini_research.py` `94.82%`, `enrich_digest_entry.py` `90.13%`, `domain/digest.py` `92.82%`).
+
+- **`HI-05-F1` (Nit)** — Fixed (test added). Added `test_hi05_f1_discovery_wall_deadline_returns_verified_candidates_before_later_probes` (`backend/tests/boundary/test_1h_extract_and_discovery.py`) with `DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS = 5.0 > DISCOVERY_WALL_TIMEOUT_SECONDS = 1.5` and 3 `<link rel="alternate">` candidates (`/fast.xml`, `/slow-stall.xml` sleeping `3.0s`, `/third.xml`), asserting that `/fast.xml` is returned and `/third.xml` is never probed.
+  - **Evidence:** Replaced `discovery.py:355` `break` with `raise FeedDiscoveryUnreachableError("wall deadline")` → FAILED (`FeedDiscoveryUnreachableError: wall deadline`); restored → PASSED. Line 354–355 now covered (`feeds/discovery.py` `94.13%`, up from `93.55%`, line 355 no longer in missing lines).
+
+### Post-Follow-Up Verification Summary (2026-12-02)
+- **`make check`**: **PASS**
+  - `ruff check` / `ruff format --check` (162 files) & `mypy src` (82 files): clean.
+  - Backend: **453 passed** (6 live deselected), total branch+line coverage **91.28%** (`>= 80%`).
+  - Critical coverage gate: **36 / 36 modules `>= 90%`** (`domain/digest.py` `92.82%`, `extract/html_ops.py` `96.20%`, `feeds/discovery.py` `94.13%`, `worker/stages/enrich_digest_entry.py` `90.13%`, `worker/stages/mini_research.py` `94.82%`).
+  - Client-runner: **32 passed**, coverage **94.87%**.
+  - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **100 passed** across 12 test files (`90.78%` lines), all critical & core gates passed.
+- **Status:** `Addressed (2026-12-02) — awaiting verification`.

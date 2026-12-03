@@ -1387,6 +1387,7 @@ async def run_mini_research(
         db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
 
         entry_still_exists = True
+        cur_entry_dict: dict[str, Any] | None = None
         if entry_id is not None:
             cur_digest_entries = (
                 await session.execute(
@@ -1399,9 +1400,11 @@ async def run_mini_research(
             cur_entries_list: list[Any] = (
                 list(cur_digest_entries) if isinstance(cur_digest_entries, list) else []
             )
-            entry_still_exists = any(
-                isinstance(e, dict) and e.get("entry_id") == entry_id for e in cur_entries_list
-            )
+            for e in cur_entries_list:
+                if isinstance(e, dict) and e.get("entry_id") == entry_id:
+                    cur_entry_dict = e
+                    break
+            entry_still_exists = cur_entry_dict is not None
 
         needs_rerun = False
         rows_written = False
@@ -1606,11 +1609,13 @@ async def run_mini_research(
             )
             rerun_enqueued = True
         elif entry_id is not None:
-            # 1h §6.2 + HI-02: Chain priority-10 enrich_digest_entry ONLY when this run actually
-            # changed the entry's ok-source set/content (fingerprint diff vs Step 1) — zero wasted
-            # LLM calls on permanent 404/410 re-fetch failures where Z-01 preserved the prior row.
+            # 1h §6.2 + HI-02 + HI-02-F1: Chain priority-10 enrich_digest_entry whenever the entry
+            # has >= 1 ok source and does NOT already have a non-null research_context produced
+            # from the current ok-source set. Skips only when sources are unchanged AND a context
+            # already exists for them (avoiding wasted LLM calls on 404/410 re-fetches where Z-01
+            # kept prior ok rows), while retries after failed synthesis or stale v1 context chain.
             should_chain_entry_enrich = False
-            if cur_research_enabled and entry_still_exists:
+            if cur_research_enabled and cur_entry_dict is not None:
                 post_entry_ok_rows = (
                     await session.execute(
                         sa.select(
@@ -1631,7 +1636,18 @@ async def run_mini_research(
                             for r in post_entry_ok_rows
                         ]
                     )
-                    should_chain_entry_enrich = post_entry_ok_fp != pre_entry_ok_fp
+                    cur_ctx = cur_entry_dict.get("research_context")
+                    has_research_context = isinstance(cur_ctx, str) and bool(cur_ctx.strip())
+                    synthesized_fp = cur_entry_dict.get("research_sources_fp")
+                    if isinstance(synthesized_fp, str) and synthesized_fp:
+                        already_synthesized = (
+                            has_research_context and synthesized_fp == post_entry_ok_fp
+                        )
+                    else:
+                        already_synthesized = (
+                            has_research_context and post_entry_ok_fp == pre_entry_ok_fp
+                        )
+                    should_chain_entry_enrich = not already_synthesized
             if should_chain_entry_enrich:
                 await enqueue_or_mark_rerun(
                     session,

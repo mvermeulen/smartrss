@@ -696,11 +696,13 @@ async def run_enrich_digest_entry(
             cloned = [dict(e) if isinstance(e, dict) else e for e in cur_enr_locked.digest_entries]
             for entry in cloned:
                 if isinstance(entry, dict) and entry.get("entry_id") == entry_id:
-                    # HI-02: Preserve existing non-null research_context if synthesis returns None
-                    if call_result.output.research_context is not None or not entry.get(
-                        "research_context"
-                    ):
+                    # HI-02 + HI-02-F1: Record research_sources_fp whenever synthesis produces a
+                    # non-null research_context. If synthesis returns None, preserve any prior
+                    # non-null research_context without advancing research_sources_fp so a future
+                    # retry over changed sources still knows the stored context predates cur_fp.
+                    if call_result.output.research_context is not None:
                         entry["research_context"] = call_result.output.research_context
+                        entry["research_sources_fp"] = cur_fp
                     grounded = call_result.output.grounded_gist
                     if grounded and (cur_feed_kind == "podcast" or not entry.get("gist")):
                         entry["gist"] = grounded

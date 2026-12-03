@@ -1480,6 +1480,8 @@ def carry_forward_entry_research(
         if prev is not None and eid in ok_entry_ids:
             if prev.get("research_context"):
                 entry["research_context"] = prev["research_context"]
+                if isinstance(prev.get("research_sources_fp"), str) and prev["research_sources_fp"]:
+                    entry["research_sources_fp"] = prev["research_sources_fp"]
             if prev.get("gist_source") == "dig_deeper" and prev.get("gist"):
                 entry["gist"] = prev["gist"]
                 entry["gist_source"] = "dig_deeper"

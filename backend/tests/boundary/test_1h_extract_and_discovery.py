@@ -720,3 +720,49 @@ async def test_hi05_discovery_per_request_timeout_and_partial_results_on_wall_de
     assert len(seen_timeouts) >= 2
     for url, t in seen_timeouts:
         assert t is not None and 0 < t <= 0.25, f"Missing/unbounded total_timeout for {url}: {t}"
+
+
+async def test_hi05_f1_discovery_wall_deadline_returns_verified_candidates_before_later_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HI-05-F1: With per-request timeout > wall timeout and >= 3 candidates, when probe 2
+    exhausts the wall deadline, the loop hits `if remaining <= 0: break` before probe 3 starts
+    and returns the already-verified probe 1 candidate instead of raising 502."""
+    import asyncio as _asyncio
+
+    from smartrss.feeds import discovery
+
+    probed_urls: list[str] = []
+
+    class _WallExhaustHttp(_FakeSafeHttpClient):
+        async def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+            probed_urls.append(url)
+            if url == "https://wall.example.net/slow-stall.xml":
+                await _asyncio.sleep(3.0)
+            return await super().fetch(url, **kwargs)
+
+    http = _WallExhaustHttp(
+        {
+            "https://wall.example.net": (
+                200,
+                "text/html",
+                b"<html><head>"
+                b"<link rel='alternate' type='application/rss+xml' href='/fast.xml'/>"
+                b"<link rel='alternate' type='application/atom+xml' href='/slow-stall.xml'/>"
+                b"<link rel='alternate' type='application/rss+xml' href='/third.xml'/>"
+                b"</head><body>Site</body></html>",
+            ),
+            "https://wall.example.net/fast.xml": (200, "application/rss+xml", SAMPLE_RSS),
+            "https://wall.example.net/slow-stall.xml": (200, "application/atom+xml", SAMPLE_RSS),
+            "https://wall.example.net/third.xml": (200, "application/rss+xml", SAMPLE_RSS),
+        }
+    )
+
+    monkeypatch.setattr(discovery, "DISCOVERY_WALL_TIMEOUT_SECONDS", 1.5)
+    monkeypatch.setattr(discovery, "DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS", 5.0)
+
+    candidates = await discover_feeds(http, "https://wall.example.net")  # type: ignore[arg-type]
+    assert len(candidates) == 1
+    assert candidates[0].feed_url == "https://wall.example.net/fast.xml"
+    assert "https://wall.example.net/slow-stall.xml" in probed_urls
+    assert "https://wall.example.net/third.xml" not in probed_urls
