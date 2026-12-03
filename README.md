@@ -270,6 +270,7 @@ For full detached offline reading, Service Worker reload survival, and `navigato
    *(Additional flags such as `--from-docker` can be passed via `INSTALL_CLIENT_ARGS="--from-docker"`.)*
    - Installs into `~/.local/share/smartrss/` (using an atomic `mv` directory swap preserving `dist.prev` for rollback), `~/.config/smartrss-client/config.env`, `~/.config/systemd/user/smartrss-client.service`, and `~/.local/share/applications/smartrss.desktop`.
    - Ensure the server's `.env` includes `<server-lan-ip>:8080` in `ALLOWED_HOSTS` and `http://localhost:4180` in `CORS_ALLOW_ORIGINS`.
+   - **After an update**, an already-open app keeps running the previous version until you click **Reload** on the **"A new version of SmartRSS is ready."** banner (Service Worker updates are user-gated, `U-14`); a plain browser reload does not switch versions. If no banner appears, close every SmartRSS tab and window and reopen `http://localhost:4180`. Pairing and offline data are kept.
 2. **Open the app** at `http://localhost:4180` (or launch **SmartRSS** from your desktop app menu) and paste a one-time pairing code generated via `smartrss pair create` or from another paired device's **Settings & Devices** tab.
 3. **Rollback** to the previous client build if needed:
    ```bash
