@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Claude Code (Opus 5.5), at the project owner's request
-- **Status:** Open. The owner decided the Group A and most Group B decision points on 2026-12-03 (§9.1). Experiments X-A2 to X-A6 ran the same day (§12). Next: the owner settles the open points in §12.7 (engine, publisher transcripts, tier drift); then the `1i` requirements get drafted.
+- **Status:** Complete (2026-12-03). The owner decided the Group A and Group B points (§9.1). Experiments X-A2 to X-A6 ran (§12). The owner settled the open points they raised (§9.2). Next: draft the `1i` requirements. X-A1 (on the 395 host) is still to run.
 - **Starting points from the owner:**
   1. A **separate audio caching service** may make sense, as its own directory or even its own repository. It could run on a different machine with more disk and GPU. It would cache downloads, run transcription (for example `whisper.cpp`), and serve transcripts and audio files.
   2. There is a `whisper.cpp` build at `/home/mev/source/whisper.cpp`, with a branch customised for Ryzen.
@@ -321,7 +321,7 @@ These are for discussion. They replace the single `1i` note if the owner agrees.
 | Milestones | **Split into two:** `1i` covers on-demand transcripts, the audio cache, transcript-grounded digest gists, search and the transcript view. `1j` covers `auto` mode with its budget, chapters and whole-episode summaries for interview podcasts. | `1j`'s design uses real `1i` transcripts and the X-A4 results |
 | Experiments | **Run X-A2, X-A3, X-A4, X-A5 and X-A6** before drafting requirements. X-A1 (the 395 host) waits for access. | §10 |
 
-**Still open:** DP-11 and DP-12 (results and leanings in §12.7), DP-13 (speakers; leaning: not in `1i`), DP-14 (English first). The experiments added DP-16 and DP-17 (§12.7).
+**Settled after the experiments:** DP-11, DP-12, DP-13, DP-14, DP-16 and DP-17. See §9.2.
 
 ## 10. Suggested experiments
 
@@ -336,12 +336,23 @@ All of these can run as scripts, with no schema change, like the digest experime
 | X-A5 | Check the timestamp drift on 3 more LWiAI episodes, and on any podcast with dynamic ad insertion the owner wants to follow | Is the §3.3 result (−3 to +13 s) general? | Window rule |
 | X-A6 | Feed 20 enclosures (including the Substack 307 hop) through `SafeHttpClient` with streaming to disk and sniffing | Does the existing client handle 75 MB streaming bodies, the redirect, and the `octet-stream` type? | §6.6 |
 
+### 9.2 Owner decisions after the experiments (2026-12-03)
+
+| # | Decision | What it means for the requirements |
+| :--- | :--- | :--- |
+| DP-11 | **Whisper `large-v3-turbo-q8_0` with Silero VAD** is the default engine. The engine is a setting, so Parakeet can be switched on later. | Pin the `whisper.cpp` commit and both model files. Record the engine and model on each transcript. |
+| DP-12 | **For `1j`: one long call (E-b)** for the episode summary, **plus a chapter call (E-c) only when the show notes have no timestamps** | Long-transcript prompts must use the length-limited production schemas (§12.5) |
+| DP-13 | **No speaker identification in `1i`.** Publisher transcripts keep their speaker names. | Our own transcripts are unlabelled text with timestamps |
+| DP-14 | **English first,** with a per-feed `language` field (default `en`) | — |
+| DP-16 | **Prefer publisher transcripts** parsed from the show-notes HTML when present (no download, no GPU). "Transcribe episode" stays available as an override. | A parser for the observed markup styles, with fixture tests. `item_transcripts.engine = 'publisher'`. |
+| DP-17 | **Evaluate first:** before transcript-based tiers drive highlighting, compare headline-based and transcript-based tiers against the owner's own ratings with the `1g` eval harness, and adjust the prompt if needed | An evaluation step and an acceptance criterion in `1i` |
+
 ## 11. Next steps
 
 1. ~~The owner reads this and answers the Group A decision points (§9), and chooses which §10 experiments to run.~~ Done 2026-12-03 (§9.1).
 2. ~~Run the chosen experiments and add their results here, as the digest investigation did.~~ Done 2026-12-03 (§12). X-A1, on the 395 host, is still to run.
-3. **Now:** the owner settles the open points in §12.7.
-4. Draft requirements (a new `FR-AUD-*` group, or `FR-DIG-09` split into several requirements) and replace the `1i` note in `requirements.md` §6. Add an ADR for the transcriber boundary (DP-2).
+3. ~~The owner settles the open points in §12.7.~~ Done 2026-12-03 (§9.2).
+4. **Now:** draft requirements (a new `FR-AUD-*` group, or `FR-DIG-09` split into several requirements) and replace the `1i` note in `requirements.md` §6. Add an ADR for the transcriber boundary (DP-2).
 5. Then the `1i` component design (Antigravity), followed by the normal design review.
 
 ## 12. Experiment results (2026-12-03)
