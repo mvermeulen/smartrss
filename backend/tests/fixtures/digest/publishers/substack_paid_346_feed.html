@@ -1,0 +1,21 @@
+<article>
+<p>Welcome to Issue #346 — a long preview covering six weeks of open-source model distillation, compiler optimizations, quantization trade-offs, and local hardware benchmarks before the subscriber cutoff.</p>
+<h3>Preview Highlights</h3>
+<h4>Sparse MoE Routing Cuts Active FLOPs on Consumer GPUs</h4>
+<p>New expert-choice routing kernels allow 35B parameter sparse models to sustain over 110 tokens per second on 24 GiB workstation cards while keeping memory bandwidth utilization flat across long prompts and multi-turn coding sessions. Detailed benchmark charts compare throughput across batch sizes, quantization formats, and KV cache precisions for home-server deployments.</p>
+<ul>
+  <li><a href="https://arxiv.org/abs/2611.09876?utm_source=substack">Technical report</a></li>
+</ul>
+<h4>Compiler Autotuning for Int4 Matrix Multiplies</h4>
+<p>An open compiler pass automatically fuses dequantization scales into shared-memory tile loads, removing redundant register pressure on consumer graphics hardware and improving prompt prefill latency by nearly thirty percent on 32K context inputs without requiring hand-tuned assembly kernels.</p>
+<ul>
+  <li><a href="https://compilers.example.org/int4-tile-fusion">Compiler notes</a></li>
+</ul>
+<h4>Local Embedding Models Reach Parity on Short-Headline Clustering</h4>
+<p>Recent comparative experiments across public news corpora demonstrate that compact 137M-parameter embedding encoders match much larger cloud embeddings when paired with calibrated cosine thresholds and strict temporal windows for story deduplication.</p>
+<ul>
+  <li><a href="https://embeddings.example.org/headline-clustering">Benchmark summary</a></li>
+</ul>
+<p>Plus twelve additional subscriber-only research breakdowns, benchmark tables, and hardware cost comparisons below the paywall fold.</p>
+<p><a href="https://weeklyai.substack.com/p/issue-346">Read more</a></p>
+</article>

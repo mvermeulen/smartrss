@@ -9,6 +9,7 @@ import type { LocalItemBaseRecord, LocalItemRecord, OutboxRow, SmartRSSDB } from
 import { uuidv4 } from "../security/uuid";
 import type { SearchItemDTO } from "../types/api";
 import type {
+  FeedContentKind,
   FeedStatus,
   ItemMarkBulkReadMutation,
   SyncFeedDTO,
@@ -165,6 +166,25 @@ export function applyOutboxToFeed(
         case "expiration_days_override":
           current.expiration_days_override = (m.value as number | null) ?? null;
           break;
+        case "content_kind": {
+          const nextKind = m.value as FeedContentKind;
+          const prevKind = current.content_kind ?? "article";
+          current.content_kind = nextKind;
+          // HD-06: reverting digest/podcast -> article stamps suggestion dismissed LWW side-effect;
+          // never mutates server-owned suggested_content_kind.
+          if (nextKind === "article" && prevKind !== "article") {
+            const existingDismissTs =
+              current.field_updated_at["content_kind_suggestion_dismissed"] ?? "";
+            if (!existingDismissTs || m.client_timestamp >= existingDismissTs) {
+              current.content_kind_suggestion_dismissed = true;
+              current.field_updated_at["content_kind_suggestion_dismissed"] = m.client_timestamp;
+            }
+          }
+          break;
+        }
+        case "content_kind_suggestion_dismissed":
+          current.content_kind_suggestion_dismissed = Boolean(m.value);
+          break;
         case "research_policy.enabled":
           current.research_policy.enabled = Boolean(m.value);
           break;
@@ -220,6 +240,13 @@ export function mergeFeedSnapshotIntoBase(
     status: snap.status,
     category_id: snap.category_id,
     expiration_days_override: snap.expiration_days_override,
+    ...(snap.content_kind !== undefined ? { content_kind: snap.content_kind } : {}),
+    ...(snap.suggested_content_kind !== undefined
+      ? { suggested_content_kind: snap.suggested_content_kind }
+      : {}),
+    ...(snap.content_kind_suggestion_dismissed !== undefined
+      ? { content_kind_suggestion_dismissed: snap.content_kind_suggestion_dismissed }
+      : {}),
     research_policy: { ...snap.research_policy },
     ...(snap.active_feed_instructions !== undefined
       ? {

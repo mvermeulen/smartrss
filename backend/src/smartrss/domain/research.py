@@ -754,6 +754,84 @@ def discover_candidates(
     return combined
 
 
+def discover_entry_candidates(
+    entry_links: Sequence[Mapping[str, Any]],
+    *,
+    item_canonical_url: str,
+    feed_research_policy: Mapping[str, Any] | None = None,
+    effective_fetch_pdfs: bool = True,
+    max_sources: int = 2,
+    visited_canonical_urls: Iterable[str] = (),
+) -> list[ResearchCandidate]:
+    """Select entry-scoped Dig Deeper candidates strictly from entry_links in order (1h §6.2).
+
+    Applies universal TR-01 noise filters and 1f URL rewrites (arXiv/HF/OpenReview/ACL -> PDF
+    when effective_fetch_pdfs is True), keeps non-noise editorial news/blog/article links directly
+    without requiring an academic cue (essential for podcast show-notes entries), and preserves
+    exact source order capped at `max_sources`.
+    """
+    _ = feed_research_policy  # Reserved for future per-feed guidance weighting
+    limit = max(0, int(max_sources))
+    if limit == 0 or not entry_links:
+        return []
+
+    visited: set[str] = set(visited_canonical_urls)
+    visited.add(item_canonical_url)
+
+    ordered: list[ResearchCandidate] = []
+    seen_canon: set[str] = set()
+
+    for idx, raw_link in enumerate(entry_links):
+        if not isinstance(raw_link, Mapping):
+            continue
+        raw_url = str(raw_link.get("url") or "").strip()
+        if not raw_url:
+            continue
+        cleaned = sanitize_external_url(raw_url)
+        if cleaned is None:
+            continue
+        if _is_outbound_noise_url(cleaned):
+            continue
+
+        eff_url, src_type, is_pdf = rewrite_primary_source_url(
+            cleaned, allow_pdf_rewrite=effective_fetch_pdfs
+        )
+        if _is_outbound_noise_url(eff_url):
+            continue
+
+        host = (urlsplit(eff_url).hostname or "").lower()
+        if host in _SOCIAL_DISCUSSION_HOSTS:
+            continue
+
+        try:
+            canon = canonicalize_url(eff_url)
+        except Exception:
+            canon = eff_url
+        if canon in visited or canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+
+        anchor = str(raw_link.get("anchor") or raw_link.get("anchor_text") or "").strip()[:160]
+        ordered.append(
+            ResearchCandidate(
+                source_url=eff_url,
+                canonical_source_url=canon,
+                source_type=src_type,
+                score=max(1, 100 - idx),
+                hop_depth=1,
+                is_pdf_target=is_pdf,
+                anchor_text=anchor,
+                context_snippet="",
+            )
+        )
+
+    if effective_fetch_pdfs:
+        return ordered[:limit]
+    fetchable = [c for c in ordered if not c.is_pdf_target][:limit]
+    blocked_pdfs = [c for c in ordered if c.is_pdf_target][:1]
+    return [*fetchable, *blocked_pdfs]
+
+
 def discover_hop2_candidate(
     *,
     hop1_url: str,

@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from smartrss.domain.clustering import validate_cluster_model_thresholds
+from smartrss.domain.digest import ContentKind, validate_digest_coverage_thresholds
 from smartrss.llm.prompts import (
     FEED_INSTRUCTIONS_BUDGET_TOKENS,
     estimate_tokens,
@@ -98,6 +99,24 @@ class ResearchPolicySchema(BaseModel):
     max_hops: int = Field(default=1, ge=0, le=2)
 
 
+class FeedDiscoverRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+
+
+class DiscoveredFeedCandidateDTO(BaseModel):
+    feed_url: str
+    title: str | None = None
+    feed_type: str
+    source: str
+    platform: str | None = None
+    suggested_content_kind: Literal["digest", "podcast"] | None = None
+
+
+class FeedDiscoverResponse(BaseModel):
+    input_url: str
+    candidates: list[DiscoveredFeedCandidateDTO] = Field(default_factory=list)
+
+
 class FeedCreateRequest(BaseModel):
     feed_url: str = Field(min_length=1, max_length=2048)
     title: str | None = Field(default=None, max_length=300)
@@ -105,6 +124,8 @@ class FeedCreateRequest(BaseModel):
     poll_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     expiration_days_override: int | None = Field(default=None, ge=0, le=3650)
     fetch_full_text: bool = True
+    content_kind: ContentKind = "article"
+    discover: bool = False
     research_policy: ResearchPolicySchema | None = None
     curation_instructions: str = Field(default="", max_length=4000)
 
@@ -117,6 +138,8 @@ class FeedUpdateRequest(BaseModel):
     poll_interval_minutes: int | None = Field(default=None, ge=5, le=10080)
     expiration_days_override: int | None = Field(default=None, ge=0, le=3650)
     fetch_full_text: bool | None = None
+    content_kind: ContentKind | None = None
+    content_kind_suggestion_dismissed: bool | None = None
     research_policy: ResearchPolicySchema | None = None
     curation_instructions: str | None = Field(default=None, max_length=4000)
     expected_config_version: int | None = None
@@ -141,6 +164,9 @@ class FeedResponse(BaseModel):
     initial_backfill_done: bool
     expiration_days_override: int | None
     fetch_full_text: bool
+    content_kind: ContentKind = "article"
+    suggested_content_kind: Literal["digest", "podcast"] | None = None
+    content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
     curation_instructions: str
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
@@ -202,6 +228,8 @@ class ItemResponse(BaseModel):
     raw_summary: str | None
     extracted_text: str | None
     extraction_status: str
+    enclosure_url: str | None = None
+    enclosure_type: str | None = None
     entry_hash: str | None
     content_hash: str | None
     state: str
@@ -359,6 +387,8 @@ class AppSettingsResponse(BaseModel):
     research_timeout_seconds: int = 30
     calibration_enabled: bool = True
     calibration_max_examples: int = 6
+    digest_highlight_tier: int = Field(default=4, ge=1, le=5)
+    digest_coverage_model_thresholds: dict[str, float] = Field(default_factory=dict)
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
 
@@ -390,6 +420,8 @@ class AppSettingsUpdateRequest(BaseModel):
     research_timeout_seconds: int | None = Field(default=None, ge=5, le=120)
     calibration_enabled: bool | None = None
     calibration_max_examples: int | None = Field(default=None, ge=0, le=12)
+    digest_highlight_tier: int | None = Field(default=None, ge=1, le=5)
+    digest_coverage_model_thresholds: dict[str, Any] | None = None
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -413,6 +445,15 @@ class AppSettingsUpdateRequest(BaseModel):
         if value is None:
             return None
         return validate_cluster_model_thresholds(value)
+
+    @field_validator("digest_coverage_model_thresholds")
+    @classmethod
+    def _check_digest_coverage_thresholds(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, float] | None:
+        if value is None:
+            return None
+        return validate_digest_coverage_thresholds(value)
 
     @model_validator(mode="after")
     def _reject_explicit_nulls(self) -> AppSettingsUpdateRequest:
@@ -497,6 +538,25 @@ class TriggerResearchResponse(BaseModel):
     force_refetch: bool
 
 
+class TriggerEntryResearchResponse(BaseModel):
+    item_id: uuid.UUID
+    entry_id: str
+    job_id: int | None
+    status: Literal["queued", "rerun_marked"]
+    force_refetch: bool
+
+
+class ReprocessDigestFeedRequest(BaseModel):
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class ReprocessDigestFeedResponse(BaseModel):
+    feed_id: uuid.UUID
+    queued_extract: int
+    queued_enrich: int
+    skipped: int
+
+
 class ResearchSourceDetailDTO(ResearchSourceDTO):
     """Online inspection DTO for GET /api/v1/items/{id}/research-sources (1f §8.1)."""
 
@@ -540,6 +600,8 @@ class SearchItemDTO(BaseModel):
     fetched_at: datetime
     lead_excerpt: str | None
     extraction_status: str
+    enclosure_url: str | None = None
+    enclosure_type: str | None = None
     state: str
     is_starred: bool
     read_at: datetime | None

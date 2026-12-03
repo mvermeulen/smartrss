@@ -18,6 +18,7 @@ from smartrss.api.schemas import (
     ItemResponse,
     ReEnrichItemResponse,
     ResearchSourceDetailDTO,
+    TriggerEntryResearchResponse,
     TriggerResearchRequest,
     TriggerResearchResponse,
 )
@@ -29,6 +30,8 @@ from smartrss.jobs.queue import (
     enqueue_or_merge_research_job,
 )
 from smartrss.llm.schema import sanitize_error_summary
+from smartrss.sync.schemas import SyncItemDTO
+from smartrss.sync.service import load_sync_item_view
 
 router = APIRouter(prefix="/api/v1/items", tags=["items"])
 
@@ -89,6 +92,19 @@ async def get_item(
     return ItemResponse.model_validate(item)
 
 
+@router.get("/{item_id}/sync-view", response_model=SyncItemDTO)
+async def get_item_sync_view(
+    item_id: uuid.UUID,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> SyncItemDTO:
+    """Return full hydrated SyncItemDTO for online navigation to cache-evicted items (1h §8.2)."""
+    dto = await load_sync_item_view(session, item_id)
+    if dto is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+    return dto
+
+
 @router.post("/{item_id}/re-enrich", response_model=ReEnrichItemResponse)
 async def re_enrich_item(
     item_id: uuid.UUID,
@@ -123,7 +139,14 @@ async def re_enrich_item(
 async def _fetch_research_source_details(
     session: AsyncSession,
     target_item_id: uuid.UUID,
+    *,
+    entry_id: str | None = None,
 ) -> list[ResearchSourceDetailDTO]:
+    scope_cond = (
+        ResearchSource.entry_id == entry_id
+        if entry_id is not None
+        else ResearchSource.entry_id.is_(None)
+    )
     rows = (
         await session.execute(
             sa.select(
@@ -143,7 +166,7 @@ async def _fetch_research_source_details(
                     "excerpt_chars"
                 ),
             )
-            .where(ResearchSource.item_id == target_item_id)
+            .where(ResearchSource.item_id == target_item_id, scope_cond)
             .order_by(
                 ResearchSource.hop_depth.asc(),
                 ResearchSource.created_at.asc(),
@@ -220,19 +243,109 @@ async def trigger_item_research(
     )
 
 
-@router.get("/{item_id}/research-sources", response_model=ItemResearchSourcesResponse)
-async def get_item_research_sources(
+@router.post(
+    "/{item_id}/entries/{entry_id}/research",
+    response_model=TriggerEntryResearchResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def trigger_digest_entry_research(
     item_id: uuid.UUID,
+    entry_id: str,
+    body: TriggerResearchRequest = Body(
+        default_factory=lambda: TriggerResearchRequest(force_refetch=False, include_pdfs=True)
+    ),
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
-) -> ItemResearchSourcesResponse:
-    """Return slim research-source details, falling back read-only to inherited primary."""
+) -> TriggerEntryResearchResponse:
+    """Queue interactive priority-10 per-entry 'Dig Deeper' research (FR-DIG-05, 1h §6.1)."""
     item = await session.get(Item, item_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
 
-    own_sources = await _fetch_research_source_details(session, item_id)
-    if own_sources:
+    app_settings = await session.get(AppSettings, 1)
+    if app_settings is not None and not app_settings.research_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Mini-research is currently disabled in global settings.",
+        )
+
+    cur_enr = (
+        await session.execute(
+            sa.select(ItemEnrichment).where(
+                ItemEnrichment.item_id == item_id,
+                ItemEnrichment.is_current.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    matched_entry = (
+        next(
+            (
+                e
+                for e in (cur_enr.digest_entries or ())
+                if isinstance(e, dict) and e.get("entry_id") == entry_id
+            ),
+            None,
+        )
+        if cur_enr is not None
+        else None
+    )
+    if matched_entry is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Digest entry not found on current enrichment",
+        )
+    raw_links = matched_entry.get("links")
+    valid_links = (
+        [lk for lk in raw_links if isinstance(lk, dict) and str(lk.get("url") or "").strip()]
+        if isinstance(raw_links, list)
+        else []
+    )
+    if not valid_links:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="This digest entry has no outbound links to research",
+        )
+
+    queued_id, running_id = await enqueue_or_merge_research_job(
+        session,
+        item_id=item_id,
+        feed_id=item.feed_id,
+        entry_id=entry_id,
+        trigger_reason="user_request",
+        force_refetch=body.force_refetch,
+        include_pdfs_override=body.include_pdfs,
+        is_backfill=False,
+        skip_inheritance=True,
+        priority=10,
+    )
+    await session.commit()
+
+    resp_status: Literal["queued", "rerun_marked"] = (
+        "queued" if queued_id is not None else "rerun_marked"
+    )
+    return TriggerEntryResearchResponse(
+        item_id=item_id,
+        entry_id=entry_id,
+        job_id=queued_id if queued_id is not None else running_id,
+        status=resp_status,
+        force_refetch=body.force_refetch,
+    )
+
+
+@router.get("/{item_id}/research-sources", response_model=ItemResearchSourcesResponse)
+async def get_item_research_sources(
+    item_id: uuid.UUID,
+    entry_id: str | None = Query(default=None, min_length=1, max_length=64),
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ItemResearchSourcesResponse:
+    """Return slim research-source details (item-level or scoped to ?entry_id=; HD-01)."""
+    item = await session.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+
+    own_sources = await _fetch_research_source_details(session, item_id, entry_id=entry_id)
+    if entry_id is not None or own_sources:
         return ItemResearchSourcesResponse(
             item_id=item_id,
             inherited_from_item_id=None,

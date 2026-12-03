@@ -6,16 +6,33 @@ import {
   MAX_ACTIVE_FEED_INSTRUCTIONS,
 } from "../../api/normalize";
 import type {
+  DiscoveredFeedCandidateDTO,
   FeedInstructionDetailDTO,
   FeedResponse,
   FeedUpdateRequest,
   OpmlImportResponse,
 } from "../../types/api";
-import type { SyncAppSettingsDTO, SyncCategoryDTO, SyncFeedDTO } from "../../types/sync";
+import type {
+  FeedContentKind,
+  FeedMutableField,
+  SyncAppSettingsDTO,
+  SyncCategoryDTO,
+  SyncFeedDTO,
+} from "../../types/sync";
 import { describeDeferredPoll, formatRelativePollTime } from "./feedSchedule";
 import { cleanPastedFeedUrl } from "./feedUrlInput";
 
 const FEED_INSTRUCTIONS_BUDGET = FEED_INSTRUCTIONS_BUDGET_TOKENS;
+
+function looksLikeBareSiteUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const path = parsed.pathname.toLowerCase();
+    return path === "" || path === "/";
+  } catch {
+    return false;
+  }
+}
 
 export function FeedManagerView({
   isOnline,
@@ -25,6 +42,7 @@ export function FeedManagerView({
   appSettings,
   onAddFeedNote,
   onArchiveFeedNote,
+  onMutateFeedField,
   onSyncAfterOnlineWrite,
 }: {
   isOnline: boolean;
@@ -34,14 +52,25 @@ export function FeedManagerView({
   appSettings?: SyncAppSettingsDTO | null;
   onAddFeedNote?: (feed: SyncFeedDTO, reasonText: string) => void;
   onArchiveFeedNote?: (feed: SyncFeedDTO, noteId: string) => void;
+  onMutateFeedField?: (
+    feed: SyncFeedDTO,
+    field: FeedMutableField,
+    value: string | number | boolean | null,
+  ) => void;
   onSyncAfterOnlineWrite: () => Promise<void>;
 }) {
   // Add feed state
   const [newFeedUrl, setNewFeedUrl] = useState("");
   const [newFeedTitle, setNewFeedTitle] = useState("");
   const [newFeedCatId, setNewFeedCatId] = useState("");
+  const [newFeedContentKind, setNewFeedContentKind] = useState<FeedContentKind>("article");
   const [newFeedResearchEnabled, setNewFeedResearchEnabled] = useState(false);
   const [newFeedResearchFetchPdfs, setNewFeedResearchFetchPdfs] = useState(false);
+  const [discoverBusy, setDiscoverBusy] = useState(false);
+  const [discoveredCandidates, setDiscoveredCandidates] = useState<DiscoveredFeedCandidateDTO[]>(
+    [],
+  );
+  const [verifiedDiscoveredUrl, setVerifiedDiscoveredUrl] = useState<string | null>(null);
   const [addStatus, setAddStatus] = useState<string | null>(null);
 
   // Category state
@@ -61,6 +90,9 @@ export function FeedManagerView({
   const [editCategoryId, setEditCategoryId] = useState("");
   const [editPoll, setEditPoll] = useState(60);
   const [editFullText, setEditFullText] = useState(true);
+  const [editContentKind, setEditContentKind] = useState<FeedContentKind>("article");
+  const [reprocessDigestBusy, setReprocessDigestBusy] = useState(false);
+  const [reprocessDigestMsg, setReprocessDigestMsg] = useState<string | null>(null);
   const [editResearchEnabled, setEditResearchEnabled] = useState(false);
   const [editResearchFetchPdfs, setEditResearchFetchPdfs] = useState(false);
   const [editResearchMaxHops, setEditResearchMaxHops] = useState(1);
@@ -134,6 +166,8 @@ export function FeedManagerView({
     setEditCategoryId(feed.category_id ?? "");
     setEditPoll(feed.poll_interval_minutes);
     setEditFullText(feed.fetch_full_text);
+    setEditContentKind(feed.content_kind ?? "article");
+    setReprocessDigestMsg(null);
     setEditResearchEnabled(Boolean(feed.research_policy?.enabled));
     setEditResearchFetchPdfs(Boolean(feed.research_policy?.fetch_pdfs));
     setEditResearchMaxHops(
@@ -153,6 +187,57 @@ export function FeedManagerView({
     setArchivedHistory([]);
   };
 
+  const handleDiscoverFeed = async () => {
+    if (!apiClient || !isOnline || !newFeedUrl.trim()) return;
+    const cleanedUrl = cleanPastedFeedUrl(newFeedUrl);
+    if (cleanedUrl !== newFeedUrl) {
+      setNewFeedUrl(cleanedUrl);
+    }
+    setDiscoverBusy(true);
+    setAddStatus(null);
+    setDiscoveredCandidates([]);
+    try {
+      const res = await apiClient.discoverFeeds(cleanedUrl);
+      setDiscoveredCandidates(res.candidates);
+      if (res.candidates.length === 0) {
+        setAddStatus("No RSS/Atom feeds discovered at that URL.");
+      } else if (res.candidates.length === 1 && res.candidates[0]) {
+        const only = res.candidates[0];
+        setNewFeedUrl(only.feed_url);
+        setVerifiedDiscoveredUrl(only.feed_url);
+        if (!newFeedTitle.trim() && only.title) {
+          setNewFeedTitle(only.title);
+        }
+        if (only.suggested_content_kind) {
+          setNewFeedContentKind(only.suggested_content_kind);
+        }
+        setAddStatus(
+          `Discovered feed${only.platform ? ` (${only.platform})` : ""}: ${only.feed_url}`,
+        );
+      } else {
+        setVerifiedDiscoveredUrl(null);
+        setAddStatus(`Found ${res.candidates.length} feeds — choose one below.`);
+      }
+    } catch (err) {
+      setAddStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscoverBusy(false);
+    }
+  };
+
+  const handleSelectCandidate = (cand: DiscoveredFeedCandidateDTO) => {
+    setNewFeedUrl(cand.feed_url);
+    setVerifiedDiscoveredUrl(cand.feed_url);
+    if (!newFeedTitle.trim() && cand.title) {
+      setNewFeedTitle(cand.title);
+    }
+    if (cand.suggested_content_kind) {
+      setNewFeedContentKind(cand.suggested_content_kind);
+    }
+    setDiscoveredCandidates([]);
+    setAddStatus(`Selected discovered feed: ${cand.feed_url}`);
+  };
+
   const handleAddFeed = async (e: FormEvent) => {
     e.preventDefault();
     if (!apiClient || !isOnline) return;
@@ -161,12 +246,16 @@ export function FeedManagerView({
     if (cleanedUrl !== newFeedUrl) {
       setNewFeedUrl(cleanedUrl);
     }
+    const shouldAutoDiscover =
+      cleanedUrl !== verifiedDiscoveredUrl && looksLikeBareSiteUrl(cleanedUrl);
     try {
       const includeResearchPolicy = newFeedResearchEnabled || newFeedResearchFetchPdfs;
       await apiClient.createFeed({
         feed_url: cleanedUrl,
         title: newFeedTitle.trim() || null,
         category_id: newFeedCatId || null,
+        content_kind: newFeedContentKind,
+        discover: shouldAutoDiscover,
         ...(includeResearchPolicy
           ? {
               research_policy: {
@@ -180,12 +269,28 @@ export function FeedManagerView({
       });
       setNewFeedUrl("");
       setNewFeedTitle("");
+      setNewFeedContentKind("article");
       setNewFeedResearchEnabled(false);
       setNewFeedResearchFetchPdfs(false);
+      setDiscoveredCandidates([]);
+      setVerifiedDiscoveredUrl(null);
       setAddStatus("Feed added and queued for polling.");
       await onSyncAfterOnlineWrite();
     } catch (err) {
-      setAddStatus(err instanceof Error ? err.message : String(err));
+      if (
+        err instanceof ApiHttpError &&
+        (err.status === 422 || err.status === 409) &&
+        err.detail &&
+        typeof err.detail === "object" &&
+        "candidates" in err.detail &&
+        Array.isArray((err.detail as { candidates: unknown }).candidates)
+      ) {
+        const cands = (err.detail as { candidates: DiscoveredFeedCandidateDTO[] }).candidates;
+        setDiscoveredCandidates(cands);
+        setAddStatus(`Multiple feeds discovered (${cands.length}) — pick one below.`);
+      } else {
+        setAddStatus(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
@@ -231,6 +336,9 @@ export function FeedManagerView({
     }
     if (editPoll !== editingFeed.poll_interval_minutes) patch.poll_interval_minutes = editPoll;
     if (editFullText !== editingFeed.fetch_full_text) patch.fetch_full_text = editFullText;
+    if (editContentKind !== (editingFeed.content_kind ?? "article")) {
+      patch.content_kind = editContentKind;
+    }
 
     const origEnabled = Boolean(editingFeed.research_policy?.enabled);
     const origFetchPdfs = Boolean(editingFeed.research_policy?.fetch_pdfs);
@@ -320,6 +428,23 @@ export function FeedManagerView({
       URL.revokeObjectURL(url);
     } catch (err) {
       setOpmlError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReprocessDigest = async (feedId: string) => {
+    if (!apiClient || !isOnline) return;
+    setReprocessDigestBusy(true);
+    setReprocessDigestMsg(null);
+    try {
+      const res = await apiClient.reprocessDigestFeed(feedId, 10);
+      setReprocessDigestMsg(
+        `Queued ${res.queued_extract} extraction(s) and ${res.queued_enrich} digest enrichment(s) (${res.skipped} skipped).`,
+      );
+      await onSyncAfterOnlineWrite();
+    } catch (err) {
+      setReprocessDigestMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReprocessDigestBusy(false);
     }
   };
 
@@ -462,15 +587,58 @@ export function FeedManagerView({
           >
             <h2 className="text-sm font-semibold">Add Feed</h2>
             <div className="mt-3 space-y-2 text-xs">
-              <input
-                type="url"
-                required
-                disabled={!isOnline}
-                value={newFeedUrl}
-                onChange={(e) => setNewFeedUrl(cleanPastedFeedUrl(e.target.value))}
-                placeholder="https://example.com/feed.xml"
-                className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  type="url"
+                  required
+                  data-testid="add-feed-url-input"
+                  disabled={!isOnline}
+                  value={newFeedUrl}
+                  onChange={(e) => setNewFeedUrl(cleanPastedFeedUrl(e.target.value))}
+                  placeholder="https://example.com/feed.xml"
+                  title="Paste an RSS/Atom feed URL or any site URL to discover feeds"
+                  className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  data-testid="discover-feed-btn"
+                  disabled={!isOnline || discoverBusy || !newFeedUrl.trim()}
+                  onClick={() => void handleDiscoverFeed()}
+                  className="shrink-0 rounded border border-sky-400 bg-sky-50 px-2.5 py-1.5 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-700 dark:bg-sky-950/60 dark:text-sky-200"
+                >
+                  {discoverBusy ? "Discovering…" : "Discover Feed"}
+                </button>
+              </div>
+              {discoveredCandidates.length > 0 && (
+                <div
+                  data-testid="discovered-feed-candidates"
+                  className="space-y-1 rounded border border-sky-200 bg-sky-50/60 p-2 dark:border-sky-900 dark:bg-sky-950/30"
+                >
+                  <div className="text-[11px] font-semibold text-sky-900 dark:text-sky-200">
+                    Discovered Feeds (click to select)
+                  </div>
+                  {discoveredCandidates.map((cand, idx) => (
+                    <button
+                      key={`${cand.feed_url}-${idx}`}
+                      type="button"
+                      data-testid={`discovered-candidate-${idx}`}
+                      onClick={() => handleSelectCandidate(cand)}
+                      className="flex w-full items-center justify-between gap-2 rounded border border-sky-200 bg-white px-2 py-1 text-left hover:bg-sky-50 dark:border-sky-800 dark:bg-slate-900 dark:hover:bg-sky-950"
+                    >
+                      <span className="min-w-0 truncate">
+                        <span className="font-medium">{cand.title || cand.feed_url}</span>
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                          {cand.feed_url}
+                        </span>
+                      </span>
+                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        {cand.platform || cand.feed_type}
+                        {cand.suggested_content_kind ? ` · ${cand.suggested_content_kind}` : ""}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
               <input
                 type="text"
                 disabled={!isOnline}
@@ -479,19 +647,33 @@ export function FeedManagerView({
                 placeholder="Optional title override"
                 className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
               />
-              <select
-                disabled={!isOnline}
-                value={newFeedCatId}
-                onChange={(e) => setNewFeedCatId(e.target.value)}
-                className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
-              >
-                <option value="">Uncategorized</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  disabled={!isOnline}
+                  value={newFeedCatId}
+                  onChange={(e) => setNewFeedCatId(e.target.value)}
+                  className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="">Uncategorized</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Content Kind"
+                  data-testid="add-feed-content-kind-select"
+                  disabled={!isOnline}
+                  value={newFeedContentKind}
+                  onChange={(e) => setNewFeedContentKind(e.target.value as FeedContentKind)}
+                  className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="article">Article (Standard)</option>
+                  <option value="digest">Digest / Newsletter</option>
+                  <option value="podcast">Podcast Show Notes</option>
+                </select>
+              </div>
               <div
                 data-testid="add-feed-research-policy"
                 className="space-y-1 rounded border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/60"
@@ -675,6 +857,56 @@ export function FeedManagerView({
                     <tr key={feed.id}>
                       <td className="py-2 pr-3 font-medium">
                         <span>{feed.title}</span>
+                        {feed.content_kind && feed.content_kind !== "article" && (
+                          <span
+                            data-testid={`feed-kind-badge-${feed.id}`}
+                            className="ml-1.5 inline-block rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold capitalize text-sky-900 dark:bg-sky-900/50 dark:text-sky-200"
+                          >
+                            {feed.content_kind}
+                          </span>
+                        )}
+                        {(feed.content_kind ?? "article") === "article" &&
+                          feed.suggested_content_kind &&
+                          !feed.content_kind_suggestion_dismissed && (
+                            <span
+                              data-testid={`feed-kind-suggestion-chip-${feed.id}`}
+                              className="ml-1.5 inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200"
+                            >
+                              <span>Suggested: {feed.suggested_content_kind}</span>
+                              {onMutateFeedField && (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-testid={`feed-table-enable-suggestion-${feed.id}`}
+                                    onClick={() =>
+                                      onMutateFeedField(
+                                        feed,
+                                        "content_kind",
+                                        feed.suggested_content_kind ?? "digest",
+                                      )
+                                    }
+                                    className="rounded bg-indigo-600 px-1 font-semibold text-white hover:bg-indigo-700"
+                                  >
+                                    Enable
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`feed-table-dismiss-suggestion-${feed.id}`}
+                                    onClick={() =>
+                                      onMutateFeedField(
+                                        feed,
+                                        "content_kind_suggestion_dismissed",
+                                        true,
+                                      )
+                                    }
+                                    className="rounded px-1 text-indigo-700 hover:bg-indigo-200 dark:text-indigo-300"
+                                  >
+                                    ×
+                                  </button>
+                                </>
+                              )}
+                            </span>
+                          )}
                         {(feed.active_feed_instructions?.length ?? 0) > 0 && (
                           <span
                             data-testid={`feed-notes-badge-${feed.id}`}
@@ -917,6 +1149,50 @@ export function FeedManagerView({
                       />
                       Fetch full text
                     </label>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="edit-feed-content-kind-select" className="block font-medium">
+                      Content Kind
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        id="edit-feed-content-kind-select"
+                        data-testid="edit-feed-content-kind-select"
+                        value={editContentKind}
+                        onChange={(e) => setEditContentKind(e.target.value as FeedContentKind)}
+                        className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="article">Article (Standard)</option>
+                        <option value="digest">Digest / Newsletter</option>
+                        <option value="podcast">Podcast Show Notes</option>
+                      </select>
+                      {(editContentKind !== "article" ||
+                        (liveEditingFeed.content_kind ?? "article") !== "article") && (
+                        <button
+                          type="button"
+                          data-testid="reprocess-recent-digest-btn"
+                          disabled={!isOnline || reprocessDigestBusy}
+                          title={
+                            isOnline
+                              ? "Re-extract and score recent items using structured digest mode"
+                              : "Requires home LAN connection"
+                          }
+                          onClick={() => void handleReprocessDigest(liveEditingFeed.id)}
+                          className="rounded border border-sky-400 bg-sky-50 px-2.5 py-1.5 font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-700 dark:bg-sky-950/60 dark:text-sky-200"
+                        >
+                          {reprocessDigestBusy ? "Queuing…" : "Reprocess Recent as Digest"}
+                        </button>
+                      )}
+                    </div>
+                    {reprocessDigestMsg && (
+                      <p
+                        role="status"
+                        data-testid="reprocess-digest-status"
+                        className="text-[11px] text-sky-700 dark:text-sky-300"
+                      >
+                        {reprocessDigestMsg}
+                      </p>
+                    )}
                   </div>
                   <div
                     data-testid="edit-feed-research-policy-section"

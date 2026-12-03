@@ -1,6 +1,8 @@
 /** Exact TypeScript mirrors of backend Milestone 1b sync wire schemas (1b §6). */
 
 export type FeedStatus = "active" | "paused" | "muted" | "unsubscribed";
+export type FeedContentKind = "article" | "digest" | "podcast";
+export type DigestTeaserKind = "paid_paywall" | "feed_teaser";
 export type FeedHealthState = "healthy" | "degraded" | "broken" | "gone";
 export type ItemState = "unread" | "read" | "expired";
 export type ExtractionStatus = "pending" | "ok" | "fallback_rss" | "failed";
@@ -40,12 +42,51 @@ export interface SyncFeedDTO {
   last_error: string | null;
   expiration_days_override: number | null;
   fetch_full_text: boolean;
+  content_kind?: FeedContentKind;
+  suggested_content_kind?: "digest" | "podcast" | null;
+  content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
   curation_instructions: string;
   active_feed_instructions: ActiveFeedInstructionDTO[];
   config_version: number;
   field_updated_at: Record<string, string>;
   updated_at: string;
+}
+
+export interface DigestEntryLinkDTO {
+  url: string;
+  canonical_url: string;
+  domain: string;
+  anchor: string;
+}
+
+export interface DigestCoverageMatchDTO {
+  item_id: string;
+  feed_id: string;
+  feed_title: string;
+  item_title: string;
+  match_type: "exact_url" | "embedding";
+  similarity: number | null;
+}
+
+export interface DigestEntryDTO {
+  entry_id: string;
+  ordinal: number;
+  section: string | null;
+  headline: string;
+  source_excerpt: string;
+  gist: string | null;
+  relevance_tier: number | null;
+  relevance_rationale: string | null;
+  links: DigestEntryLinkDTO[];
+  timestamp: string | null;
+  timestamp_seconds: number | null;
+  sponsored: boolean;
+  text_source: string;
+  gist_source: string | null;
+  research_context: string | null;
+  research_sources: ResearchSourceDTO[];
+  also_in_feeds: DigestCoverageMatchDTO[];
 }
 
 export interface ItemEnrichmentDTO {
@@ -57,6 +98,8 @@ export interface ItemEnrichmentDTO {
   relevance_tier: number | null;
   relevance_rationale: string | null;
   research_context: string | null;
+  digest_entries?: DigestEntryDTO[] | null;
+  digest_teaser_kind?: DigestTeaserKind | null;
   calibration_examples_count?: number;
   model_name?: string | null;
   error_summary?: string | null;
@@ -97,6 +140,8 @@ export interface SyncItemDTO {
   summary_truncated: boolean;
   lead_excerpt: string | null;
   extraction_status: ExtractionStatus;
+  enclosure_url?: string | null;
+  enclosure_type?: string | null;
   state: ItemState;
   is_starred: boolean;
   read_at: string | null;
@@ -159,6 +204,8 @@ export interface SyncAppSettingsDTO {
   research_timeout_seconds?: number;
   calibration_enabled?: boolean;
   calibration_max_examples?: number;
+  digest_highlight_tier?: number;
+  digest_coverage_model_thresholds?: Record<string, number>;
   updated_at: string;
 }
 
@@ -242,6 +289,8 @@ export type FeedMutableField =
   | "status"
   | "category_id"
   | "expiration_days_override"
+  | "content_kind"
+  | "content_kind_suggestion_dismissed"
   | "research_policy.enabled"
   | "research_policy.fetch_pdfs";
 
@@ -315,6 +364,9 @@ export interface SyncPushFeedSnapshot {
   status: FeedStatus;
   category_id: string | null;
   expiration_days_override: number | null;
+  content_kind?: FeedContentKind;
+  suggested_content_kind?: "digest" | "podcast" | null;
+  content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
   active_feed_instructions?: ActiveFeedInstructionDTO[];
   config_version: number;

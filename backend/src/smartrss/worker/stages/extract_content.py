@@ -17,10 +17,21 @@ from smartrss.config import get_settings
 from smartrss.db.models import AppSettings, Feed, Item, ItemEmbedding, ItemEnrichment, ItemTag, Tag
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
 from smartrss.domain.clustering import ENRICHED_STATUSES
+from smartrss.domain.digest import build_digest_entries_fts_text
+from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.domain.url_canon import compute_body_hash, compute_text_hash, extract_url_host
 from smartrss.extract.client import extract_html_isolated
+from smartrss.extract.runner import (
+    MAX_DIGEST_EXTRACTED_LINKS,
+    MAX_DIGEST_EXTRACTED_LINKS_BYTES,
+    MAX_DIGEST_HTML_BYTES,
+)
 from smartrss.jobs.locks import advisory_xact_lock
-from smartrss.jobs.queue import DEFAULT_CLUSTER_MAX_ATTEMPTS, enqueue_or_mark_rerun
+from smartrss.jobs.queue import (
+    DEFAULT_CLUSTER_MAX_ATTEMPTS,
+    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    enqueue_or_mark_rerun,
+)
 from smartrss.search.fts import rebuild_item_search_vector
 from smartrss.security.safe_http import (
     DomainRateLimiter,
@@ -104,6 +115,7 @@ async def _rebuild_item_fts_preserving_enrichment(
                 ItemEnrichment.tldr,
                 ItemEnrichment.takeaways,
                 ItemEnrichment.research_context,
+                ItemEnrichment.digest_entries,
                 ItemEnrichment.status,
                 ItemEnrichment.inherited_from_item_id,
             ).where(
@@ -149,6 +161,9 @@ async def _rebuild_item_fts_preserving_enrichment(
         tags=tag_slugs,
         research_context=cur_enr.research_context if cur_enr is not None else None,
         research_source_titles=titles_map.get(item_id, ()),
+        digest_entries_text=(
+            build_digest_entries_fts_text(cur_enr.digest_entries) if cur_enr is not None else None
+        ),
         fts_language=get_settings().fts_language,
     )
 
@@ -208,6 +223,8 @@ async def _downgrade_boilerplate_holders(
             .values(
                 extraction_status="fallback_rss",
                 extracted_text=None,
+                extracted_html=None,
+                page_paywall_detected=False,
                 extracted_links=[],
                 content_hash=fallback_hash,
                 updated_at=now,
@@ -278,11 +295,14 @@ async def _set_extraction_status(
     item_id: uuid.UUID,
     extraction_status: str,
     extracted_text: str | None = None,
+    extracted_html: str | None = None,
+    page_paywall_detected: bool | None = None,
     extracted_body_hash: str | None = None,
     extracted_links: list[dict[str, str]] | None = None,
     clear_extracted_text: bool = False,
     content_hash: str | None = None,
     is_backfill: bool = False,
+    force_enrich: bool = False,
     run_id: uuid.UUID | None = None,
     on_before_enqueue_enrich: object | None = None,
     extra_events: list[SyncEvent] | None = None,
@@ -296,6 +316,14 @@ async def _set_extraction_status(
         values["extracted_text"] = extracted_text
     elif clear_extracted_text:
         values["extracted_text"] = None
+    if extracted_html is not None:
+        values["extracted_html"] = extracted_html
+    elif clear_extracted_text:
+        values["extracted_html"] = None
+    if page_paywall_detected is not None:
+        values["page_paywall_detected"] = page_paywall_detected
+    elif clear_extracted_text:
+        values["page_paywall_detected"] = False
     if extracted_links is not None:
         values["extracted_links"] = extracted_links
     elif clear_extracted_text:
@@ -349,6 +377,9 @@ async def _set_extraction_status(
         (item_feed.feed_status == "active" and item_feed.state == "unread")
         or (item_feed.feed_status == "muted" and item_feed.state == "read")
     ):
+        cluster_payload: dict[str, object] = {"is_backfill": is_backfill, "chain_enrich": True}
+        if force_enrich:
+            cluster_payload["force_enrich"] = True
         await enqueue_or_mark_rerun(
             session,
             job_type="cluster_item",
@@ -356,10 +387,29 @@ async def _set_extraction_status(
             feed_id=item_feed.feed_id,
             item_id=item_id,
             run_id=run_id,
-            priority=90 if is_backfill else 50,
+            priority=30 if force_enrich else (90 if is_backfill else 50),
             max_attempts=DEFAULT_CLUSTER_MAX_ATTEMPTS,
-            payload={"is_backfill": is_backfill, "chain_enrich": True},
-            bump_existing=not is_backfill,
+            payload=cluster_payload,
+            bump_existing=force_enrich or not is_backfill,
+        )
+    elif (
+        force_enrich
+        and item_feed is not None
+        and item_feed.feed_status == "active"
+        and item_feed.state == "read"
+    ):
+        # 1h §4.3 (GD-15 parity): reprocess-digest chains priority-30 enrich even for read items
+        await enqueue_or_mark_rerun(
+            session,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_id}",
+            feed_id=item_feed.feed_id,
+            item_id=item_id,
+            run_id=run_id,
+            priority=30,
+            max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+            payload={"is_backfill": False, "force": True},
+            bump_existing=True,
         )
 
     await sync_log.record(session, events)
@@ -370,6 +420,7 @@ async def mark_extract_content_failed(
     item_id: uuid.UUID,
     *,
     is_backfill: bool = False,
+    force_enrich: bool = False,
     run_id: uuid.UUID | None = None,
 ) -> None:
     """Final-attempt / reaper dead-letter hook: set extraction_status='failed' & chain enrich."""
@@ -385,6 +436,7 @@ async def mark_extract_content_failed(
             extraction_status="failed",
             clear_extracted_text=True,
             is_backfill=is_backfill,
+            force_enrich=force_enrich,
             run_id=run_id,
         )
         await session.commit()
@@ -397,6 +449,7 @@ async def run_extract_content(
     *,
     item_id: uuid.UUID,
     is_backfill: bool = False,
+    force_enrich: bool = False,
     run_id: uuid.UUID | None = None,
 ) -> ExtractContentOutcome:
     """Execute full-text fetch + isolated HTML extraction for a single item."""
@@ -412,6 +465,9 @@ async def run_extract_content(
                     Item.raw_summary,
                     Item.fetched_at,
                     Feed.fetch_full_text,
+                    Feed.content_kind,
+                    Feed.status.label("feed_status"),
+                    Feed.content_kind_suggestion_dismissed,
                 )
                 .join(Feed, Feed.id == Item.feed_id)
                 .where(Item.id == item_id)
@@ -429,6 +485,7 @@ async def run_extract_content(
                 extraction_status="fallback_rss",
                 clear_extracted_text=True,
                 is_backfill=is_backfill,
+                force_enrich=force_enrich,
                 run_id=run_id,
             )
             await session.commit()
@@ -452,6 +509,7 @@ async def run_extract_content(
                     extraction_status="fallback_rss",
                     clear_extracted_text=True,
                     is_backfill=is_backfill,
+                    force_enrich=force_enrich,
                     run_id=run_id,
                 )
                 await session.commit()
@@ -468,6 +526,7 @@ async def run_extract_content(
                 extraction_status="fallback_rss",
                 clear_extracted_text=True,
                 is_backfill=is_backfill,
+                force_enrich=force_enrich,
                 run_id=run_id,
             )
             await session.commit()
@@ -484,21 +543,60 @@ async def run_extract_content(
                 extraction_status="fallback_rss",
                 clear_extracted_text=True,
                 is_backfill=is_backfill,
+                force_enrich=force_enrich,
                 run_id=run_id,
             )
             await session.commit()
         return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
+    is_digest_mode = row.content_kind in ("digest", "podcast")
     html_input = _prepare_html_input(fetch_result.body_bytes, fetch_result.content_type)
-    extracted = await extract_html_isolated(
-        url=fetch_result.final_url,
-        html=html_input,
-        base_url=fetch_result.headers.get("content-location") or fetch_result.final_url,
-        extract_links=True,
-    )
+    if is_digest_mode:
+        extracted = await extract_html_isolated(
+            url=fetch_result.final_url,
+            html=html_input,
+            base_url=fetch_result.headers.get("content-location") or fetch_result.final_url,
+            extract_links=True,
+            max_links=MAX_DIGEST_EXTRACTED_LINKS,
+            max_links_bytes=MAX_DIGEST_EXTRACTED_LINKS_BYTES,
+            preserve_link_order=True,
+            keep_digest_html=True,
+            max_digest_html_bytes=MAX_DIGEST_HTML_BYTES,
+        )
+    else:
+        extracted = await extract_html_isolated(
+            url=fetch_result.final_url,
+            html=html_input,
+            base_url=fetch_result.headers.get("content-location") or fetch_result.final_url,
+            extract_links=True,
+        )
 
+    should_check_link_only_suggestion = False
     async with session_factory() as session:
         if extracted.ok and extracted.text and len(extracted.text.strip()) >= MIN_EXTRACTED_CHARS:
+            # 1h §4.3 (HD-04-F1): Short-extraction fallback for digest/podcast feeds preserving
+            # page_paywall_detected from raw fetched HTML
+            if is_digest_mode:
+                raw_plain_len = len(strip_html_to_plain_text(row.raw_summary))
+                if raw_plain_len >= 1_000 and len(extracted.text) < int(raw_plain_len * 0.30):
+                    fallback_hash = compute_text_hash(row.title, row.raw_summary)
+                    await _set_extraction_status(
+                        session,
+                        item_id=item_id,
+                        extraction_status="fallback_rss",
+                        clear_extracted_text=True,
+                        page_paywall_detected=extracted.page_paywall_detected,
+                        content_hash=fallback_hash,
+                        is_backfill=is_backfill,
+                        force_enrich=force_enrich,
+                        run_id=run_id,
+                    )
+                    await session.commit()
+                    return ExtractContentOutcome(
+                        metric_status="ok",
+                        extraction_status="fallback_rss",
+                    )
+
             body_hash = compute_body_hash(extracted.text)
             if body_hash is not None:
                 # Serialize boilerplate detection per body_hash before acquiring any row locks
@@ -581,6 +679,7 @@ async def run_extract_content(
                         clear_extracted_text=True,
                         content_hash=fallback_hash,
                         is_backfill=is_backfill,
+                        force_enrich=force_enrich,
                         run_id=run_id,
                         extra_events=downgrade_events,
                     )
@@ -597,25 +696,46 @@ async def run_extract_content(
                 item_id=item_id,
                 extraction_status="ok",
                 extracted_text=extracted.text,
+                extracted_html=extracted.sanitized_html if is_digest_mode else None,
+                page_paywall_detected=(
+                    extracted.page_paywall_detected if is_digest_mode else False
+                ),
                 extracted_body_hash=body_hash,
                 extracted_links=list(extracted.links),
                 content_hash=new_content_hash,
                 is_backfill=is_backfill,
+                force_enrich=force_enrich,
                 run_id=run_id,
             )
             await session.commit()
-            return ExtractContentOutcome(metric_status="ok", extraction_status="ok")
+            should_check_link_only_suggestion = (
+                row.content_kind == "article"
+                and row.feed_status == "active"
+                and not row.content_kind_suggestion_dismissed
+                and not (row.raw_summary or "").strip()
+                and bool(extracted.links)
+            )
+        else:
+            await _set_extraction_status(
+                session,
+                item_id=item_id,
+                extraction_status="fallback_rss",
+                clear_extracted_text=True,
+                page_paywall_detected=(
+                    extracted.page_paywall_detected if is_digest_mode else False
+                ),
+                is_backfill=is_backfill,
+                force_enrich=force_enrich,
+                run_id=run_id,
+            )
+            await session.commit()
+            return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
 
-        await _set_extraction_status(
-            session,
-            item_id=item_id,
-            extraction_status="fallback_rss",
-            clear_extracted_text=True,
-            is_backfill=is_backfill,
-            run_id=run_id,
-        )
-        await session.commit()
-        return ExtractContentOutcome(metric_status="ok", extraction_status="fallback_rss")
+    if should_check_link_only_suggestion:
+        from smartrss.worker.stages.poll_feed import maybe_update_feed_content_kind_suggestion
+
+        await maybe_update_feed_content_kind_suggestion(session_factory, row.feed_id)
+    return ExtractContentOutcome(metric_status="ok", extraction_status="ok")
 
 
 async def repair_duplicate_extracted_bodies(

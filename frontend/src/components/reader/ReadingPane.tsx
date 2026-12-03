@@ -9,6 +9,7 @@ import type { LocalItemRecord } from "../../db/schema";
 import { safeExternalHref } from "../../security/urlSafety";
 import type { ItemResponse, SearchItemDTO } from "../../types/api";
 import type {
+  FeedContentKind,
   FeedMutableField,
   FeedStatus,
   ItemVoteFeedbackType,
@@ -18,6 +19,7 @@ import type {
   SyncClusterDTO,
   SyncFeedDTO,
 } from "../../types/sync";
+import { DigestTabPanel } from "./DigestTabPanel";
 import { SafeHtml } from "./SafeHtml";
 
 const POSITIVE_REASON_CHIPS: readonly string[] = [
@@ -97,6 +99,8 @@ export function ReadingPane({
   onAddFeedNote,
   onArchiveFeedNote,
   feedNotesOpenTrigger,
+  evictedItemNotice,
+  onDismissEvictedNotice,
   onSyncAfterOnlineWrite,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
@@ -125,9 +129,11 @@ export function ReadingPane({
   onAddFeedNote?: (feed: SyncFeedDTO, reasonText: string) => void;
   onArchiveFeedNote?: (feed: SyncFeedDTO, noteId: string) => void;
   feedNotesOpenTrigger?: number;
+  evictedItemNotice?: string | null;
+  onDismissEvictedNotice?: () => void;
   onSyncAfterOnlineWrite?: () => Promise<void>;
 }) {
-  const [bodyTab, setBodyTab] = useState<"summary" | "excerpt" | "extracted">("summary");
+  const [bodyTab, setBodyTab] = useState<"digest" | "summary" | "excerpt" | "extracted">("summary");
   const [fullItem, setFullItem] = useState<ItemResponse | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
   const [fullError, setFullError] = useState<string | null>(null);
@@ -146,8 +152,11 @@ export function ReadingPane({
   const [noSourcesFoundItemId, setNoSourcesFoundItemId] = useState<string | null>(null);
   const feedNoteInputRef = useRef<HTMLInputElement | null>(null);
 
+  const hasDigestEntries = (item?.enrichment?.digest_entries?.length ?? 0) > 0;
+  const hasDigestTeaser = Boolean(item?.enrichment?.digest_teaser_kind);
+
   useEffect(() => {
-    setBodyTab("summary");
+    setBodyTab(hasDigestEntries || hasDigestTeaser ? "digest" : "summary");
     setFullItem(null);
     setFullError(null);
     setFeedMenuOpen(false);
@@ -155,7 +164,7 @@ export function ReadingPane({
     setNewFeedNoteText("");
     setNoSourcesFoundItemId(null);
     setDigDeeperPendingForItem(null);
-  }, [item?.id]);
+  }, [item?.id, hasDigestEntries, hasDigestTeaser]);
 
   useEffect(() => {
     setReasonDraft(item?.user_feedback?.reason_text ?? "");
@@ -575,6 +584,21 @@ export function ReadingPane({
                       ))}
                     </select>
                   </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500">Content Kind</label>
+                    <select
+                      data-testid="quick-feed-content-kind-select"
+                      value={feed.content_kind ?? "article"}
+                      onChange={(e) =>
+                        onMutateFeedField(feed, "content_kind", e.target.value as FeedContentKind)
+                      }
+                      className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="article">Article (Standard)</option>
+                      <option value="digest">Digest / Newsletter</option>
+                      <option value="podcast">Podcast Show Notes</option>
+                    </select>
+                  </div>
                   <div className="flex items-center justify-between">
                     <span>Mini-research enabled</span>
                     <input
@@ -612,6 +636,66 @@ export function ReadingPane({
             {reEnrichToast}
           </div>
         )}
+
+        {evictedItemNotice && (
+          <div
+            role="status"
+            data-testid="evicted-item-notice"
+            className="mt-2 flex items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+          >
+            <span>{evictedItemNotice}</span>
+            {onDismissEvictedNotice && (
+              <button
+                type="button"
+                onClick={onDismissEvictedNotice}
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-amber-200/70 dark:hover:bg-amber-900"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 1h Content-Kind Suggestion Banner (offline-capable via sync outbox) */}
+        {feed &&
+          (feed.content_kind ?? "article") === "article" &&
+          feed.suggested_content_kind &&
+          !feed.content_kind_suggestion_dismissed && (
+            <div
+              data-testid="feed-content-kind-suggestion-banner"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-200"
+            >
+              <span>
+                This feed looks like a{" "}
+                <strong>
+                  {feed.suggested_content_kind === "podcast"
+                    ? "Podcast (show notes)"
+                    : "Newsletter / Digest"}
+                </strong>
+                . Enable structured per-story digest view?
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="accept-content-kind-suggestion-btn"
+                  onClick={() =>
+                    onMutateFeedField(feed, "content_kind", feed.suggested_content_kind ?? "digest")
+                  }
+                  className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700"
+                >
+                  Enable
+                </button>
+                <button
+                  type="button"
+                  data-testid="dismiss-content-kind-suggestion-btn"
+                  onClick={() => onMutateFeedField(feed, "content_kind_suggestion_dismissed", true)}
+                  className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-900 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-slate-900 dark:text-indigo-200"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
         {/* 1e Story Cluster Sibling Panel (1e §8.3, online + offline Split & Mark Cluster Read) */}
         {(() => {
@@ -1141,44 +1225,91 @@ export function ReadingPane({
         })()}
 
         {/* Content body view selector */}
-        <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            onClick={() => setBodyTab("summary")}
-            className={`rounded px-2 py-1 font-medium ${
-              bodyTab === "summary"
-                ? "bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-            }`}
-          >
-            Feed Summary
-          </button>
-          <button
-            type="button"
-            onClick={() => setBodyTab("excerpt")}
-            className={`rounded px-2 py-1 font-medium ${
-              bodyTab === "excerpt"
-                ? "bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-            }`}
-          >
-            Plain Excerpt
-          </button>
-          <button
-            type="button"
-            data-testid="load-extracted-btn"
-            disabled={!isOnline || loadingFull}
-            title={isOnline ? "Fetch full extracted plain text from server" : "Requires home LAN"}
-            onClick={() => void handleLoadFull()}
-            className="rounded border border-slate-300 px-2 py-1 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
-          >
-            {loadingFull ? "Loading extracted text…" : "Load full extracted text"}
-          </button>
-        </div>
+        {(() => {
+          const digestEntries = item.enrichment?.digest_entries ?? [];
+          const showDigestTab =
+            (feed?.content_kind != null && feed.content_kind !== "article") ||
+            digestEntries.length > 0 ||
+            Boolean(item.enrichment?.digest_teaser_kind);
+          return (
+            <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+              {showDigestTab && (
+                <button
+                  type="button"
+                  data-testid="body-tab-digest"
+                  onClick={() => setBodyTab("digest")}
+                  className={`rounded px-2 py-1 font-medium ${
+                    bodyTab === "digest"
+                      ? "bg-sky-600 text-white"
+                      : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Digest
+                  {digestEntries.length > 0
+                    ? ` (${digestEntries.filter((e) => !e.sponsored).length})`
+                    : ""}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="body-tab-summary"
+                onClick={() => setBodyTab("summary")}
+                className={`rounded px-2 py-1 font-medium ${
+                  bodyTab === "summary"
+                    ? "bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+                    : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                }`}
+              >
+                Feed Summary
+              </button>
+              <button
+                type="button"
+                data-testid="body-tab-excerpt"
+                onClick={() => setBodyTab("excerpt")}
+                className={`rounded px-2 py-1 font-medium ${
+                  bodyTab === "excerpt"
+                    ? "bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+                    : "text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                }`}
+              >
+                Plain Excerpt
+              </button>
+              <button
+                type="button"
+                data-testid="load-extracted-btn"
+                disabled={!isOnline || loadingFull}
+                title={
+                  isOnline ? "Fetch full extracted plain text from server" : "Requires home LAN"
+                }
+                onClick={() => void handleLoadFull()}
+                className="rounded border border-slate-300 px-2 py-1 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                {loadingFull ? "Loading extracted text…" : "Load full extracted text"}
+              </button>
+            </div>
+          );
+        })()}
 
         {fullError && <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">{fullError}</p>}
 
         <div className="mt-4">
+          {bodyTab === "digest" && (
+            <DigestTabPanel
+              itemId={item.id}
+              externalHref={externalHref ?? null}
+              enclosureUrl={item.enclosure_url}
+              entries={item.enrichment?.digest_entries ?? []}
+              teaserKind={item.enrichment?.digest_teaser_kind}
+              highlightTier={appSettings?.digest_highlight_tier ?? 4}
+              feedsById={feedsById}
+              isOnline={isOnline}
+              researchDisabledGlobally={researchDisabledGlobally}
+              apiClient={apiClient}
+              onSelectItemId={onSelectItemId}
+              onSyncAfterOnlineWrite={onSyncAfterOnlineWrite}
+            />
+          )}
+
           {bodyTab === "summary" && (
             <>
               {localRawSummary ? (

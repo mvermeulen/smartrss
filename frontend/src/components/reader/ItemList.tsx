@@ -78,6 +78,7 @@ export function ItemList({
   showReadStateFilter = false,
   readStateFilter = "all",
   onReadStateFilterChange,
+  digestHighlightTier = 4,
 }: {
   scopeLabel: string;
   entries: readonly DisplayListEntry[];
@@ -108,6 +109,7 @@ export function ItemList({
   showReadStateFilter?: boolean;
   readStateFilter?: ScopeReadFilter;
   onReadStateFilterChange?: (next: ScopeReadFilter) => void;
+  digestHighlightTier?: number;
 }) {
   const [visibleLimit, setVisibleLimit] = useState(80);
   const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
@@ -349,6 +351,11 @@ export function ItemList({
             isItemEnriched(item) && item.enrichment?.tldr
               ? item.enrichment.tldr
               : item.lead_excerpt;
+          const digestEntries = item.enrichment?.digest_entries ?? [];
+          const editorialDigestEntries = digestEntries.filter((de) => !de.sponsored);
+          const highlightedDigestCount = editorialDigestEntries.filter(
+            (de) => (de.relevance_tier ?? 0) >= digestHighlightTier,
+          ).length;
 
           return (
             <div
@@ -387,6 +394,16 @@ export function ItemList({
                     {depth && (
                       <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                         {depth}
+                      </span>
+                    )}
+                    {editorialDigestEntries.length > 0 && (
+                      <span
+                        data-testid={`item-digest-chip-${entry.id}`}
+                        className="shrink-0 rounded bg-indigo-100 px-1 py-0.5 text-[10px] font-medium text-indigo-900 dark:bg-indigo-900/50 dark:text-indigo-200"
+                      >
+                        {editorialDigestEntries.length}{" "}
+                        {editorialDigestEntries.length === 1 ? "story" : "stories"} ·{" "}
+                        {highlightedDigestCount} ★
                       </span>
                     )}
                     {isEnrichFailed && (

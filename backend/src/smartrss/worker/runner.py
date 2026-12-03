@@ -86,7 +86,7 @@ STAGE_TO_JOB_TYPES: dict[str, tuple[str, ...]] = {
     "extract": ("extract_content",),
     "cluster": ("cluster_item",),
     "research": ("mini_research",),
-    "enrich": ("enrich_item",),
+    "enrich": ("enrich_item", "enrich_digest_entry", "refresh_digest_coverage"),
     "expire": ("expire_items",),
     "maintenance": ("retention_cleanup",),
 }
@@ -201,6 +201,7 @@ async def execute_claimed_job(
     )
 
     is_backfill = bool((job.payload or {}).get("is_backfill", False))
+    force_enrich = bool((job.payload or {}).get("force_enrich", False))
     try:
         metric_status = "ok"
         metric_outcome: str | None = None
@@ -233,6 +234,7 @@ async def execute_claimed_job(
                 rate_limiter,
                 item_id=job.item_id,
                 is_backfill=is_backfill,
+                force_enrich=force_enrich,
                 run_id=job.run_id,
             )
             metric_status = ext_outcome.metric_status
@@ -316,7 +318,11 @@ async def execute_claimed_job(
             await session.commit()
         if fenced_ok and dead_lettered and job.item_id is not None:
             await mark_extract_content_failed(
-                session_factory, job.item_id, is_backfill=is_backfill, run_id=job.run_id
+                session_factory,
+                job.item_id,
+                is_backfill=is_backfill,
+                force_enrich=force_enrich,
+                run_id=job.run_id,
             )
     except Exception as exc:
         logger.exception("Unhandled error in job %s (%s)", job.id, job.job_type)
@@ -365,7 +371,11 @@ async def execute_claimed_job(
                         await session.commit()
             elif job.job_type == "extract_content" and dead_lettered and job.item_id is not None:
                 await mark_extract_content_failed(
-                    session_factory, job.item_id, is_backfill=is_backfill, run_id=job.run_id
+                    session_factory,
+                    job.item_id,
+                    is_backfill=is_backfill,
+                    force_enrich=force_enrich,
+                    run_id=job.run_id,
                 )
             elif job.job_type == "mini_research" and dead_lettered and job.item_id is not None:
                 await handle_reaped_research_dead_letter(

@@ -21,7 +21,10 @@ from smartrss.feedback.service import load_user_feedback_for_items
 from smartrss.llm.schema import DepthType
 from smartrss.search.fts import NegationOnlySearchQueryError, search_items
 from smartrss.sync.schemas import ItemEnrichmentDTO
-from smartrss.sync.service import load_research_sources_for_items
+from smartrss.sync.service import (
+    build_digest_entry_dtos_from_raw,
+    load_research_sources_for_items,
+)
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
@@ -82,9 +85,16 @@ async def search_endpoint(
             detail=str(exc),
         ) from exc
 
-    enr_by_item: dict[uuid.UUID, ItemEnrichmentDTO] = {
-        r.id: ItemEnrichmentDTO(**r.enrichment) for r in page.results if r.enrichment is not None
-    }
+    enr_by_item: dict[uuid.UUID, ItemEnrichmentDTO] = {}
+    for r in page.results:
+        if r.enrichment is not None:
+            enr_dict = dict(r.enrichment)
+            raw_digest = enr_dict.pop("digest_entries", None)
+            enr_dto = ItemEnrichmentDTO(
+                **enr_dict,
+                digest_entries=build_digest_entry_dtos_from_raw(raw_digest),
+            )
+            enr_by_item[r.id] = enr_dto
     result_ids = [r.id for r in page.results]
     research_by_item = await load_research_sources_for_items(
         session,
@@ -113,6 +123,8 @@ async def search_endpoint(
                     fetched_at=r.fetched_at,
                     lead_excerpt=r.lead_excerpt,
                     extraction_status=r.extraction_status,
+                    enclosure_url=r.enclosure_url,
+                    enclosure_type=r.enclosure_type,
                     state=r.state,
                     is_starred=r.is_starred,
                     read_at=r.read_at,

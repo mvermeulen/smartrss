@@ -35,6 +35,8 @@ import type {
 } from "../types/api";
 import type {
   ActiveFeedInstructionDTO,
+  DigestCoverageMatchDTO,
+  DigestEntryDTO,
   ItemEnrichmentDTO,
   ResearchSourceDTO,
   SyncAppSettingsDTO,
@@ -150,7 +152,38 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   research_timeout_seconds: 30,
   calibration_enabled: true,
   calibration_max_examples: 6,
+  digest_highlight_tier: 4,
+  digest_coverage_model_thresholds: {},
 };
+
+function normalizeDigestCoverageMatch(dto: DigestCoverageMatchDTO): DigestCoverageMatchDTO {
+  return {
+    ...dto,
+    item_id: dto.item_id.toLowerCase(),
+    feed_id: dto.feed_id.toLowerCase(),
+    similarity: dto.similarity ?? null,
+  };
+}
+
+function normalizeDigestEntry(dto: DigestEntryDTO): DigestEntryDTO {
+  return {
+    ...dto,
+    section: dto.section ?? null,
+    source_excerpt: dto.source_excerpt ?? "",
+    gist: dto.gist ?? null,
+    relevance_tier: dto.relevance_tier ?? null,
+    relevance_rationale: dto.relevance_rationale ?? null,
+    links: dto.links ?? [],
+    timestamp: dto.timestamp ?? null,
+    timestamp_seconds: dto.timestamp_seconds ?? null,
+    sponsored: Boolean(dto.sponsored),
+    text_source: dto.text_source ?? "feed_html",
+    gist_source: dto.gist_source ?? null,
+    research_context: dto.research_context ?? null,
+    research_sources: (dto.research_sources ?? []).map(normalizeResearchSource),
+    also_in_feeds: (dto.also_in_feeds ?? []).map(normalizeDigestCoverageMatch),
+  };
+}
 
 function normalizeResearchSource(dto: ResearchSourceDTO): ResearchSourceDTO {
   return {
@@ -190,6 +223,9 @@ function normalizeItemEnrichment(
       ? dto.inherited_from_item_id.toLowerCase()
       : null,
     takeaways: dto.takeaways ?? [],
+    digest_entries:
+      dto.digest_entries != null ? dto.digest_entries.map(normalizeDigestEntry) : null,
+    digest_teaser_kind: dto.digest_teaser_kind ?? null,
     calibration_examples_count: dto.calibration_examples_count ?? 0,
     error_summary: dto.error_summary ?? null,
     created_at: toCanonicalIsoOrNull(dto.created_at),
@@ -253,6 +289,9 @@ export function normalizeSyncFeed(dto: SyncFeedDTO): SyncFeedDTO {
     ...dto,
     id: dto.id.toLowerCase(),
     category_id: dto.category_id ? dto.category_id.toLowerCase() : null,
+    content_kind: dto.content_kind ?? "article",
+    suggested_content_kind: dto.suggested_content_kind ?? null,
+    content_kind_suggestion_dismissed: Boolean(dto.content_kind_suggestion_dismissed),
     active_feed_instructions: (dto.active_feed_instructions ?? []).map((note) => ({
       ...note,
       id: note.id.toLowerCase(),
@@ -269,6 +308,8 @@ export function normalizeSyncItem(dto: SyncItemDTO): SyncItemDTO {
     id: dto.id.toLowerCase(),
     feed_id: dto.feed_id.toLowerCase(),
     cluster_id: dto.cluster_id ? dto.cluster_id.toLowerCase() : null,
+    enclosure_url: dto.enclosure_url ?? null,
+    enclosure_type: dto.enclosure_type ?? null,
     published_at: toCanonicalIsoOrNull(dto.published_at),
     fetched_at: toCanonicalIso(dto.fetched_at),
     read_at: toCanonicalIsoOrNull(dto.read_at),
@@ -340,6 +381,9 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
     calibration_enabled: dto.calibration_enabled ?? DEFAULT_APP_SETTINGS.calibration_enabled,
     calibration_max_examples:
       dto.calibration_max_examples ?? DEFAULT_APP_SETTINGS.calibration_max_examples,
+    digest_highlight_tier: dto.digest_highlight_tier ?? DEFAULT_APP_SETTINGS.digest_highlight_tier,
+    digest_coverage_model_thresholds:
+      dto.digest_coverage_model_thresholds ?? DEFAULT_APP_SETTINGS.digest_coverage_model_thresholds,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -462,6 +506,8 @@ export function normalizeSearchItem(dto: SearchItemDTO): SearchItemDTO {
     id: dto.id.toLowerCase(),
     feed_id: dto.feed_id.toLowerCase(),
     cluster_id: dto.cluster_id ? dto.cluster_id.toLowerCase() : null,
+    enclosure_url: dto.enclosure_url ?? null,
+    enclosure_type: dto.enclosure_type ?? null,
     published_at: toCanonicalIsoOrNull(dto.published_at),
     fetched_at: toCanonicalIso(dto.fetched_at),
     read_at: toCanonicalIsoOrNull(dto.read_at),
@@ -493,6 +539,9 @@ export function normalizeFeedResponse(dto: FeedResponse): FeedResponse {
     ...dto,
     id: dto.id.toLowerCase(),
     category_id: dto.category_id ? dto.category_id.toLowerCase() : null,
+    content_kind: dto.content_kind ?? "article",
+    suggested_content_kind: dto.suggested_content_kind ?? null,
+    content_kind_suggestion_dismissed: Boolean(dto.content_kind_suggestion_dismissed),
     active_feed_instructions: normalizeActiveFeedInstructions(dto.active_feed_instructions),
     last_fetched_at: toCanonicalIsoOrNull(dto.last_fetched_at),
     last_success_at: toCanonicalIsoOrNull(dto.last_success_at),
@@ -517,6 +566,8 @@ export function normalizeItemResponse(dto: ItemResponse): ItemResponse {
     ...dto,
     id: dto.id.toLowerCase(),
     feed_id: dto.feed_id.toLowerCase(),
+    enclosure_url: dto.enclosure_url ?? null,
+    enclosure_type: dto.enclosure_type ?? null,
     published_at: toCanonicalIsoOrNull(dto.published_at),
     fetched_at: toCanonicalIso(dto.fetched_at),
     read_at: toCanonicalIsoOrNull(dto.read_at),

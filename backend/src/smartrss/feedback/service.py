@@ -1088,6 +1088,7 @@ async def export_eval_dataset(
                     )
                     .where(
                         ResearchSource.item_id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))),
+                        ResearchSource.entry_id.is_(None),
                         ResearchSource.fetch_status == "ok",
                         ResearchSource.extracted_excerpt.is_not(None),
                     )

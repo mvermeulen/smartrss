@@ -26,6 +26,13 @@ from smartrss.domain.backoff import (
     compute_next_poll_delay,
 )
 from smartrss.domain.clustering import ENRICHED_STATUSES
+from smartrss.domain.digest import (
+    FeedSuggestionSample,
+    build_digest_entries_fts_text,
+    is_audio_enclosure,
+    sanitize_enclosure_url,
+    suggest_feed_content_kind,
+)
 from smartrss.domain.expiration import clamp_published_at
 from smartrss.domain.url_canon import canonicalize_url, compute_text_hash, derive_fallback_guid
 from smartrss.jobs.queue import (
@@ -58,6 +65,8 @@ class ParsedEntry:
     published_at: datetime | None
     raw_summary: str | None
     entry_hash: str
+    enclosure_url: str | None = None
+    enclosure_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +117,33 @@ def _extract_entry_summary(entry: Any) -> str | None:
     if content_val and len(content_val) > len(summary):
         return content_val
     return summary or None
+
+
+def _extract_audio_enclosure(entry: Any) -> tuple[str | None, str | None]:
+    """Extract and scheme-validate the first audio enclosure from a feed entry (FR-DIG-08, S4)."""
+    candidates: list[Any] = []
+    raw_enclosures = entry.get("enclosures")
+    if isinstance(raw_enclosures, list):
+        candidates.extend(raw_enclosures)
+    raw_links = entry.get("links")
+    if isinstance(raw_links, list):
+        for link in raw_links:
+            if isinstance(link, dict) and str(link.get("rel") or "").lower() == "enclosure":
+                candidates.append(link)
+
+    for enc in candidates:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        if not href:
+            continue
+        raw_type = str(enc.get("type") or "").strip() or None
+        safe_url = sanitize_enclosure_url(href)
+        if safe_url is None:
+            continue
+        if is_audio_enclosure(safe_url, raw_type):
+            return safe_url, (raw_type[:128] if raw_type else None)
+    return None, None
 
 
 def _parse_feed_bytes(
@@ -176,6 +212,7 @@ def _parse_feed_bytes(
         raw_summary = _extract_entry_summary(entry)
         author = str(entry.get("author") or "").strip() or None
         entry_hash = compute_text_hash(title, raw_summary)
+        enclosure_url, enclosure_type = _extract_audio_enclosure(entry)
 
         deduped_entries.append(
             ParsedEntry(
@@ -187,6 +224,8 @@ def _parse_feed_bytes(
                 published_at=published_at,
                 raw_summary=raw_summary,
                 entry_hash=entry_hash,
+                enclosure_url=enclosure_url,
+                enclosure_type=enclosure_type,
             )
         )
 
@@ -655,6 +694,9 @@ async def _poll_after_precheck(
                     Feed.site_url,
                     Feed.feed_url,
                     Feed.field_updated_at,
+                    Feed.content_kind,
+                    Feed.suggested_content_kind,
+                    Feed.content_kind_suggestion_dismissed,
                 )
                 .where(Feed.id == feed_id)
                 .with_for_update()
@@ -824,6 +866,16 @@ async def _poll_after_precheck(
                     entry_hash=entry.entry_hash,
                     content_hash=entry.entry_hash,
                     extraction_status=next_extract_status,
+                    enclosure_url=(
+                        entry.enclosure_url
+                        if entry.enclosure_url is not None
+                        else existing_item.enclosure_url
+                    ),
+                    enclosure_type=(
+                        entry.enclosure_type
+                        if entry.enclosure_url is not None
+                        else existing_item.enclosure_type
+                    ),
                     updated_at=fetched_at,
                 ),
                 _upd_event,
@@ -845,6 +897,11 @@ async def _poll_after_precheck(
                 if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
                 else None
             )
+            cur_digest_text = (
+                build_digest_entries_fts_text(cur_enr.get("digest_entries"))
+                if cur_enr is not None and cur_enr["status"] in ENRICHED_STATUSES
+                else None
+            )
             fts_entries.append(
                 SearchVectorInput(
                     item_id=existing_item.id,
@@ -859,6 +916,7 @@ async def _poll_after_precheck(
                     tags=tuple(upd_tags_map.get(existing_item.id, ())),
                     research_context=cur_research_context,
                     research_source_titles=tuple(upd_src_titles_map.get(existing_item.id, ())),
+                    digest_entries_text=cur_digest_text,
                 )
             )
             items_updated += 1
@@ -888,6 +946,37 @@ async def _poll_after_precheck(
                     payload={"is_backfill": False, "chain_enrich": True},
                     bump_existing=True,
                 )
+
+        # Backfill/update audio enclosure on existing items whose entry_hash is unchanged (1h §4.2)
+        updated_ids_set = {ex.id for ex, _ in to_update}
+        for existing_item, entry in matched_existing:
+            if existing_item.id in updated_ids_set:
+                continue
+            if entry.enclosure_url is None:
+                continue
+            if (
+                existing_item.enclosure_url == entry.enclosure_url
+                and existing_item.enclosure_type == entry.enclosure_type
+            ):
+                continue
+            enc_item_id = existing_item.id
+
+            def _enc_event(_res: object, _iid: uuid.UUID = enc_item_id) -> list[SyncEvent]:
+                return [SyncEvent("item", _iid, "upsert")]
+
+            _, enc_events = await execute_synced(
+                session,
+                sa.update(Item)
+                .where(Item.id == enc_item_id)
+                .values(
+                    enclosure_url=entry.enclosure_url,
+                    enclosure_type=entry.enclosure_type,
+                    updated_at=fetched_at,
+                ),
+                _enc_event,
+            )
+            all_events.extend(enc_events)
+            items_updated += 1
 
         # Handle new entries
         muted_state = "read" if feed_row.status == "muted" else "unread"
@@ -941,6 +1030,8 @@ async def _poll_after_precheck(
                     "raw_summary": entry.raw_summary,
                     "extracted_text": None,
                     "extraction_status": extract_status,
+                    "enclosure_url": entry.enclosure_url,
+                    "enclosure_type": entry.enclosure_type,
                     "entry_hash": entry.entry_hash,
                     "content_hash": entry.entry_hash,
                     "state": state,
@@ -1094,7 +1185,16 @@ async def _poll_after_precheck(
                         ).bindparams(ids=stamp_ids, seqs=stamp_seqs),
                         lambda _res: [],
                     )
+        should_check_suggestion = (
+            feed_row.status == "active"
+            and feed_row.content_kind == "article"
+            and not feed_row.content_kind_suggestion_dismissed
+            and (items_ingested > 0 or items_updated > 0)
+        )
         await session.commit()
+
+    if should_check_suggestion:
+        await maybe_update_feed_content_kind_suggestion(session_factory, feed_id)
 
     return PollFeedOutcome(
         metric_status="ok",
@@ -1103,3 +1203,108 @@ async def _poll_after_precheck(
         outcome="fetched",
         http_status=status_code,
     )
+
+
+async def maybe_update_feed_content_kind_suggestion(
+    session_factory: async_sessionmaker[AsyncSession],
+    feed_id: uuid.UUID,
+) -> str | None:
+    """Evaluate digest/podcast suggestion off-loop and persist diff-gated (1h §4.1)."""
+    async with session_factory() as session:
+        pre = (
+            await session.execute(
+                sa.select(
+                    Feed.status,
+                    Feed.content_kind,
+                    Feed.suggested_content_kind,
+                    Feed.content_kind_suggestion_dismissed,
+                ).where(Feed.id == feed_id)
+            )
+        ).one_or_none()
+        if (
+            pre is None
+            or pre.status != "active"
+            or pre.content_kind != "article"
+            or pre.content_kind_suggestion_dismissed
+        ):
+            return None
+
+        recent_rows = (
+            await session.execute(
+                sa.select(
+                    Item.raw_url,
+                    Item.raw_summary,
+                    Item.enclosure_url,
+                    Item.enclosure_type,
+                    Item.extraction_status,
+                    Item.extracted_links,
+                )
+                .where(Item.feed_id == feed_id, Item.state != "expired")
+                .order_by(
+                    sa.func.coalesce(Item.published_at, Item.fetched_at).desc(), Item.id.desc()
+                )
+                .limit(5)
+            )
+        ).all()
+
+    if not recent_rows:
+        return None
+
+    samples = [
+        FeedSuggestionSample(
+            item_url=r.raw_url,
+            raw_summary=r.raw_summary,
+            enclosure_url=r.enclosure_url,
+            enclosure_type=r.enclosure_type,
+            extracted_links=tuple(r.extracted_links or ()) if r.extraction_status == "ok" else (),
+        )
+        for r in recent_rows
+    ]
+    suggested = await asyncio.to_thread(suggest_feed_content_kind, samples)
+    if suggested is None:
+        return None
+    if pre.suggested_content_kind == suggested:
+        return None
+    if pre.suggested_content_kind == "podcast" and suggested == "digest":
+        return None
+
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        locked = (
+            await session.execute(
+                sa.select(
+                    Feed.status,
+                    Feed.content_kind,
+                    Feed.suggested_content_kind,
+                    Feed.content_kind_suggestion_dismissed,
+                )
+                .where(Feed.id == feed_id)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if (
+            locked is None
+            or locked.status != "active"
+            or locked.content_kind != "article"
+            or locked.content_kind_suggestion_dismissed
+        ):
+            await session.commit()
+            return None
+        if locked.suggested_content_kind == suggested:
+            await session.commit()
+            return None
+        if locked.suggested_content_kind == "podcast" and suggested == "digest":
+            await session.commit()
+            return None
+
+        _, events = await execute_synced(
+            session,
+            sa.update(Feed)
+            .where(Feed.id == feed_id)
+            .values(suggested_content_kind=suggested, updated_at=now),
+            lambda _res: [SyncEvent("feed", feed_id, "upsert")],
+        )
+        if events:
+            await sync_log.record(session, events)
+        await session.commit()
+    return suggested

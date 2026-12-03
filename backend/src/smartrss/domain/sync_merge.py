@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from smartrss.domain.digest import CONTENT_KIND_RANK
 from smartrss.domain.fts_text import strip_html_to_plain_text
 
 MAX_FUTURE_CLOCK_SKEW = timedelta(minutes=5)
@@ -148,6 +149,10 @@ def rank_feed_field_value(field: str, value: Any) -> Any:
     if field == "expiration_days_override":
         return (-1,) if value is None else (int(value),)
     if field in ("research_policy.enabled", "research_policy.fetch_pdfs"):
+        return BOOL_RANK[bool(value)]
+    if field == "content_kind":
+        return CONTENT_KIND_RANK[str(value)]
+    if field == "content_kind_suggestion_dismissed":
         return BOOL_RANK[bool(value)]
     raise ValueError(f"Unsupported LWW feed field: {field!r}")
 

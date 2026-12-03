@@ -118,6 +118,19 @@ export function CurationSettingsPanel({
   const [recentFeedbackLoading, setRecentFeedbackLoading] = useState(false);
   const [copiedCmdIdx, setCopiedCmdIdx] = useState<number | null>(null);
 
+  // 1h Digests & Podcasts settings
+  const initialDigestThresholds = appSettings?.digest_coverage_model_thresholds ?? {};
+  const initialDigestModelKey =
+    Object.keys(initialDigestThresholds)[0] ?? "nomic-embed-text:latest";
+  const [digestHighlightTier, setDigestHighlightTier] = useState(
+    appSettings?.digest_highlight_tier ?? DEFAULT_APP_SETTINGS.digest_highlight_tier,
+  );
+  const [digestThresholdModelKey, setDigestThresholdModelKey] = useState(initialDigestModelKey);
+  const [digestCoverageThreshold, setDigestCoverageThreshold] = useState(
+    initialDigestThresholds[initialDigestModelKey] ?? 0.88,
+  );
+  const [digestSettingsMsg, setDigestSettingsMsg] = useState<string | null>(null);
+
   // Interest profile state
   const [profile, setProfile] = useState<InterestProfileResponse | null>(null);
   const [profileDraft, setProfileDraft] = useState(cachedInterestProfile?.profile_markdown ?? "");
@@ -213,6 +226,15 @@ export function CurationSettingsPanel({
       setCalibrationMaxExamples(
         appSettings.calibration_max_examples ?? DEFAULT_APP_SETTINGS.calibration_max_examples,
       );
+      setDigestHighlightTier(
+        appSettings.digest_highlight_tier ?? DEFAULT_APP_SETTINGS.digest_highlight_tier,
+      );
+      const dMap = appSettings.digest_coverage_model_thresholds ?? {};
+      const dKey = Object.keys(dMap)[0] ?? "nomic-embed-text:latest";
+      if (dMap[dKey] !== undefined) {
+        setDigestThresholdModelKey(dKey);
+        setDigestCoverageThreshold(dMap[dKey]);
+      }
     }
   }, [appSettings]);
 
@@ -508,6 +530,47 @@ export function CurationSettingsPanel({
       setCopiedCmdIdx(idx);
       window.setTimeout(() => setCopiedCmdIdx((cur) => (cur === idx ? null : cur)), 1800);
     });
+  };
+
+  const digestValidationError = (() => {
+    if (
+      !Number.isInteger(digestHighlightTier) ||
+      digestHighlightTier < 1 ||
+      digestHighlightTier > 5
+    ) {
+      return "Highlight tier must be an integer between 1 and 5.";
+    }
+    if (
+      !Number.isFinite(digestCoverageThreshold) ||
+      digestCoverageThreshold < 0.5 ||
+      digestCoverageThreshold > 0.99
+    ) {
+      return "Coverage similarity threshold must stay within 0.50 to 0.99.";
+    }
+    return null;
+  })();
+
+  const handleSaveDigestSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!apiClient || !isOnline || digestValidationError) return;
+    setDigestSettingsMsg(null);
+    try {
+      const nextThresholds: Record<string, number> = {
+        ...(appSettings?.digest_coverage_model_thresholds ?? {}),
+      };
+      const trimmedModel = digestThresholdModelKey.trim();
+      if (trimmedModel) {
+        nextThresholds[trimmedModel] = Number(digestCoverageThreshold.toFixed(4));
+      }
+      await apiClient.updateSettings({
+        digest_highlight_tier: digestHighlightTier,
+        digest_coverage_model_thresholds: nextThresholds,
+      });
+      setDigestSettingsMsg("Digest & podcast settings saved.");
+      await onSettingsUpdated();
+    } catch (err) {
+      setDigestSettingsMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSaveResearch = async (e: FormEvent) => {
@@ -1177,6 +1240,100 @@ export function CurationSettingsPanel({
                 ))
               )}
             </div>
+          )}
+        </div>
+      </form>
+
+      {/* 1h Digests & Podcasts Settings */}
+      <form
+        data-testid="digest-settings-form"
+        onSubmit={handleSaveDigestSettings}
+        className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Digests &amp; Podcasts</h2>
+            <p className="text-[11px] text-slate-500">
+              Controls the highlight filter tier for digest newsletters/podcasts and per-model
+              cosine thresholds for &ldquo;Also in your feeds&rdquo; matching.
+            </p>
+          </div>
+          {!isOnline && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+              Read-only while detached
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <div>
+            <label className="block font-medium">Highlight Tier Threshold (1–5)</label>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              data-testid="digest-highlight-tier-input"
+              disabled={!isOnline}
+              value={digestHighlightTier}
+              onChange={(e) => setDigestHighlightTier(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block font-medium">Coverage Override Model Key</label>
+            <input
+              type="text"
+              data-testid="digest-coverage-model-input"
+              disabled={!isOnline}
+              value={digestThresholdModelKey}
+              onChange={(e) => setDigestThresholdModelKey(e.target.value)}
+              placeholder="nomic-embed-text:latest"
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block font-medium">Coverage Cosine Threshold (0.50–0.99)</label>
+            <input
+              type="number"
+              step={0.01}
+              min={0.5}
+              max={0.99}
+              data-testid="digest-coverage-threshold-input"
+              disabled={!isOnline}
+              value={digestCoverageThreshold}
+              onChange={(e) => setDigestCoverageThreshold(Number(e.target.value))}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+
+        {digestValidationError && (
+          <p
+            role="alert"
+            data-testid="digest-settings-error"
+            className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400"
+          >
+            {digestValidationError}
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            data-testid="save-digest-settings-btn"
+            disabled={!isOnline || Boolean(digestValidationError)}
+            className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          >
+            Save Digest Settings
+          </button>
+          {digestSettingsMsg && (
+            <span
+              role="status"
+              data-testid="digest-settings-status"
+              className="text-emerald-700 dark:text-emerald-400"
+            >
+              {digestSettingsMsg}
+            </span>
           )}
         </div>
       </form>

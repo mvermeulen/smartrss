@@ -57,6 +57,9 @@ FEED_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "category_id",
         "expiration_days_override",
         "fetch_full_text",
+        "content_kind",
+        "suggested_content_kind",
+        "content_kind_suggestion_dismissed",
         "research_policy",
         "curation_instructions",
         "config_version",
@@ -77,6 +80,8 @@ ITEM_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "fetched_at",
         "raw_summary",
         "extracted_text",
+        "enclosure_url",
+        "enclosure_type",
         "extraction_status",
         "entry_hash",
         "content_hash",
@@ -119,6 +124,8 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "research_timeout_seconds",
         "calibration_enabled",
         "calibration_max_examples",
+        "digest_highlight_tier",
+        "digest_coverage_model_thresholds",
     }
 )
 

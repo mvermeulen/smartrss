@@ -10,9 +10,17 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.api.deps import get_current_device, get_db_session, get_ssrf_policy
+from smartrss.api.deps import (
+    get_current_device,
+    get_db_session,
+    get_safe_http_client,
+    get_ssrf_policy,
+)
 from smartrss.api.schemas import (
+    DiscoveredFeedCandidateDTO,
     FeedCreateRequest,
+    FeedDiscoverRequest,
+    FeedDiscoverResponse,
     FeedInstructionArchiveResponse,
     FeedInstructionCreateRequest,
     FeedInstructionDetailDTO,
@@ -26,6 +34,8 @@ from smartrss.api.schemas import (
     PromoteFeedInstructionsResponse,
     ReEnrichFeedRequest,
     ReEnrichFeedResponse,
+    ReprocessDigestFeedRequest,
+    ReprocessDigestFeedResponse,
     ResearchRecentFeedRequest,
     ResearchRecentFeedResponse,
 )
@@ -43,7 +53,11 @@ from smartrss.domain.feedback import (
     FeedInstructionsBudgetExceededError,
     validate_feed_instructions_budget,
 )
-from smartrss.domain.sync_merge import apply_feed_status_transition
+from smartrss.domain.sync_merge import (
+    apply_feed_status_transition,
+    compute_online_lww_timestamp,
+    parse_field_timestamp,
+)
 from smartrss.feedback.service import (
     FeedbackNotFoundError,
     FeedbackValidationError,
@@ -56,6 +70,7 @@ from smartrss.feedback.service import (
     maybe_record_fetch_pdfs_audit,
     promote_feed_instructions,
 )
+from smartrss.feeds.discovery import FeedDiscoveryUnreachableError, discover_feeds
 from smartrss.feeds.service import (
     FeedAlreadySubscribedError,
     FeedCategoryNotFoundError,
@@ -68,13 +83,18 @@ from smartrss.feeds.service import (
     stamp_research_policy_fields,
     validate_feed_url,
 )
-from smartrss.jobs.queue import enqueue_job, enqueue_or_merge_research_job_detailed
+from smartrss.jobs.queue import (
+    DEFAULT_ENRICH_MAX_ATTEMPTS,
+    enqueue_job,
+    enqueue_or_mark_rerun,
+    enqueue_or_merge_research_job_detailed,
+)
 from smartrss.llm.prompts import (
     FEED_INSTRUCTIONS_BUDGET_TOKENS,
     estimate_tokens,
     format_feed_instructions_section,
 )
-from smartrss.security.safe_http import SSRFPolicy
+from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
 from smartrss.sync.schemas import ActiveFeedInstructionDTO
 
 router = APIRouter(prefix="/api/v1/feeds", tags=["feeds"])
@@ -176,23 +196,106 @@ async def export_opml_endpoint(
     return Response(content=xml_str, media_type="application/xml")
 
 
+@router.post("/discover", response_model=FeedDiscoverResponse)
+async def discover_feeds_endpoint(
+    body: FeedDiscoverRequest,
+    _device: Device = Depends(get_current_device),
+    http_client: SafeHttpClient = Depends(get_safe_http_client),
+) -> FeedDiscoverResponse:
+    """Discover RSS/Atom feed candidates from a site or direct feed URL (FR-DIG-07, zero locks)."""
+    try:
+        candidates = await discover_feeds(http_client, body.url)
+    except FeedValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except FeedDiscoveryUnreachableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return FeedDiscoverResponse(
+        input_url=body.url.strip(),
+        candidates=[
+            DiscoveredFeedCandidateDTO(
+                feed_url=c.feed_url,
+                title=c.title,
+                feed_type=c.feed_type,
+                source=c.source,
+                platform=c.platform,
+                suggested_content_kind=c.suggested_content_kind,
+            )
+            for c in candidates
+        ],
+    )
+
+
 @router.post("", response_model=FeedResponse, status_code=status.HTTP_201_CREATED)
 async def create_feed(
     body: FeedCreateRequest,
     device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
     ssrf_policy: SSRFPolicy = Depends(get_ssrf_policy),
+    http_client: SafeHttpClient = Depends(get_safe_http_client),
 ) -> FeedResponse:
+    target_feed_url = body.feed_url
+    target_title = body.title
+
+    # 1h §7.2: Run discovery strictly BEFORE acquiring any DB transaction/locks (C1)
+    if body.discover:
+        try:
+            candidates = await discover_feeds(http_client, body.feed_url)
+        except FeedValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except FeedDiscoveryUnreachableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        if len(candidates) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No RSS or Atom feed found at the provided URL",
+            )
+        if len(candidates) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "multiple_feeds_found",
+                    "message": "Multiple feeds discovered; select one to subscribe",
+                    "candidates": [
+                        DiscoveredFeedCandidateDTO(
+                            feed_url=c.feed_url,
+                            title=c.title,
+                            feed_type=c.feed_type,
+                            source=c.source,
+                            platform=c.platform,
+                            suggested_content_kind=c.suggested_content_kind,
+                        ).model_dump(mode="json")
+                        for c in candidates
+                    ],
+                },
+            )
+        target_feed_url = candidates[0].feed_url
+        if not target_title and candidates[0].title:
+            target_title = candidates[0].title
+
     try:
         feed, _reactivated = await create_or_reactivate_feed(
             session,
             ssrf_policy,
-            feed_url=body.feed_url,
-            title=body.title,
+            feed_url=target_feed_url,
+            title=target_title,
             category_id=body.category_id,
             poll_interval_minutes=body.poll_interval_minutes,
             expiration_days_override=body.expiration_days_override,
             fetch_full_text=body.fetch_full_text,
+            content_kind=body.content_kind,
             research_policy=(
                 body.research_policy.model_dump() if body.research_policy is not None else None
             ),
@@ -346,6 +449,46 @@ async def update_feed(
     if "fetch_full_text" in fields_set and body.fetch_full_text is not None:
         feed.fetch_full_text = body.fetch_full_text
         stamp_online_lww(field_ts, "fetch_full_text", now, feed.created_at)
+
+    if "content_kind" in fields_set and body.content_kind is not None:
+        prev_kind = feed.content_kind
+        feed.content_kind = body.content_kind
+        if prev_kind != "article" and body.content_kind == "article":
+            # HD-06: Reverting digest/podcast -> article stamps both fields with single monotonic ts
+            stored_kind_ts = (
+                parse_field_timestamp(field_ts, "content_kind", feed.created_at)
+                if "content_kind" in field_ts
+                else None
+            )
+            stored_dismiss_ts = (
+                parse_field_timestamp(
+                    field_ts, "content_kind_suggestion_dismissed", feed.created_at
+                )
+                if "content_kind_suggestion_dismissed" in field_ts
+                else None
+            )
+            max_stored = max(
+                (t for t in (stored_kind_ts, stored_dismiss_ts) if t is not None),
+                default=None,
+            )
+            eff_ts_iso = compute_online_lww_timestamp(now, max_stored).isoformat()
+            field_ts["content_kind"] = eff_ts_iso
+            feed.content_kind_suggestion_dismissed = True
+            field_ts["content_kind_suggestion_dismissed"] = eff_ts_iso
+            feed.suggested_content_kind = None
+        else:
+            stamp_online_lww(field_ts, "content_kind", now, feed.created_at)
+            if body.content_kind != "article":
+                feed.suggested_content_kind = None
+
+    if (
+        "content_kind_suggestion_dismissed" in fields_set
+        and body.content_kind_suggestion_dismissed is not None
+    ):
+        feed.content_kind_suggestion_dismissed = body.content_kind_suggestion_dismissed
+        stamp_online_lww(field_ts, "content_kind_suggestion_dismissed", now, feed.created_at)
+        if feed.content_kind_suggestion_dismissed:
+            feed.suggested_content_kind = None
 
     if "research_policy" in fields_set and body.research_policy is not None:
         old_fetch_pdfs = bool((feed.research_policy or {}).get("fetch_pdfs", False))
@@ -648,6 +791,7 @@ async def research_recent_feed_items(
                     sa.select(ResearchSource.item_id)
                     .where(
                         ResearchSource.item_id == sa.any_(sa.cast(cand_ids, sa.ARRAY(sa.UUID()))),
+                        ResearchSource.entry_id.is_(None),
                         ResearchSource.fetch_status == "ok",
                     )
                     .distinct()
@@ -689,4 +833,87 @@ async def research_recent_feed_items(
         enqueued_count=enqueued_count,
         already_active_count=already_active_count,
         skipped_existing_count=skipped_existing_count,
+    )
+
+
+@router.post(
+    "/{feed_id}/reprocess-digest",
+    response_model=ReprocessDigestFeedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reprocess_digest_feed_endpoint(
+    feed_id: uuid.UUID,
+    body: ReprocessDigestFeedRequest | None = None,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ReprocessDigestFeedResponse:
+    """Re-extract (if extracted_html missing) or force-enrich recent items of a digest feed."""
+    feed = (
+        await session.execute(sa.select(Feed).where(Feed.id == feed_id).with_for_update())
+    ).scalar_one_or_none()
+    if feed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed not found")
+    if feed.content_kind == "article":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Feed content_kind must be 'digest' or 'podcast' to reprocess as digest",
+        )
+
+    req = body or ReprocessDigestFeedRequest()
+    recent_items = list(
+        (
+            await session.execute(
+                sa.select(Item.id, Item.extracted_html)
+                .where(Item.feed_id == feed_id, Item.state.in_(("unread", "read")))
+                .order_by(
+                    sa.func.coalesce(Item.published_at, Item.fetched_at).desc(), Item.id.desc()
+                )
+                .limit(req.limit)
+            )
+        ).all()
+    )
+
+    queued_extract = 0
+    queued_enrich = 0
+    skipped = 0
+
+    for row in recent_items:
+        if feed.fetch_full_text and row.extracted_html is None:
+            job_id, rerun_id = await enqueue_or_mark_rerun(
+                session,
+                job_type="extract_content",
+                dedupe_key=f"item:{row.id}",
+                feed_id=feed.id,
+                item_id=row.id,
+                priority=30,
+                payload={"is_backfill": False, "force_enrich": True},
+                bump_existing=True,
+            )
+            if job_id is not None or rerun_id is not None:
+                queued_extract += 1
+            else:
+                skipped += 1
+        else:
+            job_id, rerun_id = await enqueue_or_mark_rerun(
+                session,
+                job_type="enrich_item",
+                dedupe_key=f"item:{row.id}",
+                feed_id=feed.id,
+                item_id=row.id,
+                priority=30,
+                max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                payload={"is_backfill": False, "force": True},
+                bump_existing=True,
+            )
+            if job_id is not None or rerun_id is not None:
+                queued_enrich += 1
+            else:
+                skipped += 1
+
+    await session.commit()
+    return ReprocessDigestFeedResponse(
+        feed_id=feed.id,
+        queued_extract=queued_extract,
+        queued_enrich=queued_enrich,
+        skipped=skipped,
     )
