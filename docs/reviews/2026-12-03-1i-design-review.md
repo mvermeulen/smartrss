@@ -11,7 +11,7 @@
   - `alembic/versions/0009_milestone_1h_digests.py`, `frontend/src/db/schema.ts`;
   - `whisper.cpp` at `2747e205`: `examples/server/server.cpp`, `examples/server/httplib.h`.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Open
+- **Status:** Addressed (2026-12-03) — awaiting verification
 
 ## Review outcome
 
@@ -261,3 +261,89 @@ Most aren't `FR-AUD` limits, but the decode timeout is a per-file wall-clock lim
   - **Q2 (Debian `ffmpeg` CLI rather than PyAV):** agree. It keeps native decoding out of the worker process, which `ID-02` builds on.
   - **Q3 (Option A, ground all timestamped entries once transcribed):** agree. The GPU cost is already paid, and the LLM cost is about 30–40 s.
   - **Q4 (chunking):** single-shot, per `ID-05`.
+
+---
+
+## Resolutions (2026-12-03)
+
+All 14 findings (`ID-01`–`ID-14`: 3 Major, 9 Minor, 2 Nits) and all 5 owner decisions (`Q-A`, `1i-Q1`–`1i-Q4`) have been addressed in [`docs/design/1i-podcast-audio-and-transcripts.md`](../design/1i-podcast-audio-and-transcripts.md) and [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md), with [`docs/architecture.md`](../architecture.md), [`docs/design/README.md`](../design/README.md), and [`docs/README.md`](../README.md) kept in sync.
+
+### Owner decisions applied
+- **`Q-A` (`ID-02`):** Selected **(a)** fail-closed OS-level seccomp-BPF filter in the decoder subprocess (blocking `socket()` for every domain except `AF_UNIX` with `EPERM`, with fallback **(b)** network-less container documented if seccomp fails on any unsupported architecture/runtime), empirically verified inside `smartrss-backend:local` (see `ID-02` below), and recorded the unauthenticated `whisper-server` `/load` residual risk in ADR 0007 Consequences.
+- **`1i-Q1`:** Port **`8178`** bound to Docker bridge gateway `172.17.0.1` (§1.4, §2.4, §7.4, ADR 0007 Decision 2).
+- **`1i-Q2`:** Debian **`ffmpeg`/`ffprobe` CLI** invoked strictly inside the isolated seccomp-confined subprocess (not PyAV) (§1.4, §2.3, §7.4, ADR 0007 Decision 3).
+- **`1i-Q3`:** **Option A** — ground all timestamped non-sponsored digest entries once the transcript is ready via `ground_digest_transcript`, plus `enrich_digest_entry` on the clicked entry (§1.4, §6.2–§6.3).
+- **`1i-Q4`:** **Single-shot** request for all durations bounded by the client timeout; 60-minute WAV chunking removed (§1.3 `1i-D04`, §1.4, §5.4, `ID-05`).
+
+### Major findings
+
+- **`ID-01` — Split transcription timeouts (outage vs item-specific slowness) & poison-trial guard**
+  - **Spec updates:** [`1i-podcast-audio-and-transcripts.md`](../design/1i-podcast-audio-and-transcripts.md) §5.4 (exception hierarchy & single-shot request timeout), §5.5 (Step 3 `L10` poison-trial guard), §9.3 (`1i-T08`).
+  - **Resolution:** Split `TranscriberUnavailableError` (Class 1 — connect/DNS/TLS/write errors, `503`/loading, or post-upload read timeout where `/health` also fails) from new `TranscriberItemTimeoutError` (Class 2 — post-upload read timeout where a follow-up `GET /health` returns `200 ok`). `TranscriberItemTimeoutError` consumes an attempt, transitions the item to `failed` with `"Transcription took longer than N s"` once `max_attempts` is exhausted (never wedging `transcriber_breaker`), and is covered by the `L10` poison-trial guard during half-open recovery. Request read timeout is derived from episode duration: `min(audio_transcribe_wall_seconds, max(180, ceil(1.5 * audio_duration_s)))`.
+  - **Planned verification (`1i-T08`):** Fixture server that accepts upload and hangs while `/health` returns `200 ok`; asserts item reaches `failed` with `"took longer than N s"`, `transcriber_breaker` remains closed, and a second queued item transcribes immediately.
+
+- **`ID-02` — OS-enforced seccomp-BPF network isolation for the audio decoder subprocess & `/load` residual risk**
+  - **Spec updates:** [`1i-podcast-audio-and-transcripts.md`](../design/1i-podcast-audio-and-transcripts.md) §1.1, §1.3 (`1i-D03`), §1.4 (`Q-A`), §2.3 (step 3 renamed & specified with fail-closed seccomp-BPF), §9.1 (`extract/audio_ops.py`), §9.3 (`1i-T04`); [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md) Decision 3 & Consequences; [`docs/architecture.md`](../architecture.md) §3.3 & §6.2.
+  - **Resolution:** The decoder subprocess wrapper installs a fail-closed classic seccomp-BPF filter (`PR_SET_NO_NEW_PRIVS` + `PR_SET_SECCOMP` / `SECCOMP_MODE_FILTER`, pure Python stdlib `ctypes` + `struct`, supporting `x86_64` and `aarch64` with fail-closed abort on any other architecture or failed `prctl`) before `exec`ing `ffprobe`/`ffmpeg`. The filter intercepts `SYS_socket` (`41` on `x86_64`, `198` on `aarch64`), checks both 32-bit halves of `args[0]` (`domain`), and returns `SECCOMP_RET_ERRNO | EPERM` for every domain except `AF_UNIX (1)`. Documented fallback **(b)** (`network_mode: none` decoder container) if seccomp cannot be installed in any environment, and explicitly recorded the unauthenticated `whisper-server` `POST /load` residual risk in ADR 0007 Consequences.
+  - **Empirical container verification (2026-12-03):** Verified the exact 10-instruction BPF program on host and inside the real worker image (`docker run --rm --user 1000:1000 smartrss-backend:local`):
+    - Container socket probe result: `{'AF_INET': 'BLOCKED(1)', 'AF_INET6': 'BLOCKED(1)', 'AF_UNIX': 'ALLOWED'}` (`errno 1 = EPERM` under Docker's default seccomp profile as non-root uid `1000`).
+    - Host `ffmpeg` decode under the identical seccomp filter with `-threads 1 -protocol_whitelist file -f mp3 -c:a mp3`: exited `rc=0`, produced `32,078` bytes of valid 16 kHz mono WAV.
+  - **Planned verification (`1i-T04`):** Real child entrypoint probe attempting `socket.create_connection(("1.1.1.1", 80))` and `("172.17.0.1", 8178)`, asserting both raise `PermissionError` (`EPERM`) while `AF_UNIX` succeeds, verified inside the real worker container.
+
+- **`ID-03` — Complete `items.transcript_status` state transition table & universal `C12` invariant**
+  - **Spec updates:** [`1i-podcast-audio-and-transcripts.md`](../design/1i-podcast-audio-and-transcripts.md) §5.3 Step 1, §5.5 Step 1, new §5.6 (`items.transcript_status` State Transition Table & Universal Invariant), §9.3 (`1i-T08`).
+  - **Resolution:** Added an explicit transition table covering every API and worker exit path (`fetch_audio`, `transcribe_audio`, `reaper`, `POST /transcribe`) and the universal `C12` invariant: `transcript_status ∈ {queued, downloading, transcribing}` if and only if an active (`queued`/`running`) `fetch_audio` or `transcribe_audio` job exists for the item. Every non-success exit with no follow-up job sets `ready` (preserving an existing current transcript) or `failed` with a concise user-facing reason (e.g., `"Audio transcription disabled"`, `"Audio disabled for this feed"`, `"Item has no audio enclosure"`, `"Item expired before transcription"`) and emits an `item` `SyncEvent`.
+  - **Planned verification (`1i-T08`):** Table-driven PG16 integration test executing every exit path and asserting the `C12` invariant holds after each.
+
+### Minor findings
+
+- **`ID-04` — Explicit `IO_JOB_TYPES`, `LLM_JOB_TYPES`, and `STAGE_TO_JOB_TYPES["audio"]` membership + static guard**
+  - **Spec updates:** §5.3 (explicit `IO_JOB_TYPES` tuple including `fetch_audio`), §5.5 (explicit `LLM_JOB_TYPES` tuple including `ground_digest_transcript`), §7.4 (`STAGE_TO_JOB_TYPES["audio"]` splitting across both pools), §9.3 (`1i-T16`).
+  - **Resolution:** Added `fetch_audio` to `IO_JOB_TYPES`, added `ground_digest_transcript` to `LLM_JOB_TYPES`, documented how `run-once --stage audio` splits across both pools, and added a static guard test in `1i-T16` asserting every enqueued `job_type` in `src/` appears in exactly one of `IO_JOB_TYPES` or `LLM_JOB_TYPES`.
+
+- **`ID-05` — Remove 60-min WAV chunking; single-shot upload for all durations**
+  - **Spec updates:** §1.3 (`1i-D04`), §1.4 (`1i-Q4`), §4.5, §5.4, §9.1 (`audio/transcriber.py`), §9.3 (`1i-T07`).
+  - **Resolution:** Removed `MAX_SINGLE_REQUEST_SECONDS` and 60-minute WAV chunking/stitching; all episodes within `audio_max_duration_minutes` are streamed in one multipart request bounded by the duration-derived client timeout (`ID-01`). `1i-T07` includes a recorded/simulated `> 600 s` request fixture proving single-shot completion.
+
+- **`ID-06` — Duration-scaled decoder `RLIMIT_CPU` and wall-clock limits**
+  - **Spec updates:** §2.3, §4.5, §9.1 (`extract/audio_ops.py`), §9.3 (`1i-T04`); ADR 0007 Decision 3.
+  - **Resolution:** Replaced fixed `60 s` CPU / `90 s` wall decoder limits with duration-derived formulas: `decode_cpu_seconds = clamp(ceil(15 + 0.02 * max_duration_s), 30, 600)` and `decode_wall_seconds = clamp(decode_cpu_seconds * 2, 60, 900)` (~`303 s` CPU / `606 s` wall at the 240-min default, `600 s` CPU / `900 s` wall at the 720-min ceiling, comfortably covering multi-threaded `ffmpeg` CPU accounting). `1i-T04` tests decoding a long synthetic silence file under the real limits.
+
+- **`ID-07` — Mid-stream free-space floor re-check & pre-decode WAV free-space check**
+  - **Spec updates:** §2.1 (`free_space_check_fn` every `FREE_SPACE_RECHECK_BYTES = 16 MiB`), §2.3 (pre-decode WAV space check using `min(ceil(duration_s * 32_000 * 1.05), RLIMIT_FSIZE)`), §5.2, §9.3 (`1i-T06`); ADR 0007 Decision 3.
+  - **Resolution:** `fetch_to_file()` re-invokes `free_space_check_fn` every 16 MiB while streaming (catching unknown `Content-Length` downloads like beehiiv), and `transcribe_audio` verifies `free_bytes - expected_wav_bytes >= floor_bytes` (evicting unstarred LRU if needed, else failing cleanly) before spawning `ffmpeg`. Covered by `1i-T06` with patched `disk_usage`.
+
+- **`ID-08` — Active-job exemption on expired-item eviction & vanished-file re-fetch cap**
+  - **Spec updates:** §5.2 Rule 3, §5.5 Step 1 & Step 4, §9.3 (`1i-T06`).
+  - **Resolution:** Rule 3 now exempts assets with an active `fetch_audio`/`transcribe_audio` job (matching Rules 4–5); once `transcribe_audio` commits, if the item is expired and unstarred its cached audio file is immediately evicted. Additionally capped `transcribe_audio` vanished-file re-enqueues at `MAX_VANISHED_FILE_REFETCHES = 1` per job chain (`payload.refetch_count`), failing cleanly on a second miss so a re-download loop is impossible. Covered by `1i-T06`.
+
+- **`ID-09` — Explicit commit-time fence for `ground_digest_transcript` & single carry-forward rule**
+  - **Spec updates:** §6.2, §9.3 (`1i-T12`).
+  - **Resolution:** Specified the exact `HD-02`-style commit fence: `ground_digest_transcript` snapshots `target_enrichment_id` before LLM calls; at commit it re-reads `item_enrichments WHERE id = target_enrichment_id AND is_current = TRUE FOR UPDATE` (aborting cleanly if replaced by a newer enrichment), merges strictly by `entry_id`, skips any entry where `gist_source == "dig_deeper"`, preserves `research_context` and `research_sources_fp`, and drops entries removed from the current list. Eliminated carry-forward ambiguity during full `enrich_item`: when a current transcript exists, `enrich_item` always runs `TranscriptDigestSource` directly against the active prompt/profile while `carry_forward_entry_research` preserves `dig_deeper` gists and `research_context`. Covered by a barrier-forced `C1` test in `1i-T12`.
+
+- **`ID-10` — Publisher-transcript parsing across all `content_kind` feeds + parse-before-lock order**
+  - **Spec updates:** §5.1 (automatic call site 2 and explicit `L3`/`C1` parse-before-lock order), §9.3 (`1i-T05`).
+  - **Resolution:** Dropped the `digest`/`podcast` restriction from `extract_content` so publisher-transcript parsing runs for **every** audio item (`enclosure_url IS NOT NULL`, `audio_policy.mode != "off"`) regardless of `content_kind` (covering `article`-kind feeds like Interconnects and Latent Space). Explicitly required `parse_publisher_transcript()` to run inside `asyncio.to_thread()` **before** acquiring `Item FOR UPDATE`. Covered by an `article`-kind fixture in `1i-T05`.
+
+- **`ID-11` — `whisper-server` systemd unit hardening & auth documentation**
+  - **Spec updates:** §2.4, §7.4, §9.3 (`1i-T16`); ADR 0007 Decision 2 & Consequences; [`docs/architecture.md`](../architecture.md) §6.2.
+  - **Resolution:** Unit passes `--public %h/.local/share/smartrss/whisper-empty` (dedicated empty mode-`0700` dir so `examples/server/public` is never served), sets `Restart=on-failure` / `RestartSec=5` / `StartLimitIntervalSec=120` / `StartLimitBurst=10` (recovering from `/load` `exit(1)` and boot ordering before `docker0`), explicitly omits `--convert`, and states clearly that `whisper-server` has no built-in HTTP authentication (`TRANSCRIBER_API_KEY` applies only behind a reverse proxy). `1i-T16` adds a static test checking the rendered unit.
+
+- **`ID-12` — Bounded transcript search inputs & latency verification**
+  - **Spec updates:** §7.1 (`MAX_HEADLINE_TRANSCRIPT_CHARS = 32_768`, explicit acceptance of PG `tsvector` lexeme-deduped `C`/`D` overlap for `source = "publisher"`), §8.2 (`MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS = 100_000`), §9.3 (`1i-T13`, `1i-T17`).
+  - **Resolution:** Capped client MiniSearch transcript indexing to `100_000` chars per cached item (`<= 5 MB` across 50 cached transcripts; full segments remain in Dexie for reading), reduced server `ts_headline` transcript slice to `32_768` chars (fetched only when title/summary/body has no match), explicitly documented why PG `tsvector` lexeme dedup makes publisher `raw_summary` overlap negligible, and added a 20 × 200 KB PG16 search latency measurement/assertion to `1i-T13`.
+
+### Nits
+
+- **`ID-13` — Text inconsistencies fixed**
+  - **Spec updates:** §2.3 (heading updated to reflect OS-enforced seccomp-BPF network isolation), §5.3 Step 4 (`"Keep"` → `"Set"` `item.transcript_status = "queued"`), §5.3 (`enqueue_or_mark_rerun` name & semantics), §5.5 (`DEFAULT_LLM_LEASE_SECONDS = 300 s`), §9.1 (`"7"` → `"8"` critical modules).
+
+- **`ID-14` — Explicit inventory of intentionally fixed & derived engineering constants**
+  - **Spec updates:** New §4.5 (`Intentionally Fixed & Derived Engineering Constants`), §2.3 (`decode_cpu_seconds` / `decode_wall_seconds` derived from `audio_max_duration_minutes`, `MAX_SINGLE_REQUEST_SECONDS` removed).
+
+### Verification (`make check`)
+- `make check` passed on `milestone/1i` (2026-12-03):
+  - `ruff check` & `ruff format --check` (162 files) + `mypy src` (82 source files): 0 issues
+  - Backend `pytest`: **453 passed**, 6 deselected (`91%` overall coverage; all critical core modules `>= 90%`)
+  - Client runner `pytest`: **32 passed** (`95%` coverage)
+  - Frontend `vitest`: **100 passed** (12 test files, `90.78%` statements / `88.45%` branches; all critical `>= 90%` and core `>= 80%` gates passed)

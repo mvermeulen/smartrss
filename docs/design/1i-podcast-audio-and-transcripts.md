@@ -1,6 +1,6 @@
 # Component Design 1i: Podcast Audio & Transcripts on Request
 
-> **Status:** **In Design Review** *(drafted 2026-12-03 from approved requirements `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and investigation [`2026-12-03-audio-podcast-support.md`](../investigations/2026-12-03-audio-podcast-support.md); accompanied by Proposed [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md); awaiting design review)*
+> **Status:** **In Design Review (Findings Addressed 2026-12-03 — awaiting verification)** *(drafted 2026-12-03 from approved requirements `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and investigation [`2026-12-03-audio-podcast-support.md`](../investigations/2026-12-03-audio-podcast-support.md); accompanied by Proposed [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md); design review [`ID-01`–`ID-14`](../reviews/2026-12-03-1i-design-review.md) and owner decisions `Q-A`, `1i-Q1`–`Q4` addressed 2026-12-03)*
 > **Milestone:** `1i` — Podcast Transcripts on Request ([Requirements §4.9, §5 & §6](../requirements.md#49-podcast-audio--transcripts-approved-2026-12-03-by-project-owner-milestone-1i-with-1j-noted))
 > **Requirements Covered:** `FR-AUD-01`, `FR-AUD-02`, `FR-AUD-03`, `FR-AUD-04`, `FR-AUD-05`, `FR-AUD-06`, `FR-AUD-07`, `FR-AUD-08`, `FR-AUD-09`, `FR-AUD-10`, `FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` *(plus cross-cutting `FR-DIG-08`, `FR-RES-01`–`03`, `FR-STATE-04`, `FR-SYNC-01`–`04`, `NFR-SEC-01`–`04`, `NFR-LLM-01`, `NFR-OPS-01`)*
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](../decisions/0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), **[ADR 0007 (Proposed)](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md)**
@@ -30,9 +30,9 @@ Milestone `1i` enables SmartRSS to **obtain, store, search, display, and ground 
    - New `SafeHttpClient.fetch_to_file()` mode streaming directly to disk (`64 KiB` chunks, zero whole-file RAM buffering), re-validating DNS + IP pinning on every hop (`NFR-SEC-02`), enforcing audio size/stall/wall-clock limits, rejecting non-`identity` encodings, and requiring container magic-byte verification (MP3 ID3 or valid MPEG frame sync, MP4/M4A `ftyp`, Ogg `OggS`) on all accepted media types (`audio/*`, `application/octet-stream`, `binary/octet-stream`).
    - Configurable analytics redirect-prefix stripping (`strip_analytics_prefixes`) preserving the original `enclosure_url` on `audio_assets`.
    - Rebuildable disk-backed Docker volume (`audio_cache`, excluded from `make backup`, never served to clients) with configurable retention (default `14` days), total cap (default `20 GB`) with LRU eviction, starred-item immunity while starred, immediate eviction when items expire, and a free-space floor (default `5 GB`).
-5. **Isolated Audio Decoding & Local `TranscriberAdapter` (`FR-AUD-05`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03`)**:
-   - Isolated subprocess (`smartrss/extract/audio_runner.py` + critical pure `smartrss/extract/audio_ops.py`) decoding cached audio to 16 kHz mono 16-bit PCM WAV under `RLIMIT_AS = 512 MiB`, `RLIMIT_CPU = 60 s`, `RLIMIT_FSIZE = max_wav_bytes`, `RLIMIT_NOFILE = 64`, `-protocol_whitelist file`, explicit container/codec allow-list (`mp3`, `aac`/`m4a`, `ogg`/`opus`/`vorbis`), sharing the single `MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1` semaphore with PDF extraction to stay strictly within `mem_limit: 2g` (`1,920 MiB <= 2,048 MiB`).
-   - Host-native `whisper.cpp` `whisper-server` (pinned commit `2747e205`, default `large-v3-turbo-q8_0` + Silero VAD `ggml-silero-v6.2.0.bin`, user `systemd` unit `deploy/systemd/smartrss-whisper.service`) behind `TranscriberAdapter` (`smartrss/audio/transcriber.py`) running inside `LOCK_LLM_SLOT` with an independent circuit breaker (`transcriber_breaker`) that releases jobs without consuming attempts on outage.
+5. **Isolated Audio Decoding & Local `TranscriberAdapter` (`FR-AUD-05`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03`, `ID-02`, `ID-06`)**:
+   - Isolated subprocess (`smartrss/extract/audio_runner.py` + critical pure `smartrss/extract/audio_ops.py`) enforcing **OS-level seccomp-BPF network isolation** (`PR_SET_NO_NEW_PRIVS` + blocking `socket()` for every domain except `AF_UNIX`, verified inside `smartrss-backend:local` per `Q-A`) alongside `RLIMIT_AS = 512 MiB`, duration-scaled `RLIMIT_CPU` and wall timeout (`ID-06`), `RLIMIT_FSIZE = max_wav_bytes`, `RLIMIT_NOFILE = 64`, `-protocol_whitelist file`, and explicit container/codec allow-list (`mp3`, `aac`/`m4a`, `ogg`/`opus`/`vorbis`), sharing the single `MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1` semaphore with PDF extraction to stay strictly within `mem_limit: 2g` (`1,920 MiB <= 2,048 MiB`).
+   - Host-native `whisper.cpp` `whisper-server` (pinned commit `2747e205`, default `large-v3-turbo-q8_0` + Silero VAD `ggml-silero-v6.2.0.bin`, user `systemd` unit `deploy/systemd/smartrss-whisper.service` bound to `172.17.0.1:8178` with `--public` empty dir and `Restart=on-failure`) behind `TranscriberAdapter` (`smartrss/audio/transcriber.py`) running inside `LOCK_LLM_SLOT` with an independent circuit breaker (`transcriber_breaker`) that releases jobs without consuming attempts on outage while classifying post-upload read timeouts with `/health == ok` as item-specific failures (`ID-01`).
 6. **Durable Versioned Transcript Storage (`FR-AUD-06`)**:
    - PostgreSQL `item_transcripts` table (versioned, unique current row per item, full provenance + quality flags, bounded segment/char limits sized for 4-hour episodes), permanent across item expiration, included in backups and `scripts/restore-drill.sh`.
 7. **Transcript-Grounded Digest Entries & Dig Deeper (`FR-AUD-07`)**:
@@ -62,8 +62,8 @@ Milestone `1i` enables SmartRSS to **obtain, store, search, display, and ground 
 | :--- | :--- | :--- | :--- |
 | **`1i-D01`** | Worker stages + host `whisper-server` | Add `fetch_audio` (I/O pool) and `transcribe_audio` (`LOCK_LLM_SLOT`) stages calling host-native `whisper-server` via `TranscriberAdapter` ([ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md)). | Reuses queue/leases/SSRF/breaker infrastructure cleanly; changing `TRANSCRIBER_BASE_URL` moves GPU work to another LAN host immediately. |
 | **`1i-D02`** | Separate `transcript_status` on `items` vs `cache_status` on `audio_assets` (`D4`) | Store user-facing workflow status (`none`..`failed`) + short error on `items` (synced), and file cache state (`absent`/`downloading`/`present`/`evicted`/`failed`) on server-only `audio_assets`. | Publisher transcripts have no `audio_assets` row, and failed re-transcriptions must preserve `has_transcript = True` on `item_transcripts` while surfacing retry failure status (`FR-AUD-01`). |
-| **`1i-D03`** | Isolated audio decoding via allow-listed `ffmpeg`/`ffprobe` sharing heavy semaphore (`NFR-SEC-05`, `F-01`) | Decode in `extract/audio_runner.py` (`RLIMIT_AS=512 MiB`, `RLIMIT_CPU=60 s`, `RLIMIT_FSIZE=max_wav_bytes`, `-protocol_whitelist file`, explicit `-f` + `-c:a`) writing temp WAVs to `AUDIO_CACHE_DIR/.work/` (never `/tmp` tmpfs) under shared `MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1`. | Measured working at `RLIMIT_AS=512 MiB` on Ubuntu; preserves `compute_worst_case_container_memory_mib() == 1,920 MiB <= 2,048 MiB` (`mem_limit: 2g`); zero Python GPL wheel linking. |
-| **`1i-D04`** | `whisper-server` real wire parameters (`T8`) | Request `response_format="verbose_json"` with explicit `token_timestamps="false"` and `no_language_probabilities="true"`, zero `prompt`, streaming multipart WAV upload in `64 KiB` chunks. | Verified in `whisper.cpp` `2747e205` `examples/server/server.cpp`: omitting `token_timestamps=false` wraps segments mid-word at 60 chars (`server.cpp:637,947`); omitting `no_language_probabilities=true` runs an extra language-detect pass (`server.cpp:1082`); streaming avoids 200+ MB worker RAM spikes. |
+| **`1i-D03`** | Seccomp-isolated audio decoding via allow-listed `ffmpeg`/`ffprobe` sharing heavy semaphore (`NFR-SEC-05`, `F-01`, `ID-02`, `ID-06`, `Q-A`) | Decode in `extract/audio_runner.py` with fail-closed seccomp-BPF (`socket()` blocked except `AF_UNIX`), `RLIMIT_AS=512 MiB`, duration-scaled `RLIMIT_CPU`/`wall`, `RLIMIT_FSIZE=max_wav_bytes`, `-protocol_whitelist file`, explicit `-f` + `-c:a`, writing temp WAVs to `AUDIO_CACHE_DIR/.work/` (never `/tmp` tmpfs) under shared `MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1`. | Verified inside `smartrss-backend:local` container (`AF_INET`/`AF_INET6` blocked with `EPERM`, `AF_UNIX` allowed, `ffmpeg` 89-min decode peak 53 MB RSS under `RLIMIT_AS=512 MiB`); preserves `compute_worst_case_container_memory_mib() == 1,920 MiB <= 2,048 MiB` (`mem_limit: 2g`); zero Python GPL wheel linking. |
+| **`1i-D04`** | `whisper-server` real wire parameters & single-shot upload (`T8`, `ID-05`, `1i-Q4`) | Request `response_format="verbose_json"` with explicit `token_timestamps="false"` and `no_language_probabilities="true"`, zero `prompt`, single-shot streaming multipart WAV upload in `64 KiB` chunks for all durations up to `audio_max_duration_minutes`. | Verified in `whisper.cpp` `2747e205` `examples/server/server.cpp`: omitting `token_timestamps=false` wraps segments mid-word at 60 chars (`server.cpp:637,947`); omitting `no_language_probabilities=true` runs an extra language-detect pass (`server.cpp:1082`); cpp-httplib timeouts are per-socket-op so single-shot avoids chunk-seam artifacts (`ID-05`); streaming avoids 200+ MB worker RAM spikes. |
 | **`1i-D05`** | Independent `transcriber_breaker` inside `LOCK_LLM_SLOT` (`L7`–`L10`) | Run `transcribe_audio` under `LOCK_LLM_SLOT` with its own `transcriber_breaker` + `app_settings.transcriber_unavailable_since`/`transcriber_last_error`, excluding `transcribe_audio` from `claim_next_job` while open. | Prevents iGPU contention (`X-A2`), never dead-letters on transcriber outage (`FR-AUD-05`), and keeps LLM enrichment & clustering running when `whisper-server` is offline (`L9`). |
 | **`1i-D06`** | Non-clobbering publisher transcript cascade | Run publisher transcript parsing automatically on `poll_feed`/`extract_content`/`reprocess-digest` when `audio_policy.mode != "off"`, preferring `raw_summary` vs `extracted_html` by higher valid word count, and NEVER overwriting an existing `is_current` `source = "local"` transcript. | Zero GPU cost for Interconnects & Latent Space publisher transcripts (`FR-AUD-03`), while preserving explicit user `"Transcribe episode"` local overrides. |
 | **`1i-D07`** | Transient transcript windows & tier lock (`FR-AUD-07`, `FR-AUD-10`, `S6`) | Slice `[ts - pad, next_ts)` (stopping at sponsor timestamps too) into a transient `transcript_window` (`<= 900` words) for LLM batching (`4` entries/batch) while keeping `digest_entries JSONB` compact (`<= 128 KiB`). Preserve headline `relevance_tier` while `digest_transcript_tiers = False`. | Prevents JSONB bloat (`S6`), matches X-A4 batching (~4K prompt tokens, 9 s/batch), and strictly enforces `DP-17` tier evaluation before changing highlighting. |
@@ -71,15 +71,16 @@ Milestone `1i` enables SmartRSS to **obtain, store, search, display, and ground 
 | **`1i-D09`** | Write-time ceiling rejection vs runtime lowered-ceiling safety (`FR-AUD-09`) | Reject all API/CLI/push writes outside valid ranges or above Level-1 `AUDIO_CEILING_*` env vars with explicit error naming the ceiling (never silently clamp); if an operator later lowers a Level-1 `.env` ceiling below an existing DB row, apply `min(db_val, ceiling)` at execution time with `source = "env_ceiling"` and a System Health warning. | Satisfies `FR-AUD-09` ("rejected, never clamped silently") while guaranteeing hard infrastructure ceilings can never be bypassed if `.env` is tightened later. |
 | **`1i-D10`** | Audit on every `audio_policy` transition including create/reactivate (`FR-AUD-02`) | Write 1 `config_audio_policy_audit` row in `feedback_events` inside the same transaction on feed create, reactivate, online `PATCH`, CLI update, and offline `sync/push` `feed_set_field`. | Matches `FR-AUD-02` verbatim ("including the initial value when a feed is created or reactivated") via one shared `record_audio_policy_audit()` helper. |
 
-### 1.4 Open Questions for Project Owner Confirmation
-All major architectural choices were settled in `DP-1`–`DP-17` and `FR-AUD-01`–`FR-AUD-11`. Confirm these four minor design defaults before `Approved`:
+### 1.4 Recorded Owner Decisions (2026-12-03)
+All design questions from [`docs/reviews/2026-12-03-1i-design-review.md`](../reviews/2026-12-03-1i-design-review.md) have been decided by the project owner:
 
-| # | Question | Proposed Default | Alternative |
-| :--- | :--- | :--- | :--- |
-| **`1i-Q1`** | Default `whisper-server` port in `deploy/systemd/smartrss-whisper.service` & `.env.example` | **`8178`** bound to Docker bridge gateway IP (`172.17.0.1:8178`, `TRANSCRIBER_BASE_URL=http://host.docker.internal:8178`) — avoids colliding with `8080` (`web`), `8000` (`api`), `4180` (client), `11434` (Ollama), `8081` (`llama-server`). | Different default port. |
-| **`1i-Q2`** | Isolated audio decoder dependency | **Debian `ffmpeg`/`ffprobe` binary** installed in `backend/Dockerfile` (`apt-get --no-install-recommends ffmpeg`) invoked strictly as an external allow-listed subprocess (clean MIT/GPL separation, verified at `RLIMIT_AS=512 MiB` on Ubuntu). | `PyAV` (`av`) wheel in `pyproject.toml` (bundles LGPL/GPL FFmpeg libs inside Python process). |
-| **`1i-Q3`** | When per-entry Dig Deeper on a podcast triggers whole-episode transcription (`DP-5`), which entries get transcript-grounded gists once ready? | **Option A (Recommended):** Ground **all** timestamped non-sponsored entries on that episode (since the ~2 min GPU transcription is already paid; ~30–40 s LLM batch) AND run `enrich_digest_entry` on the clicked entry with any fetched linked article(s). | **Option B:** Rewrite only the single clicked entry's gist, leaving sibling timestamped entries headline-only until manually re-enriched. |
-| **`1i-Q4`** | Single-shot vs chunked upload to `whisper-server` for very long episodes (`> 120 min`) | Single-shot HTTP request for episodes `<= 120 min` (zero boundary artifacts; LWiAI #258 103.5 min takes ~118 s); automatic **60-minute WAV chunking** with timestamp offsetting for episodes `> 120 min` (avoiding `whisper-server`'s hardcoded `600 s` `write_timeout` on 3–4 h episodes). | Single-shot for all durations up to `240 min` (risks hitting `whisper-server`'s `600 s` server timeout on slower hosts). |
+| # | Topic | Recorded Owner Decision (2026-12-03) |
+| :--- | :--- | :--- |
+| **`Q-A`** | Decoder network isolation (`ID-02`) | **Option (a): fail-closed seccomp-BPF filter** in the decoder child blocking `socket()` except `AF_UNIX`, verified inside the real worker container (fallback **(b)**: `network_mode: none` decoder container if (a) cannot be verified on a target kernel). Record `whisper-server` `/load` residual risk in ADR 0007. |
+| **`1i-Q1`** | Default `whisper-server` port & bind address | **`8178`**, bound to Docker bridge gateway IP (`172.17.0.1:8178`, `TRANSCRIBER_BASE_URL=http://host.docker.internal:8178`). |
+| **`1i-Q2`** | Isolated audio decoder dependency | **Debian `ffmpeg`/`ffprobe` CLI** installed in `backend/Dockerfile` (`apt-get --no-install-recommends ffmpeg`) invoked strictly inside the seccomp-isolated subprocess (not PyAV). |
+| **`1i-Q3`** | Dig Deeper podcast transcription grounding (`DP-5`) | **Option A:** ground **all** timestamped non-sponsored entries once the episode transcript is ready, plus `enrich_digest_entry` on the clicked entry with any fetched linked article(s). |
+| **`1i-Q4`** | Long-episode upload to `whisper-server` (`ID-05`) | **Single-shot request** for all durations up to `audio_max_duration_minutes`, bounded by the duration-derived client timeout (`ID-01`). 60-minute WAV chunking removed. |
 
 ---
 
@@ -122,10 +123,11 @@ class StreamFileFetchResult:
      - **`mp4`**: `len(head) >= 12 and head[4:8] == b"ftyp"` with box size `>= 12` and 4-byte ASCII printable major brand (e.g., `M4A `, `M4B `, `mp42`, `isom`, `dash`, `iso2`).
      - **`ogg`**: `head[:4] == b"OggS"`.
      - Anything else (HTML, WAV, RIFF, PNG, ZIP, M3U8 `#EXTM3U`, empty) → raises `UnsupportedMediaTypeError`!
-6. **Zero whole-file RAM buffering & atomic cleanup**:
+6. **Zero whole-file RAM buffering, periodic free-space checks & atomic cleanup (`ID-07`)**:
+   - Accepts optional `free_space_check_fn: Callable[[], None] | None = None`, invoked every **`FREE_SPACE_RECHECK_BYTES = 16_777_216` (16 MiB)** while streaming so unknown-`Content-Length` downloads (e.g., beehiiv) can never cross `audio_free_space_floor_gb` mid-stream (`ID-07`).
    - Streams `64 KiB` chunks to `dest_path` (mode `0600` temp file under `AUDIO_CACHE_DIR/.tmp/`) via `asyncio.to_thread` file writes while updating `hashlib.sha256()` incrementally. Peak RAM `< 1 MiB` even for 300 MB files (`X-A6` previously hit 203 MB RSS for an 85 MB file).
    - Enforces both per-chunk idle `stall_timeout` (default `30 s`) and overall `total_timeout` (default `600 s`) via `_iter_raw_with_stall_timeout`, formatting transfer progress on timeout (`TR-06`).
-   - On ANY exception (`ResponseTooLargeError`, `UnsupportedMediaTypeError`, `SafeHttpTimeoutError`, `SSRFBlockedError`, `CancelledError`), closes and unlinks `dest_path` in `finally:`.
+   - On ANY exception (`ResponseTooLargeError`, `UnsupportedMediaTypeError`, `SafeHttpTimeoutError`, `SSRFBlockedError`, `AudioDiskSpaceError`, `CancelledError`), closes and unlinks `dest_path` in `finally:`.
 
 ### 2.2 Analytics Redirect Prefix Stripping (`FR-AUD-04`, `DP-9`)
 Pure function `strip_analytics_prefixes(enclosure_url: str, prefixes: Sequence[str]) -> str` in critical module `smartrss/domain/audio.py`:
@@ -144,22 +146,28 @@ Pure function `strip_analytics_prefixes(enclosure_url: str, prefixes: Sequence[s
   - Re-validates the candidate result with `sanitize_enclosure_url(...)` (`S4`: `http(s)` only, valid host, no credentials/control chars, `<= 2048` chars). If stripping produces an invalid URL, falls back safely to the unstripped URL.
 - Both `audio_assets.enclosure_url` (original) and `audio_assets.fetch_url` (stripped) are persisted on record.
 
-### 2.3 Isolated Audio Decoding Subprocess & Worker Container Memory Budget (`NFR-SEC-05`, `S1`, `S5`, `F-01`)
+### 2.3 Isolated Audio Decoding Subprocess & Worker Container Memory Budget (`NFR-SEC-05`, `S1`, `S5`, `F-01`, `ID-02`, `ID-06`)
 New modules:
-- `backend/src/smartrss/extract/audio_ops.py` *(pure critical module `>= 90%` coverage: magic-byte container sniffing, `ffprobe` JSON container/codec allow-list validation, exact `ffmpeg` argv builder, WAV RIFF header/duration verification, path-jail validation)*
+- `backend/src/smartrss/extract/audio_ops.py` *(pure critical module `>= 90%` coverage: magic-byte container sniffing, seccomp-BPF program builder for `x86_64`/`aarch64`, `ffprobe` JSON container/codec allow-list validation, duration-scaled CPU/wall limit formulas, exact `ffmpeg` argv builder, WAV RIFF header/duration verification, path-jail validation)*
 - `backend/src/smartrss/extract/audio_runner.py` *(isolated subprocess entrypoint invoked as `python -m smartrss.extract.audio_runner`)*
 - `backend/src/smartrss/extract/client.py`: adds `decode_audio_isolated(...)` and unifies `_PDF_SEMAPHORES` into `_HEAVY_SEMAPHORES` (`MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1`).
 
 **Subprocess isolation controls**:
-1. **Path jail & read-only input (`S1`)**: Parent verifies `input_path` resolves strictly inside `AUDIO_CACHE_DIR` (regular file, no symlinks, `<uuid>.<ext>` name) and creates a fresh empty temp output path `AUDIO_CACHE_DIR/.work/<uuid>.wav` (disk-backed `audio_cache` volume, **NEVER** `/tmp` tmpfs which counts against container RAM!).
-2. **Hard resource limits applied BEFORE executing `ffprobe`/`ffmpeg`**:
-   - `RLIMIT_AS = 512 MiB` (verified experimentally on Ubuntu with real `ffprobe` and `ffmpeg -threads 1` MP3 decode)
-   - `RLIMIT_CPU`: `10 s` for `ffprobe`, `min(60, wall_timeout)` s for `ffmpeg`
-   - `RLIMIT_NOFILE = 64`
-   - `RLIMIT_FSIZE`: `0` for `ffprobe`; `max_duration_seconds * 32_000 + 1_048_576` bytes for `ffmpeg` (tight upper bound matching 16 kHz × 2 bytes/sample × `max_duration_seconds` + 1 MiB header slack — a crafted decompression bomb cannot fill disk!)
-   - Stripped child environment (`PATH` and `PYTHONDONTWRITEBYTECODE=1` only; zero DB credentials, API keys, or `HTTP_PROXY` vars, `S3`).
-   - `start_new_session=True` + parent wall-clock timeout (`AUDIO_DECODE_TIMEOUT_SECONDS = 90.0`) with process-group `SIGKILL` (`_kill_process_group(proc.pid)`).
-3. **Zero network access & strict container/codec allow-list (`NFR-SEC-05`)**:
+1. **Path jail & disk-backed working file (`S1`)**: Parent verifies `input_path` resolves strictly inside `AUDIO_CACHE_DIR` (regular file, no symlinks, `<uuid>.<ext>` name) and creates a fresh empty temp output path `AUDIO_CACHE_DIR/.work/<uuid>.wav` (disk-backed `audio_cache` volume, **NEVER** `/tmp` tmpfs which counts against container RAM!).
+2. **OS-enforced seccomp-BPF network isolation (`NFR-SEC-05`, `ID-02`, `Q-A`)**:
+   - Immediately on startup inside `audio_runner.py` (and **before** spawning `ffprobe` or `ffmpeg`, so Python runner, `ffprobe`, and `ffmpeg` all irreversibly inherit the filter across `fork`/`execve`), installs a classic 10-instruction seccomp-BPF filter via stdlib `ctypes` (`prctl(PR_SET_NO_NEW_PRIVS, 1)` followed by `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog)`):
+     - Validates `seccomp_data.arch` against `AUDIT_ARCH_X86_64 (0xC000003E)` or `AUDIT_ARCH_AARCH64 (0xC00000B7)` (returning `EPERM` on mismatch).
+     - Intercepts `SYS_socket` (`41` on `x86_64`, `198` on `aarch64`): checks BOTH high (`offset 20 == 0`) and low (`offset 16 == AF_UNIX`) 32-bit halves of `args[0]` (`domain`). Returns `SECCOMP_RET_ALLOW` ONLY for `AF_UNIX`, and `SECCOMP_RET_ERRNO | EPERM` for every other socket family (`AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_PACKET`, `AF_VSOCK`, etc.).
+   - **Fail-closed**: If `prctl` returns non-zero or the architecture is unsupported, `audio_runner.py` exits with an explicit error and refuses to decode (never falls back silently to unisolated decoding). Verified inside the real `smartrss-backend:local` Docker container (`USER 1000:1000`, Docker default seccomp profile): `AF_INET` and `AF_INET6` return `EPERM`, `AF_UNIX` succeeds, and real `ffmpeg` MP3 decoding succeeds. *(Fallback per `Q-A`: if a deployment kernel ever disallows nested seccomp, switch to Option (b) — a `network_mode: none` decoder container sharing `audio_cache`.)*
+3. **Duration-scaled resource limits applied BEFORE executing `ffprobe`/`ffmpeg` (`ID-06`, `ID-14`)**:
+   - `RLIMIT_AS = 512 MiB` (verified on an 89-min episode: 53 MB peak RSS under `prlimit --as=536870912`).
+   - **Duration-scaled CPU & wall limits** (grounded in measured `9.9 s` CPU for an 89-min MP3 ≈ `0.00185 s CPU / audio-sec`, giving `>10×` headroom for slower CPUs and up to the `720`-min ceiling):
+     - `ffprobe`: `RLIMIT_CPU = 15 s`, wall timeout `20 s`, `RLIMIT_FSIZE = 0`.
+     - `ffmpeg`: `decode_cpu_seconds = max(30, min(600, ceil(15 + 0.02 * max_duration_seconds)))` (e.g., `303 s` at 240 min default, `600 s` at 720 min ceiling) and parent wall-clock timeout `decode_wall_seconds = max(60, min(900, decode_cpu_seconds * 2))`.
+   - `RLIMIT_NOFILE = 64`.
+   - `RLIMIT_FSIZE = max_duration_seconds * 32_000 + 1_048_576` bytes for `ffmpeg` (exact tight upper bound for 16 kHz × 2 B/sample × `max_duration_seconds` + 1 MiB header slack — a crafted decompression bomb cannot fill disk).
+   - Stripped child environment (`PATH` and `PYTHONDONTWRITEBYTECODE=1` only; zero DB credentials, API keys, or `HTTP_PROXY` vars, `S3`), `start_new_session=True`, process-group `SIGKILL` on wall-clock timeout (`_kill_process_group(proc.pid)`).
+4. **Application-layer defense-in-depth & strict container/codec allow-list (`NFR-SEC-05`)**:
    - Step 1: Pure Python `sniff_audio_container(head)` verifies magic bytes (`mp3`, `mp4`, `ogg`) before any FFmpeg binary starts.
    - Step 2: Invokes `ffprobe -v error -protocol_whitelist file -select_streams a:0 -show_entries format=format_name,duration:stream=codec_name,codec_type -of json -- <input_path>`.
    - Step 3: `audio_ops.validate_probe_output(...)` enforces:
@@ -169,7 +177,8 @@ New modules:
        - `ogg` → `format_name == "ogg"`, `codec_name in {"opus", "vorbis"}`
      - `codec_type == "audio"`.
      - If container header `duration` is finite and `> max_duration_seconds`, aborts early with `status = "skipped_guardrail"` (without wasting CPU decoding).
-   - Step 4: Invokes `ffmpeg` with **explicit** demuxer and decoder forced on argv (`-protocol_whitelist file -f <demuxer> -c:a <decoder>`):
+   - Step 4 (**Pre-decode free-space floor check, `ID-07`**): Using the probed duration (or `max_duration_seconds` if absent), ensures `disk_usage(cache_dir).free - expected_wav_bytes >= floor_bytes` where `expected_wav_bytes = min(rlimit_fsize_bytes, ceil(probe_duration_s * 32_000) + 1_048_576)` (running `evict_audio_cache` first if needed; failing cleanly with `AudioDiskSpaceError` if still insufficient).
+   - Step 5: Invokes `ffmpeg` with **explicit** demuxer and decoder forced on argv (`-protocol_whitelist file -f <demuxer> -c:a <decoder>`):
      ```text
      ffmpeg -nostdin -hide_banner -loglevel error -threads 1 \
        -protocol_whitelist file -f <demuxer> -c:a <decoder> \
@@ -177,20 +186,20 @@ New modules:
        -ac 1 -ar 16000 -c:a pcm_s16le -t <max_duration_seconds + 1> \
        -f wav -y <output_wav_path>
      ```
-     (`demuxer`: `mp3` | `mov` | `ogg`; `decoder`: `mp3` | `aac` | `libopus`/`opus` | `vorbis`). No network protocols, no playlists/concat/HLS/DASH, no video/subtitle/data decoders can ever run!
-   - Step 5: `audio_ops.inspect_wav_duration(output_wav_path)` verifies valid RIFF/WAVE PCM 16 kHz mono 16-bit header and computes true decoded `duration_s = data_bytes / 32000.0`. If `duration_s > max_duration_seconds` (catching lying duration headers!), unlinks `output_wav_path` and returns `status = "skipped_guardrail"`.
-4. **Worker Container Memory Budget Proof (`F-01`, `Z-06`)**:
+     (`demuxer`: `mp3` | `mov` | `ogg`; `decoder`: `mp3` | `aac` | `libopus`/`opus` | `vorbis`).
+   - Step 6: `audio_ops.inspect_wav_duration(output_wav_path)` verifies valid RIFF/WAVE PCM 16 kHz mono 16-bit header and computes true decoded `duration_s = data_bytes / 32000.0`. If `duration_s > max_duration_seconds` (catching lying duration headers), unlinks `output_wav_path` and returns `status = "skipped_guardrail"`.
+5. **Worker Container Memory Budget Proof (`F-01`, `Z-06`)**:
    - `docker-compose.yml` keeps `worker.mem_limit: 2g` (`2,048 MiB`).
    - Audio downloads stream in `64 KiB` chunks (`0.06 MiB`) directly to the disk-backed `audio_cache` volume; audio decoding shares `MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1` (`512 MiB`) with PDF extraction; `TranscriberAdapter` streams the decoded WAV from disk in `64 KiB` chunks.
    - `compute_worst_case_container_memory_mib()` remains:
      `184 (base) + 4 × 50 (PDF I/O buffers) + 2 × 512 (HTML) + 1 × 512 (heavy: PDF OR audio decode) = 1,920 MiB <= 2,048 MiB`.
    - `worker.pids_limit: 128` remains ample (`ffmpeg -threads 1` spawns `< 6` threads).
 
-### 2.4 Host-Native Transcriber Boundary & Static Guard (`NFR-SEC-05`, `S2`, `S3`)
+### 2.4 Host-Native Transcriber Boundary & Static Guard (`NFR-SEC-05`, `S2`, `S3`, `ID-11`)
 - `smartrss/audio/transcriber.py` is registered as the second narrow operator-configured local-inference exception alongside `smartrss/llm/adapter.py` in the `S2` static guard test (`test_no_direct_httpx_outside_safe_http`), and is statically verified to set `follow_redirects=False` and `trust_env=False` on its `httpx.AsyncClient`.
 - `TRANSCRIBER_BASE_URL` is Level-1 environment-only (never writable via API or settings).
-- `deploy/systemd/smartrss-whisper.service` binds strictly to the Docker bridge IP (default `172.17.0.1:8178`, NEVER `0.0.0.0`), passes NO `--convert` flag, and documents why (`whisper-server` exposes unauthenticated `POST /load`).
-- `TRANSCRIBER_API_KEY` is redacted from every exception/log/health error string via `redact_secret(...)` (`S3`).
+- `deploy/systemd/smartrss-whisper.service` binds strictly to the Docker bridge IP (`172.17.0.1:8178`, NEVER `0.0.0.0`), passes `--public` pointing at a dedicated empty mode-`0700` directory (`%h/.local/share/smartrss/whisper-empty`, disabling `examples/server/public` static serving), passes NO `--convert` flag, and sets `Restart=on-failure`, `RestartSec=5` (handling both `/load` crashes and boot ordering before `docker0` is up).
+- **Authentication note (`ID-11`)**: Upstream `whisper-server` has **no built-in HTTP authentication**; `TRANSCRIBER_API_KEY` only authenticates against a user-deployed reverse proxy in front of `whisper-server` and does not protect `whisper-server`'s `/load` endpoint on its own (network binding / host firewall is the primary control). `TRANSCRIBER_API_KEY` is redacted from every exception/log/health error string via `redact_secret(...)` (`S3`).
 
 ### 2.5 Untrusted Transcript Content & Client Isolation (`NFR-SEC-03`, `NFR-SEC-05`, `B4`)
 - Transcripts (both local and publisher) are strictly untrusted external text:
@@ -438,6 +447,14 @@ Pure registry & validator module: **`backend/src/smartrss/domain/audio_config.py
     - Level-2 items report `"env_ceiling"` if a lowered `.env` ceiling constrains the DB value (also emitting a warning in `audio.warnings`), `"app_setting"` if modified from the shipped default, else `"default"`.
     - Per-feed resolution helper `resolve_effective_feed_audio_policy(feed, app_settings, env_settings)` reports `"feed"` for non-null `language`/`keep_audio_days` overrides (or `"env_ceiling"` if capped by lowered `AUDIO_CEILING_MAX_RETENTION_DAYS`).
 
+### 4.5 Intentionally Fixed Engineering Constants (Non-Configurable, `ID-14`)
+Every user-facing limit, retention window, switch, and cap in `FR-AUD-01`–`FR-AUD-11` is configurable across Levels 1–3 above. The following internal engineering constants are intentionally fixed (or derived from Level-2 settings) and documented here explicitly:
+- **Derived decoder limits (`ID-06`)**: `decode_cpu_seconds = clamp(ceil(15 + 0.02 * max_duration_s), 30, 600)` and `decode_wall_seconds = clamp(decode_cpu_seconds * 2, 60, 900)` — derived automatically from `audio_max_duration_minutes`, not an independent fixed limit.
+- **Derived transcription request timeout (`ID-01`)**: `effective_request_timeout = min(audio_transcribe_wall_seconds, max(180, int(audio_duration_s * 1.5)))`.
+- **LLM & transport safety caps**: `DIGEST_TRANSCRIPT_LLM_BATCH_SIZE = 4` (fits `LLM_NUM_CTX = 8192` per `X-A4`), `MAX_TRANSCRIBER_RESPONSE_BYTES = 33_554_432` (32 MiB), `FREE_SPACE_RECHECK_BYTES = 16_777_216` (16 MiB streaming recheck stride, `ID-07`).
+- **Search & browser memory caps (`ID-12`)**: `MAX_FTS_TRANSCRIPT_CHARS = 250_000` (PG `tsvector` budget), `MAX_HEADLINE_TRANSCRIPT_CHARS = 32_768` (`ts_headline` budget), `MAX_CLIENT_CACHED_TRANSCRIPTS = 50` (Dexie LRU), `MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS = 100_000` (MiniSearch per-item budget).
+- **Housekeeping & heuristic thresholds**: `ORPHAN_TEMP_MAX_AGE_SECONDS = 7_200` (2 h crash-leftover sweep), `MAX_VANISHED_FILE_REFETCHES = 1` (`ID-08`), `MIN_TRANSCRIPT_WINDOW_WORDS = 15`, and quality-flag detector thresholds (`>= 4` consecutive repeats / `>= 15%` immediate repeats, `> 50%` `no_speech_prob >= 0.85`, `< 20` words/min over `>= 60 s`).
+
 ---
 
 ## 5. Publisher Transcript Parser, Audio Cache & Worker Pipeline
@@ -458,15 +475,16 @@ New pure critical module: **`backend/src/smartrss/domain/audio_transcript.py`** 
   - Derives `end_ms`: for segment `i < n - 1`, `end_ms = segments[i + 1].start_ms`; for final segment, `end_ms = start_ms + max(5_000, word_count * 400)`.
   - Rejects if total words `< min_words` (`app_settings.audio_publisher_transcript_min_words`, default `200`).
   - Enforces `audio_transcript_max_segments` and `audio_transcript_max_chars` (and final serialized JSON `<= 2 MiB`, `S6`), appending `"truncated"` to `quality_flags` if truncated.
-- **Source selection & non-clobbering persistence (`extract_and_persist_publisher_transcript`)**:
-  - Attempts parsing on `raw_summary` and (if present) `extracted_html`, keeping whichever yields a valid transcript with more words.
-  - Under `Item` `FOR UPDATE`:
+- **Source selection & non-clobbering persistence (`extract_and_persist_publisher_transcript`, `ID-10`, `L3`, `C1`)**:
+  - **Strict parse-before-lock order (`L3`/`C1`)**: On EVERY call site, run `await asyncio.to_thread(parse_publisher_transcript, ...)` on `raw_summary` and (when available) fetched page HTML **BEFORE** acquiring `Item FOR UPDATE` (keeping up to 1 MiB HTML parsing off the event loop and outside any DB lock). Keeps whichever source yields a valid transcript with more words.
+  - Then, under `Item FOR UPDATE`:
+    - Re-checks `item.enclosure_url IS NOT NULL`, `feed.audio_policy.mode != "off"`, and that `raw_summary`/`extracted_html` was not replaced concurrently.
     - If an `is_current = TRUE` transcript already exists with `source == "local"`, **returns skipped** (never clobbers an explicit user local transcription override!).
     - If an `is_current = TRUE` `source == "publisher"` transcript already exists with identical `text` SHA-256, returns no-op (zero redundant sync events, `D2`).
     - Otherwise flips any previous `is_current` publisher row to `FALSE`, inserts the new `ItemTranscript(source="publisher", engine="publisher", model=None, vad_enabled=None, ...)`, sets `item.transcript_status = "ready"`, `item.transcript_error = None`, rebuilds `item.search_vector` (`D7`, including transcript text!), and emits `SyncEvent("item", item.id, "upsert")` (`D2`).
-  - **Automatic call sites**:
-    1. `poll_feed` (after inserting/updating audio items when `audio_policy.mode != "off"`, `audio_enabled`, and `audio_prefer_publisher_transcript`).
-    2. `extract_content` (when `extracted_html` is captured for `digest`/`podcast` audio items — catches publisher transcripts present only on the full web page).
+  - **Automatic call sites (ALL audio items regardless of `feeds.content_kind`, `ID-10`)**:
+    1. `poll_feed` (after inserting/updating any audio item when `audio_policy.mode != "off"`, `audio_enabled`, and `audio_prefer_publisher_transcript`).
+    2. `extract_content` (for **every** audio item whose feed policy is not `off` — **regardless of `content_kind`**, including `article` feeds like *Interconnects* and *Latent Space* — running `parse_publisher_transcript` on the fetched page HTML off the event loop before discarding page HTML for `article` feeds, catching publisher transcripts present only on the full web page).
     3. `POST /api/v1/feeds/{id}/reprocess-digest` (`1h` reprocessing).
     4. Synchronous fast-path inside `POST /api/v1/items/{id}/transcribe` (when `ignore_publisher = False`) and podcast per-entry Dig Deeper (`FR-AUD-07`).
 
@@ -477,42 +495,43 @@ New module: **`backend/src/smartrss/audio/cache.py`** (critical module, `>= 90%`
   - `<item_id>.<ext>` (`ext ∈ {"mp3", "m4a", "ogg"}`): committed cached enclosures (mode `0600`).
   - `.tmp/<uuid>.part`: active streaming downloads.
   - `.work/<uuid>.wav`: transient 16 kHz mono PCM WAVs during `transcribe_audio` (unlinked in `finally:`).
-- **Free-space floor check (`ensure_free_space_for_download`)**:
-  1. Checks `shutil.disk_usage(cache_dir).free` against `floor_bytes = app_settings.audio_free_space_floor_gb * 1024**3` (plus `expected_bytes` if `Content-Length` is known).
-  2. If below floor, runs `evict_audio_cache(session_factory, ...)` first to reclaim expired, past-retention, and over-cap unstarred files, then re-checks `disk_usage`.
-  3. If still below floor, raises `AudioDiskSpaceError` (clean failure message naming free GB vs floor GB).
-- **Eviction rules (`evict_audio_cache`)** — executed in `retention_cleanup`, post-commit after `expire_items`, and before/after `fetch_audio`:
-  1. **Orphan cleanup**: Unlink any `.tmp/*` or `.work/*` files older than `2 hours` (crash leftovers).
+- **Free-space floor checks (`ensure_free_space_for_download`, `ensure_free_space_for_decode`, `ID-07`)**:
+  1. **Pre-download**: Checks `shutil.disk_usage(cache_dir).free` against `floor_bytes = app_settings.audio_free_space_floor_gb * 1024**3` (plus `expected_bytes` if `Content-Length` is known). If below floor, runs `evict_audio_cache(...)` first and re-checks; if still below floor, raises `AudioDiskSpaceError` naming free GB vs floor GB.
+  2. **Mid-stream (`ID-07`)**: `fetch_to_file()` invokes a recheck callback every `FREE_SPACE_RECHECK_BYTES = 16 MiB` so unknown-`Content-Length` downloads (beehiiv) abort and unlink immediately if free space crosses `floor_bytes`.
+  3. **Pre-decode (`ID-07`)**: Before invoking `ffmpeg` to write `.work/<uuid>.wav`, verifies `disk_usage(cache_dir).free - expected_wav_bytes >= floor_bytes` (evicting first if needed, else raising `AudioDiskSpaceError`).
+- **Eviction rules (`evict_audio_cache`)** — executed in `retention_cleanup`, post-commit after `expire_items`, and before/after `fetch_audio` / `transcribe_audio`:
+  1. **Orphan cleanup**: Unlink any `.tmp/*` or `.work/*` files older than `ORPHAN_TEMP_MAX_AGE_SECONDS` (`2 hours`, crash leftovers).
   2. **Missing-file reconciliation**: For any `audio_assets` row with `cache_status = 'present'` whose `storage_path` is absent on disk (e.g., after DB restore), mark `cache_status = 'evicted'`, `storage_path = NULL`, `evicted_at = now()` — `item_transcripts` is untouched.
-  3. **Immediate expired-item eviction**: Evict every `present` asset whose item has `state = 'expired' AND is_starred = FALSE`.
-  4. **Time-based retention**: Evict every `present` unstarred asset where effective retention days (`feed.audio_policy.keep_audio_days` if not `None` else `app_settings.audio_retention_days`, capped by `AUDIO_CEILING_MAX_RETENTION_DAYS`) is `> 0` and `downloaded_at < now() - make_interval(days => eff_days)` (or `eff_days == 0` and item is not currently in an active `transcribe_audio` job).
-  5. **LRU total-cap eviction**: Sum `bytes` across all `present` assets; while `total_bytes > effective_cache_cap_bytes` (`min(app_settings.audio_cache_max_gb, AUDIO_CEILING_MAX_CACHE_GB) * 1024**3`), evict unstarred `present` assets not referenced by an active `queued`/`running` `transcribe_audio` job in `COALESCE(last_accessed_at, downloaded_at) ASC, id ASC` order.
+  3. **Immediate expired-item eviction (active-job-safe, `ID-08`)**: Evict every `present` asset whose item has `state = 'expired' AND is_starred = FALSE` **and has NO active (`status IN ('queued', 'running')`) `fetch_audio` or `transcribe_audio` job** (matching Rules 4 & 5 so an in-flight transcription never enters a delete/re-download loop!). When `transcribe_audio` finishes or fails on an expired unstarred item, post-commit `evict_audio_cache_for_items([item_id])` immediately evicts the file.
+  4. **Time-based retention**: Evict every `present` unstarred asset not referenced by an active audio job where effective retention days (`feed.audio_policy.keep_audio_days` if not `None` else `app_settings.audio_retention_days`, capped by `AUDIO_CEILING_MAX_RETENTION_DAYS`) is `> 0` and `downloaded_at < now() - make_interval(days => eff_days)` (or `eff_days == 0`).
+  5. **LRU total-cap eviction**: Sum `bytes` across all `present` assets; while `total_bytes > effective_cache_cap_bytes` (`min(app_settings.audio_cache_max_gb, AUDIO_CEILING_MAX_CACHE_GB) * 1024**3`), evict unstarred `present` assets not referenced by an active `queued`/`running` `fetch_audio` or `transcribe_audio` job in `COALESCE(last_accessed_at, downloaded_at) ASC, id ASC` order.
   6. **Starred protection**: Assets whose item has `is_starred = TRUE` are **never** evicted by Rules 3–5. If starred assets alone exceed the cache cap, log a warning and surface it in System Health without deleting starred audio.
   7. **Safe unlink order**: Under `Item` `FOR UPDATE` + `AudioAsset` update (`cache_status = 'evicted', storage_path = NULL, evicted_at = now()`), commit DB update first, then unlink file on disk (`missing_ok=True`) — so a crash mid-eviction never leaves a DB row pointing at a deleted file, and any orphaned file on disk not referenced by a `present` row is swept on the next pass!
 
 ### 5.3 `fetch_audio` Worker Stage (`IO_JOB_TYPES`, `FR-AUD-04`)
 New module: **`backend/src/smartrss/worker/stages/fetch_audio.py`** (critical module, `>= 90%` coverage).
 
-- **Queue contract**:
+- **Queue contract (`ID-04`, `ID-13`)**:
+  - Added explicitly to `IO_JOB_TYPES`: `("poll_feed", "extract_content", "mini_research", "fetch_audio", "expire_items", "retention_cleanup")`.
   - `job_type = "fetch_audio"`, `dedupe_key = f"item:{item_id}"`, `priority = 10` (interactive), `max_attempts = 3`.
-  - **Atomic payload merge & active-stage dedupe (`enqueue_or_merge_audio_job`, matching `1f` `F-02`, `C4`)**: Before enqueuing `fetch_audio`, checks if a `transcribe_audio` job is already `queued` or `running` for `item_id`: if `queued`, merges `chain_entry_ids`/`ground_all_entries` into that `transcribe_audio` job and bumps priority to `10` (avoiding a redundant `fetch_audio`); if `running` and `force=True`, sets `rerun_requested = True` on it; if `running` and `force=False`, merges `chain_entry_ids`/`ground_all_entries` and returns its `job_id`. Otherwise, merges into any active `fetch_audio` job (union of `chain_entry_ids`, OR of `force_transcribe` / `ground_all_entries`) or inserts a fresh `fetch_audio` job.
+  - **Atomic payload merge & active-stage dedupe (`enqueue_or_merge_audio_job`, matching `1f` `F-02`, `C4`, `ID-13`)**: Before enqueuing `fetch_audio`, checks if a `transcribe_audio` job is already `queued` or `running` for `item_id`: if `queued`, merges `chain_entry_ids`/`ground_all_entries` into that `transcribe_audio` job and bumps priority to `10` (avoiding a redundant `fetch_audio`); if `running` and `force=True`, delegates to the existing `enqueue_or_mark_rerun(...)` (`jobs/queue.py`) helper so a rerun is scheduled once the running job closes; if `running` and `force=False`, merges `chain_entry_ids`/`ground_all_entries` and returns its `job_id`. Otherwise, merges into any active `fetch_audio` job (union of `chain_entry_ids`, OR of `force_transcribe` / `ground_all_entries`) or inserts a fresh `fetch_audio` job.
 - **Execution flow (zero DB locks across network I/O, `C1`)**:
-  - **Step 1 (Short read tx)**: Load `Item`, `Feed`, `AppSettings`, `AudioAsset`. Validate `item.enclosure_url`, `app_settings.audio_enabled`, `feed.audio_policy.mode != "off"`. Compute effective `max_bytes`, `stall_timeout`, `wall_timeout`, and `fetch_url = strip_analytics_prefixes(item.enclosure_url, app_settings.audio_analytics_prefixes)`.
-  - **Cache-hit fast path**: If `AudioAsset` has `cache_status == "present"` and `storage_path` exists on disk with matching file size and `enclosure_url == item.enclosure_url` and `not force_refetch`: touch `last_accessed_at = now()`, enqueue `transcribe_audio` (`priority = 10`, forwarding `chain_entry_ids`/`ground_all_entries`), record `stage_metrics(job_type="fetch_audio", status="ok", outcome="cache_hit", audio_bytes=asset.bytes)`, complete job atomically!
+  - **Step 1 (Short read tx)**: Load `Item`, `Feed`, `AppSettings`, `AudioAsset`. Validate `item.enclosure_url`, `app_settings.audio_enabled`, `feed.audio_policy.mode != "off"`. If any check fails (e.g., disabled or enclosure removed while queued), transition `item.transcript_status` per §5.6 (`ready` if an existing `is_current` transcript exists, else `failed` with short reason), emit `SyncEvent("item", item_id, "upsert")`, and complete cleanly (`ID-03`). Otherwise compute effective `max_bytes`, `stall_timeout`, `wall_timeout`, and `fetch_url = strip_analytics_prefixes(item.enclosure_url, app_settings.audio_analytics_prefixes)`.
+  - **Cache-hit fast path**: If `AudioAsset` has `cache_status == "present"` and `storage_path` exists on disk with matching file size and `enclosure_url == item.enclosure_url` and `not force_refetch`: touch `last_accessed_at = now()`, set `item.transcript_status = "queued"`, enqueue `transcribe_audio` (`priority = 10`, forwarding `chain_entry_ids`/`ground_all_entries`), record `stage_metrics(job_type="fetch_audio", status="ok", outcome="cache_hit", audio_bytes=asset.bytes)`, emit `SyncEvent` if status changed, and complete job atomically!
   - **Step 2 (Short write tx, `C10`)**: Lock `Item FOR UPDATE`, set `item.transcript_status = "downloading"`, `item.transcript_error = None`, upsert `audio_assets(cache_status="downloading", enclosure_url=..., fetch_url=...)`, emit `SyncEvent("item", item_id, "upsert")`, commit.
   - **Step 3 (Disk check + streaming download, ZERO DB tx open)**:
     - Call `ensure_free_space_for_download(...)`.
     - Enforce `DomainRateLimiter` politeness on target host.
-    - Stream via `SafeHttpClient.fetch_to_file(fetch_url, tmp_path, max_bytes=..., total_timeout=..., stall_timeout=..., allowed_media_types=AUDIO_ALLOWED_MEDIA_TYPES, sniff_audio_magic=True)`.
+    - Stream via `SafeHttpClient.fetch_to_file(fetch_url, tmp_path, max_bytes=..., total_timeout=..., stall_timeout=..., allowed_media_types=AUDIO_ALLOWED_MEDIA_TYPES, sniff_audio_magic=True, free_space_check_fn=...)` (`ID-07`).
     - Atomically `os.replace(tmp_path, cache_dir / f"{item_id}.{ext}")` (`mp3` | `m4a` | `ogg`).
-  - **Step 4 (Short commit tx, `C1` stale-read re-check, `C10`)**:
-    - Lock `Item FOR UPDATE`; verify `item.enclosure_url` didn't change mid-download (if changed, unlink file and re-enqueue).
+  - **Step 4 (Short commit tx, `C1` stale-read re-check, `C10`, `ID-13`)**:
+    - Lock `Item FOR UPDATE`; verify `item.enclosure_url` didn't change mid-download (if cleared, unlink file and transition status per §5.6; if changed to a new URL, unlink file, set `transcript_status = "queued"`, and re-enqueue `fetch_audio`).
     - Update `AudioAsset` (`cache_status = "present"`, `storage_path`, `final_url`, `bytes`, `sha256`, `container`, `content_type`, `downloaded_at = db_now`, `last_accessed_at = db_now`, `error_message = None`).
-    - Keep `item.transcript_status = "queued"` (ready for `transcribe_audio`), enqueue `transcribe_audio` (`dedupe_key = f"item:{item_id}"`, `priority = 10`, forwarding `chain_entry_ids` & `ground_all_entries`), record `stage_metrics(job_type="fetch_audio", status="ok", audio_bytes=res.bytes_written)`, fenced-complete `fetch_audio`, emit `SyncEvent("item", item_id, "upsert")`, commit.
+    - **Set** `item.transcript_status = "queued"` (transitioning from `"downloading"` to queued for `transcribe_audio`, `ID-13`), enqueue `transcribe_audio` (`dedupe_key = f"item:{item_id}"`, `priority = 10`, forwarding `chain_entry_ids`, `ground_all_entries`, and `refetch_attempts`), record `stage_metrics(job_type="fetch_audio", status="ok", audio_bytes=res.bytes_written)`, fenced-complete `fetch_audio`, emit `SyncEvent("item", item_id, "upsert")`, commit.
     - Post-commit: run `evict_audio_cache(...)` if cache now exceeds cap.
   - **Error classification**:
-    - Permanent/guardrail errors (`SSRFBlockedError`, `UnsupportedMediaTypeError`, `ResponseTooLargeError`, `UnsupportedEncodingError`, `AudioDiskSpaceError`, HTTP `401`/`403`/`404`/`410`) → `permanent = True` fast fail: update `AudioAsset(cache_status="failed", error_message=...)`, set `item.transcript_status = "failed"`, `item.transcript_error = sanitize_error_summary(...)` (preserving any existing `is_current` transcript in `item_transcripts`!), emit `SyncEvent("item", item_id, "upsert")`.
-    - Transient errors (`SafeHttpTimeoutError`, `SSRFConnectionError`, HTTP `429`/`5xx`) → retry up to `max_attempts = 3` with exponential backoff; on final dead-letter, mark `transcript_status = "failed"`.
+    - Permanent/guardrail errors (`SSRFBlockedError`, `UnsupportedMediaTypeError`, `ResponseTooLargeError`, `UnsupportedEncodingError`, `AudioDiskSpaceError`, HTTP `401`/`403`/`404`/`410`) → `permanent = True` fast fail: update `AudioAsset(cache_status="failed", error_message=...)`, set `item.transcript_status = "failed"`, `item.transcript_error = sanitize_error_summary(...)` (preserving any existing `is_current` transcript in `item_transcripts`), emit `SyncEvent("item", item_id, "upsert")`.
+    - Transient errors (`SafeHttpTimeoutError`, `SSRFConnectionError`, HTTP `429`/`5xx`) → retry up to `max_attempts = 3` with exponential backoff (setting `transcript_status = "queued"` while retries remain); on final dead-letter, mark `transcript_status = "failed"`.
 
 ### 5.4 `TranscriberAdapter` (`FR-AUD-05`, `NFR-SEC-05`, `T8`)
 New critical module: **`backend/src/smartrss/audio/transcriber.py`** (`>= 90%` coverage).
@@ -524,10 +543,10 @@ New critical module: **`backend/src/smartrss/audio/transcriber.py`** (`>= 90%` c
     - `503` + `{"status": "loading model"}` → `status = "loading"`.
     - Network error / timeout / unexpected status → `status = "unreachable"`.
     - Cached for `TRANSCRIBER_HEALTH_CACHE_SECONDS` (`30 s`); never writes to DB (`C6`).
-  - **Inference call (`transcribe_wav(wav_path, *, language, vad_enabled, wall_timeout_seconds, audio_duration_s)`)**:
-    - For `audio_duration_s <= MAX_SINGLE_REQUEST_SECONDS` (`7200 s` = 120 min): sends 1 streaming `POST {TRANSCRIBER_BASE_URL}/inference`.
-    - For `audio_duration_s > MAX_SINGLE_REQUEST_SECONDS` (`1i-Q4`): slices the 16 kHz mono PCM WAV sequentially into `3600 s` (60 min) chunks (zero re-encoding — pure PCM byte slicing with a 44-byte WAV header!), posts each chunk, and offsets returned segment `start_ms`/`end_ms` by `chunk_idx * 3_600_000`.
-    - **Streaming multipart generator**: computes exact `Content-Length` upfront and streams the WAV file in `64 KiB` chunks (`httpx.AsyncByteStream`), keeping worker RAM `< 256 KiB`.
+  - **Inference call (`transcribe_wav(wav_path, *, language, vad_enabled, wall_timeout_seconds, audio_duration_s)`, `ID-01`, `ID-05`, `1i-Q4`)**:
+    - **Single-shot request for ALL durations** up to `audio_max_duration_minutes` (owner decision `1i-Q4`, `ID-05`: `whisper-server`'s `600 s` `read_timeout`/`write_timeout` in `server.cpp:66-67` are cpp-httplib per-socket-op timeouts and do not interrupt inference; single-shot avoids chunk-seam artifacts).
+    - **Duration-derived request read timeout (`ID-01`)**: `effective_read_timeout = min(wall_timeout_seconds, max(180.0, audio_duration_s * 1.5))`, with separate `connect = 10.0 s` and `write = 60.0 s` timeouts so connect/upload failures are cleanly distinguishable from post-upload inference read timeouts!
+    - **Streaming multipart generator**: computes exact `Content-Length` upfront and streams the WAV file in `64 KiB` chunks (`httpx.AsyncByteStream`), tracking an `upload_completed: bool` flag once the final boundary chunk is yielded, keeping worker RAM `< 256 KiB`.
     - **Multipart form fields sent**:
       - `file`: `audio.wav` (`audio/wav`)
       - `response_format`: `"verbose_json"`
@@ -548,36 +567,40 @@ New critical module: **`backend/src/smartrss/audio/transcriber.py`** (`>= 90%` c
         - `"high_no_speech_ratio"`: `> 50%` of segments report `no_speech_prob >= 0.85`.
         - `"low_word_density"`: `audio_duration_s >= 60` and `< 20` words/min.
         - `"truncated"`: hit segment or char cap.
-- **Exception hierarchy**:
+- **Exception hierarchy (split timeout classification, `ID-01`)**:
   - **Class 1 (Slot-level / Outage / Config — release WITHOUT consuming attempt, open `transcriber_breaker`, NEVER dead-letter)**:
     - `TranscriberUnconfiguredError` (`TRANSCRIBER_BASE_URL` empty)
-    - `TranscriberUnavailableError` (connect error, read/write timeout, HTTP `502`/`503`/`504`/`429`)
+    - `TranscriberUnavailableError` (connect error, connect/write timeout before upload completes, post-upload read timeout ONLY when follow-up `GET /health` is unreachable/loading, HTTP `502`/`503`/`504`/`429`)
     - `TranscriberAuthError` (HTTP `401`/`403`)
     - `TranscriberConfigError` (e.g. `audio_vad_enabled=True` when `not TRANSCRIBER_VAD_AVAILABLE`, or `500` `"failed to process audio"` repeating across 2 distinct items / in half-open, `L7`/`L8`)
-  - **Class 2 (Item-deterministic — fail this item only, keep breaker closed, preserve prior transcript)**:
+  - **Class 2 (Item-deterministic — fail this item only, keep breaker CLOSED, preserve prior transcript)**:
+    - `TranscriberItemTimeoutError` (**post-upload read timeout while follow-up `GET /health` returns `200 ok`** — fast-fails item with `"Transcription took longer than {N} s"` without reopening `transcriber_breaker`, `ID-01`!)
     - `TranscriberBadAudioError` (HTTP `400` `"failed to read audio data"` on a single corrupt file, or invalid/empty response JSON, or response `> 32 MiB`)
-    - `AudioDecodeGuardrailError` (unsupported codec/container or duration `> audio_max_duration_minutes`)
+    - `AudioDecodeGuardrailError` (unsupported codec/container, seccomp/decode failure, or duration `> audio_max_duration_minutes`)
+    - `AudioDiskSpaceError` (free-space floor violated prior to decode, `ID-07`)
 
 ### 5.5 `transcribe_audio` Stage Inside `LOCK_LLM_SLOT` (`FR-AUD-05`, `DP-4`, `L7`–`L10`, `C12`)
 New critical module: **`backend/src/smartrss/worker/stages/transcribe_audio.py`** (`>= 90%` coverage), wired into `backend/src/smartrss/worker/llm_slot.py`:
 
-- **Slot integration (`LOCK_LLM_SLOT`)**:
-  - `LLM_JOB_TYPES` becomes: `("cluster_item", "enrich_digest_entry", "refresh_digest_coverage", "transcribe_audio", "enrich_item")`.
+- **Slot integration (`LOCK_LLM_SLOT`, `ID-04`)**:
+  - `LLM_JOB_TYPES` becomes: `("cluster_item", "enrich_digest_entry", "refresh_digest_coverage", "transcribe_audio", "ground_digest_transcript", "enrich_item")`.
   - Transcription runs at `priority = 10` (interactive), competing fairly by `(priority ASC, run_after ASC, id ASC)` inside the single concurrency-1 GPU slot so it NEVER overlaps Ollama/`llama.cpp` inference (`X-A2`, `NFR-LLM-01`).
   - **Independent breaker (`transcriber_breaker`)**:
     - Maintained separately from `chat_breaker` and `embed_breaker` inside `run_llm_daemon_loop` and `run_llm_once_slot`.
     - When `transcriber_breaker.is_open`, `"transcribe_audio"` is omitted from the `claim_next_job(job_types=...)` filter until `now_mono >= transcriber_breaker.next_probe_mono` (`L9` — zero head-of-queue spinning, zero blocking of `enrich_item`/`cluster_item`!).
     - When probe time arrives, `transcriber.check_health(force=True)` moves `transcriber_breaker` to **half-open** (`L7`); only a real trial transcription succeeding clears `transcriber_unavailable_since` and closes the breaker!
-    - **Poison-trial guard (`L10`)**: If the same item fails in half-open while `GET /health` passes and returns a `400`/decode error (or the same item fails twice consecutively on a `500` while `/health` passes), attribute the failure to that item (Class 2) rather than wedging the breaker forever.
+    - **Poison-trial guard (`L10`, `ID-01`)**: If the trial item fails in half-open while `GET /health` passes — whether via `400`/decode error, **post-upload read timeout (`TranscriberItemTimeoutError`)**, or repeated `500` on the same item — attribute the failure to that item (Class 2), keep the breaker **closed** (clearing `half_open` without opening), and let subsequent queued items run immediately!
 - **Execution flow**:
-  - **Step 1 (Short read tx)**: Load `Item`, `Feed`, `AppSettings`, `AudioAsset`. If `not app_settings.audio_enabled` or `feed.audio_policy.mode == "off"`, skip & complete cleanly. If `AudioAsset` is missing or file vanished from disk, re-enqueue `fetch_audio` and complete cleanly.
+  - **Step 1 (Short read tx, `ID-03`, `ID-08`)**: Load `Item`, `Feed`, `AppSettings`, `AudioAsset`.
+    - If `not app_settings.audio_enabled` or `feed.audio_policy.mode == "off"` or `item.enclosure_url is None`: transition `item.transcript_status` per §5.6 (`ready` if an `is_current` transcript exists, else `failed` with short reason), emit `SyncEvent("item", item_id, "upsert")`, and complete cleanly (`ID-03`).
+    - If `AudioAsset` is missing or file vanished from disk: if `int(payload.get("refetch_attempts", 0)) < MAX_VANISHED_FILE_REFETCHES` (`1`), keep `transcript_status = "queued"`, re-enqueue `fetch_audio` with `refetch_attempts = 1`, and complete cleanly; if already re-fetched once, fail cleanly per §5.6 (`"Audio file unavailable in cache"`, preventing any infinite re-fetch loop, `ID-08`).
   - **Step 2 (Short write tx, `C10`)**: Lock `Item FOR UPDATE`, set `item.transcript_status = "transcribing"`, `item.transcript_error = None`, emit `SyncEvent("item", item_id, "upsert")`, commit.
-  - **Step 3 (Isolated decode + streaming transcription, ZERO DB tx open, heartbeat every 30 s, lease `180 s`)**:
+  - **Step 3 (Isolated decode + streaming transcription, ZERO DB tx open, heartbeat every 30 s, `DEFAULT_LLM_LEASE_SECONDS = 300 s`, `ID-13`)**:
     - Pre-check `if app_settings.audio_vad_enabled and not settings.transcriber_vad_available: raise TranscriberConfigError(...)`.
-    - Call `decode_audio_isolated(cached_path, work_wav_path, max_duration_seconds=eff_max_duration_s, ...)` under `_get_heavy_semaphore()`.
-    - Call `transcriber.transcribe_wav(work_wav_path, language=eff_lang, vad_enabled=app_settings.audio_vad_enabled, wall_timeout_seconds=app_settings.audio_transcribe_wall_seconds, audio_duration_s=decode_res.duration_s)`.
+    - Call `decode_audio_isolated(cached_path, work_wav_path, max_duration_seconds=eff_max_duration_s, floor_bytes=eff_floor_bytes, ...)` under `_get_heavy_semaphore()` (enforcing seccomp-BPF `ID-02`, duration-scaled CPU/wall limits `ID-06`, and pre-decode WAV free-space floor `ID-07`).
+    - Call `transcriber.transcribe_wav(work_wav_path, language=eff_lang, vad_enabled=app_settings.audio_vad_enabled, wall_timeout_seconds=app_settings.audio_transcribe_wall_seconds, audio_duration_s=decode_res.duration_s)` (single-shot per `ID-05`/`1i-Q4`; splits connect vs post-upload read timeout per `ID-01`).
     - Always unlink `work_wav_path` in `finally:`!
-    - On `asyncio.CancelledError` (`SIGTERM`, `L2`): `httpx` closes the HTTP socket immediately (triggering `whisper-server`'s `abort_callback` in `server.cpp:997` to halt GPU inference!), unlinks `work_wav_path`, and releases the job lease cleanly!
+    - On `asyncio.CancelledError` (`SIGTERM`, `L2`): `httpx` closes the HTTP socket immediately (triggering `whisper-server`'s `abort_callback` in `server.cpp:997` to halt GPU inference!), unlinks `work_wav_path`, resets `item.transcript_status = "queued"`, and releases the job lease cleanly!
   - **Step 4 (Short commit tx, `C10`)**:
     - Lock `Item FOR UPDATE`.
     - Update `AudioAsset` (`duration_s`, `codec`, `last_accessed_at = db_now`).
@@ -585,12 +608,37 @@ New critical module: **`backend/src/smartrss/worker/stages/transcribe_audio.py`*
     - Update `item.transcript_status = "ready"`, `item.transcript_error = None`.
     - Rebuild `item.search_vector` (`D7`, including the new transcript text!).
     - Record `stage_metrics(job_type="transcribe_audio", status="ok", model_name=model, duration_ms=wall_ms, audio_bytes=asset.bytes, audio_duration_s=duration_s, audio_realtime_factor=round((wall_ms/1000.0)/duration_s, 4))`.
-    - **Chain digest grounding (§6)**: If the item has a current `ItemEnrichment` with timestamped non-sponsored `digest_entries`:
-      - Enqueue priority-10 `ground_digest_transcript` (when `ground_all_entries=True` or `chain_entry_ids` present per `1i-Q3`) and/or `enrich_digest_entry` for any specific `chain_entry_ids` that also have fetched `research_sources`!
+    - **Chain digest grounding (§6, `1i-Q3` Option A)**: If the item has a current `ItemEnrichment` with timestamped non-sponsored `digest_entries`:
+      - Enqueue priority-10 `ground_digest_transcript` (when `ground_all_entries=True` or `chain_entry_ids` present per `1i-Q3`) and `enrich_digest_entry` for any specific `chain_entry_ids` that also have fetched `research_sources`!
     - Fenced-complete `transcribe_audio`, emit `SyncEvent("item", item_id, "upsert")`, commit.
-    - Post-commit: if effective `keep_audio_days == 0` and `not item.is_starred`, immediately evict the cached audio file (`FR-AUD-04`).
+    - Post-commit: if `(effective keep_audio_days == 0 OR item.state == "expired") and not item.is_starred`, immediately evict the cached audio file (`FR-AUD-04`, `ID-08`).
 - **On Class 1 outage release**: `release_job_without_attempt(...)` + short write tx updating `item.transcript_status = "queued"`, `item.transcript_error = "Transcriber unavailable; retrying automatically"` (never `'failed'`, never stuck on `'transcribing'`, `C12`).
 - **Reaper hook (`C12`, `X-03`)**: Extend `reap_stale_leases` handling in `worker/runner.py` with `handle_reaped_audio_dead_letter(session_factory, item_id, job_type)` so a dead-lettered `fetch_audio`/`transcribe_audio` job always transitions `items.transcript_status = "failed"` (preserving any prior transcript) and emits `SyncEvent("item", item_id, "upsert")`.
+
+### 5.6 Exhaustive `items.transcript_status` Transition Table (`ID-03`, `C12`)
+**Universal Invariant**: *`items.transcript_status IN ('queued', 'downloading', 'transcribing')` **if and only if** an active (`status IN ('queued', 'running')`) `fetch_audio` or `transcribe_audio` job exists for `item_id`.* Every exit path enforces this under `Item FOR UPDATE` and emits `SyncEvent("item", item_id, "upsert")` whenever `transcript_status` or `transcript_error` changes:
+
+| Event / Stage Exit Path | Follow-Up Audio Job? | Resulting `transcript_status` | Resulting `transcript_error` | Prior `item_transcripts` |
+| :--- | :--- | :--- | :--- | :--- |
+| Item ingested (no publisher transcript) | No | `'none'` | `NULL` | None |
+| Publisher transcript parsed (`poll_feed` / `extract_content` / `reprocess` / API) | No | `'ready'` | `NULL` | Replaced (never clobbers `local`) |
+| `POST /items/{id}/transcribe` or Dig Deeper enqueues `fetch_audio` | Yes (`fetch_audio`) | `'queued'` | `NULL` | Preserved |
+| `fetch_audio` Step 1 skipped (`audio_enabled=False`, `policy='off'`, or `enclosure_url` removed) | No | `'ready'` if current transcript exists, else `'failed'` | Short reason (e.g. `"Audio disabled for this feed"`) | Preserved |
+| `fetch_audio` Step 1 cache hit → enqueues `transcribe_audio` | Yes (`transcribe_audio`) | `'queued'` | `NULL` | Preserved |
+| `fetch_audio` Step 2 starts network download | Active (`fetch_audio`) | `'downloading'` | `NULL` | Preserved |
+| `fetch_audio` Step 4 succeeds → enqueues `transcribe_audio` | Yes (`transcribe_audio`) | `'queued'` | `NULL` | Preserved |
+| `fetch_audio` Step 4 `enclosure_url` changed mid-download → re-enqueues `fetch_audio` | Yes (`fetch_audio`) | `'queued'` | `NULL` | Preserved |
+| `fetch_audio` Step 4 `enclosure_url` became `NULL` mid-download | No | `'ready'` if current transcript exists, else `'failed'` | `"Audio enclosure removed"` | Preserved |
+| `fetch_audio` transient retry (attempts < max) | Yes (`fetch_audio` queued) | `'queued'` | Short retry reason | Preserved |
+| `fetch_audio` permanent fail or final dead-letter | No | `'failed'` | Sanitized error | Preserved (`has_transcript` stays `True` if existed) |
+| `transcribe_audio` Step 1 skipped (`audio_enabled=False`, `policy='off'`, or `enclosure_url` removed) | No | `'ready'` if current transcript exists, else `'failed'` | Short reason | Preserved |
+| `transcribe_audio` Step 1 missing file & `refetch_attempts < 1` | Yes (`fetch_audio`) | `'queued'` | `NULL` | Preserved |
+| `transcribe_audio` Step 1 missing file & `refetch_attempts >= 1` | No | `'failed'` | `"Audio file unavailable in cache"` | Preserved |
+| `transcribe_audio` Step 2 starts decode + inference | Active (`transcribe_audio`) | `'transcribing'` | `NULL` | Preserved |
+| `transcribe_audio` Class-1 outage release or `SIGTERM` release | Yes (`transcribe_audio` queued) | `'queued'` | `"Transcriber unavailable; retrying automatically"` (or `NULL` on shutdown) | Preserved |
+| `transcribe_audio` Class-2 item fail (incl. `TranscriberItemTimeoutError`, decode guardrail, disk floor) or Class-3 final dead-letter | No | `'failed'` | Sanitized error (e.g. `"Transcription took longer than 900 s"`) | Preserved |
+| `transcribe_audio` Step 4 succeeds | No | `'ready'` | `NULL` | Old `is_current=FALSE`; new `is_current=TRUE` |
+| `reap_stale_leases` dead-letters `fetch_audio` or `transcribe_audio` | No | `'failed'` | `"Worker lease expired after max attempts"` | Preserved |
 
 ---
 
@@ -623,12 +671,19 @@ Implement `TranscriptDigestSource` (conforming to `1h`'s `DigestTextSource` prot
     - If a digest/podcast item is enriched for the *very first time* and already has a publisher transcript while `digest_transcript_tiers == False`, `enrich_item` first scores headline-based tiers (1 fast 12-entry batch, ~2 s) and then rewrites timestamped gists from transcript windows preserving those headline tiers — ensuring `FR-AUD-10` holds universally.
   - When `app_settings.digest_transcript_tiers` is **`True`**:
     - Updates `relevance_tier` and `relevance_rationale` alongside `gist` from the transcript-grounded batch output.
-- **Dedicated `ground_digest_transcript` stage** (in `enrich_digest_entry.py`, inside `LOCK_LLM_SLOT`):
+- **Dedicated `ground_digest_transcript` stage & commit-time fence (in `enrich_digest_entry.py`, inside `LLM_JOB_TYPES` / `LOCK_LLM_SLOT`, `ID-04`, `ID-09`, `C1`)**:
   - `dedupe_key = f"item:{item_id}"`, `priority = 10`, `max_attempts = 3`.
-  - Loads current `ItemEnrichment.digest_entries` + current `ItemTranscript.segments` + `AppSettings`.
-  - Rewrites only non-sponsored timestamped entries in batches of `4`, respecting `digest_transcript_tiers` and preserving all non-timestamped entries, `also_in_feeds`, and any `research_context` (`HD-02`).
-  - Commits under `Item` `FOR UPDATE`, rebuilds `items.search_vector` (`D7`), records `stage_metrics(job_type="ground_digest_transcript", ...)`, emits `SyncEvent("item", item_id, "upsert")` (`D2`), and fenced-completes the job.
-  - Also update `carry_forward_entry_research` in `domain/digest.py` so a later full `enrich_item` preserves transcript-grounded gists (`gist_source == "transcript"`) when a current transcript exists (or re-runs `TranscriptDigestSource` directly during `enrich_item`!).
+  - **Step 1 (Short read tx)**: Snapshot `target_enrichment_id = cur_enr.id`, `target_transcript_id = cur_transcript.id`, `app_settings`, and the timestamped non-sponsored entries + sliced transcript windows.
+  - **Step 2 (LLM I/O, zero DB locks held)**: Rewrite timestamped entries in batches of `4`.
+  - **Step 3 (Fenced commit under `Item FOR UPDATE`, `C1`, `HD-02`, `ID-09`)**:
+    - Re-read the **commit-time** current `ItemEnrichment` (`WHERE item_id = :id AND is_current = TRUE`) and current `ItemTranscript`.
+    - If `cur_enr is None` or `cur_enr.id != target_enrichment_id` (replaced by a concurrent `enrich_item` / `reprocess-digest`), **skip writing cleanly** and complete the job (avoiding stale overwrites).
+    - Otherwise, merge by `entry_id` onto the fresh commit-time `cur_enr.digest_entries`:
+      - Update ONLY `gist`, `text_source = "transcript"`, `gist_source = "transcript"` (plus `relevance_tier`/`relevance_rationale` ONLY when commit-time `digest_transcript_tiers = True`) for entries whose `entry_id` still exists in commit-time `digest_entries` AND whose commit-time `gist_source != "dig_deeper"` (preserving any concurrent per-entry Dig Deeper article-grounded `gist` and `research_context` committed while the LLM ran!).
+      - Drop rewrites for any `entry_id` no longer present; leave non-timestamped entries and `also_in_feeds` untouched.
+    - Rebuild `items.search_vector` (`D7`), record `stage_metrics(job_type="ground_digest_transcript", ...)`, emit `SyncEvent("item", item_id, "upsert")` (`D2`), and fenced-complete the job.
+- **Unambiguous carry-forward rule during full `enrich_item` (`ID-09`)**:
+  - Whenever full `enrich_item` (or `reprocess-digest`) runs on a `digest`/`podcast` item and a current `item_transcripts` row already exists, `enrich_item` **always runs `TranscriptDigestSource` directly** on timestamped non-sponsored entries against the active prompt/profile/feed-instructions (respecting `digest_transcript_tiers` tier lock) — so Re-enrich and prompt/profile edits always refresh transcript gists deterministically rather than freezing old ones. `carry_forward_entry_research` continues to preserve `gist_source == "dig_deeper"` and `research_context` (`HD-02`) unchanged.
 
 ### 6.3 Per-Entry Dig Deeper on Podcast Entries (`FR-AUD-07`, `DP-5`)
 Extend `POST /api/v1/items/{item_id}/entries/{entry_id}/research` and `enrich_digest_entry.py`:
@@ -684,7 +739,9 @@ Extend `smartrss/domain/evaluation.py` and `smartrss/llm/eval_runner.py` (both c
   - New optional query parameter: `has_transcript: bool | None = Query(default=None)`.
     - `has_transcript=true` → `EXISTS (SELECT 1 FROM item_transcripts it WHERE it.item_id = items.id AND it.is_current = TRUE)`.
     - `has_transcript=false` → `NOT EXISTS (...)`.
-  - **Transcript snippets**: When `cleaned_q` is set and a matched item on the page has a current transcript, batch-load a bounded transcript slice (`left(ItemTranscript.text, 64_000)`) and append it to `prepare_headline_input(...)` so `ts_headline` produces highlighted XSS-safe `SnippetFragmentDTO[][]` snippets even when the query matched only spoken words!
+  - **Transcript snippets & duplication note (`ID-12`)**:
+    - For `source = "publisher"` items whose `raw_summary` already contains the transcript, we explicitly accept the weight-`'C'`/`'D'` overlap in `items.search_vector`: PostgreSQL `tsvector` deduplicates lexemes (retaining the single highest weight `'C'`), so index overhead is negligible while avoiding brittle HTML stripping heuristics.
+    - When `cleaned_q` is set and a matched item on the page has a current transcript, batch-load a bounded transcript slice (`left(ItemTranscript.text, MAX_HEADLINE_TRANSCRIPT_CHARS)` where **`MAX_HEADLINE_TRANSCRIPT_CHARS = 32_768`**) and feed it to `ts_headline` ONLY when the title/summary/body snippet returned no highlighted match — keeping page search latency fast (`1i-T13` measures and asserts page latency over 20 × 200 KB transcript hits on real PG16).
   - Hydrate `transcript: ItemTranscriptSummaryDTO | None` on `SearchItemDTO` (batch-loaded, zero N+1).
 
 ### 7.2 REST API Endpoints (Online-Only Unless Noted)
@@ -724,13 +781,16 @@ Extend `smartrss/domain/evaluation.py` and `smartrss/llm/eval_runner.py` (both c
   - `smartrss audio config get [--json]` / `smartrss audio config set <key> <value>`: inspects effective values + provenance and updates Level-2 settings with exact range & ceiling validation (`FR-AUD-09`).
   - `smartrss audio evict [--dry-run]`: runs audio cache eviction sweep and prints reclaimed bytes/files.
   - `smartrss feeds add --audio-mode off|on_demand [--audio-language en] [--audio-keep-days N]` & `smartrss feeds set-audio <feed_id> [--mode ...] [--language ...] [--keep-audio-days ...]`.
-  - `smartrss worker run-once --stage audio` (runs `fetch_audio`, `transcribe_audio`, `ground_digest_transcript`; `"all"` includes audio stages too).
+  - `smartrss worker run-once --stage audio`: adds `"audio": ("fetch_audio", "transcribe_audio", "ground_digest_transcript")` to `STAGE_TO_JOB_TYPES` (and `"all"` = `IO_JOB_TYPES + LLM_JOB_TYPES`); `run-once` splits selected job types across the I/O pool (`IO_JOB_TYPES`) and LLM slot (`LLM_JOB_TYPES`) automatically (`ID-04`).
   - `smartrss eval digest-export|digest-rate|digest-run` (§6.4).
-- **Host Transcriber Pinning & Systemd Unit (`NFR-OPS-03`, `DP-15`)**:
+- **Host Transcriber Pinning & Systemd Unit (`NFR-OPS-03`, `DP-15`, `ID-11`)**:
   - Pinned upstream build: `whisper.cpp` commit **`2747e205`** (`mev_ryzen495`, base `19788774`).
   - Pinned model files documented with SHA-256 checksums: `ggml-large-v3-turbo-q8_0.bin` and `ggml-silero-v6.2.0.bin`.
   - New systemd user unit `deploy/systemd/smartrss-whisper.service` + `deploy/systemd/smartrss-whisper.env.example` (mirroring `deploy/systemd/smartrss-client.service`):
-    - Binds to `WHISPER_HOST=172.17.0.1`, `WHISPER_PORT=8178` (never `0.0.0.0`), passes `--model`, `--vad-model`, `-t 8`, explicitly **omits** `--convert`.
+    - Binds to `WHISPER_HOST=172.17.0.1`, `WHISPER_PORT=8178` (never `0.0.0.0`, owner `1i-Q1`).
+    - Passes `--public %h/.local/share/smartrss/whisper-empty` (mode-`0700` empty directory created by setup so `examples/server/public` is never served, `ID-11`), `--model`, `--vad-model`, `-t 8`, and explicitly **omits** `--convert`.
+    - Sets `Restart=on-failure`, `RestartSec=5`, `StartLimitIntervalSec=120`, `StartLimitBurst=10` (recovering cleanly from both `/load` `exit(1)` crashes and boot ordering before `docker0` is created, `ID-11`).
+    - Documents that `whisper-server` has no built-in HTTP auth (`TRANSCRIBER_API_KEY` applies only behind an operator reverse proxy).
   - `scripts/setup-server.sh` (`make setup`):
     - Adds non-fatal `docker compose exec -T api smartrss audio health || true` alongside `smartrss llm health || true`.
     - Adds optional `--install-whisper-service` flag (and `make install-whisper` target) to render & enable `~/.config/systemd/user/smartrss-whisper.service` (without unattended `sudo`, preserving `NFR-OPS-02`).
@@ -771,9 +831,9 @@ Extend `frontend/src/db/schema.ts`:
 - **Cache bounds**: When saving an opened transcript into `db.transcripts`, evict oldest `cached_at` rows beyond `MAX_CLIENT_CACHED_TRANSCRIPTS = 50`. When `SyncEngine` evicts old items from `db.items`, delete corresponding `db.transcripts` rows in the same transaction. Include `db.transcripts` in `clearAllLocalData()`.
 - **Offline `feed_set_field` overlay (`B1`)**: Extend `reconciliation.ts` and `outbox.ts` so `audio_policy.mode`, `audio_policy.language`, and `audio_policy.keep_audio_days` fold purely onto `feeds_base` (`base ⊕ fold(outbox)`), rolling back cleanly if a push is rejected (e.g., `above_ceiling`).
 
-### 8.2 Detached Local Search (`FR-AUD-08`)
+### 8.2 Detached Local Search (`FR-AUD-08`, `ID-12`)
 Extend `frontend/src/search/localSearch.ts` (critical/core frontend module):
-- Add `transcript_text: string` field to `IndexedDoc` (weighted below `title`/`tldr`/`digest_text`, matching server `'D'` weight).
+- Add `transcript_text: string` field to `IndexedDoc` (weighted below `title`/`tldr`/`digest_text`, matching server `'D'` weight), capped per item at **`MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS = 100_000`** (`~16k` words, bounding total in-memory MiniSearch transcript text across 50 cached items to `<= 5 MB` so startup rehydration stays fast while keeping full `segments` in Dexie for reading, `ID-12`).
 - Hydrate `transcript_text` ONLY from `db.transcripts` (items the owner has opened). Re-index an item in MiniSearch immediately when its transcript is fetched & cached!
 - Support `has_transcript?: boolean | null` filter in `LocalSearchFilters` (evaluated against synced `item.transcript?.has_transcript === true`).
 - When detached (`!isOnline`), search UI displays a clear banner/note:
@@ -802,15 +862,16 @@ Extend `frontend/src/search/localSearch.ts` (critical/core frontend module):
 
 ## 9. Verification & Test Plan (`T2`, `T3`, `T8`, `T9`)
 
-### 9.1 Critical Modules Added to `scripts/check-critical-coverage.py` (`>= 90%` Branch+Line Gate)
-Add the following 7 modules in the same commit as implementation:
+### 9.1 Critical Modules Added to `scripts/check-critical-coverage.py` (`>= 90%` Branch+Line Gate, `ID-13`)
+Add the following **8** modules in the same commit as implementation:
 1. `src/smartrss/domain/audio.py` *(analytics prefix stripping, audio policy validation/LWW ranks, quality flag detection, transcript window slicing)*
 2. `src/smartrss/domain/audio_config.py` *(three-level settings registry, range/ceiling validation, effective-value provenance)*
 3. `src/smartrss/domain/audio_transcript.py` *(publisher transcript HTML parser & validator)*
-4. `src/smartrss/extract/audio_ops.py` *(magic-byte sniffing, `ffprobe` allow-list validation, `ffmpeg` argv builder, WAV verification)*
+4. `src/smartrss/extract/audio_ops.py` *(magic-byte sniffing, seccomp-BPF builder, duration-scaled CPU/wall limits, `ffprobe` allow-list validation, `ffmpeg` argv builder, WAV verification)*
 5. `src/smartrss/audio/cache.py` *(free-space floor, immediate expiry eviction, starred protection, LRU cap, orphan/missing reconciliation)*
-6. `src/smartrss/audio/transcriber.py` *(`TranscriberAdapter`, streaming multipart upload, `whisper-server` contract, chunking, error classification)*
-7. `src/smartrss/worker/stages/fetch_audio.py` & `src/smartrss/worker/stages/transcribe_audio.py` *(8th module — streaming download stage & GPU-slot transcription stage)*
+6. `src/smartrss/audio/transcriber.py` *(`TranscriberAdapter`, single-shot streaming multipart upload, `whisper-server` contract, split timeout classification, error classification)*
+7. `src/smartrss/worker/stages/fetch_audio.py` *(streaming download stage & active-stage payload merge)*
+8. `src/smartrss/worker/stages/transcribe_audio.py` *(GPU-slot transcription stage, poison-trial guard & status transitions)*
 
 *(Plus existing critical modules extended and kept `>= 90%`: `security/safe_http.py`, `extract/client.py`, `domain/digest.py`, `domain/sync_merge.py`, `domain/evaluation.py`, `llm/eval_runner.py`, `worker/llm_slot.py`, `worker/stages/enrich_digest_entry.py`, `search/fts.py`, `sync/service.py`, `feeds/service.py`.)*
 
@@ -830,18 +891,18 @@ During implementation, record real boundary fixtures on the owner's `loveland` h
 | **`1i-T01`** | Migration `0010` reversibility (`D1`/`D5`) | Integration (PG16) | `upgrade → downgrade → upgrade` clean roundtrip; verifies all `CHECK` constraints (`audio_policy`, `transcript_status`, `item_transcripts` partial unique index, `config_audio_policy_audit`, all 19 `app_settings` bounds) and `app_settings` sync change emission. |
 | **`1i-T02`** | `SafeHttpClient.fetch_to_file()` streaming & hostile audio (`FR-AUD-04`, `S2`, `NFR-SEC-02`) | Boundary | Covers Substack (`307` → CDN, `binary/octet-stream`) and beehiiv (no `Content-Length`, `audio/mpeg`); rejects HTML disguised as `audio/mpeg`, wrong magic bytes, oversized (`Content-Length` & chunked), endless stream (wall/stall timeout), non-`identity` encoding, redirect to private/loopback/Docker IP, and unlinks partial temp files on every failure. |
 | **`1i-T03`** | Analytics prefix stripping (`FR-AUD-04`, `DP-9`) | Unit | Strips Chartable/Podtrac/Podsights/OP3/Podscribe/chained prefixes; preserves original URL on `audio_assets.enclosure_url`; falls back safely on malformed inner URLs; rejects `javascript:`/`file:` schemes (`S4`). |
-| **`1i-T04`** | Isolated audio decoding & memory budget (`NFR-SEC-05`, `F-01`, `S1`/`S5`) | Boundary | Real `decode_audio_isolated` on synthetic MP3, M4A/AAC, Ogg/Opus/Vorbis → 16 kHz mono WAV; rejects disguised M3U8/HLS playlist, video-only/disallowed codec, duration exceeding limit (`skipped_guardrail`, including lying header), path traversal; enforces `compute_worst_case_container_memory_mib() <= 2048` and verifies `.work/` temp WAV unlinked in `finally:`. |
-| **`1i-T05`** | Publisher transcript parser (`FR-AUD-03`, `DP-16`) | Unit + Integration | Recovers all paragraphs, timestamps & speaker labels across all 3 observed layouts (plain `<p><strong>`, `<span>`-wrapped, Substack `<b>M:SS</b>`); ignores body mentions of "transcript" without a heading; rejects non-monotonic timestamps and `< min_words`; never clobbers an existing `source = "local"` override; runs automatically on `poll_feed`, `extract_content`, and `reprocess-digest`. |
-| **`1i-T06`** | Audio cache eviction, starred protection & free-space floor (`FR-AUD-04`, `DP-7`) | Integration (PG16) | Proves LRU eviction at cap, immediate eviction on `expire_items`, `keep_audio_days = 0` post-transcribe eviction, starred immunity (both time & LRU cap), free-space floor refusal (after on-demand eviction attempt), orphan `.tmp`/`.work` sweep, and missing-file reconciliation keeping `item_transcripts` intact. |
-| **`1i-T07`** | `TranscriberAdapter` contract, chunking & `S2` static guard (`FR-AUD-05`, `T8`) | Boundary + Unit | Recorded `whisper-server` (`2747e205`) fixtures for `/health` (`ok`/`loading`/unreachable) and `/inference` (`verbose_json` with `token_timestamps=false&no_language_probabilities=true`, zero `prompt`); verifies streaming multipart upload, `> 120 min` chunk offset stitching, quality flag detection (`repeated_segment_loop`, `high_no_speech_ratio`, `low_word_density`, `truncated`), secret redaction (`S3`), and `S2` static guard (`follow_redirects=False`, `trust_env=False`). |
-| **`1i-T08`** | `LOCK_LLM_SLOT` serialization, independent breaker & poison-trial guard (`FR-AUD-05`, `L7`–`L10`, `C12`) | Integration (PG16) | Proves `transcribe_audio` shares `LOCK_LLM_SLOT`; transcriber outage opens `transcriber_breaker`, releases jobs without consuming attempts (`transcript_status = 'queued'`), never dead-letters, and allows `enrich_item`/`cluster_item` to proceed uninterrupted; half-open probe + poison-trial isolation (`L7`/`L10`); `SIGTERM` release (`L2`); stale-lease reaper dead-letter sets `transcript_status = 'failed'` preserving prior transcript (`C12`). |
+| **`1i-T04`** | Seccomp-isolated audio decoding, duration-scaled limits & memory budget (`NFR-SEC-05`, `F-01`, `ID-02`, `ID-06`) | Boundary | Real `decode_audio_isolated` on synthetic MP3, M4A/AAC, Ogg/Opus/Vorbis → 16 kHz mono WAV; real child entrypoint seccomp probe attempting `socket.create_connection(("1.1.1.1", 80))` and `("172.17.0.1", 8178)` asserting both fail with `PermissionError` (`EPERM`) while `AF_UNIX` succeeds (verified inside real worker container); long synthetic silence decode proving duration-scaled `RLIMIT_CPU` & wall limits succeed at high duration; rejects disguised M3U8/HLS playlist, disallowed codec, duration exceeding limit (incl. lying header), path traversal; enforces `compute_worst_case_container_memory_mib() <= 2048` and `.work/` WAV cleanup in `finally:`. |
+| **`1i-T05`** | Publisher transcript parser across all content kinds (`FR-AUD-03`, `DP-16`, `ID-10`) | Unit + Integration | Recovers all paragraphs, timestamps & speaker labels across all 3 observed layouts (plain `<p><strong>`, `<span>`-wrapped, Substack `<b>M:SS</b>`); ignores body mentions of "transcript" without a heading; rejects non-monotonic timestamps and `< min_words`; never clobbers an existing `source = "local"` override; runs automatically on `poll_feed`, `extract_content` (including an **`article`-kind feed** whose transcript exists only in fetched page HTML, `ID-10`), and `reprocess-digest` with parse-before-lock order. |
+| **`1i-T06`** | Audio cache eviction, starred protection, active-job exemption & streaming/WAV free-space floor (`FR-AUD-04`, `DP-7`, `ID-07`, `ID-08`) | Integration (PG16) | Proves LRU eviction at cap, immediate eviction on `expire_items`, **active-job exemption** on expired items (preventing re-download loops, followed by immediate post-transcribe eviction) + `MAX_VANISHED_FILE_REFETCHES = 1` cap (`ID-08`), `keep_audio_days = 0` post-transcribe eviction, starred immunity (time & LRU cap), patched `disk_usage` free-space floor refusal pre-download, **mid-stream on unknown `Content-Length`**, and **pre-decode for WAV size** (`ID-07`), orphan `.tmp`/`.work` sweep, and missing-file reconciliation keeping `item_transcripts` intact. |
+| **`1i-T07`** | `TranscriberAdapter` single-shot contract & `S2` static guard (`FR-AUD-05`, `T8`, `ID-05`) | Boundary + Unit | Recorded `whisper-server` (`2747e205`) fixtures for `/health` (`ok`/`loading`/unreachable) and `/inference` (`verbose_json` with `token_timestamps=false&no_language_probabilities=true`, zero `prompt`); verifies single-shot streaming multipart upload including a simulated `> 600 s` long-request completion (`ID-05`), quality flag detection (`repeated_segment_loop`, `high_no_speech_ratio`, `low_word_density`, `truncated`), secret redaction (`S3`), and `S2` static guard (`follow_redirects=False`, `trust_env=False`). |
+| **`1i-T08`** | `LOCK_LLM_SLOT` serialization, split-timeout poison-trial guard & `transcript_status` invariant (`FR-AUD-05`, `ID-01`, `ID-03`, `L7`–`L10`, `C12`) | Integration (PG16) | Proves `transcribe_audio` shares `LOCK_LLM_SLOT`; connect/503 outage opens `transcriber_breaker`, releases jobs without consuming attempts (`transcript_status = 'queued'`), never dead-letters, and keeps `enrich_item`/`cluster_item` running; **hang-after-upload fixture with `/health == 200 ok`** proves item reaches `failed` (`"took longer than N s"`), breaker stays **closed**, and a second queued item transcribes immediately (`ID-01`); half-open probe & `SIGTERM` release (`L2`); **table-driven `ID-03` invariant test** across every exit path (`audio_enabled=False`, policy=`off`, removed `enclosure_url`, expired, fail, reaper dead-letter) proving `transcript_status ∈ {queued, downloading, transcribing} ⇔ active audio job exists`. |
 | **`1i-T09`** | Three-level settings validation & provenance (`FR-AUD-09`) | Unit + Integration | Every Level-2 and Level-3 setting rejects out-of-range values and above-ceiling values (with message naming the exact `AUDIO_CEILING_*` env var, never silently clamping) across API `PATCH`, CLI `audio config set`, `feeds`, and `sync/push`; verifies lowered `.env` ceiling applies safely at runtime with `source = "env_ceiling"` + health warning; verifies `GET /system/health` and `GET /settings` report effective values & provenance; verifies live effect on new jobs without restart. |
 | **`1i-T10`** | Per-feed `audio_policy` offline LWW & mandatory audit (`FR-AUD-02`, `GD-09`, `C7`) | Integration + Property | Verifies `feed_set_field` offline LWW convergence (`hypothesis` property test) for `audio_policy.mode`/`language`/`keep_audio_days`, `422` rejection of `'auto'` in `1i`, and **exactly one** `config_audio_policy_audit` row in the same tx on create, reactivate, OPML import, online `PATCH`, CLI, and applied `sync/push`. |
 | **`1i-T11`** | Backup exclusion & restore drill (`FR-AUD-04`, `FR-AUD-06`, `T9`) | Integration (PG16 + scripts) | Proves `scripts/restore-drill.sh` checks `item_transcripts` (passes when intact, fails if emptied), `item_transcripts` + `audio_policy` + audit rows survive `backup.sh` → restore, `backups/` contains zero audio cache files, and missing-file `audio_assets` reconcile cleanly post-restore. |
-| **`1i-T12`** | Transcript-grounded digest entries, tier lock & Dig Deeper (`FR-AUD-07`, `FR-AUD-10`, `DP-5`) | Integration (PG16) | Proves `TranscriptDigestSource` slices `[ts - pad, next_ts)` stopping before sponsor timestamps; sets `text_source = gist_source = "transcript"`; preserves headline `relevance_tier` when `digest_transcript_tiers = False` and updates tier when `True`; per-entry Dig Deeper on 0-link & linked podcast entries uses publisher transcript first or auto-enqueues `fetch_audio` with atomic `chain_entry_ids` merge (`F-02`); failed re-transcription keeps prior transcript (`FR-AUD-01`). |
-| **`1i-T13`** | Server FTS, `has_transcript` filter & all-writer `D7` preservation (`FR-AUD-08`, `D7`) | Integration (PG16) | Proves spoken transcript words match `GET /api/v1/search` with XSS-safe snippets, `has_transcript=true|false` filters accurately, 400 KB transcript stays under PG `tsvector` limit, and re-running EVERY other `search_vector` writer (`poll_feed`, `extract_content`, `enrich_item`, `enrich_digest_entry`, `mini_research`, `reindex_all_items`) preserves transcript search terms. |
+| **`1i-T12`** | Transcript-grounded digest entries, commit fence, tier lock & Dig Deeper (`FR-AUD-07`, `FR-AUD-10`, `DP-5`, `ID-09`) | Integration (PG16) | Proves `TranscriptDigestSource` slices `[ts - pad, next_ts)` stopping before sponsor timestamps; sets `text_source = gist_source = "transcript"`; preserves headline `relevance_tier` when `digest_transcript_tiers = False` and updates tier when `True`; **barrier-forced `C1`/`ID-09` test** committing per-entry Dig Deeper (`research_context` + `gist_source = "dig_deeper"`) and concurrent `enrich_item` replacement between `ground_digest_transcript`'s read and write; per-entry Dig Deeper on 0-link & linked podcast entries uses publisher transcript first or auto-enqueues `fetch_audio` with atomic `chain_entry_ids` merge (`F-02`); failed re-transcription keeps prior transcript (`FR-AUD-01`). |
+| **`1i-T13`** | Server FTS, `has_transcript` filter, latency & all-writer `D7` preservation (`FR-AUD-08`, `D7`, `ID-12`) | Integration (PG16) | Proves spoken transcript words match `GET /api/v1/search` with XSS-safe snippets, `has_transcript=true|false` filters accurately, 400 KB transcript stays under PG `tsvector` limit, measures search page latency over 20 × 200 KB transcript hits (`ID-12`), and re-running EVERY other `search_vector` writer (`poll_feed`, `extract_content`, `enrich_item`, `enrich_digest_entry`, `mini_research`, `reindex_all_items`) preserves transcript search terms. |
 | **`1i-T14`** | Sync summary-only payload, on-demand transcript endpoint & `C10` lock ordering (`FR-AUD-08`, `C10`, `T6`) | Integration (PG16) | Verifies `bootstrap`/`pull` transmit summary fields only (zero full text/segments); `GET /items/{id}/transcript` returns full timestamped transcript; barrier-forced concurrent `transcribe_audio` + `enrich_item` / `expire_items` with retries disabled (`T6`) proves zero deadlocks under the 9-level lock hierarchy. |
 | **`1i-T15`** | Digest-entry tier evaluation harness (`FR-AUD-10`, `DP-17`) | Unit + Integration | Exercises `digest-export`, `digest-rate`, and `digest-run` with recorded LLM fixtures; verifies zero DB mutation, exact agreement + highlight-share delta metrics, and `LOCK_LLM_SLOT` cooperation. |
-| **`1i-T16`** | Observability, metrics & CLI (`FR-AUD-11`, `NFR-OPS-03`) | Integration (PG16) | Verifies `fetch_audio`/`transcribe_audio` bytes, duration, RTF, and GPU seconds in `stage_metrics`, `pipeline_runs`, `GET /system/metrics`, and `GET /system/health` (`C6` read-only); verifies `smartrss audio health|transcribe|config|evict` and `worker run-once --stage audio`. |
-| **`1i-T17`** | Frontend Dexie v1→v2 upgrade, offline transcript search & `audio_policy` outbox (`FR-AUD-02`, `FR-AUD-08`, `B1`–`B4`) | Vitest + `fake-indexeddb` | Verifies Dexie v1→v2 additive upgrade preserves all stores; LRU-50 `transcripts` cache & cascade eviction; MiniSearch indexes opened transcripts only + offline notice; offline `audio_policy` LWW fold & ceiling-rejection rollback; XSS-safe plain-text transcript rendering & `enclosure_url#t=` links. |
+| **`1i-T16`** | Observability, metrics, CLI, job-type registry & `whisper-server` unit guards (`FR-AUD-11`, `NFR-OPS-03`, `ID-04`, `ID-11`) | Integration + Static | Verifies `fetch_audio`/`transcribe_audio`/`ground_digest_transcript` metrics (bytes, duration, RTF, GPU seconds) in `stage_metrics`, `pipeline_runs`, `GET /system/metrics`, and `GET /system/health` (`C6` read-only); verifies `smartrss audio health|transcribe|config|evict` and `worker run-once --stage audio`; **static test (`ID-04`)** proving every enqueued `job_type` in `src/` belongs to exactly one of `IO_JOB_TYPES` or `LLM_JOB_TYPES`; **static test (`ID-11`)** proving rendered `smartrss-whisper.service` contains `--public`, `--host 172.17.0.1`, `--port 8178`, `Restart=on-failure`, and no `--convert`. |
+| **`1i-T17`** | Frontend Dexie v1→v2 upgrade, capped offline transcript search & `audio_policy` outbox (`FR-AUD-02`, `FR-AUD-08`, `B1`–`B4`, `ID-12`) | Vitest + `fake-indexeddb` | Verifies Dexie v1→v2 additive upgrade preserves all stores; LRU-50 `transcripts` cache & cascade eviction; MiniSearch indexes opened transcripts capped at `100_000` chars/item (`ID-12`) + offline notice; offline `audio_policy` LWW fold & ceiling-rejection rollback; XSS-safe plain-text transcript rendering & `enclosure_url#t=` links. |
 | **`1i-T18`** | End-to-end UI flows & live 15-min transcriber/eval verification (`FR-AUD-01`..`11`, `NFR-AUD-01`) | Playwright E2E + `pytest -m live_llm` | Playwright: "Transcribe episode" status progression + re-transcribe confirmation, Transcript tab with clickable `#t=` links, Digest tab `"Audio transcript"` badge, FeedManager `audio_policy` offline edit + reconnect sync, Settings "Audio & Transcripts" card (effective values + ceiling rejection), System Health Audio card, detached cached-transcript search. Live opt-in (`-m live_llm`): 15-min X-A3 clip contract WER within 2 points + digest-entry eval report on owner's rated sample + `NFR-AUD-01` timing check. |
