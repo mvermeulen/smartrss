@@ -6,7 +6,7 @@ import uuid
 from typing import Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.api.deps import get_current_device, get_db_session
@@ -16,13 +16,27 @@ from smartrss.api.schemas import (
     ItemListResponse,
     ItemResearchSourcesResponse,
     ItemResponse,
+    ItemTranscriptResponse,
     ReEnrichItemResponse,
     ResearchSourceDetailDTO,
+    TranscriptSegmentDTO,
     TriggerEntryResearchResponse,
     TriggerResearchRequest,
     TriggerResearchResponse,
+    TriggerTranscribeRequest,
+    TriggerTranscribeResponse,
 )
-from smartrss.db.models import AppSettings, Device, Item, ItemEnrichment, ResearchSource
+from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
+from smartrss.db.models import (
+    AppSettings,
+    Device,
+    Feed,
+    Item,
+    ItemEnrichment,
+    ItemTranscript,
+    ResearchSource,
+)
+from smartrss.db.sync_log import SyncEvent, sync_log
 from smartrss.feedback.service import FeedbackNotFoundError, record_item_feedback_online
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
@@ -32,6 +46,7 @@ from smartrss.jobs.queue import (
 from smartrss.llm.schema import sanitize_error_summary
 from smartrss.sync.schemas import SyncItemDTO
 from smartrss.sync.service import load_sync_item_view
+from smartrss.worker.stages.fetch_audio import enqueue_or_merge_audio_job
 
 router = APIRouter(prefix="/api/v1/items", tags=["items"])
 
@@ -244,6 +259,202 @@ async def trigger_item_research(
 
 
 @router.post(
+    "/{item_id}/transcribe",
+    response_model=TriggerTranscribeResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def trigger_item_transcribe(
+    item_id: uuid.UUID,
+    request: Request,
+    body: TriggerTranscribeRequest = Body(default_factory=TriggerTranscribeRequest),
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> TriggerTranscribeResponse:
+    """Trigger on-demand transcription or immediate publisher transcript parse (FR-AUD-01)."""
+    item = await session.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+    if not item.enclosure_url:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Item has no audio enclosure URL to transcribe",
+        )
+
+    app_settings = await session.get(AppSettings, 1)
+    if app_settings is not None and not app_settings.audio_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Audio transcription is currently disabled in global settings.",
+        )
+
+    feed = await session.get(Feed, item.feed_id)
+    if feed is not None and str((feed.audio_policy or {}).get("mode", "on_demand")) == "off":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Audio transcription is disabled for this feed.",
+        )
+
+    cur_tr = (
+        await session.execute(
+            sa.select(ItemTranscript.id).where(
+                ItemTranscript.item_id == item_id,
+                ItemTranscript.is_current.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if cur_tr is not None and not body.force:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Item already has a transcript; pass force=true to re-transcribe.",
+        )
+
+    effective_ignore_publisher = (
+        body.force if body.ignore_publisher is None else bool(body.ignore_publisher)
+    )
+    prefer_publisher = (
+        bool(app_settings.audio_prefer_publisher_transcript) if app_settings is not None else True
+    )
+    fts_language = request.app.state.settings.fts_language
+    feed_id = item.feed_id
+    await session.rollback()
+
+    # 1. Try zero-cost publisher transcript first unless ignored (FR-AUD-03, ID-10)
+    if not effective_ignore_publisher and prefer_publisher:
+        pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+            session,
+            item_id=item_id,
+            fts_language=fts_language,
+        )
+        if pub_res.status in ("persisted", "unchanged"):
+            ground_job_id: int | None = None
+            cur_enr = (
+                await session.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            if cur_enr is not None and isinstance(cur_enr.digest_entries, list):
+                has_ts_editorial = any(
+                    isinstance(e, dict)
+                    and not e.get("sponsored")
+                    and e.get("timestamp_seconds") is not None
+                    for e in cur_enr.digest_entries
+                )
+                if has_ts_editorial and pub_res.transcript_id is not None:
+                    gid, r_gid = await enqueue_or_mark_rerun(
+                        session,
+                        job_type="ground_digest_transcript",
+                        dedupe_key=f"item:{item_id}",
+                        payload={"transcript_id": str(pub_res.transcript_id)},
+                        feed_id=feed_id,
+                        item_id=item_id,
+                        priority=10,
+                        max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                        bump_existing=True,
+                    )
+                    ground_job_id = gid if gid is not None else r_gid
+            if pub_events:
+                await sync_log.record(session, pub_events)
+            await session.commit()
+            return TriggerTranscribeResponse(
+                item_id=item_id,
+                status="ready_publisher",
+                job_id=ground_job_id,
+                source="publisher",
+            )
+        await session.rollback()
+
+    # 2. Enqueue or merge local audio fetch -> transcribe pipeline (lock order: Item -> Job, C10)
+    locked_item = (
+        await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
+    ).scalar_one_or_none()
+    if locked_item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+
+    job_id, eff_stage = await enqueue_or_merge_audio_job(
+        session,
+        item_id=item_id,
+        feed_id=locked_item.feed_id,
+        priority=10,
+        force_refetch=False,
+        force_transcribe=body.force,
+        ground_all_entries=True,
+    )
+    if locked_item.transcript_status not in ("downloading", "transcribing"):
+        locked_item.transcript_status = "queued"
+        locked_item.transcript_error = None
+        await session.flush()
+        await sync_log.record(session, [SyncEvent("item", item_id, "upsert")])
+    await session.commit()
+
+    resp_stage: Literal["queued", "transcribing"] = (
+        "transcribing" if eff_stage == "transcribing" else "queued"
+    )
+    return TriggerTranscribeResponse(
+        item_id=item_id,
+        status=resp_stage,
+        job_id=job_id,
+        source=None,
+    )
+
+
+@router.get("/{item_id}/transcript", response_model=ItemTranscriptResponse)
+async def get_item_transcript(
+    item_id: uuid.UUID,
+    _device: Device = Depends(get_current_device),
+    session: AsyncSession = Depends(get_db_session),
+) -> ItemTranscriptResponse:
+    """Return the full timestamped current transcript on demand (FR-AUD-08)."""
+    item = await session.get(Item, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+
+    tr = (
+        await session.execute(
+            sa.select(ItemTranscript).where(
+                ItemTranscript.item_id == item_id,
+                ItemTranscript.is_current.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if tr is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Transcript not found for item",
+        )
+
+    source_val: Literal["publisher", "local"] = "publisher" if tr.source == "publisher" else "local"
+    segments = [
+        TranscriptSegmentDTO(
+            start_ms=int(seg.get("start_ms", 0)),
+            end_ms=int(seg.get("end_ms", 0)),
+            text=str(seg.get("text", "")),
+            speaker=seg.get("speaker"),
+        )
+        for seg in (tr.segments or [])
+        if isinstance(seg, dict)
+    ]
+    return ItemTranscriptResponse(
+        id=tr.id,
+        item_id=tr.item_id,
+        source=source_val,
+        engine=tr.engine,
+        model=tr.model,
+        engine_build=tr.engine_build,
+        vad_enabled=tr.vad_enabled,
+        language=tr.language,
+        audio_duration_s=tr.audio_duration_s,
+        transcribe_wall_ms=tr.transcribe_wall_ms,
+        word_count=tr.word_count,
+        quality_flags=list(tr.quality_flags or []),
+        created_at=tr.created_at,
+        segments=segments,
+    )
+
+
+@router.post(
     "/{item_id}/entries/{entry_id}/research",
     response_model=TriggerEntryResearchResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -251,13 +462,14 @@ async def trigger_item_research(
 async def trigger_digest_entry_research(
     item_id: uuid.UUID,
     entry_id: str,
+    request: Request,
     body: TriggerResearchRequest = Body(
         default_factory=lambda: TriggerResearchRequest(force_refetch=False, include_pdfs=True)
     ),
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
 ) -> TriggerEntryResearchResponse:
-    """Queue interactive priority-10 per-entry 'Dig Deeper' research (FR-DIG-05, 1h §6.1)."""
+    """Queue interactive priority-10 per-entry 'Dig Deeper' research (FR-DIG-05, FR-AUD-07)."""
     item = await session.get(Item, item_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
@@ -300,16 +512,150 @@ async def trigger_digest_entry_research(
         if isinstance(raw_links, list)
         else []
     )
-    if not valid_links:
+    has_links = bool(valid_links)
+    has_timestamp = matched_entry.get("timestamp_seconds") is not None
+    is_audio_item = bool(item.enclosure_url)
+    feed = await session.get(Feed, item.feed_id)
+    feed_audio_mode = (
+        str((feed.audio_policy or {}).get("mode", "on_demand")) if feed else "on_demand"
+    )
+    audio_enabled = bool(app_settings.audio_enabled) if app_settings is not None else True
+    prefer_publisher = (
+        bool(app_settings.audio_prefer_publisher_transcript) if app_settings is not None else True
+    )
+    audio_eligible = is_audio_item and has_timestamp and audio_enabled and feed_audio_mode != "off"
+
+    if not has_links and not audio_eligible:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="This digest entry has no outbound links to research",
         )
 
+    feed_id = item.feed_id
+    fts_language = request.app.state.settings.fts_language
+    transcription_triggered = False
+    publisher_transcript_used = False
+
+    if is_audio_item and has_timestamp:
+        has_transcript = (
+            await session.execute(
+                sa.select(ItemTranscript.id).where(
+                    ItemTranscript.item_id == item_id,
+                    ItemTranscript.is_current.is_(True),
+                )
+            )
+        ).scalar_one_or_none() is not None
+
+        if not has_transcript and audio_eligible and prefer_publisher:
+            await session.rollback()
+            pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+                session,
+                item_id=item_id,
+                fts_language=fts_language,
+            )
+            if pub_res.status in ("persisted", "unchanged"):
+                if pub_events:
+                    await sync_log.record(session, pub_events)
+                has_transcript = True
+                publisher_transcript_used = True
+            else:
+                await session.rollback()
+
+        if has_transcript:
+            if has_links:
+                queued_id, running_id = await enqueue_or_merge_research_job(
+                    session,
+                    item_id=item_id,
+                    feed_id=feed_id,
+                    entry_id=entry_id,
+                    trigger_reason="user_request",
+                    force_refetch=body.force_refetch,
+                    include_pdfs_override=body.include_pdfs,
+                    is_backfill=False,
+                    skip_inheritance=True,
+                    priority=10,
+                )
+            else:
+                queued_id, running_id = await enqueue_or_mark_rerun(
+                    session,
+                    job_type="enrich_digest_entry",
+                    dedupe_key=f"item:{item_id}:entry:{entry_id}",
+                    payload={"entry_id": entry_id, "use_transcript": True},
+                    feed_id=feed_id,
+                    item_id=item_id,
+                    priority=10,
+                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                    bump_existing=True,
+                )
+            await session.commit()
+            resp_status: Literal["queued", "rerun_marked"] = (
+                "queued" if queued_id is not None else "rerun_marked"
+            )
+            return TriggerEntryResearchResponse(
+                item_id=item_id,
+                entry_id=entry_id,
+                job_id=queued_id if queued_id is not None else running_id,
+                status=resp_status,
+                force_refetch=body.force_refetch,
+                transcription_triggered=False,
+                publisher_transcript_used=publisher_transcript_used,
+            )
+
+        if audio_eligible:
+            # Lock Item FOR UPDATE before job enqueue (C10 lock hierarchy: Item -> Job)
+            locked_item = (
+                await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
+            ).scalar_one_or_none()
+            if locked_item is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
+            audio_job_id, _stage = await enqueue_or_merge_audio_job(
+                session,
+                item_id=item_id,
+                feed_id=feed_id,
+                priority=10,
+                chain_entry_ids=[entry_id],
+                ground_all_entries=True,
+            )
+            if locked_item.transcript_status not in ("downloading", "transcribing"):
+                locked_item.transcript_status = "queued"
+                locked_item.transcript_error = None
+                await session.flush()
+                await sync_log.record(session, [SyncEvent("item", item_id, "upsert")])
+            transcription_triggered = True
+
+            primary_job_id: int | None = audio_job_id
+            resp_status = "queued"
+            if has_links:
+                q_res_id, r_res_id = await enqueue_or_merge_research_job(
+                    session,
+                    item_id=item_id,
+                    feed_id=feed_id,
+                    entry_id=entry_id,
+                    trigger_reason="user_request",
+                    force_refetch=body.force_refetch,
+                    include_pdfs_override=body.include_pdfs,
+                    is_backfill=False,
+                    skip_inheritance=True,
+                    priority=10,
+                )
+                primary_job_id = q_res_id if q_res_id is not None else (r_res_id or audio_job_id)
+                resp_status = "queued" if q_res_id is not None else "rerun_marked"
+
+            await session.commit()
+            return TriggerEntryResearchResponse(
+                item_id=item_id,
+                entry_id=entry_id,
+                job_id=primary_job_id,
+                status=resp_status,
+                force_refetch=body.force_refetch,
+                transcription_triggered=transcription_triggered,
+                publisher_transcript_used=False,
+            )
+
     queued_id, running_id = await enqueue_or_merge_research_job(
         session,
         item_id=item_id,
-        feed_id=item.feed_id,
+        feed_id=feed_id,
         entry_id=entry_id,
         trigger_reason="user_request",
         force_refetch=body.force_refetch,
@@ -320,15 +666,15 @@ async def trigger_digest_entry_research(
     )
     await session.commit()
 
-    resp_status: Literal["queued", "rerun_marked"] = (
-        "queued" if queued_id is not None else "rerun_marked"
-    )
+    resp_status = "queued" if queued_id is not None else "rerun_marked"
     return TriggerEntryResearchResponse(
         item_id=item_id,
         entry_id=entry_id,
         job_id=queued_id if queued_id is not None else running_id,
         status=resp_status,
         force_refetch=body.force_refetch,
+        transcription_triggered=False,
+        publisher_transcript_used=False,
     )
 
 

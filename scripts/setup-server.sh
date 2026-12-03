@@ -17,6 +17,7 @@ OPML_FILE=""
 DEVICE_NAME="Primary Laptop"
 DEVICE_PLATFORM="ubuntu"
 INSTALL_WORKER_TIMER=""
+INSTALL_WHISPER_SERVICE=0
 SKIP_PAIR=0
 ENV_FILE="$REPO_ROOT/.env"
 LAN_HOSTS=()
@@ -38,6 +39,7 @@ Options:
   --device-platform <p>          ubuntu | android | web (default: ubuntu)
   --install-worker-timer         Install/enable systemd user timer in cron mode
   --no-worker-timer              Skip systemd user timer installation in cron mode
+  --install-whisper-service      Install/enable host systemd user unit for whisper-server
   --skip-pair                    Skip generating a pairing code
   --env-file <path>              Target .env path (default: <repo>/.env)
   -h, --help                     Show this help message
@@ -94,6 +96,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-worker-timer)
       INSTALL_WORKER_TIMER="no"
+      shift
+      ;;
+    --install-whisper-service)
+      INSTALL_WHISPER_SERVICE=1
       shift
       ;;
     --skip-pair)
@@ -363,6 +369,9 @@ docker compose exec -T api smartrss llm backfill --state unread
 echo "[setup] Checking local LLM & embedding runtime readiness (non-fatal)..."
 docker compose exec -T api smartrss llm health || true
 
+echo "[setup] Checking local audio transcriber readiness (non-fatal)..."
+docker compose exec -T api smartrss audio health || true
+
 echo "[setup] Starting remaining services..."
 docker compose up -d --wait
 
@@ -461,6 +470,23 @@ if [[ "$EFFECTIVE_WORKER_MODE" == "cron" ]]; then
       fi
     fi
   fi
+fi
+
+# 5b. Optional host whisper-server user unit (1i, NFR-OPS-03, ID-11)
+if [[ "$INSTALL_WHISPER_SERVICE" -eq 1 ]]; then
+  SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  WHISPER_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/smartrss-whisper"
+  WHISPER_EMPTY_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/smartrss/whisper-empty"
+  mkdir -p "$SYSTEMD_DIR" "$WHISPER_CFG_DIR"
+  mkdir -p -m 0700 "$WHISPER_EMPTY_DIR"
+  if [[ ! -f "$WHISPER_CFG_DIR/whisper.env" ]]; then
+    install -m 0600 "$REPO_ROOT/deploy/systemd/smartrss-whisper.env.example" "$WHISPER_CFG_DIR/whisper.env"
+    echo "[setup] Created mode-0600 ${WHISPER_CFG_DIR}/whisper.env (verify binary/model paths)."
+  fi
+  install -m 0644 "$REPO_ROOT/deploy/systemd/smartrss-whisper.service" "$SYSTEMD_DIR/smartrss-whisper.service"
+  systemctl --user daemon-reload
+  systemctl --user enable --now smartrss-whisper.service || true
+  echo "[setup] Installed smartrss-whisper.service (bound to 172.17.0.1:8178)."
 fi
 
 # 6. Optional OPML feed import (via stdin, zero bind mounts)

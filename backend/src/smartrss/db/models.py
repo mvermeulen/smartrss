@@ -76,6 +76,24 @@ DEFAULT_RESEARCH_POLICY: dict[str, Any] = {
     "max_hops": 1,
 }
 
+DEFAULT_AUDIO_POLICY: dict[str, Any] = {
+    "mode": "on_demand",
+    "language": None,
+    "keep_audio_days": None,
+}
+
+DEFAULT_AUDIO_ANALYTICS_PREFIXES: list[str] = [
+    "chtbl.com/track/",
+    "pdst.fm/e/",
+    "dts.podtrac.com/redirect.mp3/",
+    "dts.podtrac.com/redirect.m4a/",
+    "pscrb.fm/rss/p/",
+    "op3.dev/e/",
+    "chrt.fm/track/",
+    "claritaspod.com/measure/",
+    "tracking.swap.fm/track/",
+]
+
 
 class Base(DeclarativeBase):
     """Declarative base for SmartRSS ORM models."""
@@ -233,6 +251,14 @@ class Feed(Base):
         nullable=False,
         default=lambda: dict(DEFAULT_RESEARCH_POLICY),
     )
+    audio_policy: Mapped[dict[str, Any]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=lambda: dict(DEFAULT_AUDIO_POLICY),
+        server_default=sa.text(
+            '\'{"mode": "on_demand", "language": null, "keep_audio_days": null}\'::jsonb'
+        ),
+    )
     curation_instructions: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="")
     field_updated_at: Mapped[dict[str, str]] = mapped_column(
         postgresql.JSONB(astext_type=sa.Text()),
@@ -277,6 +303,10 @@ class Item(Base):
     )
     enclosure_url: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     enclosure_type: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    transcript_status: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="none", server_default=sa.text("'none'")
+    )
+    transcript_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_body_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     extracted_links: Mapped[list[dict[str, str]]] = mapped_column(
         postgresql.JSONB(astext_type=sa.Text()),
@@ -337,6 +367,15 @@ class PipelineRun(Base):
     items_enriched: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=0)
     jobs_failed: Mapped[int] = mapped_column(sa.Integer(), nullable=False, default=0)
     total_llm_ms: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, default=0)
+    audio_fetched: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    audio_transcribed: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    total_audio_gpu_ms: Mapped[int] = mapped_column(
+        sa.BigInteger(), nullable=False, default=0, server_default=sa.text("0")
+    )
     notes: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
 
 
@@ -423,6 +462,9 @@ class StageMetric(Base):
     prompt_tokens: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     completion_tokens: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     readiness_lag_ms: Mapped[int | None] = mapped_column(sa.BigInteger(), nullable=True)
+    audio_bytes: Mapped[int | None] = mapped_column(sa.BigInteger(), nullable=True)
+    audio_duration_s: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    audio_realtime_factor: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -516,6 +558,71 @@ class AppSettings(Base):
         default=dict,
         server_default=sa.text("'{}'::jsonb"),
     )
+    # Milestone 1i synced Level-2 audio configuration columns (FR-AUD-09, FR-AUD-10)
+    audio_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    audio_retention_days: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=14, server_default=sa.text("14")
+    )
+    audio_cache_max_gb: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=20, server_default=sa.text("20")
+    )
+    audio_free_space_floor_gb: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=5, server_default=sa.text("5")
+    )
+    audio_max_file_mb: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=300, server_default=sa.text("300")
+    )
+    audio_max_duration_minutes: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=240, server_default=sa.text("240")
+    )
+    audio_download_stall_seconds: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=30, server_default=sa.text("30")
+    )
+    audio_download_wall_seconds: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=600, server_default=sa.text("600")
+    )
+    audio_transcribe_wall_seconds: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=900, server_default=sa.text("900")
+    )
+    audio_vad_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    audio_default_language: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="en", server_default=sa.text("'en'")
+    )
+    audio_analytics_prefixes: Mapped[list[str]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=lambda: list(DEFAULT_AUDIO_ANALYTICS_PREFIXES),
+    )
+    audio_prefer_publisher_transcript: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    audio_publisher_transcript_min_words: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=200, server_default=sa.text("200")
+    )
+    audio_transcript_window_pad_seconds: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=10, server_default=sa.text("10")
+    )
+    audio_transcript_window_max_words: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=900, server_default=sa.text("900")
+    )
+    audio_transcript_max_segments: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=5000, server_default=sa.text("5000")
+    )
+    audio_transcript_max_chars: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=400000, server_default=sa.text("400000")
+    )
+    digest_transcript_tiers: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
+    # Milestone 1i worker-owned internal transcriber outage columns (never client-synced)
+    transcriber_unavailable_since: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    transcriber_last_error: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -775,6 +882,100 @@ class FeedbackEvent(Base):
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
     archived_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class AudioAsset(Base):
+    __tablename__ = "audio_assets"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    enclosure_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    fetch_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    final_url: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    cache_status: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="absent", server_default=sa.text("'absent'")
+    )
+    storage_path: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    bytes: Mapped[int | None] = mapped_column(sa.BigInteger(), nullable=True)
+    sha256: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    duration_s: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    container: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    codec: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    content_type: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    downloaded_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    last_accessed_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    evicted_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ItemTranscript(Base):
+    __tablename__ = "item_transcripts"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    audio_asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("audio_assets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    is_current: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=True, server_default=sa.text("true")
+    )
+    source: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    engine: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    model: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    engine_build: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    vad_enabled: Mapped[bool | None] = mapped_column(sa.Boolean(), nullable=True)
+    language: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="en", server_default=sa.text("'en'")
+    )
+    audio_duration_s: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    transcribe_wall_ms: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    word_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    char_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    segment_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    text: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    segments: Mapped[list[dict[str, Any]]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()), nullable=False, default=list
+    )
+    quality_flags: Mapped[list[str]] = mapped_column(
+        postgresql.JSONB(astext_type=sa.Text()),
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

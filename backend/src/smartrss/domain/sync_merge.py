@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from smartrss.domain.audio import AUDIO_POLICY_MODE_RANK
 from smartrss.domain.digest import CONTENT_KIND_RANK
 from smartrss.domain.fts_text import strip_html_to_plain_text
 
@@ -102,6 +103,8 @@ def parse_field_timestamp(
     raw = mapping.get(field)
     if raw is None and field.startswith("research_policy."):
         raw = mapping.get("research_policy")
+    if raw is None and field.startswith("audio_policy."):
+        raw = mapping.get("audio_policy")
     if raw is not None:
         try:
             return normalize_utc(datetime.fromisoformat(raw))
@@ -154,6 +157,12 @@ def rank_feed_field_value(field: str, value: Any) -> Any:
         return CONTENT_KIND_RANK[str(value)]
     if field == "content_kind_suggestion_dismissed":
         return BOOL_RANK[bool(value)]
+    if field == "audio_policy.mode":
+        return AUDIO_POLICY_MODE_RANK[str(value)]
+    if field == "audio_policy.language":
+        return "" if value is None else str(value)
+    if field == "audio_policy.keep_audio_days":
+        return (-1,) if value is None else (int(value),)
     raise ValueError(f"Unsupported LWW feed field: {field!r}")
 
 

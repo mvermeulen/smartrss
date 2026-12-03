@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<body>
+<div class="available-content">
+  <p>In today's dispatch we cover compiler sandboxing and seccomp BPF filters.</p>
+  <h3>Transcript</h3>
+  <p><b>0:00</b> Welcome to the systems security podcast. Today we examine why media decoders like ffmpeg should always execute inside a dedicated isolated child process with strict resource limits.</p>
+  <p><b>0:55</b> Even if you validate URLs before downloading an MP3 or M4A file, container formats can embed playlist directives or external segment references that trigger unexpected network calls inside the decoder.</p>
+  <p><b>1:48</b> By installing a seccomp filter that denies IPv4 and IPv6 sockets plus io_uring setup before invoking ffmpeg, the kernel itself enforces zero network egress for the entire child process tree.</p>
+  <p><b>2:50</b> Pair that with CPU time limits, address-space or memory ceilings, and a stripped environment so no API keys or database URLs are ever exposed to the media decoding sandbox.</p>
+  <p><b>3:42</b> Finally, always clean up temporary WAV buffers inside a finally block and verify free disk space both before download and right before expanding compressed audio into uncompressed PCM.</p>
+</div>
+</body>
+</html>

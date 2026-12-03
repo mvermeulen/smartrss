@@ -20,7 +20,7 @@ from smartrss.db.models import Device
 from smartrss.feedback.service import load_user_feedback_for_items
 from smartrss.llm.schema import DepthType
 from smartrss.search.fts import NegationOnlySearchQueryError, search_items
-from smartrss.sync.schemas import ItemEnrichmentDTO
+from smartrss.sync.schemas import ItemEnrichmentDTO, ItemTranscriptSummaryDTO
 from smartrss.sync.service import (
     build_digest_entry_dtos_from_raw,
     load_research_sources_for_items,
@@ -49,6 +49,7 @@ async def search_endpoint(
     tag: str | None = Query(default=None, max_length=64),
     depth: DepthType | None = Query(default=None),
     min_tier: int | None = Query(default=None, ge=1, le=5),
+    has_transcript: bool | None = Query(default=None),
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     sort: Literal["relevance", "newest"] = Query(default="relevance"),
@@ -72,6 +73,7 @@ async def search_endpoint(
             tag=tag,
             depth=depth,
             min_tier=min_tier,
+            has_transcript=has_transcript,
             date_from=date_from,
             date_to=date_to,
             sort=sort,
@@ -138,6 +140,11 @@ async def search_endpoint(
                     tags=list(r.tags),
                     research_sources=list(research_by_item.get(r.id, [])),
                     user_feedback=feedback_by_item.get(r.id),
+                    transcript=(
+                        ItemTranscriptSummaryDTO(**r.transcript)
+                        if r.transcript is not None
+                        else None
+                    ),
                     updated_at=r.updated_at,
                 ),
                 rank=r.rank,

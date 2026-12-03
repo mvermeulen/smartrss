@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+from pathlib import Path
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from smartrss.audio.cache import evict_audio_cache_for_items
+from smartrss.config import get_settings
 from smartrss.db.models import Item
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+
+logger = logging.getLogger(__name__)
 
 EXPIRE_BATCH_SIZE = 500
 
@@ -37,9 +43,11 @@ async def run_expire_items(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     batch_size: int = EXPIRE_BATCH_SIZE,
+    audio_cache_dir: str | Path | None = None,
 ) -> int:
     """Expire unread unstarred items past effective TTL in committed batches of 500."""
     total_expired = 0
+    cache_dir = audio_cache_dir or get_settings().audio_cache_dir
 
     while True:
         async with session_factory() as session:
@@ -71,6 +79,20 @@ async def run_expire_items(
             )
             await sync_log.record(session, events)
             await session.commit()
+
+            # 1i §5.2 Rule 3 (ID-08): Immediately evict expired unstarred cached audio files
+            # post-commit (skipping any item with an active fetch_audio/transcribe_audio job).
+            try:
+                async with session_factory() as evict_session:
+                    await evict_audio_cache_for_items(
+                        evict_session,
+                        item_ids=batch_ids,
+                        cache_dir=cache_dir,
+                        skip_starred=True,
+                        skip_active_jobs=True,
+                    )
+            except Exception:
+                logger.warning("Post-expiration audio cache eviction failed", exc_info=True)
 
             total_expired += len(ids)
             if len(ids) < batch_size:

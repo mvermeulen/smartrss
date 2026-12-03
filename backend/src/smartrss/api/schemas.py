@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
+from smartrss.db.models import DEFAULT_AUDIO_ANALYTICS_PREFIXES
+from smartrss.domain.audio import validate_audio_language, validate_audio_mode
 from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.domain.digest import ContentKind, validate_digest_coverage_thresholds
 from smartrss.llm.prompts import (
@@ -18,7 +20,9 @@ from smartrss.llm.prompts import (
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
 from smartrss.sync.schemas import (
     ActiveFeedInstructionDTO,
+    AudioPolicyDTO,
     ItemEnrichmentDTO,
+    ItemTranscriptSummaryDTO,
     ResearchSourceDTO,
     SyncClusterDTO,
     SyncItemDTO,
@@ -99,6 +103,22 @@ class ResearchPolicySchema(BaseModel):
     max_hops: int = Field(default=1, ge=0, le=2)
 
 
+class AudioPolicyRequest(BaseModel):
+    mode: str = "on_demand"
+    language: str | None = None
+    keep_audio_days: int | None = None
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, value: str) -> str:
+        return validate_audio_mode(value)
+
+    @field_validator("language")
+    @classmethod
+    def _check_language(cls, value: str | None) -> str | None:
+        return None if value is None else validate_audio_language(value)
+
+
 class FeedDiscoverRequest(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
 
@@ -127,6 +147,7 @@ class FeedCreateRequest(BaseModel):
     content_kind: ContentKind = "article"
     discover: bool = False
     research_policy: ResearchPolicySchema | None = None
+    audio_policy: AudioPolicyRequest | None = None
     curation_instructions: str = Field(default="", max_length=4000)
 
 
@@ -141,6 +162,7 @@ class FeedUpdateRequest(BaseModel):
     content_kind: ContentKind | None = None
     content_kind_suggestion_dismissed: bool | None = None
     research_policy: ResearchPolicySchema | None = None
+    audio_policy: AudioPolicyRequest | None = None
     curation_instructions: str | None = Field(default=None, max_length=4000)
     expected_config_version: int | None = None
 
@@ -168,6 +190,7 @@ class FeedResponse(BaseModel):
     suggested_content_kind: Literal["digest", "podcast"] | None = None
     content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
+    audio_policy: AudioPolicyDTO = Field(default_factory=AudioPolicyDTO)
     curation_instructions: str
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     field_updated_at: dict[str, str]
@@ -230,6 +253,8 @@ class ItemResponse(BaseModel):
     extraction_status: str
     enclosure_url: str | None = None
     enclosure_type: str | None = None
+    transcript_status: str = "none"
+    transcript_error: str | None = None
     entry_hash: str | None
     content_hash: str | None
     state: str
@@ -268,8 +293,11 @@ class PipelineRunResponse(BaseModel):
     items_clustered: int
     items_researched: int
     items_enriched: int
+    audio_fetched: int = 0
+    audio_transcribed: int = 0
     jobs_failed: int
     total_llm_ms: int
+    total_audio_gpu_ms: int = 0
     notes: str | None
 
 
@@ -334,6 +362,62 @@ class EmbeddingHealthResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class EffectiveAudioConfigEntryDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    value: Any
+    default: Any
+    min: int | None = None
+    max: int | None = None
+    ceiling: int | None = None
+    ceiling_env: str | None = None
+    level: Literal[1, 2, 3]
+    source: Literal["default", "env", "env_ceiling", "app_setting", "feed"]
+
+
+class AudioCacheHealthDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    path: str
+    used_bytes: int
+    cap_bytes: int
+    file_count: int
+    starred_bytes: int
+    starred_count: int
+    free_bytes: int
+    floor_bytes: int
+    below_floor: bool
+    starred_exceeds_cap: bool = False
+
+
+class AudioBacklogHealthDTO(BaseModel):
+    fetch_queued: int = 0
+    fetch_running: int = 0
+    transcribe_queued: int = 0
+    transcribe_running: int = 0
+
+
+class AudioHealthResponse(BaseModel):
+    enabled: bool
+    configured: bool
+    runtime: str
+    engine: str
+    model: str
+    engine_build: str | None = None
+    vad_enabled: bool
+    vad_available: bool
+    status: Literal["ok", "loading", "unconfigured", "disabled", "unreachable"]
+    breaker_open: bool = False
+    unavailable_since: datetime | None = None
+    checked_at: datetime
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    cache: AudioCacheHealthDTO
+    backlog: AudioBacklogHealthDTO
+    effective_config: list[EffectiveAudioConfigEntryDTO] = Field(default_factory=list)
+
+
 class SystemHealthResponse(BaseModel):
     db: Literal["ok", "error"]
     instance_epoch: uuid.UUID
@@ -343,6 +427,7 @@ class SystemHealthResponse(BaseModel):
     recent_runs: list[PipelineRunResponse]
     llm: LLMHealthResponse
     embedding: EmbeddingHealthResponse
+    audio: AudioHealthResponse
 
 
 class ClusterMemberDTO(SyncItemDTO):
@@ -389,6 +474,28 @@ class AppSettingsResponse(BaseModel):
     calibration_max_examples: int = 6
     digest_highlight_tier: int = Field(default=4, ge=1, le=5)
     digest_coverage_model_thresholds: dict[str, float] = Field(default_factory=dict)
+    audio_enabled: bool = True
+    audio_retention_days: int = 14
+    audio_cache_max_gb: int = 20
+    audio_free_space_floor_gb: int = 5
+    audio_max_file_mb: int = 300
+    audio_max_duration_minutes: int = 240
+    audio_download_stall_seconds: int = 30
+    audio_download_wall_seconds: int = 600
+    audio_transcribe_wall_seconds: int = 900
+    audio_vad_enabled: bool = True
+    audio_default_language: str = "en"
+    audio_analytics_prefixes: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_AUDIO_ANALYTICS_PREFIXES)
+    )
+    audio_prefer_publisher_transcript: bool = True
+    audio_publisher_transcript_min_words: int = 200
+    audio_transcript_window_pad_seconds: int = 10
+    audio_transcript_window_max_words: int = 900
+    audio_transcript_max_segments: int = 5000
+    audio_transcript_max_chars: int = 400000
+    digest_transcript_tiers: bool = False
+    effective_audio_config: list[EffectiveAudioConfigEntryDTO] = Field(default_factory=list)
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
 
@@ -422,6 +529,25 @@ class AppSettingsUpdateRequest(BaseModel):
     calibration_max_examples: int | None = Field(default=None, ge=0, le=12)
     digest_highlight_tier: int | None = Field(default=None, ge=1, le=5)
     digest_coverage_model_thresholds: dict[str, Any] | None = None
+    audio_enabled: bool | None = None
+    audio_retention_days: int | None = None
+    audio_cache_max_gb: int | None = None
+    audio_free_space_floor_gb: int | None = None
+    audio_max_file_mb: int | None = None
+    audio_max_duration_minutes: int | None = None
+    audio_download_stall_seconds: int | None = None
+    audio_download_wall_seconds: int | None = None
+    audio_transcribe_wall_seconds: int | None = None
+    audio_vad_enabled: bool | None = None
+    audio_default_language: str | None = None
+    audio_analytics_prefixes: list[str] | None = None
+    audio_prefer_publisher_transcript: bool | None = None
+    audio_publisher_transcript_min_words: int | None = None
+    audio_transcript_window_pad_seconds: int | None = None
+    audio_transcript_window_max_words: int | None = None
+    audio_transcript_max_segments: int | None = None
+    audio_transcript_max_chars: int | None = None
+    digest_transcript_tiers: bool | None = None
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -544,6 +670,44 @@ class TriggerEntryResearchResponse(BaseModel):
     job_id: int | None
     status: Literal["queued", "rerun_marked"]
     force_refetch: bool
+    transcription_triggered: bool = False
+    publisher_transcript_used: bool = False
+
+
+class TriggerTranscribeRequest(BaseModel):
+    force: bool = False
+    ignore_publisher: bool | None = None
+
+
+class TriggerTranscribeResponse(BaseModel):
+    item_id: uuid.UUID
+    status: Literal["queued", "transcribing", "ready_publisher"]
+    job_id: int | None = None
+    source: Literal["publisher", "local"] | None = None
+
+
+class TranscriptSegmentDTO(BaseModel):
+    start_ms: int
+    end_ms: int
+    text: str
+    speaker: str | None = None
+
+
+class ItemTranscriptResponse(BaseModel):
+    id: uuid.UUID
+    item_id: uuid.UUID
+    source: Literal["publisher", "local"]
+    engine: str
+    model: str | None = None
+    engine_build: str | None = None
+    vad_enabled: bool | None = None
+    language: str
+    audio_duration_s: float | None = None
+    transcribe_wall_ms: int | None = None
+    word_count: int
+    quality_flags: list[str] = Field(default_factory=list)
+    created_at: datetime
+    segments: list[TranscriptSegmentDTO] = Field(default_factory=list)
 
 
 class ReprocessDigestFeedRequest(BaseModel):
@@ -615,6 +779,7 @@ class SearchItemDTO(BaseModel):
     tags: list[str] = Field(default_factory=list)
     research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
     user_feedback: UserFeedbackDTO | None = None
+    transcript: ItemTranscriptSummaryDTO | None = None
     updated_at: datetime
 
 

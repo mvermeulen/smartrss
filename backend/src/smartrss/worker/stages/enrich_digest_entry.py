@@ -31,12 +31,18 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ItemTranscript,
     Job,
     PromptConfig,
     ResearchSource,
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.audio import (
+    MIN_TRANSCRIPT_WINDOW_WORDS,
+    compute_next_timestamp_map,
+    slice_transcript_window,
+)
 from smartrss.domain.clustering import build_embedding_input, is_dedupable_canonical_url
 from smartrss.domain.digest import (
     DIGEST_COVERAGE_LOOKAHEAD_DAYS,
@@ -72,9 +78,12 @@ from smartrss.llm.adapter import (
     LLMUnconfiguredError,
 )
 from smartrss.llm.prompts import (
+    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_RESEARCH_FALLBACK_TOKENS,
+    DigestEntryPromptInput,
     PromptConfigOverflowError,
     ResearchSourcePromptInput,
+    build_digest_entries_prompt,
     build_digest_entry_research_prompt,
     compute_overflow_retry_research_budget,
     resolve_effective_model,
@@ -104,6 +113,16 @@ class RefreshDigestCoverageOutcome:
     lease_lost: bool = False
     entries_updated: int = 0
     embed_skipped: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GroundDigestTranscriptOutcome:
+    metric_status: str  # "ok" | "skipped" | "failed"
+    completed_atomically: bool = True
+    lease_lost: bool = False
+    entries_updated: int = 0
+    model_name: str | None = None
+    error: str | None = None
 
 
 def _format_pgvector_literal(vec: Sequence[float]) -> str:
@@ -386,6 +405,38 @@ async def run_enrich_digest_entry(
                 None,
             )
 
+        # 1i §6.3: Load optional transcript window for timestamped audio entries
+        entry_transcript_window: str | None = None
+        if (
+            item_feed is not None
+            and cur_enr is not None
+            and matched_entry is not None
+            and matched_entry.get("timestamp_seconds") is not None
+            and isinstance(cur_enr.digest_entries, list)
+        ):
+            cur_tr = (
+                await session.execute(
+                    sa.select(ItemTranscript).where(
+                        ItemTranscript.item_id == item_id,
+                        ItemTranscript.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            if cur_tr is not None and cur_tr.segments:
+                app_s = await session.get(AppSettings, 1)
+                pad_s = int(app_s.audio_transcript_window_pad_seconds) if app_s is not None else 10
+                max_w = int(app_s.audio_transcript_window_max_words) if app_s is not None else 900
+                next_ts_map = compute_next_timestamp_map(cur_enr.digest_entries)
+                cand_win = slice_transcript_window(
+                    cur_tr.segments,
+                    timestamp_seconds=int(matched_entry["timestamp_seconds"]),
+                    next_timestamp_seconds=next_ts_map.get(entry_id),
+                    pad_seconds=pad_s,
+                    max_words=max_w,
+                )
+                if len(cand_win.split()) >= MIN_TRANSCRIPT_WINDOW_WORDS:
+                    entry_transcript_window = cand_win
+
         skip_reason: str | None = None
         if item_feed is None:
             skip_reason = "item_missing"
@@ -393,7 +444,7 @@ async def run_enrich_digest_entry(
             skip_reason = "not_digest_or_podcast"
         elif cur_enr is None or matched_entry is None:
             skip_reason = "entry_missing"
-        elif not ok_sources:
+        elif not ok_sources and not entry_transcript_window:
             skip_reason = "no_ok_sources"
 
         if skip_reason is not None:
@@ -465,7 +516,7 @@ async def run_enrich_digest_entry(
             [(s.canonical_source_url, s.fetch_status, s.extracted_excerpt) for s in ok_sources]
         )
 
-    if not source_inputs:
+    if not source_inputs and not entry_transcript_window:
         async with session_factory() as session:
             duration_ms = max(0, int((time.monotonic() - started) * 1000))
             completed, _ = await complete_job_with_payload(
@@ -503,6 +554,7 @@ async def run_enrich_digest_entry(
                 entry_source_excerpt=str(matched_entry.get("source_excerpt") or ""),
                 entry_timestamp=matched_entry.get("timestamp"),
                 research_sources=source_inputs,
+                transcript_window=entry_transcript_window,
                 effective_num_ctx=llm_adapter.effective_num_ctx,
                 max_output_tokens=cfg.llm_max_output_tokens,
                 research_budget_override=research_budget_override,
@@ -704,9 +756,19 @@ async def run_enrich_digest_entry(
                         entry["research_context"] = call_result.output.research_context
                         entry["research_sources_fp"] = cur_fp
                     grounded = call_result.output.grounded_gist
-                    if grounded and (cur_feed_kind == "podcast" or not entry.get("gist")):
+                    if grounded and (
+                        cur_feed_kind == "podcast"
+                        or entry_transcript_window is not None
+                        or not entry.get("gist")
+                    ):
                         entry["gist"] = grounded
-                        entry["gist_source"] = "dig_deeper"
+                        if source_inputs:
+                            entry["gist_source"] = "dig_deeper"
+                        elif entry_transcript_window is not None:
+                            entry["gist_source"] = "transcript"
+                            entry["text_source"] = "transcript"
+                        else:
+                            entry["gist_source"] = "dig_deeper"
                     patched = True
                     break
             if patched:
@@ -1011,4 +1073,436 @@ async def run_refresh_digest_coverage(
         lease_lost=False,
         entries_updated=entries_updated,
         embed_skipped=embed_skipped,
+    )
+
+
+async def run_ground_digest_transcript(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_adapter: LLMAdapter,
+    *,
+    job: Job,
+    worker_id: str,
+    claimed_attempt: int,
+    queue_wait_ms: int,
+    run_id: uuid.UUID | None = None,
+    on_before_commit_lock: Callable[[], Awaitable[None]] | None = None,
+) -> GroundDigestTranscriptOutcome:
+    """Rewrite timestamped digest entries from current transcript with HD-02 commit fence (ID-09).
+
+    Lock order: items -> item_enrichments -> jobs -> sync_state.
+    """
+    cfg = get_settings()
+    started = time.monotonic()
+    item_id = job.item_id
+    if item_id is None:
+        async with session_factory() as session:
+            completed, _ = await complete_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="ground_digest_transcript",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=1,
+                metric_status="skipped",
+                feed_id=job.feed_id,
+                item_id=None,
+                run_id=run_id or job.run_id,
+            )
+            await session.commit()
+        return GroundDigestTranscriptOutcome(metric_status="skipped", lease_lost=not completed)
+
+    # --- Step 1: Short read snapshot (zero locks held during LLM batches, C1) ---
+    async with session_factory() as session:
+        item_feed = (
+            await session.execute(
+                sa.select(Item, Feed).join(Feed, Feed.id == Item.feed_id).where(Item.id == item_id)
+            )
+        ).one_or_none()
+        cur_enr = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == item_id,
+                    ItemEnrichment.is_current.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        cur_tr = (
+            await session.execute(
+                sa.select(ItemTranscript).where(
+                    ItemTranscript.item_id == item_id,
+                    ItemTranscript.is_current.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        app_s = await session.get(AppSettings, 1)
+
+        skip_reason: str | None = None
+        if item_feed is None:
+            skip_reason = "item_missing"
+        elif item_feed[1].content_kind not in ("digest", "podcast"):
+            skip_reason = "not_digest_or_podcast"
+        elif cur_enr is None or not isinstance(cur_enr.digest_entries, list):
+            skip_reason = "enrichment_missing"
+        elif cur_tr is None or not cur_tr.segments:
+            skip_reason = "transcript_missing"
+
+        if skip_reason is not None:
+            completed, _ = await complete_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="ground_digest_transcript",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=max(1, int((time.monotonic() - started) * 1000)),
+                metric_status="skipped",
+                feed_id=item_feed[1].id if item_feed is not None else job.feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+            )
+            await session.commit()
+            return GroundDigestTranscriptOutcome(metric_status="skipped", lease_lost=not completed)
+
+        assert item_feed is not None and cur_enr is not None and cur_tr is not None
+        assert isinstance(cur_enr.digest_entries, list)
+        item_row, feed_row = item_feed
+        feed_id = feed_row.id
+        target_enrichment_id = cur_enr.id
+        content_kind: Literal["digest", "podcast"] = (
+            "podcast" if feed_row.content_kind == "podcast" else "digest"
+        )
+        digest_title = item_row.title
+        feed_title = feed_row.title
+        feed_instructions = feed_row.curation_instructions or ""
+        active_notes = await load_active_feed_instruction_texts(session, feed_id)
+
+        pad_s = int(app_s.audio_transcript_window_pad_seconds) if app_s is not None else 10
+        max_w = int(app_s.audio_transcript_window_max_words) if app_s is not None else 900
+        next_ts_map = compute_next_timestamp_map(cur_enr.digest_entries)
+
+        candidate_entries: list[tuple[str, dict[str, Any], str]] = []
+        for raw_e in cur_enr.digest_entries:
+            if not isinstance(raw_e, dict):
+                continue
+            eid = str(raw_e.get("entry_id") or "")
+            if not eid or raw_e.get("sponsored"):
+                continue
+            if raw_e.get("gist_source") == "dig_deeper":
+                continue
+            ts = raw_e.get("timestamp_seconds")
+            if ts is None:
+                continue
+            win = slice_transcript_window(
+                cur_tr.segments,
+                timestamp_seconds=int(ts),
+                next_timestamp_seconds=next_ts_map.get(eid),
+                pad_seconds=pad_s,
+                max_words=max_w,
+            )
+            if len(win.split()) >= MIN_TRANSCRIPT_WINDOW_WORDS:
+                candidate_entries.append((eid, dict(raw_e), win))
+
+        profile = (
+            await session.execute(
+                sa.select(InterestProfile)
+                .where(InterestProfile.is_active.is_(True))
+                .order_by(InterestProfile.version.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        profile_md = profile.profile_markdown if profile is not None else ""
+        sys_prompt = (
+            await session.execute(
+                sa.select(PromptConfig).where(
+                    PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True)
+                )
+            )
+        ).scalar_one_or_none()
+        usr_prompt = (
+            await session.execute(
+                sa.select(PromptConfig).where(
+                    PromptConfig.name == "enrichment_user", PromptConfig.is_active.is_(True)
+                )
+            )
+        ).scalar_one_or_none()
+        effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
+
+    if not candidate_entries:
+        async with session_factory() as session:
+            completed, _ = await complete_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="ground_digest_transcript",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=max(1, int((time.monotonic() - started) * 1000)),
+                metric_status="skipped",
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+                model_name=effective_model,
+            )
+            await session.commit()
+        return GroundDigestTranscriptOutcome(
+            metric_status="skipped",
+            lease_lost=not completed,
+            model_name=effective_model,
+        )
+
+    # --- Step 2: Batched LLM rewrite (batch size 4, zero DB locks held, X-A4) ---
+    rewritten_by_id: dict[str, tuple[str, int, str]] = {}  # eid -> (gist, tier, why)
+    total_prompt_ms = 0
+    total_gen_ms = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    eff_max_out = min(
+        max(cfg.llm_max_output_tokens, 2048), max(256, llm_adapter.effective_num_ctx // 2)
+    )
+
+    async def _run_batch(batch_items: list[tuple[str, dict[str, Any], str]]) -> None:
+        nonlocal total_prompt_ms, total_gen_ms, total_prompt_tokens, total_completion_tokens
+        prompt_inputs: list[DigestEntryPromptInput] = []
+        bid_to_eid: dict[str, str] = {}
+        for idx, (eid, ed, win) in enumerate(batch_items):
+            bid = f"E{idx}"
+            bid_to_eid[bid] = eid
+            domains = tuple(
+                str(lk.get("domain") or "")
+                for lk in (ed.get("links") or ())
+                if isinstance(lk, dict) and lk.get("domain")
+            )
+            prompt_inputs.append(
+                DigestEntryPromptInput(
+                    batch_id=bid,
+                    section=ed.get("section"),
+                    headline=str(ed.get("headline") or ""),
+                    source_excerpt=str(ed.get("source_excerpt") or ""),
+                    domains=domains,
+                    transcript_window=win,
+                )
+            )
+        try:
+            built = build_digest_entries_prompt(
+                entries=prompt_inputs,
+                digest_title=digest_title,
+                feed_title=feed_title,
+                feed_curation_instructions=feed_instructions,
+                interest_profile_markdown=profile_md,
+                active_feed_notes=active_notes,
+                content_kind=content_kind,
+                effective_num_ctx=llm_adapter.effective_num_ctx,
+                max_output_tokens=eff_max_out,
+            )
+        except PromptConfigOverflowError as exc:
+            raise LLMConfigOverflowError(str(exc)) from exc
+
+        try:
+            res = await llm_adapter.score_digest_entries(
+                built.messages,
+                expected_ids=built.expected_ids,
+                model=effective_model,
+                estimated_prompt_tokens=built.estimated_prompt_tokens,
+                estimated_system_tokens=built.estimated_system_tokens,
+            )
+        except (EnrichmentParseError, LLMContextLengthError, LLMContextTruncatedError):
+            if len(batch_items) >= 2:
+                mid = len(batch_items) // 2
+                await _run_batch(batch_items[:mid])
+                await _run_batch(batch_items[mid:])
+                return
+            raise
+
+        total_prompt_ms += int(res.metrics.prompt_eval_ms or 0)
+        total_gen_ms += int(res.metrics.generation_ms or 0)
+        total_prompt_tokens += int(res.metrics.prompt_tokens or 0)
+        total_completion_tokens += int(res.metrics.completion_tokens or 0)
+        for out_item in res.output.entries:
+            eid_resolved = bid_to_eid.get(out_item.id)
+            if eid_resolved:
+                rewritten_by_id[eid_resolved] = (out_item.gist, out_item.tier, out_item.why)
+
+    try:
+        for start_idx in range(0, len(candidate_entries), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+            await _run_batch(
+                candidate_entries[start_idx : start_idx + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE]
+            )
+    except (
+        LLMUnavailableError,
+        LLMModelNotFoundError,
+        LLMAuthError,
+        LLMConfigOverflowError,
+        LLMUnconfiguredError,
+    ):
+        raise
+    except (EnrichmentParseError, LLMResponseTooLargeError, LLMClientError) as exc:
+        duration_ms = max(1, int((time.monotonic() - started) * 1000))
+        async with session_factory() as session:
+            await fail_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="ground_digest_transcript",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                max_attempts=job.max_attempts,
+                error=str(exc)[:500],
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+            )
+            await session.commit()
+        return GroundDigestTranscriptOutcome(
+            metric_status="failed",
+            model_name=effective_model,
+            error=str(exc),
+        )
+
+    if on_before_commit_lock is not None:
+        await on_before_commit_lock()
+
+    # --- Step 3: Fenced commit under Item FOR UPDATE (ID-09, HD-02, C1, D2, D7) ---
+    duration_ms = max(1, int((time.monotonic() - started) * 1000))
+    entries_updated = 0
+    async with session_factory() as session:
+        locked_item = (
+            await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
+        ).scalar_one_or_none()
+        if locked_item is None:
+            await session.rollback()
+            return GroundDigestTranscriptOutcome(metric_status="skipped", lease_lost=True)
+
+        cur_enr_locked = (
+            await session.execute(
+                sa.select(ItemEnrichment)
+                .where(ItemEnrichment.item_id == item_id, ItemEnrichment.is_current.is_(True))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        # Commit-time fence (ID-09): skip cleanly if enrichment was replaced mid-flight
+        if (
+            cur_enr_locked is None
+            or cur_enr_locked.id != target_enrichment_id
+            or not isinstance(cur_enr_locked.digest_entries, list)
+        ):
+            completed, _ = await complete_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="ground_digest_transcript",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                metric_status="skipped",
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+                model_name=effective_model,
+            )
+            if not completed:
+                await session.rollback()
+                return GroundDigestTranscriptOutcome(metric_status="skipped", lease_lost=True)
+            await session.commit()
+            return GroundDigestTranscriptOutcome(
+                metric_status="skipped",
+                entries_updated=0,
+                model_name=effective_model,
+            )
+
+        commit_settings = await session.get(AppSettings, 1)
+        update_tiers = (
+            bool(commit_settings.digest_transcript_tiers) if commit_settings is not None else False
+        )
+
+        cloned = [dict(e) if isinstance(e, dict) else e for e in cur_enr_locked.digest_entries]
+        for entry in cloned:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("entry_id") or "")
+            rewritten = rewritten_by_id.get(eid)
+            if rewritten is None:
+                continue
+            # Preserve concurrent per-entry Dig Deeper article-grounded gist & context (ID-09)
+            if entry.get("gist_source") == "dig_deeper":
+                continue
+            new_gist, new_tier, new_why = rewritten
+            entry["gist"] = new_gist
+            entry["text_source"] = "transcript"
+            entry["gist_source"] = "transcript"
+            if update_tiers:
+                entry["relevance_tier"] = new_tier
+                entry["relevance_rationale"] = new_why
+            entries_updated += 1
+
+        if entries_updated > 0:
+            bounded_entries = bound_digest_entries_serialized(cloned)
+            cur_enr_locked.digest_entries = bounded_entries
+            await session.flush()
+
+            tag_slugs = list(
+                (
+                    await session.execute(
+                        sa.select(Tag.slug)
+                        .join(ItemTag, ItemTag.tag_id == Tag.id)
+                        .where(ItemTag.item_id == item_id)
+                        .order_by(Tag.slug.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            src_titles = await load_research_source_titles_batch(session, [item_id])
+            await rebuild_item_search_vector(
+                session,
+                item_id=item_id,
+                title=locked_item.title,
+                author=locked_item.author,
+                raw_summary=locked_item.raw_summary,
+                extracted_text=(
+                    locked_item.extracted_text if locked_item.extraction_status == "ok" else None
+                ),
+                tldr=cur_enr_locked.tldr,
+                takeaways=list(cur_enr_locked.takeaways or ()),
+                tags=tag_slugs,
+                research_context=cur_enr_locked.research_context,
+                research_source_titles=src_titles.get(item_id, ()),
+                digest_entries_text=build_digest_entries_fts_text(bounded_entries),
+                fts_language=cfg.fts_language,
+            )
+
+        completed, _ = await complete_job_with_payload(
+            session,
+            job_id=job.id,
+            job_type="ground_digest_transcript",
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            queue_wait_ms=queue_wait_ms,
+            duration_ms=duration_ms,
+            metric_status="ok" if entries_updated > 0 else "skipped",
+            feed_id=feed_id,
+            item_id=item_id,
+            run_id=run_id or job.run_id,
+            model_name=effective_model,
+            llm_prompt_ms=total_prompt_ms or None,
+            llm_gen_ms=total_gen_ms or None,
+            prompt_tokens=total_prompt_tokens or None,
+            completion_tokens=total_completion_tokens or None,
+        )
+        if not completed:
+            await session.rollback()
+            return GroundDigestTranscriptOutcome(metric_status="skipped", lease_lost=True)
+
+        if entries_updated > 0:
+            await sync_log.record(session, [SyncEvent("item", item_id, "upsert")])
+        await session.commit()
+
+    return GroundDigestTranscriptOutcome(
+        metric_status="ok" if entries_updated > 0 else "skipped",
+        completed_atomically=True,
+        lease_lost=False,
+        entries_updated=entries_updated,
+        model_name=effective_model,
     )

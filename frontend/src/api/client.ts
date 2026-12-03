@@ -39,6 +39,7 @@ import type {
   ItemFeedbackResponse,
   ItemResearchSourcesResponse,
   ItemResponse,
+  ItemTranscriptResponse,
   MetricsWindow,
   OpmlImportRequest,
   OpmlImportResponse,
@@ -61,9 +62,10 @@ import type {
   TriggerEntryResearchResponse,
   TriggerResearchRequest,
   TriggerResearchResponse,
+  TriggerTranscribeRequest,
+  TriggerTranscribeResponse,
 } from "../types/api";
 import type {
-  SyncAppSettingsDTO,
   SyncBootstrapResponse,
   SyncItemDTO,
   SyncPullResponse,
@@ -86,6 +88,7 @@ import {
   normalizeItemFeedbackResponse,
   normalizeItemResearchSources,
   normalizeItemResponse,
+  normalizeItemTranscriptResponse,
   normalizePromoteFeedInstructionsResponse,
   normalizePromptConfig,
   normalizePromptConfigUpdate,
@@ -138,6 +141,7 @@ export interface SearchQueryParams {
   tag?: string | null;
   depth?: string | null;
   min_tier?: number | null;
+  has_transcript?: boolean | null;
   date_from?: string | null;
   date_to?: string | null;
   sort?: "relevance" | "newest";
@@ -394,6 +398,9 @@ export class SmartRSSApiClient {
     if (params.min_tier !== undefined && params.min_tier !== null) {
       qs.set("min_tier", String(params.min_tier));
     }
+    if (params.has_transcript !== undefined && params.has_transcript !== null) {
+      qs.set("has_transcript", String(params.has_transcript));
+    }
     if (params.date_from) qs.set("date_from", params.date_from);
     if (params.date_to) qs.set("date_to", params.date_to);
     if (params.sort) qs.set("sort", params.sort);
@@ -525,20 +532,44 @@ export class SmartRSSApiClient {
   }
 
   // --- Settings ---
-  async getSettings(): Promise<SyncAppSettingsDTO> {
-    const res = await this.requestJson<SyncAppSettingsDTO>("GET", "/api/v1/settings");
-    return normalizeSyncAppSettings(res);
+  async getSettings(): Promise<AppSettingsResponse> {
+    const res = await this.requestJson<AppSettingsResponse>("GET", "/api/v1/settings");
+    return {
+      ...(normalizeSyncAppSettings(res) as AppSettingsResponse),
+      effective_audio_config: res.effective_audio_config ?? [],
+    };
   }
 
   async updateSettings(body: AppSettingsUpdateRequest): Promise<AppSettingsResponse> {
     const res = await this.requestJson<AppSettingsResponse>("PATCH", "/api/v1/settings", { body });
     return {
       ...(normalizeSyncAppSettings(res) as AppSettingsResponse),
+      effective_audio_config: res.effective_audio_config ?? [],
       llm_unload: res.llm_unload ?? null,
     };
   }
 
   // --- 1d LLM Re-Enrichment, Interest Profile & Prompt Configs ---
+  async triggerItemTranscribe(
+    itemId: string,
+    body: TriggerTranscribeRequest = {},
+  ): Promise<TriggerTranscribeResponse> {
+    const res = await this.requestJson<TriggerTranscribeResponse>(
+      "POST",
+      `/api/v1/items/${encodeURIComponent(itemId)}/transcribe`,
+      { body },
+    );
+    return { ...res, item_id: res.item_id.toLowerCase() };
+  }
+
+  async getItemTranscript(itemId: string): Promise<ItemTranscriptResponse> {
+    const res = await this.requestJson<ItemTranscriptResponse>(
+      "GET",
+      `/api/v1/items/${encodeURIComponent(itemId)}/transcript`,
+    );
+    return normalizeItemTranscriptResponse(res);
+  }
+
   async reEnrichItem(itemId: string): Promise<ReEnrichItemResponse> {
     const res = await this.requestJson<ReEnrichItemResponse>(
       "POST",

@@ -50,6 +50,25 @@ class UserFeedbackDTO(BaseModel):
     created_at: datetime
 
 
+class AudioPolicyDTO(BaseModel):
+    """Per-feed audio transcription policy (1i, FR-AUD-02)."""
+
+    mode: Literal["off", "on_demand"] = "on_demand"
+    language: str | None = None
+    keep_audio_days: int | None = None
+
+
+class ItemTranscriptSummaryDTO(BaseModel):
+    """Compact synced transcript metadata (zero full text/segments, FR-AUD-08, DP-8)."""
+
+    has_transcript: bool = False
+    source: Literal["publisher", "local"] | None = None
+    word_count: int | None = None
+    language: str | None = None
+    status: Literal["none", "queued", "downloading", "transcribing", "ready", "failed"] = "none"
+    error_summary: str | None = None
+
+
 class SyncFeedDTO(BaseModel):
     """Canonical synced feed DTO (omits online-only last_fetched_at/last_success_at; P-06)."""
 
@@ -71,6 +90,7 @@ class SyncFeedDTO(BaseModel):
     suggested_content_kind: Literal["digest", "podcast"] | None = None
     content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
+    audio_policy: AudioPolicyDTO = Field(default_factory=AudioPolicyDTO)
     curation_instructions: str
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int
@@ -206,6 +226,7 @@ class SyncItemDTO(BaseModel):
     enrichment: ItemEnrichmentDTO | None = None
     tags: list[str] = Field(default_factory=list)
     research_sources: list[ResearchSourceDTO] = Field(default_factory=list)
+    transcript: ItemTranscriptSummaryDTO | None = None
     user_feedback: UserFeedbackDTO | None = None
     updated_at: datetime
 
@@ -241,6 +262,25 @@ class SyncAppSettingsDTO(BaseModel):
     calibration_max_examples: int = 6
     digest_highlight_tier: int = Field(default=4, ge=1, le=5)
     digest_coverage_model_thresholds: dict[str, float] = Field(default_factory=dict)
+    audio_enabled: bool = True
+    audio_retention_days: int = 14
+    audio_cache_max_gb: int = 20
+    audio_free_space_floor_gb: int = 5
+    audio_max_file_mb: int = 300
+    audio_max_duration_minutes: int = 240
+    audio_download_stall_seconds: int = 30
+    audio_download_wall_seconds: int = 600
+    audio_transcribe_wall_seconds: int = 900
+    audio_vad_enabled: bool = True
+    audio_default_language: str = "en"
+    audio_analytics_prefixes: list[str] = Field(default_factory=list)
+    audio_prefer_publisher_transcript: bool = True
+    audio_publisher_transcript_min_words: int = 200
+    audio_transcript_window_pad_seconds: int = 10
+    audio_transcript_window_max_words: int = 900
+    audio_transcript_max_segments: int = 5000
+    audio_transcript_max_chars: int = 400000
+    digest_transcript_tiers: bool = False
     updated_at: datetime
 
 
@@ -370,6 +410,9 @@ class FeedSetFieldMutation(_BaseMutation):
         "research_policy.fetch_pdfs",
         "content_kind",
         "content_kind_suggestion_dismissed",
+        "audio_policy.mode",
+        "audio_policy.language",
+        "audio_policy.keep_audio_days",
     ]
     value: Any
 
@@ -493,6 +536,7 @@ class SyncPushFeedSnapshot(BaseModel):
     suggested_content_kind: Literal["digest", "podcast"] | None = None
     content_kind_suggestion_dismissed: bool = False
     research_policy: dict[str, Any]
+    audio_policy: AudioPolicyDTO = Field(default_factory=AudioPolicyDTO)
     active_feed_instructions: list[ActiveFeedInstructionDTO] = Field(default_factory=list)
     config_version: int
     field_updated_at: dict[str, str]

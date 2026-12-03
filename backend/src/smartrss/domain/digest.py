@@ -15,6 +15,16 @@ from html.parser import HTMLParser
 from typing import Any, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from smartrss.domain.audio import (
+    MAX_ENCLOSURE_URL_CHARS as MAX_ENCLOSURE_URL_CHARS,
+)
+from smartrss.domain.audio import (
+    MIN_TRANSCRIPT_WINDOW_WORDS,
+    slice_transcript_window,
+)
+from smartrss.domain.audio import (
+    sanitize_enclosure_url as sanitize_enclosure_url,
+)
 from smartrss.domain.clustering import (
     MAX_MODEL_KEY_LEN,
     MAX_THRESHOLD,
@@ -51,7 +61,6 @@ MAX_SECTION_CHARS = 120
 MAX_HEADLINE_CHARS = 300
 MAX_EXCERPT_CHARS = 400
 MAX_ANCHOR_CHARS = 160
-MAX_ENCLOSURE_URL_CHARS = 2048
 MAX_ENCLOSURE_TYPE_CHARS = 128
 MIN_NARRATIVE_CHARS = 180
 MIN_LINK_ONLY_ANCHOR_CHARS = 25
@@ -307,38 +316,7 @@ def sanitize_digest_link_url(
     return clean_url, canon
 
 
-def sanitize_enclosure_url(raw_url: str | None) -> str | None:
-    """Validate an http(s) podcast audio enclosure URL preserving CDN tokens (S4, FR-DIG-08)."""
-    if not raw_url:
-        return None
-    cleaned = raw_url.strip()
-    if not cleaned or len(cleaned) > MAX_ENCLOSURE_URL_CHARS:
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        return None
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return None
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https") or not parts.hostname:
-        return None
-    if parts.username is not None or parts.password is not None:
-        return None
-    host = parts.hostname.lower()
-    host_fmt = f"[{host}]" if ":" in host else host
-    try:
-        port = parts.port
-    except ValueError:
-        return None
-    if port is not None and not (
-        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
-    ):
-        netloc = f"{host_fmt}:{port}"
-    else:
-        netloc = host_fmt
-    result = urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
-    return result if len(result) <= MAX_ENCLOSURE_URL_CHARS else None
+# sanitize_enclosure_url is defined in smartrss.domain.audio and re-exported above.
 
 
 def is_audio_enclosure(url: str, mime_type: str | None) -> bool:
@@ -410,6 +388,7 @@ class DigestEntryDraft:
     timestamp_seconds: int | None = None
     sponsored: bool = False
     text_source: TextSourceKind = "feed_html"
+    transcript_window: str | None = None  # Transient LLM input only; never stored in JSONB (S6)
 
     def to_storage_dict(
         self,
@@ -452,6 +431,9 @@ class DigestSourceContext:
     extracted_links: Sequence[Mapping[str, str]] = ()
     page_paywall_detected: bool = False
     enclosure_url: str | None = None
+    transcript_segments: Sequence[Mapping[str, Any]] | None = None
+    transcript_window_pad_seconds: int = 10
+    transcript_window_max_words: int = 900
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,6 +457,59 @@ class DigestTextSource(Protocol):
         entries: list[DigestEntryDraft],
         ctx: DigestSourceContext,
     ) -> list[DigestEntryDraft]: ...
+
+
+class TranscriptDigestSource:
+    """1i DigestTextSource attaching transient [ts - pad, next_ts) transcript windows."""
+
+    source_name: TextSourceKind = "transcript"
+
+    def extract_entries(self, ctx: DigestSourceContext) -> list[DigestEntryDraft]:
+        # Entry boundaries come from show notes in 1i (whole-episode chaptering deferred to 1j)
+        return []
+
+    def enrich_entry_text(
+        self,
+        entries: list[DigestEntryDraft],
+        ctx: DigestSourceContext,
+    ) -> list[DigestEntryDraft]:
+        segments = ctx.transcript_segments
+        if not segments or not entries:
+            return entries
+
+        # Sponsor boundary rule: next_ts considers ALL entries (including sponsored, FR-AUD-07)
+        all_ts = sorted(
+            {int(e.timestamp_seconds) for e in entries if e.timestamp_seconds is not None}
+        )
+        enriched: list[DigestEntryDraft] = []
+        for entry in entries:
+            if entry.sponsored or entry.timestamp_seconds is None:
+                enriched.append(entry)
+                continue
+            ts = int(entry.timestamp_seconds)
+            next_ts = next((cand for cand in all_ts if cand > ts), None)
+            window = slice_transcript_window(
+                segments,
+                timestamp_seconds=ts,
+                next_timestamp_seconds=next_ts,
+                pad_seconds=ctx.transcript_window_pad_seconds,
+                max_words=ctx.transcript_window_max_words,
+            )
+            if len(window.split()) >= MIN_TRANSCRIPT_WINDOW_WORDS:
+                next_excerpt = entry.source_excerpt
+                if not next_excerpt or not next_excerpt.strip():
+                    next_excerpt = window[:MAX_EXCERPT_CHARS].rstrip()
+                enriched.append(
+                    replace(
+                        entry,
+                        source_excerpt=next_excerpt,
+                        text_source="transcript",
+                        transcript_window=window,
+                    )
+                )
+            else:
+                enriched.append(entry)
+        return enriched
 
 
 @dataclass(slots=True)

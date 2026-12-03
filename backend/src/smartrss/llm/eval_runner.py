@@ -11,15 +11,29 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy.ext.asyncio import AsyncEngine
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from smartrss.config import Settings, get_settings
+from smartrss.db.models import AppSettings, Feed, Item, ItemEnrichment, ItemTranscript
+from smartrss.domain.audio import (
+    MIN_TRANSCRIPT_WINDOW_WORDS,
+    compute_next_timestamp_map,
+    slice_transcript_window,
+)
+from smartrss.domain.digest import DIGEST_LLM_BATCH_SIZE
 from smartrss.domain.evaluation import (
+    DigestEvalCase,
+    DigestEvalCaseComparison,
+    DigestEvalCasePrediction,
+    DigestEvalDataset,
+    DigestEvalReport,
     EvalCase,
     EvalCasePrediction,
     EvalDataset,
     EvalProvenance,
     EvalReport,
+    compute_digest_eval_metrics,
     compute_eval_metrics,
     is_prediction_aligned,
     text_sha256,
@@ -40,12 +54,16 @@ from smartrss.llm.adapter import (
 from smartrss.llm.prompts import (
     DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
     DEFAULT_ENRICHMENT_USER_TEMPLATE,
+    DIGEST_ENTRIES_SYSTEM_TEMPLATE,
+    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_ARTICLE_CONTENT_TOKENS,
     MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
     BuiltEnrichmentPrompt,
     CalibrationExamplePromptInput,
+    DigestEntryPromptInput,
     ResearchSourcePromptInput,
+    build_digest_entries_prompt,
     build_enrichment_prompt,
     compute_overflow_retry_article_budget,
     compute_overflow_retry_research_budget,
@@ -502,3 +520,380 @@ class EvalRunner:
             metrics=compute_eval_metrics(predictions),
             predictions=predictions,
         )
+
+    async def run_digest_eval(
+        self,
+        dataset: DigestEvalDataset,
+        *,
+        model_name: str | None = None,
+        interest_profile_markdown: str = "",
+        interest_profile_version: int | None = None,
+        highlight_tier: int = 4,
+        exclusive_lock: bool = False,
+        lock_wait_seconds: float = 60.0,
+        lock_poll_interval: float = LOCK_POLL_INTERVAL_SECONDS,
+        max_duration_seconds: float | None = None,
+    ) -> DigestEvalReport:
+        """Compare headline-only vs transcript-grounded digest entry tiers with zero DB writes."""
+        rated_cases = [c for c in dataset.cases if c.owner_tier is not None]
+        if not rated_cases:
+            raise ValueError(
+                "Digest eval dataset has 0 rated cases (set owner_tier 1..5 via "
+                "`smartrss eval digest-rate` first)"
+            )
+
+        started_at = datetime.now(UTC)
+        run_start_mono = self.clock()
+        eff_model = (model_name or "").strip() or self.settings.llm_chat_model
+
+        # Group cases by item_id preserving order so batches share item title & feed instructions
+        grouped: dict[uuid.UUID, list[DigestEvalCase]] = {}
+        for c in rated_cases:
+            grouped.setdefault(c.item_id, []).append(c)
+
+        headline_preds: dict[tuple[uuid.UUID, str], DigestEvalCasePrediction] = {}
+        transcript_preds: dict[tuple[uuid.UUID, str], DigestEvalCasePrediction] = {}
+        completed = True
+        abort_reason: Literal["lock_timeout", "max_duration", "interrupted"] | None = None
+
+        async def _run_batch(
+            batch: Sequence[DigestEvalCase],
+            *,
+            use_transcript: bool,
+        ) -> list[DigestEvalCasePrediction]:
+            first = batch[0]
+            feed_instr = dataset.feed_curation_instructions_by_feed.get(str(first.feed_id), "")
+            prompt_inputs = [
+                DigestEntryPromptInput(
+                    batch_id=f"E{i}",
+                    section=c.section,
+                    headline=c.headline,
+                    source_excerpt=c.source_excerpt,
+                    domains=tuple(c.link_domains),
+                    transcript_window=(c.transcript_window if use_transcript else None),
+                )
+                for i, c in enumerate(batch, start=1)
+            ]
+            built = build_digest_entries_prompt(
+                entries=prompt_inputs,
+                digest_title=first.item_title,
+                feed_title=first.feed_title,
+                feed_curation_instructions=feed_instr,
+                interest_profile_markdown=interest_profile_markdown,
+                content_kind="podcast",
+                effective_num_ctx=self.llm_adapter.effective_num_ctx,
+                max_output_tokens=self.settings.llm_max_output_tokens,
+            )
+            t0 = self.clock()
+            try:
+                call_res = await self.llm_adapter.score_digest_entries(
+                    built.messages,
+                    expected_ids=built.expected_ids,
+                    model=eff_model,
+                    estimated_prompt_tokens=built.estimated_prompt_tokens,
+                    estimated_system_tokens=built.estimated_system_tokens,
+                )
+                total_lat = call_res.metrics.total_latency_ms or max(
+                    0, int((self.clock() - t0) * 1000)
+                )
+                by_bid = {e.id: e for e in call_res.output.entries}
+                per_case_lat = total_lat // max(1, len(batch))
+                out: list[DigestEvalCasePrediction] = []
+                for idx, c in enumerate(batch, start=1):
+                    assert c.owner_tier is not None
+                    scored = by_bid.get(f"E{idx}")
+                    out.append(
+                        DigestEvalCasePrediction(
+                            item_id=c.item_id,
+                            entry_id=c.entry_id,
+                            owner_tier=c.owner_tier,
+                            predicted_tier=scored.tier if scored is not None else None,
+                            predicted_gist=scored.gist if scored is not None else None,
+                            predicted_rationale=scored.why if scored is not None else None,
+                            latency_ms=per_case_lat,
+                            prompt_tokens=(call_res.metrics.prompt_tokens if idx == 1 else 0),
+                            completion_tokens=(
+                                call_res.metrics.completion_tokens if idx == 1 else 0
+                            ),
+                            error=(None if scored is not None else "missing_entry_in_batch"),
+                        )
+                    )
+                return out
+            except Exception as exc:
+                lat_ms = max(0, int((self.clock() - t0) * 1000))
+                err_str = f"{type(exc).__name__}: {exc}"[:500]
+                return [
+                    DigestEvalCasePrediction(
+                        item_id=c.item_id,
+                        entry_id=c.entry_id,
+                        owner_tier=c.owner_tier or 3,
+                        predicted_tier=None,
+                        latency_ms=lat_ms,
+                        error=err_str,
+                    )
+                    for c in batch
+                ]
+
+        # Build ordered batch worklist: (use_transcript, batch_cases)
+        worklist: list[tuple[bool, list[DigestEvalCase]]] = []
+        for item_cases in grouped.values():
+            for i in range(0, len(item_cases), DIGEST_LLM_BATCH_SIZE):
+                worklist.append((False, item_cases[i : i + DIGEST_LLM_BATCH_SIZE]))
+            for i in range(0, len(item_cases), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+                worklist.append((True, item_cases[i : i + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE]))
+
+        try:
+            if exclusive_lock and self.engine is not None:
+                async with _acquire_llm_slot_with_wait(
+                    self.engine,
+                    wait_seconds=lock_wait_seconds,
+                    poll_interval=lock_poll_interval,
+                    clock=self.clock,
+                ) as acquired:
+                    if not acquired:
+                        completed = False
+                        abort_reason = "lock_timeout"
+                    else:
+                        for use_tr, batch in worklist:
+                            if (
+                                max_duration_seconds is not None
+                                and (self.clock() - run_start_mono) >= max_duration_seconds
+                            ):
+                                completed = False
+                                abort_reason = "max_duration"
+                                break
+                            preds = await _run_batch(batch, use_transcript=use_tr)
+                            target = transcript_preds if use_tr else headline_preds
+                            for p in preds:
+                                target[(p.item_id, p.entry_id)] = p
+            else:
+                for use_tr, batch in worklist:
+                    if (
+                        max_duration_seconds is not None
+                        and (self.clock() - run_start_mono) >= max_duration_seconds
+                    ):
+                        completed = False
+                        abort_reason = "max_duration"
+                        break
+                    eff_wait = lock_wait_seconds
+                    if max_duration_seconds is not None:
+                        rem = max(0.0, max_duration_seconds - (self.clock() - run_start_mono))
+                        eff_wait = min(eff_wait, rem)
+                    async with _acquire_llm_slot_with_wait(
+                        self.engine,
+                        wait_seconds=eff_wait,
+                        poll_interval=lock_poll_interval,
+                        clock=self.clock,
+                    ) as acquired:
+                        if not acquired:
+                            completed = False
+                            abort_reason = (
+                                "max_duration"
+                                if (
+                                    max_duration_seconds is not None
+                                    and (self.clock() - run_start_mono) >= max_duration_seconds
+                                )
+                                else "lock_timeout"
+                            )
+                            break
+                        preds = await _run_batch(batch, use_transcript=use_tr)
+                        target = transcript_preds if use_tr else headline_preds
+                        for p in preds:
+                            target[(p.item_id, p.entry_id)] = p
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            completed = False
+            abort_reason = "interrupted"
+
+        finished_at = datetime.now(UTC)
+        h_list = [
+            headline_preds[(c.item_id, c.entry_id)]
+            for c in rated_cases
+            if (c.item_id, c.entry_id) in headline_preds
+        ]
+        t_list = [
+            transcript_preds[(c.item_id, c.entry_id)]
+            for c in rated_cases
+            if (c.item_id, c.entry_id) in transcript_preds
+        ]
+        h_metrics = compute_digest_eval_metrics(h_list, highlight_tier=highlight_tier)
+        t_metrics = compute_digest_eval_metrics(t_list, highlight_tier=highlight_tier)
+        delta_hi_share = (
+            (t_metrics.highlight_share - h_metrics.highlight_share)
+            if (t_metrics.highlight_share is not None and h_metrics.highlight_share is not None)
+            else None
+        )
+        delta_hi_agree = (
+            (t_metrics.highlight_accuracy - h_metrics.highlight_accuracy)
+            if (
+                t_metrics.highlight_accuracy is not None
+                and h_metrics.highlight_accuracy is not None
+            )
+            else None
+        )
+
+        comparisons: list[DigestEvalCaseComparison] = []
+        for c in rated_cases:
+            assert c.owner_tier is not None
+            hp = headline_preds.get((c.item_id, c.entry_id))
+            tp = transcript_preds.get((c.item_id, c.entry_id))
+            comparisons.append(
+                DigestEvalCaseComparison(
+                    item_id=c.item_id,
+                    feed_id=c.feed_id,
+                    feed_title=c.feed_title,
+                    item_title=c.item_title,
+                    entry_id=c.entry_id,
+                    headline=c.headline,
+                    owner_tier=c.owner_tier,
+                    headline_tier=hp.predicted_tier if hp else None,
+                    transcript_tier=tp.predicted_tier if tp else None,
+                    headline_gist=hp.predicted_gist if hp else None,
+                    transcript_gist=tp.predicted_gist if tp else None,
+                    headline_error=hp.error if hp else None,
+                    transcript_error=tp.error if tp else None,
+                )
+            )
+
+        provenance = EvalProvenance(
+            runtime=self.settings.llm_runtime,
+            model_name=eff_model,
+            system_prompt_id=None,
+            system_prompt_sha256=text_sha256(DIGEST_ENTRIES_SYSTEM_TEMPLATE),
+            user_prompt_id=None,
+            user_prompt_sha256=text_sha256(""),
+            interest_profile_version=interest_profile_version,
+            interest_profile_sha256=text_sha256(interest_profile_markdown),
+            calibration_mode="off",
+            calibration_max_examples=0,
+            exclusive_lock=exclusive_lock,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+        return DigestEvalReport(
+            schema_version="1i-digest-eval-v1",
+            completed=completed,
+            abort_reason=abort_reason,
+            provenance=provenance,
+            highlight_tier=highlight_tier,
+            headline_metrics=h_metrics,
+            transcript_metrics=t_metrics,
+            delta_highlight_share_transcript_vs_headline=delta_hi_share,
+            delta_highlight_agreement=delta_hi_agree,
+            cases=comparisons,
+        )
+
+
+async def export_digest_eval_dataset(
+    session: AsyncSession,
+    *,
+    feed_id: uuid.UUID | None = None,
+    limit: int = 40,
+) -> DigestEvalDataset:
+    """Export timestamped non-sponsored digest entries with current transcripts (zero DB writes)."""
+    app_settings = await session.get(AppSettings, 1)
+    pad_s = (
+        int(app_settings.audio_transcript_window_pad_seconds) if app_settings is not None else 10
+    )
+    max_words = (
+        int(app_settings.audio_transcript_window_max_words) if app_settings is not None else 900
+    )
+
+    stmt = (
+        sa.select(
+            Item.id.label("item_id"),
+            Item.feed_id,
+            Item.title.label("item_title"),
+            Feed.title.label("feed_title"),
+            Feed.curation_instructions,
+            ItemEnrichment.digest_entries,
+            ItemTranscript.segments,
+        )
+        .join(Feed, Feed.id == Item.feed_id)
+        .join(
+            ItemEnrichment,
+            sa.and_(ItemEnrichment.item_id == Item.id, ItemEnrichment.is_current.is_(True)),
+        )
+        .join(
+            ItemTranscript,
+            sa.and_(ItemTranscript.item_id == Item.id, ItemTranscript.is_current.is_(True)),
+        )
+        .where(ItemEnrichment.digest_entries.is_not(None))
+        .order_by(sa.func.coalesce(Item.published_at, Item.fetched_at).desc(), Item.id.desc())
+    )
+    if feed_id is not None:
+        stmt = stmt.where(Item.feed_id == feed_id)
+
+    rows = (await session.execute(stmt)).all()
+    cases: list[DigestEvalCase] = []
+    feed_instr_map: dict[str, str] = {}
+
+    for r in rows:
+        if len(cases) >= limit:
+            break
+        entries = r.digest_entries if isinstance(r.digest_entries, list) else []
+        segments = r.segments if isinstance(r.segments, list) else []
+        if not entries or not segments:
+            continue
+        next_ts_map = compute_next_timestamp_map(entries)
+        for e in entries:
+            if len(cases) >= limit:
+                break
+            if not isinstance(e, dict) or e.get("sponsored"):
+                continue
+            ts = e.get("timestamp_seconds")
+            if ts is None:
+                continue
+            entry_id = str(e.get("entry_id") or "").strip()
+            headline = str(e.get("headline") or "").strip()
+            if not entry_id or not headline:
+                continue
+            window_text = slice_transcript_window(
+                segments,
+                timestamp_seconds=int(ts),
+                next_timestamp_seconds=next_ts_map.get(entry_id),
+                pad_seconds=pad_s,
+                max_words=max_words,
+            )
+            word_cnt = len(window_text.split())
+            if word_cnt < MIN_TRANSCRIPT_WINDOW_WORDS:
+                continue
+            raw_links = e.get("links")
+            domains = [
+                str(lk.get("domain")).strip()
+                for lk in (raw_links if isinstance(raw_links, list) else [])
+                if isinstance(lk, dict) and str(lk.get("domain") or "").strip()
+            ]
+            raw_tier = e.get("relevance_tier")
+            stored_tier = (
+                int(raw_tier) if isinstance(raw_tier, int) and 1 <= raw_tier <= 5 else None
+            )
+            feed_instr_map[str(r.feed_id)] = r.curation_instructions or ""
+            cases.append(
+                DigestEvalCase(
+                    item_id=r.item_id,
+                    feed_id=r.feed_id,
+                    feed_title=r.feed_title,
+                    item_title=r.item_title,
+                    entry_id=entry_id,
+                    section=e.get("section"),
+                    headline=headline,
+                    source_excerpt=str(e.get("source_excerpt") or ""),
+                    link_domains=domains,
+                    timestamp_seconds=int(ts),
+                    stored_headline_tier=stored_tier,
+                    stored_headline_gist=(
+                        str(e.get("gist")) if e.get("gist") is not None else None
+                    ),
+                    transcript_window=window_text,
+                    owner_tier=None,
+                    owner_note=None,
+                )
+            )
+
+    return DigestEvalDataset(
+        schema_version="1i-digest-eval-v1",
+        exported_at=datetime.now(UTC),
+        source="database",
+        feed_curation_instructions_by_feed=feed_instr_map,
+        cases=cases,
+    )

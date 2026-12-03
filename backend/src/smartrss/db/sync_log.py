@@ -26,6 +26,7 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ItemTranscript,
     ResearchSource,
     SyncChange,
     SyncState,
@@ -61,6 +62,7 @@ FEED_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "suggested_content_kind",
         "content_kind_suggestion_dismissed",
         "research_policy",
+        "audio_policy",
         "curation_instructions",
         "config_version",
         "field_updated_at",
@@ -82,6 +84,8 @@ ITEM_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "extracted_text",
         "enclosure_url",
         "enclosure_type",
+        "transcript_status",
+        "transcript_error",
         "extraction_status",
         "entry_hash",
         "content_hash",
@@ -126,6 +130,25 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "calibration_max_examples",
         "digest_highlight_tier",
         "digest_coverage_model_thresholds",
+        "audio_enabled",
+        "audio_retention_days",
+        "audio_cache_max_gb",
+        "audio_free_space_floor_gb",
+        "audio_max_file_mb",
+        "audio_max_duration_minutes",
+        "audio_download_stall_seconds",
+        "audio_download_wall_seconds",
+        "audio_transcribe_wall_seconds",
+        "audio_vad_enabled",
+        "audio_default_language",
+        "audio_analytics_prefixes",
+        "audio_prefer_publisher_transcript",
+        "audio_publisher_transcript_min_words",
+        "audio_transcript_window_pad_seconds",
+        "audio_transcript_window_max_words",
+        "audio_transcript_max_segments",
+        "audio_transcript_max_chars",
+        "digest_transcript_tiers",
     }
 )
 
@@ -152,6 +175,7 @@ SYNCED_TABLES: frozenset[str] = frozenset(
         "interest_profiles",
         "item_enrichments",
         "item_tags",
+        "item_transcripts",
         "research_sources",
         "feedback_events",
     }
@@ -320,6 +344,8 @@ def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | 
     if isinstance(obj, ItemTag):
         return ("item", obj.item_id)
     if isinstance(obj, ResearchSource):
+        return ("item", obj.item_id)
+    if isinstance(obj, ItemTranscript):
         return ("item", obj.item_id)
     if isinstance(obj, FeedbackEvent):
         if obj.target_type == "item" and obj.feedback_type in (

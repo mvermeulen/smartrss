@@ -16,6 +16,32 @@ export interface ResearchPolicy {
   max_hops: number;
 }
 
+export type AudioPolicyMode = "off" | "on_demand";
+
+export interface AudioPolicy {
+  mode: AudioPolicyMode;
+  language: string | null;
+  keep_audio_days: number | null;
+}
+
+export const DEFAULT_AUDIO_POLICY: AudioPolicy = {
+  mode: "on_demand",
+  language: null,
+  keep_audio_days: null,
+};
+
+export type TranscriptStatus =
+  "none" | "queued" | "downloading" | "transcribing" | "ready" | "failed";
+
+export interface ItemTranscriptSummaryDTO {
+  has_transcript: boolean;
+  source: "publisher" | "local" | null;
+  word_count: number | null;
+  language: string | null;
+  status: TranscriptStatus;
+  error_summary: string | null;
+}
+
 export interface ActiveFeedInstructionDTO {
   id: string;
   reason_text: string;
@@ -46,6 +72,7 @@ export interface SyncFeedDTO {
   suggested_content_kind?: "digest" | "podcast" | null;
   content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
+  audio_policy?: AudioPolicy;
   curation_instructions: string;
   active_feed_instructions: ActiveFeedInstructionDTO[];
   config_version: number;
@@ -155,6 +182,7 @@ export interface SyncItemDTO {
   tags: string[];
   research_sources: ResearchSourceDTO[];
   user_feedback: UserFeedbackDTO | null;
+  transcript?: ItemTranscriptSummaryDTO | null;
   updated_at: string;
 }
 
@@ -206,6 +234,25 @@ export interface SyncAppSettingsDTO {
   calibration_max_examples?: number;
   digest_highlight_tier?: number;
   digest_coverage_model_thresholds?: Record<string, number>;
+  audio_enabled?: boolean;
+  audio_retention_days?: number;
+  audio_cache_max_gb?: number;
+  audio_free_space_floor_gb?: number;
+  audio_max_file_mb?: number;
+  audio_max_duration_minutes?: number;
+  audio_download_stall_seconds?: number;
+  audio_download_wall_seconds?: number;
+  audio_transcribe_wall_seconds?: number;
+  audio_vad_enabled?: boolean;
+  audio_default_language?: string;
+  audio_analytics_prefixes?: string[];
+  audio_prefer_publisher_transcript?: boolean;
+  audio_publisher_transcript_min_words?: number;
+  audio_transcript_window_pad_seconds?: number;
+  audio_transcript_window_max_words?: number;
+  audio_transcript_max_segments?: number;
+  audio_transcript_max_chars?: number;
+  digest_transcript_tiers?: boolean;
   updated_at: string;
 }
 
@@ -292,7 +339,10 @@ export type FeedMutableField =
   | "content_kind"
   | "content_kind_suggestion_dismissed"
   | "research_policy.enabled"
-  | "research_policy.fetch_pdfs";
+  | "research_policy.fetch_pdfs"
+  | "audio_policy.mode"
+  | "audio_policy.language"
+  | "audio_policy.keep_audio_days";
 
 export interface FeedSetFieldMutation extends BaseMutation {
   type: "feed_set_field";
@@ -368,6 +418,7 @@ export interface SyncPushFeedSnapshot {
   suggested_content_kind?: "digest" | "podcast" | null;
   content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
+  audio_policy?: AudioPolicy;
   active_feed_instructions?: ActiveFeedInstructionDTO[];
   config_version: number;
   field_updated_at: Record<string, string>;

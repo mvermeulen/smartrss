@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<body>
+<main>
+  <h1>Distributed Storage Deep Dive</h1>
+  <p>Overview paragraph mentioning 00:12 in the intro notes without being a transcript.</p>
+  <section>
+    <h2>Full Transcript</h2>
+    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:00:05</span>) Hello everyone and welcome to the distributed storage engineering podcast where we review real-world durability failures and recovery drills.</p>
+    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:01:20</span>) Glad to be here. Whenever you design an append-only replication log, the hardest bug class is split-brain sequence numbers after a point-in-time backup restore.</p>
+    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:02:45</span>) Right, and monotonic database sequence counters alone do not protect detached clients unless you pair the watermark with an instance epoch identifier.</p>
+    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:04:10</span>) Exactly. Once the client detects an epoch mismatch, it can discard stale sync cursors, re-bootstrap cleanly, and preserve any queued offline mutations with deterministic last-write-wins merging.</p>
+    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:05:30</span>) And what about large binary caches like audio files that should never bloat the primary relational database backups?</p>
+    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:06:40</span>) Store only small durable text artifacts in Postgres and keep replaceable media blobs in an ephemeral LRU volume with explicit disk-space floor enforcement.</p>
+  </section>
+</main>
+</body>
+</html>

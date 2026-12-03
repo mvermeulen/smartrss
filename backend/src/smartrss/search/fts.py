@@ -12,7 +12,15 @@ from typing import Any, Literal
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from smartrss.db.models import Feed, Item, ItemEnrichment, ItemTag, ResearchSource, Tag
+from smartrss.db.models import (
+    Feed,
+    Item,
+    ItemEnrichment,
+    ItemTag,
+    ItemTranscript,
+    ResearchSource,
+    Tag,
+)
 from smartrss.db.sync_log import execute_synced
 from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.digest import build_digest_entries_fts_text
@@ -28,6 +36,9 @@ from smartrss.domain.sync_merge import derive_lead_excerpt
 from smartrss.llm.schema import sanitize_error_summary
 
 SEARCH_VECTOR_BATCH_SIZE = 500
+MAX_FTS_TRANSCRIPT_CHARS = 250_000  # ~3.5 h of speech (~120 KB tsvector, well under PG 1 MiB)
+MAX_HEADLINE_TRANSCRIPT_CHARS = 32_768  # 32 KiB bounded ts_headline fallback slice (ID-12)
+_TRANSCRIPT_UNSET: Any = object()
 
 
 class NegationOnlySearchQueryError(ValueError):
@@ -49,6 +60,7 @@ class SearchVectorInput:
     research_context: str | None = None
     research_source_titles: Sequence[str] = ()
     digest_entries_text: str | None = None
+    transcript_text: Any = _TRANSCRIPT_UNSET
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +94,7 @@ class SearchResultRow:
     tags: list[str] = field(default_factory=list)
     enclosure_url: str | None = None
     enclosure_type: str | None = None
+    transcript: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +116,8 @@ _UPDATE_SEARCH_VECTOR_SQL = sa.text(
         setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:title, '')), 'A') ||
         setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:weight_b, '')), 'B') ||
         setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:weight_c, '')), 'C') ||
-        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:body_slice, '')), 'D')
+        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:body_slice, '')), 'D') ||
+        setweight(to_tsvector(CAST(:fts_cfg AS regconfig), COALESCE(:transcript_slice, '')), 'D')
     WHERE id = :item_id
     """
 )
@@ -120,7 +134,9 @@ def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, An
         )
         if p.strip()
     ]
-    summary_plain = strip_html_to_plain_text(entry.raw_summary)
+    # N-3: Bound raw_summary consistently with search batch slice so huge publisher transcripts
+    # in raw_summary never push tsvector near PostgreSQL's 1 MiB limit.
+    summary_plain = strip_html_to_plain_text(entry.raw_summary, max_input_chars=MAX_FTS_BODY_CHARS)
     source_titles = " ".join(t for t in entry.research_source_titles if t and t.strip())
     weight_c_parts = [
         p
@@ -132,6 +148,7 @@ def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, An
         )
         if p.strip()
     ]
+    tr_text = entry.transcript_text if isinstance(entry.transcript_text, str) else ""
     return {
         "fts_cfg": fts_cfg,
         "item_id": entry.item_id,
@@ -139,6 +156,7 @@ def _build_vector_params(entry: SearchVectorInput, fts_cfg: str) -> dict[str, An
         "weight_b": " ".join(weight_b_parts),
         "weight_c": " ".join(weight_c_parts),
         "body_slice": (entry.extracted_text or "")[:MAX_FTS_BODY_CHARS],
+        "transcript_slice": tr_text[:MAX_FTS_TRANSCRIPT_CHARS],
     }
 
 
@@ -181,6 +199,36 @@ def _parse_headlines_batch(
     return [parse_headline_fragments(str(raw or "")) for raw in raw_headlines]
 
 
+async def load_current_transcript_text_batch(
+    session: AsyncSession,
+    item_ids: Sequence[uuid.UUID],
+    *,
+    max_chars: int = MAX_FTS_TRANSCRIPT_CHARS,
+) -> dict[uuid.UUID, str]:
+    """Batch-load bounded current transcript plain text for FTS & headline snippets (D7, ID-12)."""
+    if not item_ids:
+        return {}
+    out: dict[uuid.UUID, str] = {}
+    for start in range(0, len(item_ids), SEARCH_VECTOR_BATCH_SIZE):
+        chunk = list(item_ids[start : start + SEARCH_VECTOR_BATCH_SIZE])
+        rows = (
+            await session.execute(
+                sa.select(
+                    ItemTranscript.item_id,
+                    sa.func.left(ItemTranscript.text, max_chars).label("tr_slice"),
+                ).where(
+                    ItemTranscript.item_id == sa.any_(sa.cast(chunk, sa.ARRAY(sa.UUID()))),
+                    ItemTranscript.is_current.is_(True),
+                )
+            )
+        ).all()
+        for row in rows:
+            tr_slice = row[1]
+            if tr_slice:
+                out[row[0]] = str(tr_slice)
+    return out
+
+
 async def rebuild_item_search_vector(
     session: AsyncSession,
     *,
@@ -195,10 +243,17 @@ async def rebuild_item_search_vector(
     research_context: str | None = None,
     research_source_titles: Sequence[str] = (),
     digest_entries_text: str | None = None,
+    transcript_text: Any = _TRANSCRIPT_UNSET,
     fts_language: str = "english",
 ) -> None:
-    """Rebuild items.search_vector for a single item without emitting a sync_changes event."""
+    """Rebuild items.search_vector for a single item, preserving current transcript text (D7)."""
     fts_cfg = validate_fts_language(fts_language)
+    resolved_transcript: str | None
+    if transcript_text is _TRANSCRIPT_UNSET:
+        tr_map = await load_current_transcript_text_batch(session, [item_id])
+        resolved_transcript = tr_map.get(item_id)
+    else:
+        resolved_transcript = transcript_text
     entry = SearchVectorInput(
         item_id=item_id,
         title=title,
@@ -211,6 +266,7 @@ async def rebuild_item_search_vector(
         research_context=research_context,
         research_source_titles=tuple(research_source_titles),
         digest_entries_text=digest_entries_text,
+        transcript_text=resolved_transcript,
     )
     params = await asyncio.to_thread(_build_vector_params, entry, fts_cfg)
     await execute_synced(session, _UPDATE_SEARCH_VECTOR_SQL.bindparams(**params), lambda _res: [])
@@ -301,12 +357,36 @@ async def rebuild_items_search_vectors_batch(
     *,
     fts_language: str = "english",
 ) -> None:
-    """Rebuild items.search_vector for a batch of items inside the caller's transaction."""
+    """Rebuild items.search_vector for a batch of items, preserving current transcripts (D7)."""
     if not entries:
         return
     fts_cfg = validate_fts_language(fts_language)
+    unset_ids = [e.item_id for e in entries if e.transcript_text is _TRANSCRIPT_UNSET]
+    if unset_ids:
+        tr_map = await load_current_transcript_text_batch(session, unset_ids)
+        resolved_entries = [
+            SearchVectorInput(
+                item_id=e.item_id,
+                title=e.title,
+                author=e.author,
+                raw_summary=e.raw_summary,
+                extracted_text=e.extracted_text,
+                tldr=e.tldr,
+                takeaways=e.takeaways,
+                tags=e.tags,
+                research_context=e.research_context,
+                research_source_titles=e.research_source_titles,
+                digest_entries_text=e.digest_entries_text,
+                transcript_text=tr_map.get(e.item_id),
+            )
+            if e.transcript_text is _TRANSCRIPT_UNSET
+            else e
+            for e in entries
+        ]
+    else:
+        resolved_entries = list(entries)
     # Offload CPU-heavy HTML stripping to a worker thread so event loop stays responsive (K-03, L3)
-    params_list = await asyncio.to_thread(_build_vector_params_batch, entries, fts_cfg)
+    params_list = await asyncio.to_thread(_build_vector_params_batch, resolved_entries, fts_cfg)
     for params in params_list:
         await execute_synced(
             session,
@@ -414,6 +494,7 @@ async def reindex_all_items(
             src_titles_map = await load_research_source_titles_batch(
                 session, batch_ids, inherited_from_by_item=inherited_map
             )
+            tr_text_map = await load_current_transcript_text_batch(session, batch_ids)
 
             entries = []
             for r in rows:
@@ -438,6 +519,7 @@ async def reindex_all_items(
                             if is_ok and enr is not None
                             else None
                         ),
+                        transcript_text=tr_text_map.get(r.id),
                     )
                 )
             await rebuild_items_search_vectors_batch(session, entries, fts_language=fts_cfg)
@@ -460,6 +542,7 @@ async def search_items(
     tag: str | None = None,
     depth: str | None = None,
     min_tier: int | None = None,
+    has_transcript: bool | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     sort: Literal["relevance", "newest"] = "relevance",
@@ -532,6 +615,16 @@ async def search_items(
         conditions.append(
             sa.exists(sa.select(sa.literal(1)).select_from(ItemEnrichment).where(*enr_conds))
         )
+    if has_transcript is not None:
+        tr_exists = sa.exists(
+            sa.select(sa.literal(1))
+            .select_from(ItemTranscript)
+            .where(
+                ItemTranscript.item_id == Item.id,
+                ItemTranscript.is_current.is_(True),
+            )
+        )
+        conditions.append(tr_exists if has_transcript else ~tr_exists)
 
     effective_date_col = sa.func.coalesce(Item.published_at, Item.fetched_at)
     if date_from is not None:
@@ -594,6 +687,8 @@ async def search_items(
         Item.updated_at,
         Item.enclosure_url,
         Item.enclosure_type,
+        Item.transcript_status,
+        Item.transcript_error,
         rank_col.label("rank"),
     )
     if category_id is not None:
@@ -611,7 +706,26 @@ async def search_items(
         page_stmt = page_stmt.order_by(effective_date_col.desc(), Item.id.desc())
 
     page_rows = (await session.execute(page_stmt.limit(limit).offset(offset), query_params)).all()
-    enr_map, tags_map = await _load_batch_enrichment_and_tags(session, [r.id for r in page_rows])
+    page_ids = [r.id for r in page_rows]
+    enr_map, tags_map = await _load_batch_enrichment_and_tags(session, page_ids)
+
+    # Batch-load compact transcript summaries for SearchItemDTO (zero N+1, FR-AUD-08)
+    tr_summary_rows = (
+        await session.execute(
+            sa.select(
+                ItemTranscript.item_id,
+                ItemTranscript.source,
+                ItemTranscript.word_count,
+                ItemTranscript.language,
+            ).where(
+                ItemTranscript.item_id == sa.any_(sa.cast(page_ids, sa.ARRAY(sa.UUID()))),
+                ItemTranscript.is_current.is_(True),
+            )
+        )
+    ).all()
+    tr_meta_map: dict[uuid.UUID, tuple[str, int, str]] = {
+        iid: (src, int(wc or 0), lang) for iid, src, wc, lang in tr_summary_rows
+    }
 
     batched_headline_sql = sa.text(
         """
@@ -655,11 +769,67 @@ async def search_items(
             str(cast_hl) if cast_hl is not None else None for _ord, cast_hl in hl_rows
         ]
         snippets_by_row = await asyncio.to_thread(_parse_headlines_batch, raw_headlines)
+
+        # ID-12: For rows with a current transcript where title/summary/body had no highlight match,
+        # run ts_headline on a bounded 32 KiB transcript slice so spoken-word matches show snippets.
+        fallback_indices: list[int] = []
+        fallback_item_ids: list[uuid.UUID] = []
+        for idx, (row, snip) in enumerate(zip(page_rows, snippets_by_row, strict=True)):
+            has_match = any(frag.highlight for group in snip for frag in group)
+            if not has_match and row.id in tr_meta_map:
+                fallback_indices.append(idx)
+                fallback_item_ids.append(row.id)
+        if fallback_item_ids:
+            tr_slices = await load_current_transcript_text_batch(
+                session, fallback_item_ids, max_chars=MAX_HEADLINE_TRANSCRIPT_CHARS
+            )
+            tr_hl_indices: list[int] = []
+            tr_hl_texts: list[str] = []
+            for idx, iid in zip(fallback_indices, fallback_item_ids, strict=True):
+                txt = tr_slices.get(iid)
+                if txt:
+                    tr_hl_indices.append(idx)
+                    tr_hl_texts.append(txt)
+            if tr_hl_texts:
+                tr_hl_rows = (
+                    await session.execute(
+                        batched_headline_sql,
+                        {"fts_cfg": fts_cfg, "texts": tr_hl_texts, "q": cleaned_q},
+                    )
+                ).all()
+                tr_raw_hls: list[str | None] = [
+                    str(cast_hl) if cast_hl is not None else None for _ord, cast_hl in tr_hl_rows
+                ]
+                tr_parsed = await asyncio.to_thread(_parse_headlines_batch, tr_raw_hls)
+                for idx, parsed_snip in zip(tr_hl_indices, tr_parsed, strict=True):
+                    if any(frag.highlight for group in parsed_snip for frag in group):
+                        snippets_by_row[idx] = parsed_snip
     else:
         snippets_by_row = [[] for _ in page_rows]
 
     results: list[SearchResultRow] = []
     for row, lead_excerpt, snippet in zip(page_rows, lead_excerpts, snippets_by_row, strict=True):
+        tr_meta = tr_meta_map.get(row.id)
+        if tr_meta is not None:
+            tr_dto: dict[str, Any] | None = {
+                "has_transcript": True,
+                "source": tr_meta[0],
+                "word_count": tr_meta[1],
+                "language": tr_meta[2],
+                "status": row.transcript_status,
+                "error_summary": row.transcript_error,
+            }
+        elif row.enclosure_url is not None or row.transcript_status != "none":
+            tr_dto = {
+                "has_transcript": False,
+                "source": None,
+                "word_count": None,
+                "language": None,
+                "status": row.transcript_status,
+                "error_summary": row.transcript_error,
+            }
+        else:
+            tr_dto = None
         results.append(
             SearchResultRow(
                 id=row.id,
@@ -689,6 +859,7 @@ async def search_items(
                 tags=tags_map.get(row.id, []),
                 enclosure_url=row.enclosure_url,
                 enclosure_type=row.enclosure_type,
+                transcript=tr_dto,
             )
         )
 

@@ -74,6 +74,9 @@ export function ItemList({
   onDepthFilterChange,
   tagFilter,
   onTagFilterChange,
+  hasTranscriptFilter = null,
+  onHasTranscriptFilterChange,
+  detachedTranscriptNotice = null,
   hasEnrichedItems,
   showReadStateFilter = false,
   readStateFilter = "all",
@@ -105,6 +108,9 @@ export function ItemList({
   onDepthFilterChange: (depth: string | null) => void;
   tagFilter: string | null;
   onTagFilterChange: (tag: string | null) => void;
+  hasTranscriptFilter?: boolean | null;
+  onHasTranscriptFilterChange?: (next: boolean | null) => void;
+  detachedTranscriptNotice?: string | null;
   hasEnrichedItems: boolean;
   showReadStateFilter?: boolean;
   readStateFilter?: ScopeReadFilter;
@@ -288,7 +294,27 @@ export function ItemList({
             )}
           </div>
         )}
+        {isSearchMode && onHasTranscriptFilterChange && (
+          <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              data-testid="search-has-transcript-filter"
+              checked={hasTranscriptFilter === true}
+              onChange={(e) => onHasTranscriptFilterChange(e.target.checked ? true : null)}
+            />
+            Has transcript
+          </label>
+        )}
       </div>
+
+      {isSearchMode && detachedTranscriptNotice && (
+        <div
+          data-testid="detached-transcript-search-notice"
+          className="border-b border-amber-200 bg-amber-50/80 px-3 py-1.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          {detachedTranscriptNotice}
+        </div>
+      )}
 
       {tagFilter && (
         <div

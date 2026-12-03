@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+<body>
+<article>
+  <h1>Scaling Inference Systems</h1>
+  <p>Show notes: In this episode we talk about inference scheduling and GPU memory bandwidth.</p>
+  <h2>Transcript</h2>
+  <p><strong>Host (00:00)</strong> Welcome back to the show. Today we are talking with Dr. Maya Chen about practical inference serving on consumer hardware and how teams measure tail latency under sustained batching loads.</p>
+  <p><strong>Maya Chen (00:45)</strong> Thanks for having me. The biggest surprise for most teams is that decode speed is almost entirely memory bandwidth bound once your prompt cache warms up, so quantization cuts latency proportionally.</p>
+  <p><strong>Host (01:30)</strong> When people switch from FP16 to Q8 or Q4 weights, where do you actually see accuracy regressions show up first in production workloads?</p>
+  <p><strong>Maya Chen (02:15)</strong> Structured JSON output and long-context needle retrieval degrade before casual chat does, which is why we always run a deterministic golden evaluation set before changing quantizations.</p>
+  <p><strong>Host (03:10)</strong> Let us also talk about sponsor messages and how podcast transcripts should keep editorial analysis cleanly separated from mid-roll advertisements.</p>
+  <p><strong>Maya Chen (04:05)</strong> Keeping explicit timestamp windows makes grounding much cleaner because you can slice just the technical discussion and verify every claim against exact spoken timestamps.</p>
+</article>
+</body>
+</html>

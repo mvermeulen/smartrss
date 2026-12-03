@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.db.models import Device
 from smartrss.db.schema_version import SchemaVersionChecker
 from smartrss.llm.adapter import LLMAdapter
@@ -44,6 +45,11 @@ def get_pair_rate_limiter(request: Request) -> GlobalSlidingWindowRateLimiter:
 
 def get_llm_adapter(request: Request) -> LLMAdapter:
     adapter: LLMAdapter = request.app.state.llm_adapter
+    return adapter
+
+
+def get_transcriber_adapter(request: Request) -> TranscriberAdapter:
+    adapter: TranscriberAdapter = request.app.state.transcriber_adapter
     return adapter
 
 

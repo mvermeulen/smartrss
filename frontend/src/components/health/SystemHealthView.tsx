@@ -16,7 +16,8 @@ function formatBytes(bytes: number | null): string {
   if (bytes === null) return "—";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function SystemHealthView({
@@ -195,9 +196,9 @@ export function SystemHealthView({
           </div>
         </div>
 
-        {/* 1d/1e LLM Runtime, Embedding Runtime & End-to-End Readiness Lag Cards */}
-        {(health?.llm || health?.embedding || metrics?.readiness_lag) && (
-          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3 text-xs">
+        {/* 1d/1e/1i LLM Runtime, Embedding Runtime, Audio Transcriber & Readiness Lag Cards */}
+        {(health?.llm || health?.embedding || health?.audio || metrics?.readiness_lag) && (
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4 text-xs">
             {health?.llm && (
               <div
                 data-testid="llm-health-card"
@@ -305,6 +306,87 @@ export function SystemHealthView({
                 {health.embedding.error && (
                   <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
                     {health.embedding.error}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {health?.audio && (
+              <div
+                data-testid="audio-health-card"
+                className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-slate-500">Audio &amp; Transcriber</div>
+                  <span
+                    data-testid="audio-health-badge"
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                      health.audio.status === "ok"
+                        ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                        : health.audio.status === "disabled" ||
+                            health.audio.status === "unconfigured"
+                          ? "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          : health.audio.status === "loading"
+                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                            : "bg-rose-100 text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                    }`}
+                  >
+                    {health.audio.status}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold">
+                  {health.audio.engine} • {health.audio.model || "—"}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  VAD: {health.audio.vad_enabled ? "on" : "off"}
+                  {health.audio.vad_available ? "" : " (unavailable)"} • Queue:{" "}
+                  {health.audio.backlog.fetch_queued + health.audio.backlog.transcribe_queued}{" "}
+                  queued /{" "}
+                  {health.audio.backlog.fetch_running + health.audio.backlog.transcribe_running}{" "}
+                  active
+                </div>
+                <div className="mt-2 space-y-1 text-[11px]">
+                  <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                    <span>
+                      Cache: {formatBytes(health.audio.cache.used_bytes)} /{" "}
+                      {formatBytes(health.audio.cache.cap_bytes)} ({health.audio.cache.file_count}{" "}
+                      files)
+                    </span>
+                  </div>
+                  <progress
+                    value={health.audio.cache.used_bytes}
+                    max={Math.max(1, health.audio.cache.cap_bytes)}
+                    className="h-1.5 w-full"
+                  />
+                  <div className="text-slate-500">
+                    Starred: {formatBytes(health.audio.cache.starred_bytes)} (
+                    {health.audio.cache.starred_count}) • Free:{" "}
+                    {formatBytes(health.audio.cache.free_bytes)} (floor{" "}
+                    {formatBytes(health.audio.cache.floor_bytes)})
+                  </div>
+                </div>
+                {health.audio.unavailable_since && (
+                  <div
+                    data-testid="audio-unavailable-since"
+                    className="mt-1.5 font-medium text-rose-700 dark:text-rose-300"
+                  >
+                    Transcriber breaker open since{" "}
+                    {new Date(health.audio.unavailable_since).toLocaleString()}
+                  </div>
+                )}
+                {health.audio.warnings.length > 0 && (
+                  <div
+                    data-testid="audio-health-warnings"
+                    className="mt-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                  >
+                    {health.audio.warnings.map((w, idx) => (
+                      <div key={idx}>{w}</div>
+                    ))}
+                  </div>
+                )}
+                {health.audio.error && (
+                  <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                    {health.audio.error}
                   </div>
                 )}
               </div>
@@ -513,13 +595,14 @@ export function SystemHealthView({
                       <th className="py-1.5 pr-3">Failed</th>
                       <th className="py-1.5 pr-3">Total (ms)</th>
                       <th className="py-1.5 pr-3">Avg (ms)</th>
-                      <th className="py-1.5">GPU sec/day</th>
+                      <th className="py-1.5 pr-3">GPU sec/day</th>
+                      <th className="py-1.5">LLM / Audio GPU (s)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {metrics.per_feed.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-2 text-slate-500">
+                        <td colSpan={7} className="py-2 text-slate-500">
                           No per-feed metrics recorded in this window.
                         </td>
                       </tr>
@@ -531,10 +614,14 @@ export function SystemHealthView({
                           <td className="py-1.5 pr-3">{f.failed_jobs}</td>
                           <td className="py-1.5 pr-3">{f.total_duration_ms}</td>
                           <td className="py-1.5 pr-3">{f.avg_duration_ms.toFixed(1)}</td>
-                          <td className="py-1.5">
+                          <td className="py-1.5 pr-3">
                             {f.daily_gpu_seconds !== undefined
                               ? f.daily_gpu_seconds.toFixed(2)
                               : "0.00"}
+                          </td>
+                          <td className="py-1.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            {(f.llm_gpu_seconds ?? 0).toFixed(1)} /{" "}
+                            {(f.audio_gpu_seconds ?? 0).toFixed(1)}
                           </td>
                         </tr>
                       ))

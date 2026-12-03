@@ -349,6 +349,48 @@ def maybe_record_fetch_pdfs_audit(
     return evt
 
 
+def record_audio_policy_audit(
+    session: AsyncSession,
+    *,
+    feed_id: uuid.UUID,
+    previous_policy: dict[str, Any] | None,
+    new_policy: dict[str, Any],
+    origin: Literal["create", "reactivate", "opml_import", "online_patch", "cli", "sync_push"],
+    effective_ts: datetime,
+    server_now: datetime,
+    device_id: uuid.UUID | None = None,
+    client_mutation_id: uuid.UUID | None = None,
+    always_record: bool = False,
+) -> FeedbackEvent | None:
+    """Write exactly one config_audio_policy_audit event in the same tx (FR-AUD-02, 1i-D10).
+
+    When `always_record=True` (create / reactivate / opml_import), always inserts an audit row
+    recording the initial or reactivated policy. For updates, records iff the normalized policy
+    actually changed.
+    """
+    if not always_record and previous_policy is not None and previous_policy == new_policy:
+        return None
+    evt = FeedbackEvent(
+        id=uuid.uuid4(),
+        client_mutation_id=client_mutation_id,
+        device_id=device_id,
+        client_seq=None,
+        target_type="feed",
+        target_id=feed_id,
+        feedback_type="config_audio_policy_audit",
+        reason_text=None,
+        payload={
+            "previous": dict(previous_policy) if previous_policy is not None else None,
+            "current": dict(new_policy),
+            "origin": origin,
+        },
+        effective_ts=effective_ts,
+        created_at=server_now,
+    )
+    session.add(evt)
+    return evt
+
+
 def _parse_snapshot_tier(raw: Any) -> int | None:
     if raw is None:
         return None

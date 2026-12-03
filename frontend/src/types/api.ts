@@ -2,6 +2,7 @@
 
 import type {
   ActiveFeedInstructionDTO,
+  AudioPolicy,
   ClusterModelThresholdEntry,
   ExtractionStatus,
   FeedContentKind,
@@ -9,11 +10,13 @@ import type {
   FeedStatus,
   ItemEnrichmentDTO,
   ItemState,
+  ItemTranscriptSummaryDTO,
   ItemVoteFeedbackType,
   ResearchPolicy,
   ResearchSourceDTO,
   SyncClusterDTO,
   SyncItemDTO,
+  TranscriptStatus,
   UserFeedbackDTO,
 } from "./sync";
 
@@ -109,6 +112,7 @@ export interface FeedCreateRequest {
   content_kind?: FeedContentKind;
   discover?: boolean;
   research_policy?: ResearchPolicy | null;
+  audio_policy?: AudioPolicy | null;
   curation_instructions?: string;
 }
 
@@ -123,6 +127,7 @@ export interface FeedUpdateRequest {
   content_kind?: FeedContentKind;
   content_kind_suggestion_dismissed?: boolean;
   research_policy?: ResearchPolicy;
+  audio_policy?: AudioPolicy;
   curation_instructions?: string;
   expected_config_version?: number;
 }
@@ -148,6 +153,7 @@ export interface FeedResponse {
   suggested_content_kind?: "digest" | "podcast" | null;
   content_kind_suggestion_dismissed?: boolean;
   research_policy: ResearchPolicy;
+  audio_policy?: AudioPolicy;
   curation_instructions: string;
   active_feed_instructions?: ActiveFeedInstructionDTO[];
   curation_instructions_estimated_tokens?: number;
@@ -192,6 +198,8 @@ export interface ItemResponse {
   extraction_status: ExtractionStatus;
   enclosure_url?: string | null;
   enclosure_type?: string | null;
+  transcript_status?: TranscriptStatus;
+  transcript_error?: string | null;
   entry_hash: string | null;
   content_hash: string | null;
   state: ItemState;
@@ -221,8 +229,11 @@ export interface PipelineRunResponse {
   items_clustered: number;
   items_researched: number;
   items_enriched: number;
+  audio_fetched?: number;
+  audio_transcribed?: number;
   jobs_failed: number;
   total_llm_ms: number;
+  total_audio_gpu_ms?: number;
   notes: string | null;
 }
 
@@ -285,6 +296,58 @@ export interface EmbeddingHealthResponse {
   warnings?: string[];
 }
 
+export interface EffectiveAudioConfigEntryDTO {
+  key: string;
+  value: unknown;
+  default: unknown;
+  min: number | null;
+  max: number | null;
+  ceiling: number | null;
+  ceiling_env: string | null;
+  level: 1 | 2 | 3;
+  source: "default" | "env" | "env_ceiling" | "app_setting" | "feed";
+}
+
+export interface AudioCacheHealthDTO {
+  path: string;
+  used_bytes: number;
+  cap_bytes: number;
+  file_count: number;
+  starred_bytes: number;
+  starred_count: number;
+  free_bytes: number;
+  floor_bytes: number;
+  below_floor: boolean;
+  starred_exceeds_cap?: boolean;
+}
+
+export interface AudioBacklogHealthDTO {
+  fetch_queued: number;
+  fetch_running: number;
+  transcribe_queued: number;
+  transcribe_running: number;
+}
+
+export interface AudioHealthResponse {
+  enabled: boolean;
+  configured: boolean;
+  runtime: string;
+  engine: string;
+  model: string;
+  engine_build?: string | null;
+  vad_enabled: boolean;
+  vad_available: boolean;
+  status: "ok" | "loading" | "unconfigured" | "disabled" | "unreachable";
+  breaker_open: boolean;
+  unavailable_since?: string | null;
+  checked_at: string;
+  error?: string | null;
+  warnings: string[];
+  cache: AudioCacheHealthDTO;
+  backlog: AudioBacklogHealthDTO;
+  effective_config: EffectiveAudioConfigEntryDTO[];
+}
+
 export interface SystemHealthResponse {
   db: "ok" | "error";
   instance_epoch: string;
@@ -294,6 +357,7 @@ export interface SystemHealthResponse {
   recent_runs: PipelineRunResponse[];
   llm?: LLMHealthResponse;
   embedding?: EmbeddingHealthResponse;
+  audio?: AudioHealthResponse;
 }
 
 export interface ClusterMemberDTO extends SyncItemDTO {
@@ -320,6 +384,10 @@ export interface StageMetricRow {
   p95_duration_ms: number;
   max_duration_ms: number;
   avg_queue_wait_ms: number;
+  total_audio_bytes?: number;
+  total_audio_duration_s?: number;
+  avg_realtime_factor?: number | null;
+  avg_speed_x_realtime?: number | null;
 }
 
 export interface FeedCostRow {
@@ -331,6 +399,8 @@ export interface FeedCostRow {
   avg_duration_ms: number;
   llm_duration_ms?: number;
   daily_gpu_seconds?: number;
+  llm_gpu_seconds?: number;
+  audio_gpu_seconds?: number;
 }
 
 export interface ReadinessLagSummary {
@@ -397,6 +467,25 @@ export interface AppSettingsUpdateRequest {
   calibration_max_examples?: number;
   digest_highlight_tier?: number;
   digest_coverage_model_thresholds?: Record<string, number>;
+  audio_enabled?: boolean;
+  audio_retention_days?: number;
+  audio_cache_max_gb?: number;
+  audio_free_space_floor_gb?: number;
+  audio_max_file_mb?: number;
+  audio_max_duration_minutes?: number;
+  audio_download_stall_seconds?: number;
+  audio_download_wall_seconds?: number;
+  audio_transcribe_wall_seconds?: number;
+  audio_vad_enabled?: boolean;
+  audio_default_language?: string;
+  audio_analytics_prefixes?: string[];
+  audio_prefer_publisher_transcript?: boolean;
+  audio_publisher_transcript_min_words?: number;
+  audio_transcript_window_pad_seconds?: number;
+  audio_transcript_window_max_words?: number;
+  audio_transcript_max_segments?: number;
+  audio_transcript_max_chars?: number;
+  digest_transcript_tiers?: boolean;
 }
 
 export interface AppSettingsResponse {
@@ -428,6 +517,26 @@ export interface AppSettingsResponse {
   calibration_max_examples: number;
   digest_highlight_tier?: number;
   digest_coverage_model_thresholds?: Record<string, number>;
+  audio_enabled?: boolean;
+  audio_retention_days?: number;
+  audio_cache_max_gb?: number;
+  audio_free_space_floor_gb?: number;
+  audio_max_file_mb?: number;
+  audio_max_duration_minutes?: number;
+  audio_download_stall_seconds?: number;
+  audio_download_wall_seconds?: number;
+  audio_transcribe_wall_seconds?: number;
+  audio_vad_enabled?: boolean;
+  audio_default_language?: string;
+  audio_analytics_prefixes?: string[];
+  audio_prefer_publisher_transcript?: boolean;
+  audio_publisher_transcript_min_words?: number;
+  audio_transcript_window_pad_seconds?: number;
+  audio_transcript_window_max_words?: number;
+  audio_transcript_max_segments?: number;
+  audio_transcript_max_chars?: number;
+  digest_transcript_tiers?: boolean;
+  effective_audio_config?: EffectiveAudioConfigEntryDTO[];
   updated_at: string;
   llm_unload?: LLMUnloadResponse | null;
 }
@@ -511,6 +620,44 @@ export interface TriggerEntryResearchResponse {
   job_id: number | null;
   status: "queued" | "rerun_marked";
   force_refetch: boolean;
+  transcription_triggered?: boolean;
+  publisher_transcript_used?: boolean;
+}
+
+export interface TriggerTranscribeRequest {
+  force?: boolean;
+  ignore_publisher?: boolean | null;
+}
+
+export interface TriggerTranscribeResponse {
+  item_id: string;
+  status: "queued" | "transcribing" | "ready_publisher";
+  job_id: number | null;
+  source: "publisher" | "local" | null;
+}
+
+export interface TranscriptSegmentDTO {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  speaker: string | null;
+}
+
+export interface ItemTranscriptResponse {
+  id: string;
+  item_id: string;
+  source: "publisher" | "local";
+  engine: string;
+  model: string | null;
+  engine_build: string | null;
+  vad_enabled: boolean | null;
+  language: string;
+  audio_duration_s: number | null;
+  transcribe_wall_ms: number | null;
+  word_count: number;
+  quality_flags: string[];
+  created_at: string;
+  segments: TranscriptSegmentDTO[];
 }
 
 export interface ReprocessDigestFeedRequest {
@@ -574,6 +721,7 @@ export interface SearchItemDTO {
   tags: string[];
   research_sources: ResearchSourceDTO[];
   user_feedback: UserFeedbackDTO | null;
+  transcript?: ItemTranscriptSummaryDTO | null;
   updated_at: string;
 }
 

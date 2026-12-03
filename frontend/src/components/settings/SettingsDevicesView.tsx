@@ -3,6 +3,7 @@ import type { SmartRSSApiClient } from "../../api/client";
 import type { AuthMeta, FailedMutationRow, OutboxRow } from "../../db/schema";
 import type { CreatePairingCodeResponse, DevicePlatform, DeviceResponse } from "../../types/api";
 import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../../types/sync";
+import { AudioSettingsPanel } from "./AudioSettingsPanel";
 import { CurationSettingsPanel } from "./CurationSettingsPanel";
 
 export function SettingsDevicesView({
@@ -252,6 +253,14 @@ export function SettingsDevicesView({
           apiClient={apiClient}
           appSettings={appSettings}
           cachedInterestProfile={interestProfile}
+          onSettingsUpdated={onSettingsUpdated}
+        />
+
+        {/* 1i Audio & Transcripts Settings */}
+        <AudioSettingsPanel
+          isOnline={isOnline}
+          apiClient={apiClient}
+          appSettings={appSettings}
           onSettingsUpdated={onSettingsUpdated}
         />
 

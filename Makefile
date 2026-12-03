@@ -1,6 +1,6 @@
 .PHONY: check check-prereqs lint format typecheck test test-unit test-int test-cov runner-test \
         frontend-install frontend-lint frontend-typecheck frontend-build frontend-test frontend-test-cov \
-        test-e2e install-client setup up down migrate backup restore-drill db-test-up db-test-down
+        test-e2e install-client install-whisper setup up down migrate backup restore-drill db-test-up db-test-down
 
 UV ?= uv
 BACKEND_DIR := backend
@@ -91,6 +91,14 @@ check: check-prereqs lint typecheck test-cov runner-test frontend-lint frontend-
 
 install-client:
 	./scripts/install-client.sh $(if $(API_ORIGIN),--api-origin "$(API_ORIGIN)") $(INSTALL_CLIENT_ARGS)
+
+install-whisper:
+	mkdir -p -m 0700 "$${XDG_DATA_HOME:-$$HOME/.local/share}/smartrss/whisper-empty"
+	mkdir -p "$${XDG_CONFIG_HOME:-$$HOME/.config}/systemd/user" "$${XDG_CONFIG_HOME:-$$HOME/.config}/smartrss-whisper"
+	test -f "$${XDG_CONFIG_HOME:-$$HOME/.config}/smartrss-whisper/whisper.env" || install -m 0600 deploy/systemd/smartrss-whisper.env.example "$${XDG_CONFIG_HOME:-$$HOME/.config}/smartrss-whisper/whisper.env"
+	install -m 0644 deploy/systemd/smartrss-whisper.service "$${XDG_CONFIG_HOME:-$$HOME/.config}/systemd/user/smartrss-whisper.service"
+	systemctl --user daemon-reload
+	systemctl --user enable --now smartrss-whisper.service
 
 setup:
 	./scripts/setup-server.sh $(SETUP_ARGS)

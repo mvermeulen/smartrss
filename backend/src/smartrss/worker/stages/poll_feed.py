@@ -697,6 +697,7 @@ async def _poll_after_precheck(
                     Feed.content_kind,
                     Feed.suggested_content_kind,
                     Feed.content_kind_suggestion_dismissed,
+                    Feed.audio_policy,
                 )
                 .where(Feed.id == feed_id)
                 .with_for_update()
@@ -1196,6 +1197,40 @@ async def _poll_after_precheck(
     if should_check_suggestion:
         await maybe_update_feed_content_kind_suggestion(session_factory, feed_id)
 
+    # 1i FR-AUD-03 (ID-10): Automatic publisher-transcript parsing for audio items (all kinds)
+    audio_candidate_ids: list[uuid.UUID] = []
+    if (
+        feed_row.audio_policy is None
+        or str(feed_row.audio_policy.get("mode") or "on_demand") != "off"
+    ):
+        for iid in inserted_ids:
+            if insert_row_by_id.get(iid, {}).get("enclosure_url"):
+                audio_candidate_ids.append(iid)
+        for upd_iid in updated_ids_set:
+            if upd_iid not in audio_candidate_ids:
+                audio_candidate_ids.append(upd_iid)
+    if audio_candidate_ids:
+        from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
+
+        fts_lang = get_settings().fts_language
+        for aid in audio_candidate_ids:
+            try:
+                async with session_factory() as pub_session:
+                    _pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+                        pub_session,
+                        item_id=aid,
+                        fts_language=fts_lang,
+                    )
+                    if pub_events:
+                        await sync_log.record(pub_session, pub_events)
+                    await pub_session.commit()
+            except Exception:
+                logger.warning(
+                    "Publisher transcript parse failed during poll_feed",
+                    extra={"item_id": str(aid)},
+                    exc_info=True,
+                )
+
     return PollFeedOutcome(
         metric_status="ok",
         items_ingested=items_ingested,
@@ -1218,6 +1253,7 @@ async def maybe_update_feed_content_kind_suggestion(
                     Feed.content_kind,
                     Feed.suggested_content_kind,
                     Feed.content_kind_suggestion_dismissed,
+                    Feed.audio_policy,
                 ).where(Feed.id == feed_id)
             )
         ).one_or_none()
@@ -1277,6 +1313,7 @@ async def maybe_update_feed_content_kind_suggestion(
                     Feed.content_kind,
                     Feed.suggested_content_kind,
                     Feed.content_kind_suggestion_dismissed,
+                    Feed.audio_policy,
                 )
                 .where(Feed.id == feed_id)
                 .with_for_update()

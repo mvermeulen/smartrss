@@ -12,10 +12,17 @@ from smartrss.api.deps import get_current_device, get_db_session, get_llm_adapte
 from smartrss.api.schemas import (
     AppSettingsResponse,
     AppSettingsUpdateRequest,
+    EffectiveAudioConfigEntryDTO,
     LLMUnloadResponse,
 )
 from smartrss.db.models import AppSettings, Device, PromptConfig
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
+from smartrss.domain.audio_config import (
+    LEVEL2_SPECS_BY_KEY,
+    AudioConfigValidationError,
+    build_effective_audio_config,
+    validate_level2_audio_setting,
+)
 from smartrss.llm.adapter import LLMAdapter
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
@@ -49,11 +56,23 @@ _PATCHABLE_FIELDS: tuple[str, ...] = (
     "calibration_max_examples",
     "digest_highlight_tier",
     "digest_coverage_model_thresholds",
+    *tuple(LEVEL2_SPECS_BY_KEY.keys()),
 )
+
+
+def _settings_response_with_audio_config(
+    row: AppSettings,
+    request: Request,
+) -> AppSettingsResponse:
+    resp = AppSettingsResponse.model_validate(row)
+    entries, _warnings = build_effective_audio_config(row, request.app.state.settings)
+    resp.effective_audio_config = [EffectiveAudioConfigEntryDTO.model_validate(e) for e in entries]
+    return resp
 
 
 @router.get("", response_model=AppSettingsResponse)
 async def get_app_settings(
+    request: Request,
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
 ) -> AppSettingsResponse:
@@ -63,7 +82,7 @@ async def get_app_settings(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="app_settings singleton row is missing",
         )
-    return AppSettingsResponse.model_validate(row)
+    return _settings_response_with_audio_config(row, request)
 
 
 @router.patch("", response_model=AppSettingsResponse)
@@ -83,19 +102,29 @@ async def update_app_settings(
             detail="app_settings singleton row is missing",
         )
 
+    cfg = request.app.state.settings
     was_paused = row.llm_paused
     changed = False
     for field_name in _PATCHABLE_FIELDS:
         if field_name in body.model_fields_set:
             new_val = getattr(body, field_name)
-            if new_val is not None and getattr(row, field_name) != new_val:
+            if new_val is None:
+                continue
+            if field_name in LEVEL2_SPECS_BY_KEY:
+                try:
+                    new_val = validate_level2_audio_setting(field_name, new_val, cfg)
+                except AudioConfigValidationError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(exc),
+                    ) from exc
+            if getattr(row, field_name) != new_val:
                 setattr(row, field_name, new_val)
                 changed = True
 
     paused_now = (not was_paused) and row.llm_paused
     models_to_unload: list[str | None] = []
     if paused_now:
-        cfg = request.app.state.settings
         models_to_unload.append(cfg.llm_chat_model)
         prompt_overrides = (
             (
@@ -120,7 +149,7 @@ async def update_app_settings(
         )
         await session.commit()
 
-    resp = AppSettingsResponse.model_validate(row)
+    resp = _settings_response_with_audio_config(row, request)
 
     # Q-7, C6: Post-commit best-effort Ollama keep_alive=0 unload (chat + embed) outside tx
     if paused_now:

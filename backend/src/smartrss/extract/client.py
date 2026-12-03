@@ -9,9 +9,17 @@ import os
 import signal
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from smartrss.extract.audio_ops import (
+    AUDIO_RLIMIT_AS_MIB,
+    FFPROBE_WALL_TIMEOUT_SECONDS,
+    AudioCodec,
+    AudioContainer,
+    compute_decode_limits,
+)
 from smartrss.extract.runner import (
     DEFAULT_MAX_PDF_EXCERPT_CHARS,
     DEFAULT_MAX_PDF_PAGES,
@@ -39,14 +47,16 @@ DEFAULT_WORKER_IO_CONCURRENCY = 4
 MAX_PDF_SETTING_MB = 50
 WORKER_OVERHEAD_MIB = WORKER_BASE_OVERHEAD_MIB + DEFAULT_WORKER_IO_CONCURRENCY * MAX_PDF_SETTING_MB
 MAX_CONCURRENT_HTML_SUBPROCESSES = 2
-MAX_CONCURRENT_PDF_SUBPROCESSES = 1
+MAX_CONCURRENT_HEAVY_SUBPROCESSES = 1
+MAX_CONCURRENT_PDF_SUBPROCESSES = MAX_CONCURRENT_HEAVY_SUBPROCESSES
 
 _HTML_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
-_PDF_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+_HEAVY_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
+_PDF_SEMAPHORES = _HEAVY_SEMAPHORES
 
 
 def _get_html_semaphore() -> asyncio.Semaphore:
@@ -58,13 +68,18 @@ def _get_html_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-def _get_pdf_semaphore() -> asyncio.Semaphore:
+def _get_heavy_semaphore() -> asyncio.Semaphore:
+    """Shared semaphore for heavy 512 MiB subprocesses (PDF extraction OR audio decoding, 1i)."""
     loop = asyncio.get_running_loop()
-    sem = _PDF_SEMAPHORES.get(loop)
+    sem = _HEAVY_SEMAPHORES.get(loop)
     if sem is None:
-        sem = asyncio.Semaphore(MAX_CONCURRENT_PDF_SUBPROCESSES)
-        _PDF_SEMAPHORES[loop] = sem
+        sem = asyncio.Semaphore(MAX_CONCURRENT_HEAVY_SUBPROCESSES)
+        _HEAVY_SEMAPHORES[loop] = sem
     return sem
+
+
+def _get_pdf_semaphore() -> asyncio.Semaphore:
+    return _get_heavy_semaphore()
 
 
 def compute_worst_case_container_memory_mib(
@@ -75,8 +90,8 @@ def compute_worst_case_container_memory_mib(
     worker_overhead_mib: int | None = None,
     max_html_subprocesses: int = MAX_CONCURRENT_HTML_SUBPROCESSES,
     html_rlimit_as_mib: int = HTML_RLIMIT_AS_MIB,
-    max_pdf_subprocesses: int = MAX_CONCURRENT_PDF_SUBPROCESSES,
-    pdf_rlimit_as_mib: int = PDF_RLIMIT_AS_MIB,
+    max_pdf_subprocesses: int = MAX_CONCURRENT_HEAVY_SUBPROCESSES,
+    pdf_rlimit_as_mib: int = max(PDF_RLIMIT_AS_MIB, AUDIO_RLIMIT_AS_MIB),
 ) -> int:
     """Compute worst-case worker container memory ceiling in MiB (1f §2.1, F-01, Z-06)."""
     overhead = (
@@ -122,6 +137,17 @@ class PdfExtractionResult:
     page_count: int | None = None
     pages_extracted: int = 0
     truncated: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AudioDecodeResult:
+    ok: bool
+    status: str  # "ok" | "skipped_guardrail" | "failed"
+    container: AudioContainer | None = None
+    codec: AudioCodec | None = None
+    duration_s: float | None = None
+    wav_bytes: int | None = None
     error: str | None = None
 
 
@@ -462,3 +488,131 @@ async def extract_pdf_isolated(
         truncated=truncated,
         error=error,
     )
+
+
+def _parse_audio_runner_response(
+    returncode: int,
+    stdout_bytes: bytes | None,
+    proc_error: str | None,
+) -> AudioDecodeResult:
+    if proc_error is not None:
+        return AudioDecodeResult(ok=False, status="failed", error=proc_error)
+    if returncode != 0 or stdout_bytes is None:
+        return AudioDecodeResult(
+            ok=False,
+            status="failed",
+            error=f"Audio decoder subprocess exited with code {returncode}",
+        )
+    try:
+        data = json.loads(stdout_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return AudioDecodeResult(
+            ok=False,
+            status="failed",
+            error=f"Invalid JSON from audio decoder subprocess: {exc}",
+        )
+    if not isinstance(data, dict):
+        return AudioDecodeResult(ok=False, status="failed", error="Unexpected decoder JSON payload")
+
+    ok = bool(data.get("ok"))
+    raw_status = data.get("status")
+    status = (
+        raw_status
+        if raw_status in ("ok", "skipped_guardrail", "failed")
+        else ("ok" if ok else "failed")
+    )
+    container = data.get("container")
+    codec = data.get("codec")
+    duration_raw = data.get("duration_s")
+    wav_bytes_raw = data.get("wav_bytes")
+    return AudioDecodeResult(
+        ok=ok and status == "ok",
+        status=status,
+        container=container if container in ("mp3", "mp4", "ogg") else None,
+        codec=codec if codec in ("mp3", "aac", "opus", "vorbis") else None,
+        duration_s=float(duration_raw) if isinstance(duration_raw, (int, float)) else None,
+        wav_bytes=int(wav_bytes_raw) if isinstance(wav_bytes_raw, int) else None,
+        error=data.get("error") if isinstance(data.get("error"), str) else None,
+    )
+
+
+async def probe_audio_isolated(
+    *,
+    cache_dir: str | Path,
+    input_path: str | Path,
+    output_wav_path: str | Path,
+    max_duration_seconds: int = 14_400,
+    runner_module: str = "smartrss.extract.audio_runner",
+) -> AudioDecodeResult:
+    """Run seccomp-confined ffprobe validation in an isolated subprocess (1i, ID-02, ID-07)."""
+    header: dict[str, Any] = {
+        "mode": "probe",
+        "cache_dir": str(cache_dir),
+        "input_path": str(input_path),
+        "output_wav_path": str(output_wav_path),
+        "max_duration_seconds": int(max_duration_seconds),
+    }
+    returncode, stdout_bytes, proc_error = await _run_isolated_subprocess(
+        header=header,
+        raw_body=b"",
+        timeout_seconds=float(FFPROBE_WALL_TIMEOUT_SECONDS + 5),
+        max_stdout_bytes=65_536,
+        runner_module=runner_module,
+        semaphore=_get_heavy_semaphore(),
+    )
+    return _parse_audio_runner_response(returncode, stdout_bytes, proc_error)
+
+
+async def decode_audio_isolated(
+    *,
+    cache_dir: str | Path,
+    input_path: str | Path,
+    output_wav_path: str | Path,
+    max_duration_seconds: int = 14_400,
+    timeout_seconds: float | None = None,
+    runner_module: str = "smartrss.extract.audio_runner",
+) -> AudioDecodeResult:
+    """Decode cached audio to 16 kHz mono WAV inside seccomp-confined subprocess (NFR-SEC-05)."""
+    limits = compute_decode_limits(max_duration_seconds)
+    eff_wall = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(limits.wall_seconds + FFPROBE_WALL_TIMEOUT_SECONDS + 5)
+    )
+    header: dict[str, Any] = {
+        "mode": "decode",
+        "cache_dir": str(cache_dir),
+        "input_path": str(input_path),
+        "output_wav_path": str(output_wav_path),
+        "max_duration_seconds": int(max_duration_seconds),
+    }
+    returncode, stdout_bytes, proc_error = await _run_isolated_subprocess(
+        header=header,
+        raw_body=b"",
+        timeout_seconds=eff_wall,
+        max_stdout_bytes=65_536,
+        runner_module=runner_module,
+        semaphore=_get_heavy_semaphore(),
+    )
+    return _parse_audio_runner_response(returncode, stdout_bytes, proc_error)
+
+
+async def run_audio_seccomp_probe(
+    *,
+    runner_module: str = "smartrss.extract.audio_runner",
+) -> dict[str, Any]:
+    """Run the real audio_runner entrypoint in seccomp self-test mode (1i-T04)."""
+    returncode, stdout_bytes, proc_error = await _run_isolated_subprocess(
+        header={"mode": "seccomp_probe"},
+        raw_body=b"",
+        timeout_seconds=10.0,
+        max_stdout_bytes=65_536,
+        runner_module=runner_module,
+        semaphore=_get_heavy_semaphore(),
+    )
+    if proc_error is not None or returncode != 0 or stdout_bytes is None:
+        raise RuntimeError(proc_error or f"seccomp probe failed (rc={returncode})")
+    data = json.loads(stdout_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid seccomp probe JSON")
+    return data

@@ -25,6 +25,7 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ItemTranscript,
     Job,
     PromptConfig,
     ResearchSource,
@@ -42,6 +43,7 @@ from smartrss.domain.digest import (
     DIGEST_COVERAGE_REFRESH_DELAYS_HOURS,
     DigestEntryDraft,
     DigestSourceContext,
+    TranscriptDigestSource,
     bound_digest_entries_serialized,
     build_digest_entries_fts_text,
     carry_forward_entry_research,
@@ -74,6 +76,7 @@ from smartrss.llm.adapter import (
     LLMContextTruncatedError,
 )
 from smartrss.llm.prompts import (
+    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_ARTICLE_CONTENT_TOKENS,
     MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
@@ -172,6 +175,7 @@ async def _score_digest_batch_recursive(
                 headline=d.headline,
                 source_excerpt=d.source_excerpt,
                 domains=tuple(lk.domain for lk in d.links),
+                transcript_window=d.transcript_window,
             )
         )
 
@@ -1363,6 +1367,28 @@ async def run_enrich_item(
         digest_kind: Literal["digest", "podcast"] = (
             "podcast" if feed_row.content_kind == "podcast" else "digest"
         )
+        # 1i §6.2 (ID-09): Always load current transcript & audio window settings when present
+        cur_tr_segments: list[dict[str, Any]] | None = None
+        tr_pad_s = 10
+        tr_max_words = 900
+        digest_tr_tiers = False
+        async with session_factory() as tr_session:
+            cur_tr_row = (
+                await tr_session.execute(
+                    sa.select(ItemTranscript.segments).where(
+                        ItemTranscript.item_id == item_id,
+                        ItemTranscript.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            if isinstance(cur_tr_row, list) and cur_tr_row:
+                cur_tr_segments = cur_tr_row
+            tr_app_s = await tr_session.get(AppSettings, 1)
+            if tr_app_s is not None:
+                tr_pad_s = int(tr_app_s.audio_transcript_window_pad_seconds)
+                tr_max_words = int(tr_app_s.audio_transcript_window_max_words)
+                digest_tr_tiers = bool(tr_app_s.digest_transcript_tiers)
+
         source_ctx = DigestSourceContext(
             item_url=item_row.raw_url,
             content_kind=digest_kind,
@@ -1375,10 +1401,23 @@ async def run_enrich_item(
             ),
             page_paywall_detected=bool(item_row.page_paywall_detected),
             enclosure_url=item_row.enclosure_url,
+            transcript_segments=cur_tr_segments,
+            transcript_window_pad_seconds=tr_pad_s,
+            transcript_window_max_words=tr_max_words,
         )
         extraction_res = await asyncio.to_thread(extract_digest_entries, source_ctx)
         digest_teaser_kind = extraction_res.teaser_kind
         drafts = extraction_res.entries
+
+        # Apply TranscriptDigestSource when a current transcript exists (1i §6.1, ID-09)
+        transcript_drafts_by_id: dict[str, DigestEntryDraft] = {}
+        if cur_tr_segments and drafts:
+            enriched_drafts = await asyncio.to_thread(
+                TranscriptDigestSource().enrich_entry_text, list(drafts), source_ctx
+            )
+            transcript_drafts_by_id = {
+                ed.entry_id: ed for ed in enriched_drafts if ed.transcript_window is not None
+            }
 
         if not drafts:
             digest_entries_raw = []
@@ -1386,41 +1425,137 @@ async def run_enrich_item(
             editorial_drafts = [d for d in drafts if not d.sponsored]
             digest_editorial_count = len(editorial_drafts)
             scores_by_entry_id: dict[str, DigestEntryScoreItem] = {}
+            tr_scores_by_entry_id: dict[str, DigestEntryScoreItem] = {}
+
             if editorial_drafts:
                 digest_telemetry = _DigestBatchTelemetry(model_name=effective_model)
-                for batch_start in range(0, len(editorial_drafts), DIGEST_LLM_BATCH_SIZE):
-                    batch_slice = editorial_drafts[
-                        batch_start : batch_start + DIGEST_LLM_BATCH_SIZE
+                if transcript_drafts_by_id and digest_tr_tiers:
+                    plain_ed = [
+                        d for d in editorial_drafts if d.entry_id not in transcript_drafts_by_id
                     ]
-                    batch_scores = await _score_digest_batch_recursive(
-                        llm_adapter,
-                        batch_slice,
-                        digest_title=item_row.title,
-                        feed_title=feed_row.title,
-                        feed_instructions=feed_row.curation_instructions or "",
-                        active_feed_notes=active_feed_notes,
-                        profile_md=profile_md,
-                        content_kind=digest_kind,
-                        effective_model=effective_model,
-                        max_output_tokens=cfg.llm_max_output_tokens,
-                        telemetry=digest_telemetry,
-                    )
-                    scores_by_entry_id.update(batch_scores)
+                    tr_ed = [
+                        transcript_drafts_by_id[d.entry_id]
+                        for d in editorial_drafts
+                        if d.entry_id in transcript_drafts_by_id
+                    ]
+                    for batch_start in range(0, len(plain_ed), DIGEST_LLM_BATCH_SIZE):
+                        scores_by_entry_id.update(
+                            await _score_digest_batch_recursive(
+                                llm_adapter,
+                                plain_ed[batch_start : batch_start + DIGEST_LLM_BATCH_SIZE],
+                                digest_title=item_row.title,
+                                feed_title=feed_row.title,
+                                feed_instructions=feed_row.curation_instructions or "",
+                                active_feed_notes=active_feed_notes,
+                                profile_md=profile_md,
+                                content_kind=digest_kind,
+                                effective_model=effective_model,
+                                max_output_tokens=cfg.llm_max_output_tokens,
+                                telemetry=digest_telemetry,
+                            )
+                        )
+                    for batch_start in range(0, len(tr_ed), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+                        tr_scores_by_entry_id.update(
+                            await _score_digest_batch_recursive(
+                                llm_adapter,
+                                tr_ed[batch_start : batch_start + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE],
+                                digest_title=item_row.title,
+                                feed_title=feed_row.title,
+                                feed_instructions=feed_row.curation_instructions or "",
+                                active_feed_notes=active_feed_notes,
+                                profile_md=profile_md,
+                                content_kind=digest_kind,
+                                effective_model=effective_model,
+                                max_output_tokens=cfg.llm_max_output_tokens,
+                                telemetry=digest_telemetry,
+                            )
+                        )
+                else:
+                    for batch_start in range(0, len(editorial_drafts), DIGEST_LLM_BATCH_SIZE):
+                        batch_slice = editorial_drafts[
+                            batch_start : batch_start + DIGEST_LLM_BATCH_SIZE
+                        ]
+                        batch_scores = await _score_digest_batch_recursive(
+                            llm_adapter,
+                            batch_slice,
+                            digest_title=item_row.title,
+                            feed_title=feed_row.title,
+                            feed_instructions=feed_row.curation_instructions or "",
+                            active_feed_notes=active_feed_notes,
+                            profile_md=profile_md,
+                            content_kind=digest_kind,
+                            effective_model=effective_model,
+                            max_output_tokens=cfg.llm_max_output_tokens,
+                            telemetry=digest_telemetry,
+                        )
+                        scores_by_entry_id.update(batch_scores)
+                    if transcript_drafts_by_id:
+                        tr_ed = [
+                            transcript_drafts_by_id[d.entry_id]
+                            for d in editorial_drafts
+                            if d.entry_id in transcript_drafts_by_id
+                        ]
+                        for batch_start in range(0, len(tr_ed), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+                            tr_scores_by_entry_id.update(
+                                await _score_digest_batch_recursive(
+                                    llm_adapter,
+                                    tr_ed[
+                                        batch_start : batch_start + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE
+                                    ],
+                                    digest_title=item_row.title,
+                                    feed_title=feed_row.title,
+                                    feed_instructions=feed_row.curation_instructions or "",
+                                    active_feed_notes=active_feed_notes,
+                                    profile_md=profile_md,
+                                    content_kind=digest_kind,
+                                    effective_model=effective_model,
+                                    max_output_tokens=cfg.llm_max_output_tokens,
+                                    telemetry=digest_telemetry,
+                                )
+                            )
 
             # Build canonical JSONB dicts (sponsored entries have null scoring fields)
             assembled_entries: list[dict[str, Any]] = []
             for d in drafts:
-                score_obj = scores_by_entry_id.get(d.entry_id) if not d.sponsored else None
+                tr_d = transcript_drafts_by_id.get(d.entry_id) if not d.sponsored else None
+                tr_score = tr_scores_by_entry_id.get(d.entry_id) if not d.sponsored else None
+                hl_score = scores_by_entry_id.get(d.entry_id) if not d.sponsored else None
+
+                if tr_score is not None and tr_d is not None:
+                    final_gist: str | None = tr_score.gist
+                    final_text_source = "transcript"
+                    final_gist_source: str | None = "transcript"
+                    if digest_tr_tiers or hl_score is None:
+                        final_tier: int | None = tr_score.tier
+                        final_why: str | None = tr_score.why
+                    else:
+                        final_tier = hl_score.tier
+                        final_why = hl_score.why
+                elif hl_score is not None:
+                    final_gist = hl_score.gist
+                    final_tier = hl_score.tier
+                    final_why = hl_score.why
+                    final_text_source = d.text_source
+                    final_gist_source = "llm_batch"
+                else:
+                    final_gist = None
+                    final_tier = None
+                    final_why = None
+                    final_text_source = d.text_source
+                    final_gist_source = None
+
                 assembled_entries.append(
                     {
                         "entry_id": d.entry_id,
                         "ordinal": d.ordinal,
                         "section": d.section,
                         "headline": d.headline,
-                        "source_excerpt": d.source_excerpt,
-                        "gist": score_obj.gist if score_obj is not None else None,
-                        "relevance_tier": score_obj.tier if score_obj is not None else None,
-                        "relevance_rationale": score_obj.why if score_obj is not None else None,
+                        "source_excerpt": tr_d.source_excerpt
+                        if tr_d is not None
+                        else d.source_excerpt,
+                        "gist": final_gist,
+                        "relevance_tier": final_tier,
+                        "relevance_rationale": final_why,
                         "links": [
                             {
                                 "url": lk.url,
@@ -1433,8 +1568,8 @@ async def run_enrich_item(
                         "timestamp": d.timestamp,
                         "timestamp_seconds": d.timestamp_seconds,
                         "sponsored": d.sponsored,
-                        "text_source": d.text_source,
-                        "gist_source": "llm_batch" if score_obj is not None else None,
+                        "text_source": final_text_source,
+                        "gist_source": final_gist_source,
                         "research_context": None,
                         "also_in_feeds": [],
                     }

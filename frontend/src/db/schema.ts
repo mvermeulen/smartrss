@@ -8,7 +8,7 @@
  */
 
 import Dexie, { type Table } from "dexie";
-import type { DevicePlatform } from "../types/api";
+import type { DevicePlatform, ItemTranscriptResponse, TranscriptSegmentDTO } from "../types/api";
 import type {
   SyncAppSettingsDTO,
   SyncCategoryDTO,
@@ -139,6 +139,27 @@ export interface SyncNotificationRow {
   dismissed: 0 | 1;
 }
 
+export const MAX_CLIENT_CACHED_TRANSCRIPTS = 50;
+
+export interface CachedTranscriptRecord {
+  item_id: string;
+  transcript_id: string;
+  source: "publisher" | "local";
+  engine: string;
+  model: string | null;
+  engine_build: string | null;
+  vad_enabled: boolean | null;
+  language: string;
+  audio_duration_s: number | null;
+  transcribe_wall_ms: number | null;
+  word_count: number;
+  quality_flags: string[];
+  created_at: string;
+  segments: TranscriptSegmentDTO[];
+  plain_text: string;
+  cached_at: string;
+}
+
 export class SmartRSSDB extends Dexie {
   client_meta!: Table<ClientMetaRow, string>;
   categories!: Table<SyncCategoryDTO, string>;
@@ -153,6 +174,7 @@ export class SmartRSSDB extends Dexie {
   replay_journal!: Table<ReplayJournalRow, string>;
   failed_mutations!: Table<FailedMutationRow, string>;
   sync_notifications!: Table<SyncNotificationRow, number>;
+  transcripts!: Table<CachedTranscriptRecord, string>;
 
   constructor(name = "smartrss_v1") {
     super(name);
@@ -172,7 +194,80 @@ export class SmartRSSDB extends Dexie {
       failed_mutations: "client_mutation_id, failed_at",
       sync_notifications: "++id, created_at, dismissed",
     });
+    // Additive v2 migration (1i §8.1, B1/B2): preserves all v1 stores without loss.
+    this.version(2).stores({
+      transcripts: "item_id, cached_at",
+    });
   }
+}
+
+export function buildTranscriptPlainText(segments: readonly TranscriptSegmentDTO[]): string {
+  return segments
+    .map((s) => (s.speaker ? `${s.speaker}: ${s.text}` : s.text))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function toCachedTranscriptRecord(
+  dto: ItemTranscriptResponse,
+  cachedAt = new Date().toISOString(),
+): CachedTranscriptRecord {
+  return {
+    item_id: dto.item_id.toLowerCase(),
+    transcript_id: dto.id.toLowerCase(),
+    source: dto.source,
+    engine: dto.engine,
+    model: dto.model,
+    engine_build: dto.engine_build,
+    vad_enabled: dto.vad_enabled,
+    language: dto.language,
+    audio_duration_s: dto.audio_duration_s,
+    transcribe_wall_ms: dto.transcribe_wall_ms,
+    word_count: dto.word_count,
+    quality_flags: [...dto.quality_flags],
+    created_at: dto.created_at,
+    segments: dto.segments.map((s) => ({ ...s })),
+    plain_text: buildTranscriptPlainText(dto.segments),
+    cached_at: cachedAt,
+  };
+}
+
+/**
+ * Save a fetched transcript into Dexie `transcripts` and evict oldest `cached_at` entries
+ * beyond `maxEntries` (default 50, 1i §8.1). Returns evicted item IDs.
+ */
+export async function saveCachedTranscript(
+  db: SmartRSSDB,
+  record: CachedTranscriptRecord,
+  maxEntries = MAX_CLIENT_CACHED_TRANSCRIPTS,
+): Promise<string[]> {
+  const evictedIds: string[] = [];
+  await db.transaction("rw", [db.transcripts], async () => {
+    await db.transcripts.put(record);
+    const total = await db.transcripts.count();
+    if (total > maxEntries) {
+      const overflow = total - maxEntries;
+      const oldest = await db.transcripts.orderBy("cached_at").limit(overflow).toArray();
+      for (const row of oldest) {
+        if (row.item_id !== record.item_id) {
+          evictedIds.push(row.item_id);
+        }
+      }
+      if (evictedIds.length > 0) {
+        await db.transcripts.bulkDelete(evictedIds);
+      }
+    }
+  });
+  return evictedIds;
+}
+
+export async function deleteCachedTranscripts(
+  db: SmartRSSDB,
+  itemIds: readonly string[],
+): Promise<void> {
+  if (itemIds.length === 0) return;
+  await db.transcripts.bulkDelete(itemIds.map((id) => id.toLowerCase()));
 }
 
 export function attachVersionChangeHandler(db: SmartRSSDB, onVersionChange: () => void): void {
@@ -208,6 +303,7 @@ export async function clearAllLocalData(db: SmartRSSDB): Promise<void> {
       db.replay_journal,
       db.failed_mutations,
       db.sync_notifications,
+      db.transcripts,
     ],
     async () => {
       await Promise.all([
@@ -224,6 +320,7 @@ export async function clearAllLocalData(db: SmartRSSDB): Promise<void> {
         db.replay_journal.clear(),
         db.failed_mutations.clear(),
         db.sync_notifications.clear(),
+        db.transcripts.clear(),
       ]);
     },
   );
