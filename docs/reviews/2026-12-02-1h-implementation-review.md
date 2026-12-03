@@ -10,7 +10,7 @@
   - ADRs 0001, 0003, 0004, 0005 and 0006;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Open`
+- **Status:** `Addressed (2026-12-02) — awaiting verification`
 
 ## Review outcome
 
@@ -229,3 +229,49 @@ Deviations from the design that are not written back: none beyond those listed a
   - `detect_page_paywall_markers` on 4 real LWiAI pages fetched 2026-12-02: paid #344 and #346 `True`, free #348 and #349 `False`.
 
   The fetched pages stay in the session scratchpad only.
+
+---
+
+## Resolutions (2026-12-02)
+
+All 7 findings (`HI-01`–`HI-05` Minor, `HI-06`–`HI-07` Nit) have been fixed on branch `milestone/1h` with independent revert-proven regression tests and full coverage verification:
+
+- **`HI-01` (Minor)** — Fixed. `compute_digest_coverage_matches` now tracks `signal2_ran` explicitly and sets `embed_skipped = not signal2_ran` whenever Signal 2 did not complete (`LLMAdapterError`, `embed_breaker_open=True`, or `clustering_enabled=False`; `backend/src/smartrss/worker/stages/enrich_digest_entry.py:200-313`). In `run_refresh_digest_coverage`, whenever `embed_skipped` is `True`, freshly computed Signal 1 exact-URL matches are merged with each entry's previously stored Signal 2 `embedding` matches and re-ranked/capped via `rank_coverage_matches`, so skipped refreshes never erase earlier embedding matches or emit spurious `item` upserts (`enrich_digest_entry.py:926-977`). Decided explicitly that `clustering_enabled=False` preserves stored matches (stopping new embedding work without wiping history).
+  - **Test:** `test_hi01_refresh_digest_coverage_preserves_embedding_matches_when_signal2_skipped` (`backend/tests/integration/test_1h_digest_pipeline.py`) covering all three skip paths (`embed_fail=True`, `embed_breaker_open=True`, and `clustering_enabled=False`) alongside a Signal 1 exact-URL match and `sync_state.current_seq` stability.
+  - **Evidence:** Reverted `enrich_digest_entry.py` to `4d54def` → test FAILED (`assert out_outage.entries_updated == 0` failed with `1 == 0`, erasing the stored embedding match); restored → PASSED. All fixed lines (`200-313`, `926-977`) covered (`enrich_digest_entry.py` `90.11%`).
+
+- **`HI-02` (Minor)** — Fixed on both paths.
+  1. In `backend/src/smartrss/worker/stages/mini_research.py` (entry mode): Step 1 snapshots `pre_entry_ok_fp` via `compute_research_sources_fingerprint` over `(item_id, entry_id, fetch_status='ok')` (`mini_research.py:1018-1041`), and Step 3 chains priority-10 `enrich_digest_entry` ONLY when `post_entry_ok_rows` is non-empty AND `post_entry_ok_fp != pre_entry_ok_fp` (`mini_research.py:1606-1635`). Permanent 404/410 re-fetches where `Z-01` preserves the prior `ok` source now queue zero `enrich_digest_entry` jobs; re-fetches returning updated `ok` content continue to chain cleanly.
+  2. In `backend/src/smartrss/worker/stages/enrich_digest_entry.py:699-702`: when `call_result.output.research_context is None`, an already non-null `entry["research_context"]` is preserved instead of blanked.
+  - **Test:** `test_hi02_failed_404_refetch_skips_llm_and_preserves_research_context` (`backend/tests/integration/test_1h_digest_pipeline.py`) testing (1) permanent HTTP 404 re-fetch → `queued_ede == []` + `Z-01` row preserved, (2) positive HTTP 200 updated-content re-fetch → chains `enrich_digest_entry`, and (3) `research_context=None` synthesis preserving existing non-null `research_context`.
+  - **Evidence:** Independently revert-proven on BOTH paths: (a) reverted `mini_research.py` → FAILED (`assert queued_ede == []` found 1 queued job); (b) disabled non-null preservation guard in `enrich_digest_entry.py` → FAILED (`assert None == 'Existing high-value primary context.'`); restored → PASSED. Fixed lines covered in both modules (`mini_research.py` `94.98%`, `enrich_digest_entry.py` `90.11%`).
+
+- **`HI-03` (Minor)** — Fixed on both runtime and static guards.
+  1. Extended the `HD-02` barrier test `test_1h_t05_t06_enrich_digest_parse_split_overflow_hd11_and_hd02_carry_forward` (`backend/tests/integration/test_1h_digest_pipeline.py:646-660`) to assert `outcome_2.rerun_enqueued is False` and zero queued `enrich_item` jobs after an entry-level `ResearchSource` commits mid-flight.
+  2. Rewrote `test_1h_t08_static_research_source_entry_id_scope_guard` (`backend/tests/unit/test_1h_digest_domain.py:1009-1097`) to walk AST `Call` nodes (`select`/`delete`/`update`/`pg_insert`/`insert`) referencing `ResearchSource`, ascending to each individual chained SQLAlchemy expression and requiring an explicit `entry_id` filter/conflict predicate or `# research_source_scope:` marker per call (checking `>= 16` individual calls; added explicit `# research_source_scope: entry_id` on `mini_research.py:1437`'s multi-statement upsert builder).
+  - **Evidence:** Temporarily deleted `ResearchSource.entry_id.is_(None)` at `backend/src/smartrss/worker/stages/enrich_item.py:1876` → BOTH tests FAILED immediately (`test_1h_t08_static_research_source_entry_id_scope_guard` flagged `enrich_item.py:1870`, and `test_1h_t05_t06_...` failed `assert outcome_2.rerun_enqueued is False` with `True is False`); restored → BOTH PASSED.
+
+- **`HI-04` (Minor)** — Fixed for both `1h-T14` and `1h-T16`.
+  1. **`1h-T14` restore drill**: Added `test_hi04_1h_t14_restore_drill_preserves_digest_columns` (`backend/tests/integration/test_1h_sync_fts_api_cli.py`) which seeds a podcast feed/item/enrichment/entry-scoped `ResearchSource`, runs real `pg_dump -Fc` against `db-test`, runs `scripts/restore-drill.sh` (`[restore-drill] PASS`, `research_sources=1`), and restores into an inspectable temp DB via `pg_restore` asserting exact preservation of all 5 columns (`feeds.content_kind`, `items.enclosure_url`, `item_enrichments.digest_entries`, `item_enrichments.digest_teaser_kind`, and `research_sources.entry_id`).
+  2. **`1h-T16` E2E**: Extended `frontend/src/test/e2e/digest_1h.spec.ts` (plus `complete-entry-dig-deeper` helper in `e2e_backend.py` / `helpers.ts`) to cover all three missing flows: (a) discovering a beehiiv feed from a site URL and subscribing in Digest mode (verified persisted in PostgreSQL — this also caught and fixed a real bug in `frontend/src/components/feeds/FeedManagerView.tsx` where `handleAddFeed` previously sent `discover: true` even for already-discovered or direct feed URLs instead of only bare site URLs per §9); (b) triggering per-entry Dig Deeper online, verifying the real `mini_research` job in PostgreSQL, completing synthesis, syncing, and asserting `research_context` + source pill render; and (c) offline local search matching `"NVMe"` (a term appearing exclusively inside `digest_entries`).
+
+- **`HI-05` (Minor)** — Fixed. `discover_feeds` (`backend/src/smartrss/feeds/discovery.py:277-395`) now tracks a monotonic wall deadline (`DISCOVERY_WALL_TIMEOUT_SECONDS`), passes `total_timeout=min(DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS, remaining)` (wrapped in `asyncio.timeout(...)`) on both the initial fetch and every candidate probe, raises `FeedDiscoveryUnreachableError` (502) only if the input URL itself is unreachable/times out, and breaks out of the probe loop returning all candidates already verified if a secondary probe stalls or the wall deadline expires.
+  - **Test:** `test_hi05_discovery_per_request_timeout_and_partial_results_on_wall_deadline` (`backend/tests/boundary/test_1h_extract_and_discovery.py`).
+  - **Evidence:** Reverted `discovery.py` to `4d54def` → test FAILED (`FeedDiscoveryUnreachableError: Feed discovery timed out` discarding the verified fast feed); restored → PASSED. Fixed lines covered (`discovery.py` `93.55%`).
+
+- **`HI-06` (Nit)** — Fixed. Rewrote `detect_page_paywall_markers` (`backend/src/smartrss/extract/html_ops.py:258-296`) to use an iterative enter/exit stack (appending `elem.text` on enter and `elem.tail` on exit in strict document order, preserving parent tail text after skipped `<nav>`/`<aside>` siblings).
+  - **Test:** `test_hi06_paywall_detector_preserves_document_order_across_inline_tags` (`backend/tests/unit/test_1h_digest_domain.py`) testing paywall CTAs split across `<b>`/`<em>`/`<span>` and skipped `<nav>`/`<aside>` tags.
+  - **Evidence:** Reverted `html_ops.py` to `4d54def` → test FAILED (`assert False is True` on `Continue reading <b>this post</b> for free`); restored → PASSED. Fixed lines covered (`html_ops.py` `96.20%`).
+
+- **`HI-07` (Nit)** — Fixed. Step 3 of `run_enrich_digest_entry` (`backend/src/smartrss/worker/stages/enrich_digest_entry.py:596-628`) re-reads `Feed.content_kind` under the commit transaction and completes the job as `skipped` without patching `digest_entries` or emitting `sync_changes` when the feed has reverted to `'article'` mid-flight.
+  - **Test:** `test_hi07_enrich_digest_entry_rechecks_content_kind_at_commit` (`backend/tests/integration/test_1h_digest_pipeline.py`).
+  - **Evidence:** Reverted `enrich_digest_entry.py` to `4d54def` → test FAILED (`assert 'ok' == 'skipped'`, overwriting podcast gist despite revert to article); restored → PASSED. Fixed lines covered (`enrich_digest_entry.py` `90.11%`).
+
+### Post-Fix Verification Summary (2026-12-02)
+- **`make check`**: **PASS**
+  - `ruff check` / `ruff format --check` (162 files) & `mypy src` (82 files): clean.
+  - Backend: **451 passed** (6 live deselected), total branch+line coverage **91.26%** (`>= 80%`).
+  - Critical coverage gate: **36 / 36 modules `>= 90%`** (lowest: `enrich_digest_entry.py` `90.11%`, `poll_feed.py` `90.25%`; `domain/digest.py` `92.71%`, `extract/html_ops.py` `96.20%`, `feeds/discovery.py` `93.55%`, `mini_research.py` `94.98%`).
+  - Client-runner: **32 passed**, coverage **94.87%**.
+  - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **100 passed** across 12 test files (`90.78%` lines), all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
+- **`make test-e2e`**: **PASS** — **13 passed** in 53.3s (including expanded `digest_1h.spec.ts` covering beehiiv discovery + Digest subscribe, online per-entry Dig Deeper + `research_context`, and offline sub-story search).

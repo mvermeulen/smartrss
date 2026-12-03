@@ -24,6 +24,16 @@ import { cleanPastedFeedUrl } from "./feedUrlInput";
 
 const FEED_INSTRUCTIONS_BUDGET = FEED_INSTRUCTIONS_BUDGET_TOKENS;
 
+function looksLikeBareSiteUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const path = parsed.pathname.toLowerCase();
+    return path === "" || path === "/";
+  } catch {
+    return false;
+  }
+}
+
 export function FeedManagerView({
   isOnline,
   apiClient,
@@ -60,6 +70,7 @@ export function FeedManagerView({
   const [discoveredCandidates, setDiscoveredCandidates] = useState<DiscoveredFeedCandidateDTO[]>(
     [],
   );
+  const [verifiedDiscoveredUrl, setVerifiedDiscoveredUrl] = useState<string | null>(null);
   const [addStatus, setAddStatus] = useState<string | null>(null);
 
   // Category state
@@ -193,6 +204,7 @@ export function FeedManagerView({
       } else if (res.candidates.length === 1 && res.candidates[0]) {
         const only = res.candidates[0];
         setNewFeedUrl(only.feed_url);
+        setVerifiedDiscoveredUrl(only.feed_url);
         if (!newFeedTitle.trim() && only.title) {
           setNewFeedTitle(only.title);
         }
@@ -203,6 +215,7 @@ export function FeedManagerView({
           `Discovered feed${only.platform ? ` (${only.platform})` : ""}: ${only.feed_url}`,
         );
       } else {
+        setVerifiedDiscoveredUrl(null);
         setAddStatus(`Found ${res.candidates.length} feeds — choose one below.`);
       }
     } catch (err) {
@@ -214,6 +227,7 @@ export function FeedManagerView({
 
   const handleSelectCandidate = (cand: DiscoveredFeedCandidateDTO) => {
     setNewFeedUrl(cand.feed_url);
+    setVerifiedDiscoveredUrl(cand.feed_url);
     if (!newFeedTitle.trim() && cand.title) {
       setNewFeedTitle(cand.title);
     }
@@ -232,6 +246,8 @@ export function FeedManagerView({
     if (cleanedUrl !== newFeedUrl) {
       setNewFeedUrl(cleanedUrl);
     }
+    const shouldAutoDiscover =
+      cleanedUrl !== verifiedDiscoveredUrl && looksLikeBareSiteUrl(cleanedUrl);
     try {
       const includeResearchPolicy = newFeedResearchEnabled || newFeedResearchFetchPdfs;
       await apiClient.createFeed({
@@ -239,7 +255,7 @@ export function FeedManagerView({
         title: newFeedTitle.trim() || null,
         category_id: newFeedCatId || null,
         content_kind: newFeedContentKind,
-        discover: true,
+        discover: shouldAutoDiscover,
         ...(includeResearchPolicy
           ? {
               research_policy: {
@@ -257,6 +273,7 @@ export function FeedManagerView({
       setNewFeedResearchEnabled(false);
       setNewFeedResearchFetchPdfs(false);
       setDiscoveredCandidates([]);
+      setVerifiedDiscoveredUrl(null);
       setAddStatus("Feed added and queued for polling.");
       await onSyncAfterOnlineWrite();
     } catch (err) {

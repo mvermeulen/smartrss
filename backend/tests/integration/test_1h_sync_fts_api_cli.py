@@ -805,3 +805,260 @@ async def test_1h_t14_t18_cli_commands_and_memory_budget_guard(
     restore_script = REPO_ROOT / "scripts" / "restore-drill.sh"
     assert restore_script.is_file()
     assert "pg_restore" in restore_script.read_text(encoding="utf-8")
+
+
+async def test_hi04_1h_t14_restore_drill_preserves_digest_columns(
+    session_factory: async_sessionmaker[AsyncSession],
+    test_db_url: str,
+    tmp_path: Path,
+) -> None:
+    """HI-04 / 1h-T14: Real pg_dump + restore-drill.sh + pg_restore round-trip preserves
+    feeds.content_kind, items.enclosure_url, item_enrichments.digest_entries,
+    item_enrichments.digest_teaser_kind, and research_sources.entry_id."""
+    import asyncio
+    import os
+    import subprocess
+    from urllib.parse import urlparse
+
+    fid = uuid.uuid4()
+    iid = uuid.uuid4()
+    eid = "e_restore_1"
+    enc_url = "https://cdn.restore-1h.example.org/ep42.mp3?token=abc"
+    now = datetime.now(UTC)
+
+    async with session_factory() as session, session.begin():
+        session.add(
+            Feed(
+                id=fid,
+                feed_url="https://restore-1h.example.org/rss.xml",
+                site_url="https://restore-1h.example.org",
+                title="Restore Drill Podcast",
+                status="active",
+                health_state="healthy",
+                poll_interval_minutes=60,
+                content_kind="podcast",
+                suggested_content_kind=None,
+                content_kind_suggestion_dismissed=False,
+                config_version=1,
+            )
+        )
+        session.add(
+            Item(
+                id=iid,
+                feed_id=fid,
+                guid="restore-1h-ep42",
+                raw_url="https://restore-1h.example.org/ep42",
+                canonical_url="https://restore-1h.example.org/ep42",
+                title="Episode 42 Restore Verification",
+                published_at=now,
+                fetched_at=now,
+                raw_summary="<p>00:10:00 Storage segment</p>",
+                enclosure_url=enc_url,
+                enclosure_type="audio/mpeg",
+                state="unread",
+                is_starred=False,
+                read_state_updated_at=now,
+                starred_updated_at=now,
+            )
+        )
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=iid,
+                is_current=True,
+                status="completed",
+                tldr="Restore drill episode summary.",
+                takeaways=["Backup preserves digest JSONB."],
+                depth_type="discussion",
+                relevance_tier=5,
+                relevance_rationale="Core systems episode.",
+                digest_entries=[
+                    {
+                        "entry_id": eid,
+                        "ordinal": 0,
+                        "section": "Chapters",
+                        "headline": "Backup & Restore Integrity",
+                        "source_excerpt": "Verifies pg_restore fidelity.",
+                        "gist": "Grounded gist surviving restore.",
+                        "relevance_tier": 5,
+                        "relevance_rationale": "Critical ops.",
+                        "links": [
+                            {
+                                "url": "https://restore-src.example.org/doc",
+                                "canonical_url": "https://restore-src.example.org/doc",
+                                "domain": "restore-src.example.org",
+                                "anchor": "Doc",
+                            }
+                        ],
+                        "timestamp": "00:10:00",
+                        "timestamp_seconds": 600,
+                        "sponsored": False,
+                        "text_source": "feed_html",
+                        "gist_source": "dig_deeper",
+                        "research_context": "Primary doc confirms zero data loss.",
+                        "also_in_feeds": [],
+                    }
+                ],
+                digest_teaser_kind="paid_paywall",
+            )
+        )
+        session.add(
+            ResearchSource(
+                id=uuid.uuid4(),
+                item_id=iid,
+                entry_id=eid,
+                source_url="https://restore-src.example.org/doc",
+                canonical_source_url="https://restore-src.example.org/doc",
+                source_type="html",
+                title="Restore Primary Doc",
+                extracted_excerpt="Verified restore excerpt.",
+                trigger_reason="user_request",
+                fetch_status="ok",
+                hop_depth=1,
+            )
+        )
+        await sync_log.record(
+            session,
+            [SyncEvent("feed", fid, "upsert"), SyncEvent("item", iid, "upsert")],
+        )
+
+    parsed = urlparse(test_db_url.replace("+psycopg", ""))
+    pg_user = parsed.username or "smartrss_test"
+    pg_pass = parsed.password or "smartrss_test"
+    pg_host = parsed.hostname or "127.0.0.1"
+    pg_port = parsed.port or 5433
+    pg_db = (parsed.path or "/smartrss_test").lstrip("/")
+    drill_db = f"smartrss_drill_1h_{uuid.uuid4().hex[:8]}"
+
+    dump_path = tmp_path / "1h_full.dump"
+    dump_proc = await asyncio.to_thread(
+        subprocess.run,
+        [
+            "docker",
+            "compose",
+            "--profile",
+            "test",
+            "exec",
+            "-T",
+            "db-test",
+            "pg_dump",
+            "-U",
+            pg_user,
+            "-d",
+            pg_db,
+            "-Fc",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "POSTGRES_PASSWORD": pg_pass},
+        capture_output=True,
+        check=False,
+    )
+    assert dump_proc.returncode == 0, f"pg_dump failed: {dump_proc.stderr.decode()}"
+    dump_path.write_bytes(dump_proc.stdout)
+
+    # 1. Run full scripts/restore-drill.sh against the dump
+    drill_env = {
+        **os.environ,
+        "DRILL_SKIP_DOTENV": "1",
+        "DRILL_COMPOSE_PROFILE": "test",
+        "DRILL_DB_SERVICE": "db-test",
+        "DRILL_DB_NAME": drill_db,
+        "DRILL_DATABASE_URL": f"postgresql+psycopg://{pg_user}:{pg_pass}@{pg_host}:{pg_port}/{drill_db}",
+        "DRILL_USE_LOCAL_CLI": "1",
+        "POSTGRES_USER": pg_user,
+        "POSTGRES_PASSWORD": pg_pass,
+        "POSTGRES_DB": pg_db,
+    }
+    drill_res = await asyncio.to_thread(
+        subprocess.run,
+        ["bash", str(REPO_ROOT / "scripts" / "restore-drill.sh"), str(dump_path)],
+        cwd=REPO_ROOT,
+        env=drill_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert drill_res.returncode == 0, (
+        f"restore-drill.sh failed:\n{drill_res.stderr}\n{drill_res.stdout}"
+    )
+    assert "[restore-drill] PASS" in drill_res.stdout
+    assert "research_sources=1" in drill_res.stdout
+
+    # 2. Restore dump into an inspectable temporary DB and assert all 5 1h columns directly
+    verify_db = f"smartrss_verify_1h_{uuid.uuid4().hex[:8]}"
+    base_exec = ["docker", "compose", "--profile", "test", "exec", "-T", "db-test"]
+    pg_env = {**os.environ, "POSTGRES_PASSWORD": pg_pass}
+    try:
+        c_proc = await asyncio.to_thread(
+            subprocess.run,
+            [*base_exec, "createdb", "-U", pg_user, verify_db],
+            cwd=REPO_ROOT,
+            env=pg_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert c_proc.returncode == 0, c_proc.stderr
+        r_proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                *base_exec,
+                "pg_restore",
+                "-U",
+                pg_user,
+                "-d",
+                verify_db,
+                "--no-owner",
+                "--clean",
+                "--if-exists",
+            ],
+            cwd=REPO_ROOT,
+            env=pg_env,
+            input=dump_path.read_bytes(),
+            capture_output=True,
+            check=False,
+        )
+        assert r_proc.returncode == 0, r_proc.stderr.decode()
+
+        q_sql = (
+            "SELECT f.content_kind, i.enclosure_url, "
+            "ie.digest_entries->0->>'entry_id', ie.digest_teaser_kind, rs.entry_id "
+            "FROM feeds f "
+            "JOIN items i ON i.feed_id = f.id "
+            "JOIN item_enrichments ie ON ie.item_id = i.id AND ie.is_current "
+            "JOIN research_sources rs ON rs.item_id = i.id "
+            "WHERE f.id = :'fid';"
+        )
+        q_proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                *base_exec,
+                "psql",
+                "-U",
+                pg_user,
+                "-d",
+                verify_db,
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-v",
+                f"fid={fid}",
+                "-tA",
+            ],
+            cwd=REPO_ROOT,
+            env=pg_env,
+            input=q_sql,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert q_proc.returncode == 0, q_proc.stderr
+        assert q_proc.stdout.strip() == f"podcast|{enc_url}|{eid}|paid_paywall|{eid}"
+    finally:
+        await asyncio.to_thread(
+            subprocess.run,
+            [*base_exec, "dropdb", "-U", pg_user, "--if-exists", verify_db],
+            cwd=REPO_ROOT,
+            env=pg_env,
+            capture_output=True,
+            check=False,
+        )

@@ -124,6 +124,20 @@ export function bumpFeedVersionInDb(feedId: string, instructions: string): void 
   runBackendHelper(["bump-feed-version", feedId, "--instructions", instructions]);
 }
 
+export function completeEntryDigDeeperInDb(
+  itemId: string,
+  entryId: string,
+  researchContext: string,
+): void {
+  runBackendHelper([
+    "complete-entry-dig-deeper",
+    itemId,
+    entryId,
+    "--research-context",
+    researchContext,
+  ]);
+}
+
 export function queryDbState(): DbStateSnapshot {
   return runBackendHelper<DbStateSnapshot>(["query-state"]);
 }

@@ -38,6 +38,7 @@ from smartrss.domain.research import (
     ResearchCandidate,
     TriggerReason,
     compute_per_item_deadline_seconds,
+    compute_research_sources_fingerprint,
     compute_source_wall_timeout_seconds,
     discover_candidates,
     discover_entry_candidates,
@@ -1014,6 +1015,30 @@ async def run_mini_research(
                 .all()
             )
 
+        # HI-02: Capture pre-fetch ok-source fingerprint in entry mode so a failed re-fetch that
+        # preserves prior ok rows (Z-01) does not chain a redundant enrich_digest_entry LLM call.
+        pre_entry_ok_fp: str | None = None
+        if entry_id is not None:
+            pre_entry_ok_rows = (
+                await session.execute(
+                    sa.select(
+                        ResearchSource.canonical_source_url,
+                        ResearchSource.fetch_status,
+                        ResearchSource.extracted_excerpt,
+                    ).where(
+                        ResearchSource.item_id == item_id,
+                        ResearchSource.entry_id == entry_id,
+                        ResearchSource.fetch_status == "ok",
+                    )
+                )
+            ).all()
+            pre_entry_ok_fp = compute_research_sources_fingerprint(
+                [
+                    (r.canonical_source_url, r.fetch_status, r.extracted_excerpt)
+                    for r in pre_entry_ok_rows
+                ]
+            )
+
         summary_links: list[ExtractedLink] = []
         if entry_id is not None:
             candidates = discover_entry_candidates(
@@ -1409,7 +1434,9 @@ async def run_mini_research(
                 if out.preserved_content_fetched_at is not None
                 else (db_now if out.fetch_status == "ok" else None)
             )
-            ins_stmt = postgresql.insert(ResearchSource).values(
+            ins_stmt = postgresql.insert(
+                ResearchSource
+            ).values(  # research_source_scope: entry_id
                 id=uuid.uuid4(),
                 item_id=item_id,
                 entry_id=entry_id,
@@ -1579,23 +1606,33 @@ async def run_mini_research(
             )
             rerun_enqueued = True
         elif entry_id is not None:
-            # 1h §6.2: Chain priority-10 enrich_digest_entry ONLY when >= 1 ok source exists for
-            # (item_id, entry_id) — zero wasted LLM calls if every candidate failed/skipped!
-            has_entry_ok_source = False
+            # 1h §6.2 + HI-02: Chain priority-10 enrich_digest_entry ONLY when this run actually
+            # changed the entry's ok-source set/content (fingerprint diff vs Step 1) — zero wasted
+            # LLM calls on permanent 404/410 re-fetch failures where Z-01 preserved the prior row.
+            should_chain_entry_enrich = False
             if cur_research_enabled and entry_still_exists:
-                ok_entry_src = (
+                post_entry_ok_rows = (
                     await session.execute(
-                        sa.select(ResearchSource.id)
-                        .where(
+                        sa.select(
+                            ResearchSource.canonical_source_url,
+                            ResearchSource.fetch_status,
+                            ResearchSource.extracted_excerpt,
+                        ).where(
                             ResearchSource.item_id == item_id,
                             ResearchSource.entry_id == entry_id,
                             ResearchSource.fetch_status == "ok",
                         )
-                        .limit(1)
                     )
-                ).scalar_one_or_none()
-                has_entry_ok_source = ok_entry_src is not None
-            if has_entry_ok_source:
+                ).all()
+                if post_entry_ok_rows:
+                    post_entry_ok_fp = compute_research_sources_fingerprint(
+                        [
+                            (r.canonical_source_url, r.fetch_status, r.extracted_excerpt)
+                            for r in post_entry_ok_rows
+                        ]
+                    )
+                    should_chain_entry_enrich = post_entry_ok_fp != pre_entry_ok_fp
+            if should_chain_entry_enrich:
                 await enqueue_or_mark_rerun(
                     session,
                     job_type="enrich_digest_entry",

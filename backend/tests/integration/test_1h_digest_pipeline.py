@@ -644,7 +644,24 @@ async def test_1h_t05_t06_enrich_digest_parse_split_overflow_hd11_and_hd02_carry
         on_before_commit_lock=_concurrent_entry_dig_deeper_commit,
     )
     assert outcome_2.metric_status == "ok"
+    # HI-03 / HD-01: Entry-level ResearchSource committed mid-flight MUST NOT change item-level
+    # commit-time fingerprint or enqueue a redundant full-item enrich_item rerun!
+    assert outcome_2.rerun_enqueued is False
     async with session_factory() as session:
+        queued_reruns = (
+            (
+                await session.execute(
+                    sa.select(Job).where(
+                        Job.item_id == iid,
+                        Job.job_type == "enrich_item",
+                        Job.status == "queued",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert queued_reruns == []
         enr_after = (
             await session.execute(
                 sa.select(ItemEnrichment).where(
@@ -2296,3 +2313,515 @@ async def test_1h_poll_enclosure_backfill_and_extract_short_fallback(
         assert ditem_ok2 is not None
         assert ditem_ok2.extracted_html is not None
         assert "Distributed Systems Deep Dive" in ditem_ok2.extracted_html
+
+
+async def test_hi01_refresh_digest_coverage_preserves_embedding_matches_when_signal2_skipped(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """HI-01: Coverage refresh preserves stored embedding matches on embed outage, breaker, or
+    clustering_enabled=False, without emitting spurious sync events."""
+    from smartrss.db.models import AppSettings
+    from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID
+
+    digest_fid, digest_iid = await _seed_feed_and_item(session_factory, content_kind="digest")
+    _feed_a, item_a = await _seed_feed_and_item(session_factory, content_kind="article")
+    _feed_b, item_b = await _seed_feed_and_item(session_factory, content_kind="article")
+    item_a_url = "https://exact-hi01-only.example.org/story"
+    async with session_factory() as session, session.begin():
+        item_a_row = await session.get(Item, item_a)
+        assert item_a_row is not None
+        item_a_row.canonical_url = item_a_url
+        item_a_row.raw_url = item_a_url
+        await sync_log.record(session, [SyncEvent("item", item_a, "upsert")])
+    vec_match = [1.0] + [0.0] * 7
+    async with session_factory() as session, session.begin():
+        session.add(
+            ItemEmbedding(
+                item_id=item_b,
+                model_name="nomic-embed-text:latest",
+                dimensions=8,
+                input_kind="title_excerpt",
+                input_hash="hi01-h1",
+                embedding=vec_match,
+            )
+        )
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=digest_iid,
+                is_current=True,
+                status="completed",
+                tldr="HI-01 Digest",
+                takeaways=["A"],
+                depth_type="news-brief",
+                relevance_tier=4,
+                relevance_rationale="Fit",
+                digest_entries=[
+                    {
+                        "entry_id": "e_sem",
+                        "ordinal": 0,
+                        "section": "Systems",
+                        "headline": "NVMe Page Cache Splicing in Linux",
+                        "source_excerpt": "Direct NVMe splice.",
+                        "gist": "Direct NVMe splice.",
+                        "relevance_tier": 4,
+                        "relevance_rationale": "Fit",
+                        "links": [
+                            {
+                                "url": item_a_url,
+                                "canonical_url": item_a_url,
+                                "domain": "example.com",
+                                "anchor": "Exact Story",
+                            }
+                        ],
+                        "timestamp": None,
+                        "timestamp_seconds": None,
+                        "sponsored": False,
+                        "text_source": "feed_html",
+                        "gist_source": "digest_llm",
+                        "research_context": None,
+                        "also_in_feeds": [],
+                    }
+                ],
+            )
+        )
+        session.add(
+            Job(
+                job_type="refresh_digest_coverage",
+                dedupe_key=f"hi01:{digest_iid}:pass1",
+                feed_id=digest_fid,
+                item_id=digest_iid,
+                priority=60,
+                status="queued",
+                payload={"item_id": str(digest_iid), "pass_number": 1},
+            )
+        )
+        await sync_log.record(session, [SyncEvent("item", digest_iid, "upsert")])
+
+    # Pass 1 succeeds and stores the Signal 2 embedding match
+    ok_llm = _StubDigestLLMAdapter(embed_vectors={"NVMe": vec_match})
+    j1 = await _claim(session_factory, job_types=["refresh_digest_coverage"])
+    assert j1 is not None
+    out1 = await run_refresh_digest_coverage(
+        session_factory,
+        ok_llm,  # type: ignore[arg-type]
+        job=j1,
+        worker_id="w1",
+        claimed_attempt=j1.attempts,
+        queue_wait_ms=1,
+    )
+    assert out1.entries_updated == 1 and out1.embed_skipped is False
+
+    async with session_factory() as session:
+        seq_after_p1 = (
+            await session.execute(sa.text("SELECT current_seq FROM sync_state WHERE id = 1"))
+        ).scalar_one()
+
+    # Pass 2a: Embedding runtime outage (embed_fail=True) preserves e_sem's embedding match
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="refresh_digest_coverage",
+                dedupe_key=f"hi01:{digest_iid}:outage",
+                feed_id=digest_fid,
+                item_id=digest_iid,
+                priority=60,
+                status="queued",
+                payload={"item_id": str(digest_iid), "pass_number": 2},
+            )
+        )
+    j_out = await _claim(session_factory, job_types=["refresh_digest_coverage"])
+    assert j_out is not None
+    out_outage = await run_refresh_digest_coverage(
+        session_factory,
+        _StubDigestLLMAdapter(embed_fail=True),  # type: ignore[arg-type]
+        job=j_out,
+        worker_id="w1",
+        claimed_attempt=j_out.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_outage.embed_skipped is True
+    assert out_outage.entries_updated == 0
+
+    # Pass 2b: Open embed circuit breaker preserves e_sem's embedding match
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="refresh_digest_coverage",
+                dedupe_key=f"hi01:{digest_iid}:breaker",
+                feed_id=digest_fid,
+                item_id=digest_iid,
+                priority=60,
+                status="queued",
+                payload={"item_id": str(digest_iid), "pass_number": 2},
+            )
+        )
+    j_brk = await _claim(session_factory, job_types=["refresh_digest_coverage"])
+    assert j_brk is not None
+    out_brk = await run_refresh_digest_coverage(
+        session_factory,
+        ok_llm,  # type: ignore[arg-type]
+        job=j_brk,
+        worker_id="w1",
+        claimed_attempt=j_brk.attempts,
+        queue_wait_ms=1,
+        embed_breaker_open=True,
+    )
+    assert out_brk.embed_skipped is True
+    assert out_brk.entries_updated == 0
+
+    # Pass 2c: clustering_enabled=False also preserves stored embedding matches
+    async with session_factory() as session, session.begin():
+        settings_row = await session.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.clustering_enabled = False
+        session.add(
+            Job(
+                job_type="refresh_digest_coverage",
+                dedupe_key=f"hi01:{digest_iid}:disabled",
+                feed_id=digest_fid,
+                item_id=digest_iid,
+                priority=60,
+                status="queued",
+                payload={"item_id": str(digest_iid), "pass_number": 2},
+            )
+        )
+        await sync_log.record(
+            session, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")]
+        )
+        seq_after_toggle = (
+            await session.execute(sa.text("SELECT current_seq FROM sync_state WHERE id = 1"))
+        ).scalar_one()
+    j_dis = await _claim(session_factory, job_types=["refresh_digest_coverage"])
+    assert j_dis is not None
+    out_dis = await run_refresh_digest_coverage(
+        session_factory,
+        ok_llm,  # type: ignore[arg-type]
+        job=j_dis,
+        worker_id="w1",
+        claimed_attempt=j_dis.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_dis.embed_skipped is True
+    assert out_dis.entries_updated == 0
+
+    async with session_factory() as session:
+        seq_final = (
+            await session.execute(sa.text("SELECT current_seq FROM sync_state WHERE id = 1"))
+        ).scalar_one()
+        assert seq_after_p1 < seq_after_toggle
+        assert seq_final == seq_after_toggle
+        enr = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == digest_iid, ItemEnrichment.is_current.is_(True)
+                )
+            )
+        ).scalar_one()
+        assert enr.digest_entries is not None
+        matches = enr.digest_entries[0]["also_in_feeds"]
+        assert len(matches) == 2
+        assert matches[0]["item_id"] == str(item_a) and matches[0]["match_type"] == "exact_url"
+        assert matches[1]["item_id"] == str(item_b) and matches[1]["match_type"] == "embedding"
+
+
+async def test_hi07_enrich_digest_entry_rechecks_content_kind_at_commit(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """HI-07: If feed.content_kind reverts to 'article' mid-flight, Step 3 skips patching."""
+    fid, iid = await _seed_feed_and_item(session_factory, content_kind="podcast")
+    async with session_factory() as session, session.begin():
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=iid,
+                is_current=True,
+                status="completed",
+                tldr="Pod",
+                takeaways=["A"],
+                depth_type="discussion",
+                relevance_tier=4,
+                relevance_rationale="Fit",
+                digest_entries=[
+                    {
+                        "entry_id": "e_hi07",
+                        "ordinal": 0,
+                        "section": "Chapters",
+                        "headline": "Storage Topic",
+                        "source_excerpt": "Original chapter notes.",
+                        "gist": "Original podcast gist.",
+                        "relevance_tier": 4,
+                        "relevance_rationale": "Fit",
+                        "links": [
+                            {
+                                "url": "https://hi07.example.org/p",
+                                "canonical_url": "https://hi07.example.org/p",
+                                "domain": "hi07.example.org",
+                                "anchor": "Paper",
+                            }
+                        ],
+                        "timestamp": "00:05:00",
+                        "timestamp_seconds": 300,
+                        "sponsored": False,
+                        "text_source": "feed_html",
+                        "gist_source": "digest_llm",
+                        "research_context": None,
+                        "also_in_feeds": [],
+                    }
+                ],
+            )
+        )
+        session.add(
+            ResearchSource(
+                id=uuid.uuid4(),
+                item_id=iid,
+                entry_id="e_hi07",
+                source_url="https://hi07.example.org/p",
+                canonical_source_url="https://hi07.example.org/p",
+                source_type="html",
+                title="HI07 Paper",
+                extracted_excerpt="Primary source content.",
+                trigger_reason="user_request",
+                fetch_status="ok",
+                hop_depth=1,
+            )
+        )
+        session.add(
+            Job(
+                job_type="enrich_digest_entry",
+                dedupe_key=f"hi07:{iid}:e_hi07",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={"item_id": str(iid), "entry_id": "e_hi07"},
+            )
+        )
+        await sync_log.record(session, [SyncEvent("item", iid, "upsert")])
+
+    async def _revert_feed_to_article() -> None:
+        async with session_factory() as s, s.begin():
+            f_row = await s.get(Feed, fid)
+            assert f_row is not None
+            f_row.content_kind = "article"
+            await sync_log.record(s, [SyncEvent("feed", fid, "upsert")])
+
+    job = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert job is not None
+    out = await run_enrich_digest_entry(
+        session_factory,
+        _StubDigestLLMAdapter(),  # type: ignore[arg-type]
+        job=job,
+        worker_id="w1",
+        claimed_attempt=job.attempts,
+        queue_wait_ms=1,
+        on_before_commit_lock=_revert_feed_to_article,
+    )
+    assert out.metric_status == "skipped"
+    assert out.completed_atomically is True
+    async with session_factory() as session:
+        enr = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == iid, ItemEnrichment.is_current.is_(True)
+                )
+            )
+        ).scalar_one()
+        assert enr.digest_entries is not None
+        assert enr.digest_entries[0]["gist"] == "Original podcast gist."
+        assert enr.digest_entries[0]["gist_source"] == "digest_llm"
+        assert enr.digest_entries[0]["research_context"] is None
+
+
+async def test_hi02_failed_404_refetch_skips_llm_and_preserves_research_context(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """HI-02: Permanent 404 Dig Deeper re-fetch chains 0 enrich_digest_entry jobs; updated ok
+    content DOES chain; and null research_context synthesis never blanks an existing context."""
+    from smartrss.worker.stages.extract_content import DomainRateLimiter
+
+    fid, iid = await _seed_feed_and_item(session_factory, content_kind="digest")
+    src_url = "https://hi02.example.org/benchmark-paper"
+    async with session_factory() as session, session.begin():
+        session.add(
+            ItemEnrichment(
+                id=uuid.uuid4(),
+                item_id=iid,
+                is_current=True,
+                status="completed",
+                tldr="HI-02 Digest",
+                takeaways=["A"],
+                depth_type="news-brief",
+                relevance_tier=4,
+                relevance_rationale="Fit",
+                digest_entries=[
+                    {
+                        "entry_id": "e_hi02",
+                        "ordinal": 0,
+                        "section": "Systems",
+                        "headline": "NVMe Benchmark Paper",
+                        "source_excerpt": "Short blurb.",
+                        "gist": "NVMe benchmark gist.",
+                        "relevance_tier": 4,
+                        "relevance_rationale": "Fit",
+                        "links": [
+                            {
+                                "url": src_url,
+                                "canonical_url": src_url,
+                                "domain": "hi02.example.org",
+                                "anchor": "Read benchmark paper",
+                            }
+                        ],
+                        "timestamp": None,
+                        "timestamp_seconds": None,
+                        "sponsored": False,
+                        "text_source": "feed_html",
+                        "gist_source": "digest_llm",
+                        "research_context": "Existing high-value primary context.",
+                        "also_in_feeds": [],
+                    }
+                ],
+            )
+        )
+        session.add(
+            ResearchSource(
+                id=uuid.uuid4(),
+                item_id=iid,
+                entry_id="e_hi02",
+                source_url=src_url,
+                canonical_source_url=src_url,
+                source_type="html",
+                title="Original Paper",
+                extracted_excerpt="Original verified benchmark excerpt from v1.",
+                trigger_reason="user_request",
+                fetch_status="ok",
+                hop_depth=1,
+            )
+        )
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02:{iid}:404",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_hi02",
+                },
+            )
+        )
+        await sync_log.record(session, [SyncEvent("item", iid, "upsert")])
+
+    # 1. Permanent HTTP 404 re-fetch -> preserves ok source (Z-01) AND chains 0 enrich_digest_entry
+    j_404 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_404 is not None
+    out_404 = await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (404, "text/html", b"Not Found")}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_404,
+        worker_id="w1",
+        claimed_attempt=j_404.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_404.metric_status == "ok"
+    async with session_factory() as session:
+        queued_ede = (
+            (
+                await session.execute(
+                    sa.select(Job).where(
+                        Job.item_id == iid,
+                        Job.job_type == "enrich_digest_entry",
+                        Job.status == "queued",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert queued_ede == []
+        rs_row = (
+            await session.execute(
+                sa.select(ResearchSource).where(
+                    ResearchSource.item_id == iid, ResearchSource.entry_id == "e_hi02"
+                )
+            )
+        ).scalar_one()
+        assert rs_row.fetch_status == "ok"
+        assert rs_row.extracted_excerpt == "Original verified benchmark excerpt from v1."
+
+    # 2. Positive case: re-fetch returning UPDATED ok content DOES chain enrich_digest_entry!
+    updated_html = (
+        b"<html><head><title>Updated Paper v2</title></head><body><article>"
+        b"<p>Updated benchmark v2 shows 3.5x lower p99 latency on Linux 7.2 io_uring queues "
+        b"with zero-copy NVMe page cache splicing across 64 concurrent database worker threads.</p>"
+        b"</article></body></html>"
+    )
+    async with session_factory() as session, session.begin():
+        session.add(
+            Job(
+                job_type="mini_research",
+                dedupe_key=f"hi02:{iid}:ok_v2",
+                feed_id=fid,
+                item_id=iid,
+                priority=10,
+                status="queued",
+                payload={
+                    "trigger_reason": "user_request",
+                    "force_refetch": True,
+                    "include_pdfs_override": True,
+                    "entry_id": "e_hi02",
+                },
+            )
+        )
+    j_v2 = await _claim(session_factory, job_types=["mini_research"])
+    assert j_v2 is not None
+    out_v2 = await run_mini_research(
+        session_factory,
+        _FakeHttp({src_url: (200, "text/html", updated_html)}),  # type: ignore[arg-type]
+        DomainRateLimiter(min_interval_seconds=0.0),
+        job=j_v2,
+        worker_id="w1",
+        claimed_attempt=j_v2.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_v2.metric_status == "ok"
+    chained_ede = await _claim(session_factory, job_types=["enrich_digest_entry"])
+    assert chained_ede is not None
+
+    # 3. Path B: If LLM returns research_context=None, existing non-null context is preserved!
+    class _NullResearchLLM(_StubDigestLLMAdapter):
+        async def synthesize_digest_entry_research(
+            self, *args: Any, **kwargs: Any
+        ) -> DigestEntryResearchCallResult:
+            return DigestEntryResearchCallResult(
+                output=DigestEntryResearchOutput(research_context=None, grounded_gist=None),
+                metrics=_make_metrics(),
+            )
+
+    out_null = await run_enrich_digest_entry(
+        session_factory,
+        _NullResearchLLM(),  # type: ignore[arg-type]
+        job=chained_ede,
+        worker_id="w1",
+        claimed_attempt=chained_ede.attempts,
+        queue_wait_ms=1,
+    )
+    assert out_null.metric_status == "ok"
+    async with session_factory() as session:
+        enr_final = (
+            await session.execute(
+                sa.select(ItemEnrichment).where(
+                    ItemEnrichment.item_id == iid, ItemEnrichment.is_current.is_(True)
+                )
+            )
+        ).scalar_one()
+        assert enr_final.digest_entries is not None
+        assert (
+            enr_final.digest_entries[0]["research_context"]
+            == "Existing high-value primary context."
+        )

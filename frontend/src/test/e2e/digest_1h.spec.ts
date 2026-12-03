@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import {
+  completeEntryDigDeeperInDb,
   pairViaUi,
   queryDbState,
   resetAndSeed,
@@ -88,22 +89,58 @@ test.describe("1h-T16: Digest Tab, Coverage Jump, Teaser Banner, Offline SW Relo
     await alsoInBtn.click();
     await expect(page.getByTestId("reading-pane").locator("h1")).toContainText("Article 000:");
 
+    // 4b. HI-04 (1h-T16 b): Trigger per-entry Dig Deeper online, verify real mini_research job
+    //     queued in PG, complete synthesis, sync, and verify research_context + source pill render
+    await page.getByTestId(`item-row-${digestItemId}`).click();
+    await page.getByTestId("digest-entry-dig-deeper-e_storage").click();
+    await expect(page.getByTestId("digest-entry-toast-e_storage")).toContainText("research queued");
+    await expect
+      .poll(() => {
+        const snap = queryDbState();
+        return Object.values(snap.jobs).some(
+          (j) => j.job_type === "mini_research" && j.item_id === digestItemId,
+        );
+      })
+      .toBe(true);
+    completeEntryDigDeeperInDb(
+      digestItemId,
+      "e_storage",
+      "Primary benchmark confirms 2x sustained NVMe write throughput under io_uring.",
+    );
+    await page.getByTestId("manual-sync-btn").click();
+    await expect(page.getByTestId("digest-entry-research-context-e_storage")).toContainText(
+      "2x sustained NVMe write throughput",
+    );
+    await expect(page.getByTestId("digest-entry-sources-e_storage")).toContainText(
+      "NVMe Zero-Copy Paper",
+    );
+
     // 5. Open paywalled teaser item -> verify paid teaser banner
     await page.getByTestId(`item-row-${teaserItemId}`).click();
     await expect(page.getByTestId("digest-teaser-paid-banner")).toContainText(
       "Paid post: only the teaser is available.",
     );
 
-    // 6. Go offline (stop API server), reload via Service Worker, verify Digest tab still renders
-    //    and per-entry Dig Deeper is disabled offline
+    // 6. Go offline (stop API server), reload via Service Worker, verify Digest tab still renders,
+    //    per-entry Dig Deeper is disabled offline, and HI-04 (1h-T16 c) offline local search finds
+    //    a headline term ("NVMe") that appears ONLY inside digest_entries!
     await api?.stop();
     api = null;
 
     await page.reload();
     await expect(page.getByTestId(`item-row-${digestItemId}`)).toBeVisible({ timeout: 15_000 });
+    const searchInput = page.getByTestId("global-search-input");
+    await searchInput.fill("NVMe");
+    await expect(page.getByTestId(`item-row-${digestItemId}`)).toBeVisible();
+    await expect(page.getByTestId(`item-row-${alphaItem0}`)).toHaveCount(0);
+    await searchInput.fill("");
+
     await page.getByTestId(`item-row-${digestItemId}`).click();
     await expect(page.getByTestId("digest-tab-panel")).toBeVisible();
     await expect(page.getByTestId("digest-entry-card-e_storage")).toBeVisible();
+    await expect(page.getByTestId("digest-entry-research-context-e_storage")).toContainText(
+      "2x sustained NVMe write throughput",
+    );
     await expect(page.getByTestId("digest-entry-dig-deeper-e_storage")).toBeDisabled({
       timeout: 10_000,
     });
@@ -129,10 +166,54 @@ test.describe("1h-T16: Digest Tab, Coverage Jump, Teaser Banner, Offline SW Relo
       })
       .toBe("digest");
 
-    // 9. Feed Manager shows Digest badge & Discover Feed button
+    // 9. Feed Manager: verify Digest badge + HI-04 (1h-T16 a) Discover a beehiiv feed from a site
+    //    URL and subscribe in Digest mode (persisted in PG!)
+    await page.route(`${API_ORIGIN}/api/v1/feeds/discover`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          input_url: "https://neuron.example.com",
+          candidates: [
+            {
+              feed_url: "https://rss.beehiiv.com/feeds/e2eBeehiiv123.xml",
+              title: "The Neuron E2E Digest",
+              feed_type: "rss",
+              source: "html_anchor",
+              platform: "beehiiv",
+              suggested_content_kind: "digest",
+            },
+          ],
+        }),
+      });
+    });
+
     await page.getByTestId("nav-feeds").click();
     await expect(page.getByTestId(`feed-kind-badge-${suggestedFeedId}`)).toContainText(/digest/i);
-    await page.getByTestId("discover-feed-btn").waitFor({ state: "visible" });
+    await page.getByTestId("add-feed-url-input").fill("https://neuron.example.com");
+    await page.getByTestId("discover-feed-btn").click();
+    await expect(page.getByTestId("discovered-candidate-0")).toContainText("beehiiv");
+    await page.getByTestId("discovered-candidate-0").click();
+    await expect(page.getByTestId("add-feed-url-input")).toHaveValue(
+      "https://rss.beehiiv.com/feeds/e2eBeehiiv123.xml",
+    );
+    await expect(page.getByTestId("add-feed-content-kind-select")).toHaveValue("digest");
+    await page.getByRole("button", { name: /^Subscribe$/i }).click();
+
+    await expect
+      .poll(() => {
+        const snap = queryDbState();
+        return Object.values(snap.feeds).some(
+          (f) => f.title === "The Neuron E2E Digest" || f.content_kind === "digest",
+        );
+      })
+      .toBe(true);
+    await expect
+      .poll(() => {
+        const snap = queryDbState();
+        return Object.values(snap.feeds).filter((f) => f.content_kind === "digest").length;
+      })
+      .toBeGreaterThanOrEqual(3);
 
     // 10. Settings view shows Digests & Podcasts settings form
     await page.getByTestId("nav-settings").click();

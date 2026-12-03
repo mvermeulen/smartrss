@@ -1024,6 +1024,58 @@ async def cmd_bump_interest_profile(args: argparse.Namespace) -> dict[str, Any]:
         await engine.dispose()
 
 
+async def cmd_complete_entry_dig_deeper(args: argparse.Namespace) -> dict[str, Any]:
+    """Simulate worker completing per-entry Dig Deeper (ResearchSource + digest_entries patch)."""
+    engine = build_engine(get_db_url(), strict_sync_guard=True)
+    factory = build_sessionmaker(engine, strict_sync_guard=True)
+    try:
+        item_uuid = uuid.UUID(args.item_id)
+        entry_id = str(args.entry_id)
+        now = datetime.now(UTC)
+        async with factory() as session:
+            enr = (
+                await session.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == item_uuid,
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            ).scalar_one()
+            cloned = [dict(e) for e in (enr.digest_entries or [])]
+            found = False
+            for e in cloned:
+                if e.get("entry_id") == entry_id:
+                    e["research_context"] = args.research_context
+                    found = True
+                    break
+            if not found:
+                raise RuntimeError(f"Entry {entry_id} not found on item {item_uuid}")
+            enr.digest_entries = cloned
+            session.add(
+                ResearchSource(
+                    id=uuid.uuid4(),
+                    item_id=item_uuid,
+                    entry_id=entry_id,
+                    source_url=args.source_url,
+                    canonical_source_url=args.source_url,
+                    source_type="html",
+                    title=args.source_title,
+                    extracted_excerpt="Primary benchmark confirms 2x sustained NVMe write throughput.",
+                    trigger_reason="user_request",
+                    fetch_status="ok",
+                    hop_depth=1,
+                    fetched_at=now,
+                    content_fetched_at=now,
+                    created_at=now,
+                )
+            )
+            await sync_log.record(session, [SyncEvent("item", item_uuid, "upsert")])
+            await session.commit()
+            return {"ok": True}
+    finally:
+        await engine.dispose()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E backend helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1052,6 +1104,13 @@ def main() -> int:
     p_bump_ip = sub.add_parser("bump-interest-profile")
     p_bump_ip.add_argument("--markdown", required=True)
 
+    p_dd = sub.add_parser("complete-entry-dig-deeper")
+    p_dd.add_argument("item_id")
+    p_dd.add_argument("entry_id")
+    p_dd.add_argument("--research-context", required=True)
+    p_dd.add_argument("--source-url", default="https://storage.example.org/nvme-paper")
+    p_dd.add_argument("--source-title", default="NVMe Zero-Copy Paper")
+
     sub.add_parser("query-state")
 
     args = parser.parse_args()
@@ -1061,6 +1120,7 @@ def main() -> int:
         "delete-category": cmd_delete_category,
         "bump-feed-version": cmd_bump_feed_version,
         "bump-interest-profile": cmd_bump_interest_profile,
+        "complete-entry-dig-deeper": cmd_complete_entry_dig_deeper,
         "query-state": cmd_query_state,
     }
     res = asyncio.run(handlers[args.cmd](args))

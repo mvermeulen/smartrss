@@ -1007,19 +1007,34 @@ def test_1h_t08_discover_entry_candidates_source_order_and_news_allowed() -> Non
 
 
 def test_1h_t08_static_research_source_entry_id_scope_guard() -> None:
-    """Checklist D10 / HD-01: Every query referencing ResearchSource must scope entry_id."""
+    """Checklist D10 / HD-01 / HI-03: Every individual ResearchSource query/upsert call expression
+    must scope entry_id directly or carry an explicit `# research_source_scope:` marker."""
     scope_tokens = (
         "entry_id.is_(None)",
         "entry_id.is_not(None)",
         "entry_id ==",
-        "entry_id == ",
-        "ResearchSource.entry_id",
+        "entry_id.in_(",
         "# research_source_scope:",
         "ix_research_sources_item_entry_url_unique",
         "ix_research_sources_item_null_entry_url_unique",
     )
 
-    checked_sites = 0
+    def _call_func_name(call: ast.Call) -> str:
+        if isinstance(call.func, ast.Name):
+            return call.func.id
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr
+        return ""
+
+    def _mentions_research_source(node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id == "ResearchSource":
+                return True
+        return False
+
+    query_roots = {"select", "delete", "update", "pg_insert", "insert"}
+    checked_calls = 0
+
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
         if py_file.name == "models.py":
             continue
@@ -1030,37 +1045,52 @@ def test_1h_t08_static_research_source_entry_id_scope_guard() -> None:
         tree = ast.parse(source, filename=str(py_file))
         lines = source.splitlines()
 
+        # Build parent map so we can ascend from `sa.select(ResearchSource)` to its outermost
+        # chained SQLAlchemy expression (`sa.select(...).where(...).order_by(...)`).
+        parent_map: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+
+        seen_expr_ids: set[int] = set()
         for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not isinstance(node, ast.Call):
                 continue
-            start = max(0, node.lineno - 1)
-            end = node.end_lineno or len(lines)
-            func_text = "\n".join(lines[start:end])
-            # Only inspect functions that execute SQLAlchemy queries on ResearchSource
-            if "ResearchSource" not in func_text:
+            if _call_func_name(node) not in query_roots:
                 continue
-            if not any(
-                kw in func_text
-                for kw in (
-                    "select(ResearchSource",
-                    "select(\n",
-                    "delete(ResearchSource",
-                    "update(ResearchSource",
-                    "pg_insert(ResearchSource",
-                )
-            ):
+            if not any(_mentions_research_source(arg) for arg in node.args):
                 continue
-            if "ResearchSource" not in func_text:
+
+            # Walk up chained method calls (.where/.join/.order_by/.values/.on_conflict_do_update)
+            expr: ast.AST = node
+            while True:
+                p = parent_map.get(expr)
+                if isinstance(p, ast.Attribute) and isinstance(parent_map.get(p), ast.Call):
+                    expr = parent_map[p]
+                    continue
+                break
+
+            if id(expr) in seen_expr_ids:
                 continue
-            checked_sites += 1
-            assert any(tok in func_text for tok in scope_tokens), (
-                f"{py_file}:{node.lineno} ({node.name}) queries ResearchSource without "
-                "explicitly scoping ResearchSource.entry_id or adding `# research_source_scope:` "
-                "(Checklist D10 / HD-01)"
+            seen_expr_ids.add(id(expr))
+
+            start = max(0, getattr(expr, "lineno", node.lineno) - 1)
+            end = getattr(expr, "end_lineno", node.end_lineno) or len(lines)
+            # Also include up to 1 preceding line for a `# research_source_scope:` comment
+            snippet = "\n".join(lines[max(0, start - 1) : end])
+            # Also handle `scope_cond` variables defined right before the call in the same block
+            # (only if `ResearchSource.entry_id` appears in the scope variable assignment).
+            block_prefix = "\n".join(lines[max(0, start - 8) : start])
+            has_scope_var = "scope_cond" in snippet and "ResearchSource.entry_id" in block_prefix
+            checked_calls += 1
+            assert has_scope_var or any(tok in snippet for tok in scope_tokens), (
+                f"{py_file}:{start + 1} ResearchSource query/upsert call lacks explicit "
+                "ResearchSource.entry_id predicate or `# research_source_scope:` marker "
+                "(Checklist D10 / HD-01 / HI-03)"
             )
 
-    assert checked_sites >= 8, (
-        f"Expected >= 8 ResearchSource query functions, found {checked_sites}"
+    assert checked_calls >= 16, (
+        f"Expected >= 16 individual ResearchSource query/upsert calls, found {checked_calls}"
     )
 
 
@@ -1252,3 +1282,30 @@ def test_1h_edge_cases_domain_digest_and_html_ops() -> None:
         assert expected_plat in d["platforms"]
         assert "wordpress" in d["platforms"]
         assert "https://rss.beehiiv.com/feeds/XYZ123.xml" in d["beehiiv_feed_urls"]
+
+
+def test_hi06_paywall_detector_preserves_document_order_across_inline_tags() -> None:
+    """HI-06: Paywall CTA phrase split across inline tags is detected in strict document order."""
+    from smartrss.extract import html_ops
+
+    split_inline_cta = (
+        b"<html><body><article>"
+        b"<p>Intro paragraph about AI research.</p>"
+        b"<div class='paywall'><p>Continue reading <b>this post</b> for free</p></div>"
+        b"</article></body></html>"
+    )
+    assert html_ops.detect_page_paywall_markers(split_inline_cta) is True
+
+    multi_inline_cta = (
+        b"<html><body><article>"
+        b"<p><span>This post is </span><aside>nav</aside><em>for paid</em> subscribers only.</p>"
+        b"</article></body></html>"
+    )
+    assert html_ops.detect_page_paywall_markers(multi_inline_cta) is True
+
+    tail_after_skip = (
+        b"<html><body><article>"
+        b"<p>Continue reading <nav>Skip me</nav> this post for free</p>"
+        b"</article></body></html>"
+    )
+    assert html_ops.detect_page_paywall_markers(tail_after_skip) is True

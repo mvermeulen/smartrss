@@ -674,3 +674,49 @@ async def test_1h_t05_llm_adapter_digest_batch_and_entry_research_boundary() -> 
                 [{"role": "user", "content": "Entry"}],
                 require_grounded_gist=False,
             )
+
+
+async def test_hi05_discovery_per_request_timeout_and_partial_results_on_wall_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HI-05: Every discovery fetch passes total_timeout <= 8s, and hitting the wall deadline on
+    a slow secondary probe returns already-verified candidates instead of raising 502."""
+    import asyncio as _asyncio
+
+    from smartrss.feeds import discovery
+
+    seen_timeouts: list[tuple[str, float | None]] = []
+
+    class _RecordingStallHttp(_FakeSafeHttpClient):
+        async def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+            seen_timeouts.append((url, kwargs.get("total_timeout")))
+            if url == "https://partial.example.net/slow-atom.xml":
+                await _asyncio.sleep(2.5)
+            return await super().fetch(url, **kwargs)
+
+    http = _RecordingStallHttp(
+        {
+            "https://partial.example.net": (
+                200,
+                "text/html",
+                b"<html><head>"
+                b"<link rel='alternate' type='application/rss+xml' href='/fast.xml'/>"
+                b"<link rel='alternate' type='application/atom+xml' href='/slow-atom.xml'/>"
+                b"</head><body>Site</body></html>",
+            ),
+            "https://partial.example.net/fast.xml": (200, "application/rss+xml", SAMPLE_RSS),
+            "https://partial.example.net/slow-atom.xml": (200, "application/atom+xml", SAMPLE_RSS),
+        }
+    )
+
+    monkeypatch.setattr(discovery, "DISCOVERY_WALL_TIMEOUT_SECONDS", 2.0)
+    monkeypatch.setattr(discovery, "DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS", 0.25)
+
+    candidates = await discover_feeds(http, "https://partial.example.net")  # type: ignore[arg-type]
+    # Fast candidate verified before slow probe stalled -> returned cleanly instead of 502!
+    assert len(candidates) == 1
+    assert candidates[0].feed_url == "https://partial.example.net/fast.xml"
+    # Every fetch call passed explicit total_timeout <= DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS
+    assert len(seen_timeouts) >= 2
+    for url, t in seen_timeouts:
+        assert t is not None and 0 < t <= 0.25, f"Missing/unbounded total_timeout for {url}: {t}"

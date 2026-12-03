@@ -255,31 +255,42 @@ def detect_page_paywall_markers(
     total_chars = 0
     max_scan_chars = 65_536
 
-    stack: list[tuple[Any, int]] = [(container, 0)]
+    # HI-06: Iterative enter/exit traversal in strict document order (text on enter, tail on exit)
+    # so paywall phrases split across inline elements (e.g. "Continue reading <b>this post</b> for
+    # free") join in reading order.
+    stack: list[tuple[str, Any, Any]] = [("enter", container, 0)]
     while stack and total_chars < max_scan_chars:
-        elem, depth = stack.pop()
+        action, item, extra = stack.pop()
+        if action == "exit":
+            if isinstance(extra, str) and extra.strip():
+                tchunk = _clean_inline(extra)
+                if tchunk:
+                    text_chunks.append(tchunk)
+                    total_chars += len(tchunk) + 1
+            continue
+
+        elem = item
+        depth = int(extra)
         if depth > max_depth:
             continue
         tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
-        if tag in _PAYWALL_SKIP_SUBTREES:
-            continue
         role = (elem.get("role") or "").strip().lower() if hasattr(elem, "get") else ""
-        if role in _PAYWALL_SKIP_ROLES:
+        if tag in _PAYWALL_SKIP_SUBTREES or role in _PAYWALL_SKIP_ROLES:
+            if elem is not container and isinstance(elem.tail, str) and elem.tail.strip():
+                tchunk = _clean_inline(elem.tail)
+                if tchunk:
+                    text_chunks.append(tchunk)
+                    total_chars += len(tchunk) + 1
             continue
         if isinstance(elem.text, str) and elem.text.strip():
             chunk = _clean_inline(elem.text)
             if chunk:
                 text_chunks.append(chunk)
                 total_chars += len(chunk) + 1
-        children = list(elem)
-        for child in reversed(children):
-            # Capture tail text after child once child is popped? Easiest: append child tail too
-            if isinstance(child.tail, str) and child.tail.strip():
-                tchunk = _clean_inline(child.tail)
-                if tchunk:
-                    text_chunks.append(tchunk)
-                    total_chars += len(tchunk) + 1
-            stack.append((child, depth + 1))
+        tail_for_exit = elem.tail if elem is not container else None
+        stack.append(("exit", None, tail_for_exit))
+        for child in reversed(list(elem)):
+            stack.append(("enter", child, depth + 1))
 
     combined = " ".join(text_chunks)
     return bool(_EXPLICIT_PAGE_PAYWALL_RE.search(combined))

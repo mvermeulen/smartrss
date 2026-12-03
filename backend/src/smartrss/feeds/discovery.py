@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -273,108 +274,125 @@ async def discover_feeds(
     except (ValueError, SSRFBlockedError) as exc:
         raise FeedValidationError(f"Invalid discovery URL: {exc}") from exc
 
+    deadline = time.monotonic() + DISCOVERY_WALL_TIMEOUT_SECONDS
+    initial_timeout = min(
+        DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS,
+        max(0.01, deadline - time.monotonic()),
+    )
     try:
-        async with asyncio.timeout(DISCOVERY_WALL_TIMEOUT_SECONDS):
-            try:
-                initial_res = await http_client.fetch(
-                    cleaned,
-                    max_bytes=MAX_DISCOVERY_HTML_BYTES,
-                )
-            except SSRFBlockedError as exc:
-                raise FeedValidationError(f"URL blocked by SSRF policy: {exc}") from exc
-            except (SafeHttpError, httpx.HTTPError, TimeoutError, OSError) as exc:
-                raise FeedDiscoveryUnreachableError(
-                    f"Unable to reach {cleaned}: {type(exc).__name__}: {exc}"
-                ) from exc
-
-            if not (200 <= initial_res.status_code < 300):
-                return []
-
-            # 1. Check if the input URL is itself a valid RSS/Atom feed
-            direct_parsed = await asyncio.to_thread(
-                _try_parse_feed,
-                initial_res.body_bytes,
-                initial_res.final_url,
-                initial_res.content_type,
+        async with asyncio.timeout(initial_timeout):
+            initial_res = await http_client.fetch(
+                cleaned,
+                max_bytes=MAX_DISCOVERY_HTML_BYTES,
+                total_timeout=initial_timeout,
             )
-            if direct_parsed is not None:
-                return [
-                    DiscoveredFeedCandidate(
-                        feed_url=initial_res.final_url,
-                        title=direct_parsed.title,
-                        feed_type=direct_parsed.feed_type,
-                        source="direct",
-                        platform=detect_platform_from_url(initial_res.final_url),
-                        suggested_content_kind=direct_parsed.suggested_content_kind,
-                    )
-                ]
-
-            # 2. Inspect HTML in isolated subprocess (`mode="discover_links"`)
-            base_url = initial_res.headers.get("content-location") or initial_res.final_url
-            links_info = await extract_discovery_links_isolated(
-                url=initial_res.final_url,
-                html=initial_res.body_bytes,
-                base_url=base_url,
-            )
-            if not links_info.ok:
-                return []
-
-            prioritized = _build_prioritized_candidates(
-                final_url=initial_res.final_url,
-                link_alternates=links_info.link_alternates,
-                anchor_candidates=links_info.anchor_candidates,
-                platforms=links_info.platforms,
-                beehiiv_feed_urls=links_info.beehiiv_feed_urls,
-            )
-
-            discovered: list[DiscoveredFeedCandidate] = []
-            seen_final_canon: set[str] = set()
-            probes_done = 0
-
-            for cand_url, source in prioritized:
-                if probes_done >= MAX_DISCOVERY_PROBES:
-                    break
-                probes_done += 1
-                try:
-                    cand_res = await http_client.fetch(
-                        cand_url,
-                        max_bytes=MAX_DISCOVERY_FEED_BYTES,
-                    )
-                except (SafeHttpError, httpx.HTTPError, TimeoutError, OSError):
-                    continue
-                if not (200 <= cand_res.status_code < 300):
-                    continue
-
-                parsed_feed = await asyncio.to_thread(
-                    _try_parse_feed,
-                    cand_res.body_bytes,
-                    cand_res.final_url,
-                    cand_res.content_type,
-                )
-                if parsed_feed is None:
-                    continue
-
-                try:
-                    final_canon = canonicalize_url(cand_res.final_url)
-                except ValueError:
-                    final_canon = cand_res.final_url
-                if final_canon in seen_final_canon:
-                    continue
-                seen_final_canon.add(final_canon)
-
-                discovered.append(
-                    DiscoveredFeedCandidate(
-                        feed_url=cand_res.final_url,
-                        title=parsed_feed.title or links_info.page_title,
-                        feed_type=parsed_feed.feed_type,
-                        source=source,
-                        platform=detect_platform_from_url(cand_res.final_url, links_info.platforms),
-                        suggested_content_kind=parsed_feed.suggested_content_kind,
-                    )
-                )
-
-            return discovered
+    except SSRFBlockedError as exc:
+        raise FeedValidationError(f"URL blocked by SSRF policy: {exc}") from exc
     except TimeoutError as exc:
         raise FeedDiscoveryUnreachableError(
-            f"Feed discovery timed out after {DISCOVERY_WALL_TIMEOUT_SECONDS:.0f}s"
+            f"Feed discovery timed out reaching {cleaned} after {initial_timeout:.1f}s"
         ) from exc
+    except (SafeHttpError, httpx.HTTPError, OSError) as exc:
+        raise FeedDiscoveryUnreachableError(
+            f"Unable to reach {cleaned}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    if not (200 <= initial_res.status_code < 300):
+        return []
+
+    # 1. Check if the input URL is itself a valid RSS/Atom feed
+    direct_parsed = await asyncio.to_thread(
+        _try_parse_feed,
+        initial_res.body_bytes,
+        initial_res.final_url,
+        initial_res.content_type,
+    )
+    if direct_parsed is not None:
+        return [
+            DiscoveredFeedCandidate(
+                feed_url=initial_res.final_url,
+                title=direct_parsed.title,
+                feed_type=direct_parsed.feed_type,
+                source="direct",
+                platform=detect_platform_from_url(initial_res.final_url),
+                suggested_content_kind=direct_parsed.suggested_content_kind,
+            )
+        ]
+
+    # 2. Inspect HTML in isolated subprocess (`mode="discover_links"`)
+    rem_for_extract = deadline - time.monotonic()
+    if rem_for_extract <= 0:
+        return []
+    base_url = initial_res.headers.get("content-location") or initial_res.final_url
+    links_info = await extract_discovery_links_isolated(
+        url=initial_res.final_url,
+        html=initial_res.body_bytes,
+        base_url=base_url,
+        timeout_seconds=min(DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS, max(0.5, rem_for_extract)),
+    )
+    if not links_info.ok:
+        return []
+
+    prioritized = _build_prioritized_candidates(
+        final_url=initial_res.final_url,
+        link_alternates=links_info.link_alternates,
+        anchor_candidates=links_info.anchor_candidates,
+        platforms=links_info.platforms,
+        beehiiv_feed_urls=links_info.beehiiv_feed_urls,
+    )
+
+    discovered: list[DiscoveredFeedCandidate] = []
+    seen_final_canon: set[str] = set()
+    probes_done = 0
+
+    # HI-05: Bound each probe by min(8s, remaining) and return already-verified candidates if the
+    # overall wall deadline is reached instead of throwing away valid feeds as 502.
+    for cand_url, source in prioritized:
+        if probes_done >= MAX_DISCOVERY_PROBES:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        probes_done += 1
+        probe_timeout = min(DISCOVERY_PER_REQUEST_TIMEOUT_SECONDS, remaining)
+        try:
+            async with asyncio.timeout(probe_timeout):
+                cand_res = await http_client.fetch(
+                    cand_url,
+                    max_bytes=MAX_DISCOVERY_FEED_BYTES,
+                    total_timeout=probe_timeout,
+                )
+        except (SafeHttpError, httpx.HTTPError, TimeoutError, OSError):
+            continue
+        if not (200 <= cand_res.status_code < 300):
+            continue
+
+        parsed_feed = await asyncio.to_thread(
+            _try_parse_feed,
+            cand_res.body_bytes,
+            cand_res.final_url,
+            cand_res.content_type,
+        )
+        if parsed_feed is None:
+            continue
+
+        try:
+            final_canon = canonicalize_url(cand_res.final_url)
+        except ValueError:
+            final_canon = cand_res.final_url
+        if final_canon in seen_final_canon:
+            continue
+        seen_final_canon.add(final_canon)
+
+        discovered.append(
+            DiscoveredFeedCandidate(
+                feed_url=cand_res.final_url,
+                title=parsed_feed.title or links_info.page_title,
+                feed_type=parsed_feed.feed_type,
+                source=source,
+                platform=detect_platform_from_url(cand_res.final_url, links_info.platforms),
+                suggested_content_kind=parsed_feed.suggested_content_kind,
+            )
+        )
+
+    return discovered

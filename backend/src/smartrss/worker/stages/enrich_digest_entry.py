@@ -197,7 +197,7 @@ async def compute_digest_coverage_matches(
                         )
 
     # --- Signal 2: Entry-Length Embedding Match (zero DB tx during embed HTTP call, C1) ---
-    embed_skipped = False
+    signal2_ran = False
     clean_embed_model = (embed_model or "").strip()
     if (
         clustering_enabled
@@ -221,7 +221,9 @@ async def compute_digest_coverage_matches(
             entry_ids_for_embed.append(eid)
             embed_texts.append(embed_text)
 
-        if embed_texts:
+        if not embed_texts:
+            signal2_ran = True
+        else:
             all_vectors: list[list[float]] = []
             embed_dims: int | None = None
             try:
@@ -234,7 +236,6 @@ async def compute_digest_coverage_matches(
                         raise LLMAdapterError("Inconsistent embedding dimensions across batches")
                     all_vectors.extend(res.vectors)
             except LLMAdapterError as exc:
-                embed_skipped = True
                 logger.warning(
                     "digest_coverage_embed_skipped",
                     extra={
@@ -302,8 +303,9 @@ async def compute_digest_coverage_matches(
                                     similarity=float(row.sim),
                                 )
                             )
-    elif embed_breaker_open and clustering_enabled and clean_embed_model:
-        embed_skipped = True
+                    signal2_ran = True
+
+    embed_skipped = not signal2_ran
 
     ranked_by_entry: dict[str, list[dict[str, Any]]] = {}
     for eid, cands in candidates_by_entry.items():
@@ -591,6 +593,39 @@ async def run_enrich_digest_entry(
             await session.rollback()
             return EnrichDigestEntryOutcome(metric_status="skipped", lease_lost=True)
 
+        # HI-07: Re-check feed.content_kind at commit time so reverting to 'article' mid-flight
+        # skips patching instead of rewriting podcast gist / research_context.
+        cur_feed_kind = (
+            await session.execute(
+                sa.select(Feed.content_kind).where(Feed.id == locked_item.feed_id)
+            )
+        ).scalar_one_or_none()
+        if cur_feed_kind not in ("digest", "podcast"):
+            completed, _ = await complete_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type="enrich_digest_entry",
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                metric_status="skipped",
+                feed_id=feed_id,
+                item_id=item_id,
+                run_id=run_id or job.run_id,
+                model_name=effective_model,
+            )
+            if not completed:
+                await session.rollback()
+                return EnrichDigestEntryOutcome(metric_status="skipped", lease_lost=True)
+            await session.commit()
+            return EnrichDigestEntryOutcome(
+                metric_status="skipped",
+                completed_atomically=True,
+                lease_lost=False,
+                model_name=effective_model,
+            )
+
         cur_enr_locked = (
             await session.execute(
                 sa.select(ItemEnrichment)
@@ -661,9 +696,13 @@ async def run_enrich_digest_entry(
             cloned = [dict(e) if isinstance(e, dict) else e for e in cur_enr_locked.digest_entries]
             for entry in cloned:
                 if isinstance(entry, dict) and entry.get("entry_id") == entry_id:
-                    entry["research_context"] = call_result.output.research_context
+                    # HI-02: Preserve existing non-null research_context if synthesis returns None
+                    if call_result.output.research_context is not None or not entry.get(
+                        "research_context"
+                    ):
+                        entry["research_context"] = call_result.output.research_context
                     grounded = call_result.output.grounded_gist
-                    if grounded and (content_kind == "podcast" or not entry.get("gist")):
+                    if grounded and (cur_feed_kind == "podcast" or not entry.get("gist")):
                         entry["gist"] = grounded
                         entry["gist_source"] = "dig_deeper"
                     patched = True
@@ -886,8 +925,52 @@ async def run_refresh_digest_coverage(
                 eid = str(entry.get("entry_id") or "")
                 if eid not in matches_by_entry:
                     continue
-                new_matches = matches_by_entry[eid]
                 old_matches = entry.get("also_in_feeds") or []
+                new_matches = matches_by_entry[eid]
+                if embed_skipped:
+                    # HI-01: Preserve stored Signal 2 (embedding) matches whenever Signal 2 did not
+                    # run (embed outage, breaker open, or clustering disabled) instead of erasing.
+                    merged_cands: list[RawCoverageCandidate] = []
+                    for m in new_matches:
+                        if isinstance(m, Mapping) and m.get("item_id") and m.get("feed_id"):
+                            merged_cands.append(
+                                RawCoverageCandidate(
+                                    item_id=str(m["item_id"]),
+                                    feed_id=str(m["feed_id"]),
+                                    match_type=(
+                                        "exact_url"
+                                        if m.get("match_type") == "exact_url"
+                                        else "embedding"
+                                    ),
+                                    similarity=(
+                                        float(m["similarity"])
+                                        if m.get("similarity") is not None
+                                        else None
+                                    ),
+                                )
+                            )
+                    for m in old_matches:
+                        if (
+                            isinstance(m, Mapping)
+                            and m.get("match_type") == "embedding"
+                            and m.get("item_id")
+                            and m.get("feed_id")
+                        ):
+                            merged_cands.append(
+                                RawCoverageCandidate(
+                                    item_id=str(m["item_id"]),
+                                    feed_id=str(m["feed_id"]),
+                                    match_type="embedding",
+                                    similarity=(
+                                        float(m["similarity"])
+                                        if m.get("similarity") is not None
+                                        else None
+                                    ),
+                                )
+                            )
+                    new_matches = rank_coverage_matches(
+                        merged_cands, max_matches=MAX_ALSO_IN_FEEDS_PER_ENTRY
+                    )
                 if old_matches != new_matches:
                     entry["also_in_feeds"] = new_matches
                     entries_updated += 1
