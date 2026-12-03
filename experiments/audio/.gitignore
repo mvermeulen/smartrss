@@ -1,0 +1,4 @@
+# Downloaded episode audio, transcripts and exported production rows are the
+# publishers' copyright and the owner's reading data: never commit them.
+data/
+out/

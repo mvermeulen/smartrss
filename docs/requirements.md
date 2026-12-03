@@ -1,6 +1,6 @@
 # Requirements
 
-> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02)*
+> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02; §4.9 `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved by project owner 2026-12-03, `1j` noted)*
 
 ## 1. Problem Statement
 Standard RSS readers fetch raw feeds chronologically and leave all triage, organization, and enrichment to the user. High-volume or overlapping feeds create noise and duplication, RSS entries often contain only short teasers or commentary pointing to deeper primary sources (such as research papers or technical reports), and client-only readers repeat fetching/processing across devices without shared intelligence.
@@ -132,14 +132,117 @@ Source: [digest support investigation](investigations/2026-12-02-digest-support.
 - **`FR-DIG-08` Podcast Entries & Transcript-Ready Pipeline**:
   - **Timestamps and audio:** podcast entries keep their timestamps. The item keeps its audio `enclosure` URL, so an entry can link to the audio at that time.
   - **Pluggable text source:** the entry pipeline takes its text from a pluggable source (show notes in `1h`). A later transcript source can feed the same entries without a schema change.
-- **`FR-DIG-09` Podcast Audio Transcription** *(noted for milestone `1i`; not designed)*: Dig Deeper on a podcast entry may also download the episode audio and transcribe the relevant segment locally, to ground the entry's gist (see `FD-2`). This is recorded as a future requirement only; its scope, runtime, storage and isolation are left to a later requirements pass.
+- **`FR-DIG-09` Podcast Audio Transcription** *(superseded 2026-12-03 by §4.9 `FR-AUD-01`–`FR-AUD-11`)*: ~~Dig Deeper on a podcast entry may also download the episode audio and transcribe the relevant segment locally.~~ Replaced by transcribing the whole episode once (or using the publisher's transcript) and cutting each entry's window by its timestamp (`FR-AUD-07`).
 - **Forward compatibility:** `entry_id`s stay stable across re-enrichment, so per-entry feedback and read state can be added later without changing the client's model of entries.
 - **Non-goals for `1h`:**
   - per-entry votes, read state or stars;
   - automatic research of entries;
   - email ingestion and archive-page scraping;
-  - audio transcription (`1i`);
+  - audio transcription (`1i`, §4.9);
   - turning entries into separate items.
+
+### 4.9 Podcast Audio & Transcripts *(Approved 2026-12-03 by project owner; milestone `1i`, with `1j` noted)*
+Source: [audio and podcast investigation](investigations/2026-12-03-audio-podcast-support.md), covering owner decisions §9.1 and §9.2 and experiments X-A2 to X-A6 (§12). The `DP-*` and `X-A*` labels below refer to that investigation. An **audio item** is any item with a validated audio enclosure (`FR-DIG-08`). A **transcript** is a timestamped text of the episode, either parsed from the publisher's show notes or made locally.
+
+- **`FR-AUD-01` Audio Items & "Transcribe Episode"** (DP-1, DP-10):
+  - **Which items:** any item with a validated audio enclosure (`FR-DIG-08`) is an *audio item*, whatever its feed's content kind.
+  - **The action:** the reading pane and the CLI (`smartrss audio transcribe <item>`) offer **"Transcribe episode"** on audio items.
+    - It is online-only, like Dig Deeper (`FR-SYNC-03`).
+    - It runs at interactive priority.
+    - It is hidden when the feed's audio policy is `off`.
+  - **Status:** the item shows the transcript's status: none, queued, downloading, transcribing, ready, or failed with a short reason.
+  - **Re-transcribing:** when a transcript already exists, the action asks for confirmation. A failed re-transcription keeps the previous transcript.
+- **`FR-AUD-02` Per-Feed Audio Policy** (DP-3):
+  - **Modes:** each feed has an `audio_policy` with mode `off` or `on_demand` (the default). `1i` implements only these two; `auto` is reserved for `1j`.
+  - **Where it's set:** Edit Feed, Add Feed, and the feed CLI.
+  - **Offline:** changing the mode is an offline-capable feed mutation, the same as `research_policy.fetch_pdfs`.
+  - **Audit:** every change, including the initial value when a feed is created or reactivated, writes exactly one `config_audio_policy_audit` row in the same transaction, using the `fetch_pdfs` audit pattern (`1g`, `GD-09`).
+- **`FR-AUD-03` Publisher Transcripts First** (DP-16, investigation §12.1):
+  - **Parsing:** when an audio item's show notes (feed HTML, or kept page HTML) contain a publisher transcript, the server parses it into the same transcript record without downloading audio or using the GPU. A publisher transcript is a transcript heading followed by timestamped, speaker-labelled paragraphs.
+  - **What is kept:** the speaker labels and timestamps. The record is marked `source = publisher`.
+  - **Markup:** the parser handles the observed markup styles: Substack, plain `<p><strong>` and `<span>`-wrapped. It rejects transcripts with non-monotonic timestamps or fewer than a configurable minimum number of words.
+  - **When it runs:** parsing is cheap and automatic for every audio item whose feed policy is not `off`, including during `1h` reprocessing.
+  - **Override:** "Transcribe episode" can still produce a locally made transcript, which then becomes current.
+- **`FR-AUD-04` Audio Download & Cache** (DP-7, DP-9, X-A6):
+  - **Fetching:** audio is fetched only through `SafeHttpClient`, in a new **streaming-to-file** mode.
+    - SSRF re-validation on every hop and IP pinning, as today (`NFR-SEC-02`).
+    - Audio-specific size, stall and wall-clock limits.
+    - The file is written to the audio cache volume, never buffered whole in memory.
+  - **Content type:** `audio/*`, `application/octet-stream` and `binary/octet-stream` are accepted *only* when the first bytes match a supported container: MP3 (ID3 or frame sync), MP4/M4A, or Ogg.
+  - **Analytics prefixes:** known analytics redirect prefixes are stripped before fetching. The list is configurable. The original enclosure URL is kept on record.
+  - **Cache rules:**
+    - Audio is kept for a configurable number of days (default **14**) under a total cap (default **20 GB**), with least-recently-used eviction.
+    - A starred item keeps its audio while starred.
+    - An expired item's audio is evicted right away.
+    - Downloads are refused below a free-space floor.
+  - **Backups:** audio is a rebuildable cache, **excluded from backups**. Losing it never loses a transcript.
+- **`FR-AUD-05` Local Transcription** (DP-2, DP-4, DP-11, DP-13, DP-14, X-A2, X-A3):
+  - **The adapter:** transcription runs as worker stages (`fetch_audio`, `transcribe_audio`) through a `TranscriberAdapter`. The adapter calls a host-native `whisper.cpp` `whisper-server`, or an equivalent, at a configurable URL that may be on another LAN host.
+  - **Default engine:** `large-v3-turbo-q8_0` with Silero VAD.
+  - **No content-derived prompts:** prompts must not be seeded from feed content by default (X-A3: seeding copied timestamps into the text and caused loops).
+  - **Audio before the engine:** it is decoded to 16 kHz mono PCM in the isolated subprocess (`NFR-SEC-05`) before the engine sees it.
+  - **Output:**
+    - segments with start and end times and text;
+    - no speaker labels (DP-13);
+    - in the feed's configured language (default `en`, DP-14).
+  - **Provenance recorded on each transcript:** engine, model, the `whisper.cpp` build or commit, VAD on or off, language, audio duration, wall time and a quality flag (for example, repeated-segment loops).
+  - **Scheduling:**
+    - transcription holds the **global LLM slot** (`NFR-LLM-01`), so it never overlaps LLM inference (X-A2);
+    - user-triggered work runs at interactive priority;
+    - when the transcriber is unreachable, jobs are released without using attempts, and the backlog is never dead-lettered (the same outage rule as `1d` `Q-4`).
+- **`FR-AUD-06` Transcript Storage & Lifecycle** (DP-7, investigation §6.2):
+  - **Where and how:** transcripts are stored in PostgreSQL (`item_transcripts`), versioned with one current transcript per item. They are included in backups and covered by the restore drill.
+  - **Expiry:** transcripts are kept when their item expires (permanent history).
+  - **Bounds:** size is bounded: segment count and characters per transcript are configurable, with defaults that fit a four-hour episode.
+- **`FR-AUD-07` Transcript-Grounded Digest Entries** (DP-1 U1, DP-5, X-A4, X-A5):
+  - **Windows:** for podcast entries with timestamps, a `TranscriptDigestSource` (the `1h` hook) cuts each entry's transcript window: from a configurable pad before its timestamp (default 10 s) to the next entry's timestamp, capped at a configurable word count (default 900).
+  - **Gists:** the gist is rewritten from the window, with `text_source` and `gist_source = transcript`.
+  - **Names:** the show-note headline is the authority for names, and the gist is labelled as coming from the audio (X-A4: transcription errors on names reach gists).
+  - **Dig Deeper:** Dig Deeper on a podcast entry uses an existing transcript. When there is none and the feed's policy isn't `off`, it starts transcription automatically, using a publisher transcript first if one exists. It then rewrites the gist when the transcript is ready (DP-5).
+  - **No timestamps:** entries without timestamps are unchanged in `1i`.
+- **`FR-AUD-08` Transcript Search & View** (DP-1 U4/U6, DP-6, DP-8):
+  - **Search:** the server's full-text search covers transcript text, with a filter for "has transcript".
+  - **What syncs:** clients sync only summary fields: `has_transcript`, source (publisher or local), word count, language and status.
+  - **Full text:** it is fetched on demand (`GET /api/v1/items/{id}/transcript`, online) and cached on the client only for transcripts the owner opens.
+  - **The view:** the reading pane shows a Transcript view of timestamped paragraphs, with speaker names when the publisher provided them. Each timestamp links to `enclosure_url#t=…`, which opens externally; there's no in-app player (DP-6).
+  - **Detached:** search covers only the transcripts already cached, and the UI says so.
+- **`FR-AUD-09` Configurable Audio & Transcription Settings** (owner request, 2026-12-03). Every limit, default and switch in `FR-AUD-*` is configurable, at one of three levels:
+  - **Level 1, infrastructure (environment only, never through the API, the same rule as the `1d` LLM endpoint settings):**
+    - the transcriber runtime and base URL, optional API key, and engine and model names;
+    - the audio cache path;
+    - *hard ceilings* that the other levels cannot exceed: maximum file size, maximum episode duration, maximum cache size.
+  - **Level 2, app settings (Settings → "Audio & Transcripts" card, plus `smartrss audio config get|set`; online-only edits, synced to clients for display):**
+    - a global audio switch;
+    - audio retention days and cache cap;
+    - free-space floor;
+    - per-file size, duration, stall and wall-clock limits;
+    - VAD on or off;
+    - the default language;
+    - the analytics prefix list;
+    - whether publisher transcripts are preferred;
+    - publisher-transcript minimum words;
+    - transcript window pad and word cap;
+    - the transcript-tier switch (`FR-AUD-10`).
+  - **Level 3, per feed:** `audio_policy` (mode, language, and an optional retention override).
+  - **Validation:**
+    - every setting has a documented default and validated range;
+    - values outside a range are rejected, never clamped silently;
+    - level 2 and 3 values above a level 1 ceiling are rejected with a message naming the ceiling.
+  - **Taking effect:** changes apply to new jobs without a restart.
+  - **Visibility:** health and the Settings card show the *effective* values and where each comes from (default, environment, app setting or feed).
+- **`FR-AUD-10` Tier Evaluation Before Transcript Tiers Drive Highlighting** (DP-17, X-A4):
+  - **The default:** transcript-grounded entries update the gist, but the entry's relevance tier stays the headline-based tier while the `digest_transcript_tiers` setting is off (the default).
+  - **The evaluation:** the `1g` evaluation harness gains a digest-entry mode. It compares headline-based and transcript-based tiers against the owner's ratings of a sample of entries, and reports agreement and the change in the share highlighted.
+  - **Turning it on:** the owner turns transcript tiers on after reviewing the report.
+- **`FR-AUD-11` Audio Observability** (`NFR-OPS-01`):
+  - **Stage metrics:** `fetch_audio` and `transcribe_audio` record bytes, audio duration, wall time, real-time factor and GPU-seconds, appearing in the pipeline metrics, per-feed cost rollups and `pipeline_runs`.
+  - **Health:** health shows transcriber connectivity, engine, model and build; cache usage against the cap; and the transcript backlog.
+- **Non-goals for `1i`:**
+  - **Deferred to `1j`:** automatic transcription, the GPU budget, whole-episode summaries and chapters.
+  - **Deferred (DP-6):** an in-app audio player, serving audio to clients, and offline audio. Offline audio would need an ADR 0005 revision.
+  - **Not now:** speaker identification for local transcripts (DP-13), and languages other than English as tested defaults (DP-14).
+  - **No separate service:** no separate audio service or repository (DP-2). An ADR records the transcriber boundary at design time.
+  - **No transcript-only search on detached clients**, beyond transcripts already opened.
 
 ## 5. Non-Functional Requirements
 
@@ -148,6 +251,11 @@ Source: [digest support investigation](investigations/2026-12-02-digest-support.
 - **`NFR-SEC-02` SSRF Prevention**: All server-side fetchers (feed polling, full-text extraction, mini-research) validate resolved DNS IPs on initial request and every redirect hop, rejecting loopback/private/link-local/CGNAT/Docker ranges and non-HTTP(S) schemes, and pin the resolved IP for the connection.
 - **`NFR-SEC-03` Content & Parser Safety**: Sanitize feed HTML with DOMPurify, enforce a strict SPA CSP, render LLM outputs safely, delimit untrusted article/PDF text in LLM prompts, and run HTML/PDF parsing in a resource-bounded isolated subprocess/container.
 - **`NFR-SEC-04` Restricted Host-LLM Binding**: Host-native `Ollama`/`llama.cpp` must be bound to the Docker bridge IP or restricted via host firewall to the Docker subnet (never unrestricted `0.0.0.0`).
+- **`NFR-SEC-05` Audio Safety & Transcriber Binding:**
+  - **Decoding:** audio is decoded only in the resource-bounded isolated subprocess. It has no network access, limits on CPU, memory and wall time, and an allow-list of containers and codecs (MP3, AAC/M4A, Ogg/Opus).
+  - **Untrusted text:** transcripts are untrusted text. They are delimited in prompts (`NFR-SEC-03`) and rendered as plain text.
+  - **Network exposure:** the transcriber is bound like the LLM (`NFR-SEC-04`): the Docker bridge, or a firewall-restricted host port, never an unrestricted `0.0.0.0`.
+  - **Who can fetch audio:** the cache volume is never served to clients in `1i`.
 
 ### Sync, Performance & Reliability
 - **`NFR-SYNC-01` Gap-Free Sync**: Concurrent server transactions must never cause `sync/pull` to skip or duplicate records; backup restores must safely trigger client resync via `instance_epoch`.
@@ -158,6 +266,11 @@ Source: [digest support investigation](investigations/2026-12-02-digest-support.
 - **`NFR-LLM-01` Local LLM Resilience & Capacity**:
   - Configurable chat & embedding models (optimized for fast MoE models on Ryzen AI Max+ 395 / 128 GB); runtime-specific `LLMAdapter` supporting both `Ollama` and `llama.cpp`.
   - Global LLM concurrency = `1`, priority queueing (interactive > steady-state > backfill), configurable scheduling modes (continuous, built-in cron windows / quiet hours, or external cron via `worker run-once`), pause toggle, and non-blocking graceful degradation if the LLM server is offline.
+- **`NFR-AUD-01` Transcription Capacity:**
+  - **Speed:** a 100-minute episode is transcribed in **≤ 5 minutes** on the target host. Measured on the PRO 495: about 2.5 minutes with VAD.
+  - **Never blocking:** ingestion and sync never wait on audio work.
+  - **Enrichment:** enrichment is delayed only while a transcription holds the LLM slot.
+  - **Confirm on the target:** this is to be re-measured on the 395 (X-A1).
 - **`NFR-OPS-01` Packaging, Backups, Observability & Performance Tuning Metrics**:
   - Docker Compose deployment (`web`, `api`, `worker`, `db`) on Ubuntu.
   - Nightly local `pg_dump` with 14-day retention, optional simple `rsync`/SSH copy hook to another LAN host, OPML/config export, and a documented/tested restore drill.
@@ -165,10 +278,13 @@ Source: [digest support investigation](investigations/2026-12-02-digest-support.
 - **`NFR-OPS-02` Guided First-Time Server Setup & Headless Feed Administration** *(Approved 2026-11-27, from `E-09`/`E-11`)*:
   - Provide an idempotent, re-runnable single-command server bootstrap (`make setup` / `scripts/setup-server.sh`) that takes a fresh Ubuntu LTS host with Docker installed to a running, migrated, health-checked SmartRSS server—generating a mode-`0600` `.env` atomically (only if absent; never overwriting an existing `.env` or running `sudo` unattended), rebuilding all required images regardless of worker mode, starting Docker Compose, optionally installing a `systemd` user timer in cron mode, optionally seeding feeds from an OPML file, and printing a fresh pairing code plus the exact laptop client install command.
   - Provide an in-container headless feed administration CLI (`smartrss feeds add|list|import-opml|export-opml`) sharing validation and sync semantics with the REST API, and export a mode-`0600` OPML portability snapshot (subscriptions and categories; `pg_dump` remains authoritative for feed status and per-feed settings) alongside nightly `pg_dump` backups in `scripts/backup.sh` with matching retention rotation.
+- **`NFR-OPS-03` Transcriber Setup & Pinning** (DP-15):
+  - **Setup:** the setup documentation and `make setup` cover installing and checking a pinned `whisper-server` (commit and model files), with a `systemd` user unit like the client runner.
+  - **Health check:** `smartrss audio health` checks connectivity and reports the engine and model versions.
 
 ## 6. Milestones / Phasing
 
-### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1h`; `1i` noted)
+### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1i`; `1j` noted)
 | Milestone | Scope | Key Exit / Acceptance Criteria |
 | :--- | :--- | :--- |
 | **1a — Backend Foundation, Auth, Polling & Extraction** | Docker Compose (`db`, `api`, `worker`), Alembic migrations, Postgres job queue (dedupe, leases, reclaim, leader lock) + cron-friendly `worker run-once` batch CLI + `stage_metrics`/`pipeline_runs` timing capture, device pairing auth + `Host`/CORS, polite polling + feed health + OPML, SSRF-safe & isolated full-text extraction, backfill cap (`N=10`), expiration sweeper, backup script. | Real-Postgres integration tests & SSRF/auth/backoff/expiration/batch-idempotency invariants pass (`>= 90%` core coverage); 25 real feeds poll and extract cleanly via daemon or `worker run-once` with recorded per-stage timings. |
@@ -180,7 +296,8 @@ Source: [digest support investigation](investigations/2026-12-02-digest-support.
 | **1f — Mini-Research & Sandboxed PDFs** | Resource-isolated PyMuPDF/HTML extractor, per-feed `research_policy` & guardrails, link heuristics, "Dig Deeper" / "Fetch PDFs here" triggers, primary-source context display. | Hostile PDF/bomb/redirect/SSRF fixtures blocked cleanly; paper-heavy feeds synthesize primary-source context with direct PDF links. |
 | **1g — Explicit Feedback Loop, Feed Instructions & Evaluation** | Thumbs up/down + reasons UI, inline offline-capable per-feed written instruction notes (`feed_instruction`) + promote/archive management, same-feed prioritized calibration example selection, optional per-feed unread re-enrichment, offline relevance evaluation harness (`live_llm`) measuring tier alignment across prompt/profile/feed-instruction/model versions. | Item feedback and per-feed written instructions sync idempotently across devices; offline eval suite produces repeatable tier-accuracy metrics before/after prompt or instruction changes. |
 | **1h — Digests, Newsletters & Podcast Show Notes** | `FR-DIG-01`–`FR-DIG-08`: per-feed content kind (`article`/`digest`/`podcast`) plus suggestions, sanitised and capped page HTML kept for digest feeds, deterministic entry extraction (feed HTML, then page HTML, then captured links) with sponsor and boilerplate filtering, per-entry LLM gist and tier (ID-only references), Digest tab (highlight tier ≥ 4, only-highlighted filter, offline), per-entry Dig Deeper (podcast entries fetch the linked article), "Also in your feeds" (exact URL match plus a calibrated embedding threshold), and feed discovery on subscribe for newsletter platforms. | On a recorded fixture set from at least three publishers (Substack newsletter, Substack podcast notes, beehiiv), entry counts are within ±1 of hand counts and links are exact. Per-entry LLM output has no missing or extra IDs. The "Also in your feeds" threshold is calibrated on a labelled sample to ≥ 85 % precision. Digest entries sync and render offline. Discovery finds the beehiiv feed for a site URL that has no `<link rel=alternate>`. |
-| **1i — Podcast Audio Transcription** *(Noted only)* | `FR-DIG-09`: Dig Deeper on a podcast entry may download and locally transcribe the relevant audio segment to ground its gist (`FD-2`). | To be defined in a later requirements pass. |
+| **1i — Podcast Transcripts on Request** | `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03`:<br>• "Transcribe episode" on any audio item<br>• per-feed `audio_policy` (`off` / `on_demand`) with an audit row<br>• publisher-transcript parsing<br>• `SafeHttpClient` streaming-to-file audio mode with sniffing and analytics-prefix stripping<br>• audio cache with retention, cap and eviction<br>• `TranscriberAdapter` to a host-native `whisper-server` holding the LLM slot<br>• `item_transcripts`<br>• transcript-grounded podcast entry gists, and Dig Deeper that transcribes<br>• transcript search and Transcript view, with the full text on demand<br>• three-level configurable settings<br>• digest-entry tier evaluation<br>• audio metrics and health | • Recorded fixtures cover Substack (307 → CDN, `binary/octet-stream`) and beehiiv (no `Content-Length`). Hostile audio (wrong magic bytes, oversized, endless stream, redirect to a private IP) is rejected.<br>• The publisher-transcript parser recovers all paragraphs of the 3 recorded Interconnects layouts.<br>• On a recorded 15-minute clip, the transcriber contract test matches the X-A3 transcript (WER within 2 points).<br>• Cache eviction, starred retention and the free-space floor are proven by tests.<br>• Transcripts survive backup and restore, and audio is excluded from backups.<br>• Every setting rejects out-of-range and above-ceiling values, and health shows the effective values.<br>• The digest-entry eval report runs on the owner's rated sample.<br>• `NFR-AUD-01` is met on the target host. |
+| **1j — Automatic Transcription & Episode Summaries** *(noted only)* | `audio_policy.mode = auto` with a weekly GPU-minutes budget and quiet hours; whole-episode enrichment from the transcript (one long call, DP-12); LLM chapters for episodes without timestamped show notes, as digest entries; clustering and "Also in your feeds" from transcript entries | To be defined in a later requirements pass, after `1i` ships |
 
 ### Phase 2 — Android Detached Client
 - Android client (Capacitor native-HTTP wrapper or native Kotlin) consuming `/api/v1/sync/*` with QR device pairing, `networkSecurityConfig` for LAN HTTP, `WorkManager` home-Wi-Fi background sync, detached reading, local search, browser link handoff, and queued offline mutations.
