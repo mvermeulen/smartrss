@@ -1,0 +1,257 @@
+# `1i` Implementation Review — Podcast Audio & Transcripts on Request
+
+- **Date:** 2026-12-03
+- **Scope:** `milestone/1i` at `5131e98` (implementation commit), on top of the approved design at `27dc11c`. Base is `main` at `5177e5b`. The branch diff `main...milestone/1i` touches 105 files, +22,233 / −505, including the design, its review and ADR 0007. The implementation is the single commit `5131e98` (100 files, +20,838 / −499). This is a committed branch diff, so there is no process deviation.
+- **Specs checked:**
+  - the [`1i` design](../design/1i-podcast-audio-and-transcripts.md) (Approved 2026-12-03);
+  - the [`1i` design review](2026-12-03-1i-design-review.md) (`ID-01`–`ID-14`, owner decisions `Q-A`, `1i-Q1`–`Q4`, implementation notes `N-1`–`N-3`);
+  - [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md);
+  - `requirements.md` §4.9 (`FR-AUD-01`–`11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03`) and the §6 exit criteria;
+  - `data-model.md` and `architecture.md`;
+  - the [review checklist](../review-checklist.md).
+- **Reviewer:** Claude Code (Opus 5.5)
+- **Status:** `Open`
+
+## Review outcome
+
+**What's solid**:
+- **The decoder sandbox holds in the real worker image.**
+  - I rebuilt `smartrss-backend:local` from `5131e98` and ran the shipped `run_audio_seccomp_probe()` and `decode_audio_isolated()` as uid 1000 with `--memory 2g --pids-limit 128`. `ffmpeg` and `ffprobe` are installed. `AF_INET` to `1.1.1.1:80`, `AF_INET` to the Docker bridge `172.17.0.1:8178`, `AF_INET6`, `io_uring_setup` and the x32 `socket` all return `EPERM`, and `AF_UNIX` is allowed.
+  - A real 65.5-minute MP3 (Interconnects) decodes to 16 kHz mono WAV in 2.1 s.
+  - I checked every jump offset in both BPF programs: x86_64 (13 instructions) and aarch64 (12). Each `EPERM` branch lands on the `EPERM` return, and the `args[0]` high word is checked. `N-2` is implemented and tested.
+  - The filter is installed before the first `execve`. Installation failure falls into the runner's `except Exception` branch, which reports `failed` without decoding, so it fails closed.
+- **The end-to-end transcription path works against the pinned server, and `NFR-AUD-01` is met on the 495.**
+  - I ran the shipped `probe_audio_isolated` → `decode_audio_isolated` → `TranscriberAdapter.transcribe_wav` against the pinned `whisper-server` (`2747e205`, `large-v3-turbo-q8_0`, Silero VAD) on a 65.5-minute episode.
+  - Two runs took 70.0 s and 75.2 s (52–56× real time), which is **1.78–1.91 min per 100 min** against the 5-minute target.
+  - `X-A1` (re-measuring on the target 395 host) is still open.
+- **The publisher-transcript parser is accurate on production data.** I ran `parse_publisher_transcript` on the 21 real exported podcast items:
+  - It recovers every timestamped paragraph of all 3 Interconnects episodes (66/66, 51/51, 95/95) and of the 1 Latent Space episode that has a transcript (49/49).
+  - It returns `None` for all 17 others, including LWiAI #256, whose body mentions "transcript" without a heading.
+- **`D7` is handled structurally, not writer by writer.**
+  - `rebuild_item_search_vector` defaults `transcript_text` to a sentinel and reloads the current transcript itself, so any existing or future writer preserves transcript terms unless it passes text explicitly.
+  - Both FTS writers bound `raw_summary` at 64 KiB (`N-3`).
+- **The `ID-01` / `N-1` timeout split matches the design.**
+  - `upload_completed` is set only after the multipart suffix has been sent.
+  - A post-upload `ReadTimeout` with `/health == ok` fails the item on its first occurrence and keeps the breaker closed.
+  - The `ID-09` commit fence re-reads the current enrichment under `Item FOR UPDATE` and skips `gist_source == "dig_deeper"` entries.
+- **Gates.** `make check` exits 0:
+  - backend: 492 passed, 7 deselected, 89.41 %;
+  - all 8 new critical modules are at or above 90 % (lowest: `fetch_audio.py` 90.35 %);
+  - runner: 32 passed, 94.87 %;
+  - frontend: 106 passed; critical and core gates pass.
+
+**Main risks**:
+1. **A file that makes `whisper-server` return HTTP 500 is retried forever.** Every 500 is classed as an outage. The job never uses an attempt, and the transcriber breaker reopens on every half-open trial, which also delays every other episode. Each cycle costs a full GPU inference. Reproduced (`II-01`).
+2. **Two `transcript_status` invariant leaks** (`ID-03`):
+   - an unexpected exception in `fetch_audio` dead-letters the job through the runner's generic handler, which has no audio hook, so the item stays `queued` forever (`II-03`, reproduced);
+   - a publisher re-parse during an active local transcription sets `ready` while the job is still running (`II-05`).
+3. **The milestone exit criteria for live verification are not covered by a runnable test** (`II-02`). The committed live test errors before it starts, and it does not do the 15-minute WER, `NFR-AUD-01` timing or digest-eval checks.
+
+| Severity | Count | IDs |
+| :--- | :--- | :--- |
+| Blocker | 0 | — |
+| Major | 1 | `II-01` |
+| Minor | 6 | `II-02`–`II-07` |
+| Nit | 3 | `II-08`–`II-10` |
+
+**Recommendation:** Fix `II-01` before approval: a single bad episode takes transcription down for every other item. Fix `II-02`–`II-05` in the same pass; each is small. `II-06`–`II-10` can be resolved or accepted by the owner.
+
+---
+
+## Major
+
+### II-01 — Any HTTP 500 from `whisper-server` counts as an outage, so a poison file is retried forever
+
+- **Location:**
+  - `backend/src/smartrss/audio/transcriber.py:428-436`: every status `>= 500` not in `{502, 503, 504}` raises `TranscriberUnavailableError`;
+  - `backend/src/smartrss/worker/llm_slot.py:1113-1146`: Class 1 → `release_job_without_attempt` plus `transcriber_breaker.record_outage`;
+  - `llm_slot.py:1167-1170`: the poison-trial guard applies only to Class-2 exceptions.
+- **Design:**
+  - §5.4 Class 1 lists `TranscriberConfigError` only for "`500` `"failed to process audio"` repeating across 2 distinct items / in half-open".
+  - §5.5 (`L10`, `ID-01`): "If the trial item fails in half-open while `GET /health` passes — whether via `400`/decode error, post-upload read timeout, **or repeated `500` on the same item** — attribute the failure to that item (Class 2), keep the breaker closed".
+  - Neither rule is implemented.
+- **Why it matters:**
+  - `whisper-server` returns `500 {"error":"failed to process audio"}` whenever `whisper_full_parallel` fails for that request (`server.cpp:1013-1015`). The recorded fixture `error_500_no_vad.json` shows the *same* body for the missing-VAD-model case. So the body cannot tell a per-file failure from a server misconfiguration.
+  - Every 500 is therefore a Class-1 outage, which gives a loop with no exit:
+    1. The job is released with `attempts` unchanged.
+    2. The breaker opens.
+    3. The daemon's health probe returns `ok`, so the breaker goes half-open.
+    4. The same item is claimed again and returns 500 again.
+    5. The breaker reopens with a longer backoff.
+  - The item shows "Transcriber unavailable; retrying automatically" forever. System Health reports a transcriber outage while `/health` is `ok`. Every other queued episode waits behind the growing backoff. Each cycle spends a full GPU inference on the file.
+  - The `TranscriberConfigError` branch (`"vad" in body and "model" in body`) cannot fire against the real server. It is reached only by a test with an invented body (`test_1i_transcriber_and_eval.py:250`, `b"error: failed to load vad model"`).
+- **Reproduction (verified):** I used a temporary real-PG test, since deleted, with the T08 seeding helpers. It seeds one cached item and a `transcribe_audio` job (`max_attempts=3`), with `/health` returning `200 {"status":"ok"}` and `/inference` returning the recorded `error_500_no_vad.json` body. It then runs 5 rounds of "daemon probe → `enter_half_open()` → claim → `execute_transcribe_audio_with_breaker`". Output:
+  ```text
+  REPRO: inferences=5 job.status=queued attempts=0 item.transcript_status='queued'
+         err='Transcriber unavailable; retrying automatically' breaker_open=True reason='transcriber_unavailable'
+  ```
+- **Invariant for the fix:** *A failure that repeats on the same item while the transcriber's `/health` is `ok` must end that item's job (Class 2, attempts consumed, then `failed`), and must not keep the transcriber breaker open. Only a failure that repeats across distinct items is a server-level outage or misconfiguration.*
+- **Suggested fix:**
+  - Map a generic 500 to a distinct `TranscriberServerError`.
+  - In `execute_transcribe_audio_with_breaker`:
+    - if the breaker is half-open (the trial), or the same `item_id` already hit a 500 since the last success, treat it as Class 2 and fail the item (`fail_job`; `permanent=False` is enough if you want a normal retry budget);
+    - otherwise release without an attempt and record the item ID;
+    - a second 500 on a *different* item before any success becomes `TranscriberConfigError` (Class 1, breaker open, health shows the configuration hint).
+  - Apply the same rule to `RemoteProtocolError` / `ReadError` after `upload_completed`, which is what a server crash on one file looks like before systemd restarts it.
+  - Delete or re-ground the dead `vad`/`model` body match.
+- **Regression tests:**
+  1. The reproduction above, asserting the item reaches `failed` within `max_attempts` trials, the breaker ends closed, and a second healthy item then transcribes.
+  2. Two distinct items each returning the recorded 500 body: the breaker opens with `transcriber_config_error`, and neither job uses an attempt.
+  3. The same pair of tests with a mid-response connection drop after upload.
+
+## Minor
+
+### II-02 — The live transcriber test can't run, and the §6 live exit criteria have no test (`1i-T18`)
+
+- **Location:** `backend/tests/integration/test_1i_live_transcriber.py`.
+- **Problem:**
+  1. **The test errors before its body runs.** With `TRANSCRIBER_BASE_URL` set and a live server up, `pytest -m live_llm` on this file fails in setup with `RuntimeError: This event loop is already running`. The project runs pytest-asyncio in `auto` mode with a session-scoped loop (`pyproject.toml:89-91`), and the explicit `@pytest.mark.asyncio` conflicts with it. Every other live test lives in `tests/live/` without that mark. With the mark removed I ran a copy against the pinned server and it passed in 0.66 s, so the adapter is fine; the committed test just never executes.
+  2. **The test covers less than the design requires.** It transcribes the 11-second `jfk.wav`. Design `1i-T18` and the requirements §6 exit criteria require:
+     - the 15-minute X-A3 clip with WER within 2 points of the 12.4 % baseline;
+     - the `NFR-AUD-01` timing check;
+     - the digest-entry eval report on the owner's rated sample.
+
+     None of these is automated.
+- **Impact:** the milestone's live acceptance evidence doesn't exist in the repo. My own measurement above shows `NFR-AUD-01` is met on the 495, but nothing re-runs it.
+- **Fix:**
+  - Move the test to `tests/live/` and drop the explicit mark.
+  - Add the 15-minute WER contract: the clip and reference transcript path come from env vars and the test skips if they are absent; reuse the X-A3 normalizer.
+  - Add an `NFR-AUD-01` assertion: wall time per 100 audio-minutes ≤ 5 min, recorded in the test output.
+  - Record the run results in the resolution.
+
+### II-03 — An unexpected `fetch_audio` exception leaves `transcript_status` stuck at `queued` (`ID-03`)
+
+- **Location:** `backend/src/smartrss/worker/runner.py:369-428`, the generic `except Exception` in `execute_claimed_job`.
+- **Problem:**
+  - `run_fetch_audio` catches download errors itself, but anything raised outside that `try` reaches the runner's generic handler. That includes `ensure_audio_cache_dirs` (an `OSError` on the volume), the Step 1/Step 4 DB transactions, and `os.replace` on a full disk.
+  - The handler dead-letters the job on the last attempt. It calls item hooks for `poll_feed`, `extract_content` and `mini_research`, but not for `fetch_audio`.
+  - `handle_reaped_audio_dead_letter` is wired only into the lease reaper. So the item keeps `transcript_status = 'queued'` (or `'downloading'`) with no active audio job, which breaks the §5.6 universal invariant.
+- **Reproduction (verified):** a temporary test, since deleted, patched `fetch_audio.ensure_audio_cache_dirs` to raise `PermissionError`, then ran 3 claims through the real `execute_claimed_job`:
+  ```text
+  REPRO2: job.status=failed attempts=3 active_jobs=0 item.transcript_status='queued'
+  ```
+  The UI would show "Queued" forever.
+- **Invariant for the fix:** *Every path that ends a `fetch_audio` or `transcribe_audio` job without a follow-up audio job moves `transcript_status` out of `{queued, downloading, transcribing}`.*
+- **Fix:**
+  - Call `handle_reaped_audio_dead_letter` (or a shared helper) from the generic handler when `job.job_type == "fetch_audio" and dead_lettered`.
+  - On non-final attempts, keep `queued` but set the short error.
+  - Extend the `1i-T08` table-driven invariant test with this exit path.
+
+### II-04 — Old audio files at the cache root are never swept, so the disk can grow past the cap
+
+- **Location:** `backend/src/smartrss/audio/cache.py:cleanup_orphan_temp_files` and `evict_audio_cache`, which scan only `.tmp/` and `.work/` and only `present` rows; `backend/src/smartrss/worker/stages/fetch_audio.py:500-529` (Step 2 upsert) and `:599-651` (failure path).
+- **Problem:**
+  - When an item that already has a `present` asset is downloaded again, the Step 2 upsert sets `cache_status = 'downloading'` but keeps the old `storage_path`, and the old `<item_id>.<ext>` stays on disk. This happens when the feed changes the enclosure URL, which defeats the cache-hit check, or when the cached size doesn't match.
+  - If that download then fails, the row ends `absent` or `failed`, and the old file stays.
+  - If the new download is a different container (`.mp3` → `.m4a`), Step 4 points `storage_path` at the new file and the old one is left.
+  - No rule ever deletes a root-level file that no `present` row references.
+  - Design §5.2 rule 7 says "any orphaned file on disk not referenced by a `present` row is swept on the next pass", but that is not implemented.
+  - Those bytes are invisible to the LRU cap (which sums `present` rows) and to the System Health `used_bytes`.
+- **Found by code reading.**
+- **Invariant for the fix:** *Every audio file in the cache root either belongs to exactly one `present` row (and so counts toward the cap) or is removed by the next eviction pass.*
+- **Fix:**
+  - In `evict_audio_cache`, list root files matching `^[0-9a-f-]{36}\.(mp3|m4a|ogg)$`. Unlink those older than `ORPHAN_TEMP_MAX_AGE_SECONDS` whose name isn't the `storage_path` of a `present` or `downloading` row.
+  - In Step 2, when the existing asset was `present`, either unlink its file after commit or set `storage_path = NULL` so the sweep can find it.
+  - Add a `1i-T06` case: re-download with a changed enclosure URL that fails → the old file is gone after one pass.
+
+### II-05 — A publisher re-parse during an active local transcription inserts a duplicate version and sets `ready` too early
+
+- **Location:** `backend/src/smartrss/audio/transcript_store.py:165-182` (`persist_parsed_publisher_transcript_under_lock`).
+- **Problem:**
+  - The "unchanged" no-op requires `item.transcript_status == "ready" and item.transcript_error is None`.
+  - Suppose the owner has requested a local transcription of an episode that already has a publisher transcript ("Re-transcribe", `ignore_publisher = true`), so `transcript_status` is `queued`, `downloading` or `transcribing`.
+  - Any automatic re-parse in that window (`poll_feed` on an entry update, `extract_content`, or `reprocess-digest`) then fails that check even though the text hash is identical. It flips the current publisher row to `is_current = FALSE`, inserts an identical new publisher row, and sets `transcript_status = 'ready'` while the `fetch_audio` / `transcribe_audio` job is still active.
+  - This breaks the §5.6 invariant: the UI shows "ready" and hides progress. It also adds a redundant transcript version and sync event on every re-parse until the job finishes.
+- **Found by code reading.** The status condition makes the path direct.
+- **Invariant for the fix:** *Publisher persistence never changes `transcript_status` while an audio job is active, and never versions a byte-identical transcript.*
+- **Fix:**
+  - Treat an identical hash as `unchanged` regardless of status.
+  - When a new publisher text arrives while an audio job is active, persist the row but leave the status alone (the job's exit sets it).
+  - Add an integration case: queued local job plus `poll_feed` re-parse → no new row, status still `queued`.
+
+### II-06 — The boundary fixtures are synthetic and don't match the recorded production layouts (`T8`)
+
+- **Location:** `backend/tests/fixtures/audio/publisher_transcript_{strong,span,substack}.html` and `backend/tests/fixtures/audio/README.md`; `backend/tests/unit/test_1i_transcriber_and_eval.py:250`.
+- **Problem:**
+  - Design §9.2 and the requirements §6 exit criterion call for the 3 *observed* Interconnects / Latent Space layouts: `<p><strong>00:00:00 Speaker:</strong>`, the `<span>`-wrapped variant, and Substack `<b>M:SS</b>`.
+  - The committed fixtures use other, invented layouts (`<strong>Host (00:00)</strong>`, `<span class="speaker">…</span> (<span class="ts">…</span>)`) with synthetic text, and the README attributes them to "Lenny's Podcast / Podbean" and "Simplecast / Megaphone".
+  - The real `<strong><span>HH:MM:SS Name:</span></strong><span> …</span>` layout appears in no test. The plain `<strong>00:00:05 Host:</strong>` form appears only in hand-built edge cases.
+  - The only test that reaches the transcriber's VAD-configuration branch uses a body the real server never sends (see `II-01`).
+  - The parser does work on the real data (see "What's solid"), so this is a regression-protection gap, not a current bug.
+- **Fix:**
+  - Add sanitized excerpts of the 3 Interconnects layouts and the Latent Space layout: real markup structure and timestamps, with text trimmed or replaced. Assert segment counts and speakers.
+  - Correct the README provenance.
+  - Base the 500 tests on the recorded `error_500_no_vad.json` body.
+
+### II-07 — `repeated_segment_loop` fires on a clean real episode
+
+- **Location:** `backend/src/smartrss/domain/audio.py:496-511` (`detect_transcript_quality_flags`).
+- **Problem:**
+  - The rule flags any run of ≥ 4 identical consecutive segments.
+  - On the real 65.5-minute Interconnects episode, two live transcriptions returned 937 segments with one run of four `"Yeah."` backchannels, each 120–480 ms, at 61:35. That flags the whole transcript, and the Transcript tab shows a quality warning banner on a clean episode.
+  - The 5 stored X-A3 transcripts (1,085, 531, 2,014, 1,201 and 852 segments) are not flagged; their longest run is 3.
+  - This matches the design's threshold, so it is a calibration problem: a real Whisper hallucination loop repeats a whole phrase, not a one-word backchannel.
+- **Verified by reproduction** against the pinned `whisper-server`.
+- **Fix:**
+  - Count a run toward the flag only if the repeated text has ≥ 3 words (or ≥ 15 characters), or require the run to cover ≥ N seconds.
+  - Calibrate against the 6 real transcripts above, and add the four-`"Yeah."` case as a negative unit test.
+
+## Nit
+
+### II-08 — Doc drift
+
+- `docs/data-model.md:22` and `:254` still say "Milestone `1i` design approved 2026-12-03", although the other status locations now say implemented / in implementation review. The implementation commit didn't touch `data-model.md` (doc-sync rule: same commit).
+- Design §7.1 (the `N-3` paragraph) says "alongside the 400 KiB transcript cap", but §4.5 and `fts.py:39` use `MAX_FTS_TRANSCRIPT_CHARS = 250_000` characters.
+
+### II-09 — The pre-download free-space check ignores a known `Content-Length`
+
+- `fetch_audio.py` Step 3 calls `ensure_free_space_for_download(..., expected_bytes=0)`. Design §5.2 rule 1 says "plus `expected_bytes` if `Content-Length` is known".
+- The 16 MiB mid-stream recheck bounds the overshoot, so this only delays the refusal. The fix is to pass the header size (or have `fetch_to_file` call the space check once after the headers arrive).
+
+### II-10 — The eviction pass doesn't re-check starred or active-job state after locking
+
+- `evict_audio_cache` computes `is_starred` and `active_ids` from an unlocked read. It then locks the target rows with `FOR UPDATE OF items` but evicts them without re-reading those flags.
+- A star, or a new `fetch_audio` enqueue, that commits between the read and the lock can lose its file. The vanished-file path makes this self-healing (at most one re-download, `ID-08`), but re-filtering on the locked rows is cheap.
+
+---
+
+## Spec conformance and test-matrix mapping
+
+| Design area | Status |
+| :--- | :--- |
+| §2.1 `fetch_to_file` (SSRF, media gate, identity encoding, caps, sniffing, cleanup) | Conforms; `1i-T02` |
+| §2.2 analytics prefix stripping | Conforms; `1i-T03` |
+| §2.3 seccomp + rlimits + allow-listed argv + WAV verification | Conforms; verified in the real image (above) |
+| §2.4 S2 guard / systemd unit | Conforms; `test_1d_llm_core` S2 guard extended, `1i-T16` ID-11 static test |
+| §3 schema, migration `0010`, sync guards, restore drill | Conforms; `1i-T01`, `1i-T11` |
+| §4 three-level settings | Conforms; `1i-T09`, `1i-T10` (with `hypothesis` property test) |
+| §5.1 publisher parser | Conforms on real data; fixture gap `II-06`; status gap `II-05` |
+| §5.2 cache & eviction | Rule 7 orphan sweep missing (`II-04`); `II-09`, `II-10` |
+| §5.3 `fetch_audio` | Conforms except the dead-letter hook (`II-03`) |
+| §5.4 `TranscriberAdapter` | 500 classification deviates (`II-01`) |
+| §5.5 `transcribe_audio` / breaker / poison-trial guard | Guard covers Class 2 only (`II-01`) |
+| §5.6 transition table | Leaks: `II-03`, `II-05` |
+| §6 grounding, fence, tier lock, Dig Deeper | Conforms; `1i-T12` plus `test_1i_slot_grounding_and_eval_coverage.py` |
+| §7 FTS / API / sync / CLI | Conforms; `1i-T13`, `1i-T14`, `1i-T16` |
+| §8 client | Conforms (plain-text rendering, `safeExternalHref`, LRU-50, cascade delete); `1i-T17` in `audio_1i.test.tsx`, E2E in `audio_1i.spec.ts` |
+| §9.1 critical modules | All 8 added and ≥ 90 % |
+| `1i-T18` live | Not runnable / incomplete (`II-02`) |
+| `N-1`–`N-3` | All three applied (first item timeout fails, Class-3 removed; io_uring/x32 denied and tested; `raw_summary` FTS cap) |
+
+## Verification performed
+
+- **`make check`** (exit 0):
+  - backend: `492 passed, 7 deselected`, total coverage 89.41 %;
+  - all 44 critical-module gates `[OK]`, including the 8 new `1i` modules: `audio.py` 93.56, `audio_config.py` 94.84, `audio_transcript.py` 90.84, `audio_ops.py` 91.84, `cache.py` 91.61, `transcriber.py` 96.10, `fetch_audio.py` 90.35, `transcribe_audio.py` 90.79;
+  - runner: `32 passed`, 94.87 %;
+  - frontend: `106 passed`, with critical and core gates OK.
+- **Real worker image** (`docker compose build worker` → `smartrss-backend:local`, run as uid 1000 with `--memory 2g --pids-limit 128`):
+  - seccomp probe `{inet_1_1_1_1: BLOCKED(1), inet_bridge_8178: BLOCKED(1), af_inet6: BLOCKED(1), af_unix: ALLOWED, io_uring_setup: BLOCKED(1), x32_socket: BLOCKED(1)}`;
+  - real 65.5-minute MP3 decode `ok` in 2.1 s.
+- **Live pinned `whisper-server`** (`2747e205`, loopback only, stopped afterwards):
+  - `test_1i_live_transcriber.py` as committed: setup `RuntimeError` (`II-02`); the same body without the explicit mark passes;
+  - end-to-end probe → decode → transcribe on a 65.5-minute episode: 70.0 s and 75.2 s, 13,099 words, 937 segments, `repeated_segment_loop` flagged (`II-07`).
+- **Publisher parser on the 21 exported production podcast items:** 4 of 4 transcripts recovered with all timestamped paragraphs, and 17 of 17 non-transcript items return `None`.
+- **Quality-flag detector on the 5 stored X-A3 transcripts:** no flags.
+- **Reproductions for `II-01` and `II-03`:** temporary real-PG tests in `backend/tests/integration/`, run in isolation (not during `make check`), then deleted. The working tree is clean apart from the pre-existing untracked `.env.1a-1c`.
+- **Found by code reading:** `II-04`, `II-05`, `II-08`–`II-10`.
