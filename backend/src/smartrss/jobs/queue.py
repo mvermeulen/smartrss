@@ -972,9 +972,18 @@ async def release_job_without_attempt(
     run_after_delay_seconds: int = 30,
     error: str | None = None,
     keep_attempt_count: bool = False,
+    payload_merge: dict[str, Any] | None = None,
 ) -> bool:
-    """Release a running job back to queued (W-01, Q-4, W-02-F1, 1f F-02)."""
+    """Release a running job back to queued (W-01, Q-4, W-02-F1, 1f F-02, II-01-F4)."""
     delay = max(0, int(run_after_delay_seconds))
+    payload_expr: Any = _strip_rerun_payload_expr()
+    if payload_merge:
+        payload_expr = sa.cast(payload_expr, postgresql.JSONB).op("||")(
+            sa.cast(
+                sa.bindparam("payload_merge_val", value=payload_merge, type_=postgresql.JSONB),
+                postgresql.JSONB,
+            )
+        )
     values: dict[str, Any] = {
         "status": "queued",
         "locked_by": None,
@@ -984,7 +993,7 @@ async def release_job_without_attempt(
         "heartbeat_at": None,
         "run_after": sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, delay),
         "priority": _requeue_priority_expr(),
-        "payload": _strip_rerun_payload_expr(),
+        "payload": payload_expr,
         "updated_at": sa.func.now(),
     }
     if not keep_attempt_count:

@@ -123,7 +123,6 @@ class LLMCircuitBreaker:
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
     last_server_error_item_id: uuid.UUID | None = None
-    last_post_upload_drop_item_id: uuid.UUID | None = None
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -144,7 +143,6 @@ class LLMCircuitBreaker:
         self.last_client_error_sig = None
         self.last_client_error_item_id = None
         self.last_server_error_item_id = None
-        self.last_post_upload_drop_item_id = None
 
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
@@ -1121,37 +1119,30 @@ async def execute_transcribe_audio_with_breaker(
         TranscriberAuthError,
         TranscriberConfigError,
     ) as exc:
-        # II-01-F1: A poison file that crashes whisper-server (post-upload drop + immediate
-        # /health unreachable during systemd RestartSec=5) repeats on the same item after
-        # /health recovers -> attribute to Class 2 (consume attempts until failed, close breaker).
-        if (
-            isinstance(exc, TranscriberUnavailableError)
-            and exc.post_upload_drop
-            and job.item_id is not None
-        ):
-            if transcriber_breaker.last_post_upload_drop_item_id == job.item_id:
-                duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
-                if counters is not None:
-                    counters.jobs_failed += 1
-                await mark_transcribe_audio_failed(
-                    session_factory,
-                    job=job,
-                    worker_id=worker_id,
-                    claimed_attempt=claimed_attempt,
-                    error=str(exc),
-                    run_id=job.run_id,
-                    duration_ms=duration_ms,
-                    permanent=False,
-                )
-                if transcriber_breaker.half_open or transcriber_breaker.is_open:
-                    transcriber_breaker.record_success()
-                    await clear_worker_transcriber_outage(session_factory)
-                if claimed_attempt >= job.max_attempts:
-                    transcriber_breaker.last_post_upload_drop_item_id = None
-                else:
-                    transcriber_breaker.last_post_upload_drop_item_id = job.item_id
-                return None
-            transcriber_breaker.last_post_upload_drop_item_id = job.item_id
+        # II-01-F1 / II-01-F4: A poison file that crashes whisper-server (post-upload drop +
+        # immediate /health unreachable during systemd RestartSec=5) sets a durable
+        # post_upload_drop_seen marker on Job.payload on its first occurrence; if that job
+        # triggers a post-upload drop again (even interleaved with other crashing or healthy
+        # items, or across worker restarts), attribute it to Class 2 and close the breaker.
+        is_post_upload_drop = isinstance(exc, TranscriberUnavailableError) and exc.post_upload_drop
+        if is_post_upload_drop and bool((job.payload or {}).get("post_upload_drop_seen")):
+            duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+            if counters is not None:
+                counters.jobs_failed += 1
+            await mark_transcribe_audio_failed(
+                session_factory,
+                job=job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                error=str(exc),
+                run_id=job.run_id,
+                duration_ms=duration_ms,
+                permanent=False,
+            )
+            if transcriber_breaker.half_open or transcriber_breaker.is_open:
+                transcriber_breaker.record_success()
+                await clear_worker_transcriber_outage(session_factory)
+            return None
 
         if isinstance(exc, TranscriberUnconfiguredError):
             reason = "transcriber_unconfigured"
@@ -1170,6 +1161,7 @@ async def execute_transcribe_audio_with_breaker(
                 claimed_attempt=claimed_attempt,
                 run_after_delay_seconds=delay,
                 error=str(exc),
+                payload_merge={"post_upload_drop_seen": True} if is_post_upload_drop else None,
             )
             await session.commit()
         if job.item_id is not None:

@@ -422,6 +422,162 @@ async def test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_br
 
 
 @pytest.mark.asyncio
+async def test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """II-01-F4: Two crash-poison items queued together (preserving real run_after claim order,
+    and even with an interleaved healthy item succeeding in between) both reach failed within
+    2 * max_attempts + 2 inferences and leave the breaker closed."""
+    mp3 = _synth_mp3_bytes(tmp_path)
+    health_ok = (FIXTURES_DIR / "health_ok.json").read_bytes()
+    ok_inf = (FIXTURES_DIR / "inference_verbose_json.json").read_bytes()
+
+    feed_a, item_a = await _seed_audio_item(session_factory, cache_dir=tmp_path, mp3_bytes=mp3)
+    feed_b, item_b = await _seed_audio_item(session_factory, cache_dir=tmp_path, mp3_bytes=mp3)
+    feed_c, item_c = await _seed_audio_item(session_factory, cache_dir=tmp_path, mp3_bytes=mp3)
+
+    max_attempts = 3
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        await enqueue_job(
+            session,
+            job_type="transcribe_audio",
+            dedupe_key=f"item:{item_a}",
+            payload={"ground_all_entries": False},
+            feed_id=feed_a,
+            item_id=item_a,
+            max_attempts=max_attempts,
+        )
+        await enqueue_job(
+            session,
+            job_type="transcribe_audio",
+            dedupe_key=f"item:{item_b}",
+            payload={"ground_all_entries": False},
+            feed_id=feed_b,
+            item_id=item_b,
+            max_attempts=max_attempts,
+        )
+        # Ensure deterministic initial order: item_a first, item_b 1s later
+        await session.execute(
+            sa.update(Job).where(Job.item_id == item_a).values(run_after=now - timedelta(seconds=2))
+        )
+        await session.execute(
+            sa.update(Job).where(Job.item_id == item_b).values(run_after=now - timedelta(seconds=1))
+        )
+        await session.commit()
+
+    server_down = [False]
+    current_item: list[uuid.UUID | None] = [None]
+    poison_inferences = [0]
+    healthy_inferences = [0]
+    claimed_order: list[uuid.UUID] = []
+
+    class _AlternatingCrashTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if server_down[0]:
+                raise httpx.ConnectError("whisper-server restarting", request=request)
+            if request.url.path == "/health":
+                return httpx.Response(200, content=health_ok, request=request)
+            async for _ in request.stream:
+                pass
+            if current_item[0] in (item_a, item_b):
+                poison_inferences[0] += 1
+                server_down[0] = True
+                raise httpx.RemoteProtocolError("server process crashed", request=request)
+            healthy_inferences[0] += 1
+            return httpx.Response(200, content=ok_inf, request=request)
+
+    cfg = Settings(
+        TRANSCRIBER_BASE_URL="http://172.17.0.1:8178",
+        TRANSCRIBER_VAD_AVAILABLE=True,
+        AUDIO_CACHE_DIR=str(tmp_path),
+    )
+    breaker = LLMCircuitBreaker()
+    enqueued_healthy = False
+
+    async with TranscriberAdapter(cfg, transport=_AlternatingCrashTransport()) as adapter:
+        for _ in range(25):
+            if breaker.is_open:
+                # Simulate systemd RestartSec=5 before daemon probe
+                server_down[0] = False
+                probe = await adapter.check_health(force=True)
+                assert probe.status == "ok"
+                breaker.enter_half_open()
+
+            # Interleave a healthy item right after both A and B have crashed once, verifying
+            # that a healthy success (record_success) does NOT wipe per-job crash memory.
+            if not enqueued_healthy and item_a in claimed_order and item_b in claimed_order:
+                enqueued_healthy = True
+                async with session_factory() as session:
+                    await enqueue_job(
+                        session,
+                        job_type="transcribe_audio",
+                        dedupe_key=f"item:{item_c}",
+                        payload={"ground_all_entries": False},
+                        feed_id=feed_c,
+                        item_id=item_c,
+                        priority=5,
+                        max_attempts=3,
+                    )
+                    await session.execute(
+                        sa.update(Job)
+                        .where(Job.item_id == item_c)
+                        .values(run_after=datetime.now(UTC) - timedelta(hours=2))
+                    )
+                    await session.commit()
+
+            # Advance clock uniformly by shifting every queued run_after back 1h, preserving
+            # relative claim order so A and B genuinely alternate!
+            async with session_factory() as session:
+                await session.execute(
+                    sa.update(Job)
+                    .where(Job.status == "queued")
+                    .values(run_after=Job.run_after - timedelta(hours=1))
+                )
+                await session.commit()
+
+            async with session_factory() as session:
+                job = await claim_next_job(
+                    session, worker_id="w-f4", job_types=("transcribe_audio",)
+                )
+                await session.commit()
+            if job is None:
+                break
+            current_item[0] = job.item_id
+            if job.item_id in (item_a, item_b):
+                claimed_order.append(job.item_id)
+            await execute_transcribe_audio_with_breaker(
+                session_factory,
+                adapter,
+                job=job,
+                worker_id="w-f4",
+                transcriber_breaker=breaker,
+                settings=cfg,
+            )
+
+        # Verify both poison items actually interleaved (A then B before either finished)
+        assert claimed_order[:2] == [item_a, item_b]
+        # Bounded inferences: at most 2 * max_attempts + 2 = 8 total poison inferences
+        assert poison_inferences[0] <= 2 * max_attempts + 2
+        assert healthy_inferences[0] == 1
+        assert breaker.is_open is False
+        assert breaker.half_open is False
+
+        async with session_factory() as session:
+            for iid in (item_a, item_b):
+                j_row = (
+                    await session.execute(sa.select(Job).where(Job.item_id == iid))
+                ).scalar_one()
+                i_row = await session.get(Item, iid)
+                assert j_row.status == "failed"
+                assert j_row.attempts == max_attempts
+                assert i_row is not None and i_row.transcript_status == "failed"
+            ic_row = await session.get(Item, item_c)
+            assert ic_row is not None and ic_row.transcript_status == "ready"
+
+
+@pytest.mark.asyncio
 async def test_ii01_two_distinct_items_500_escalate_to_config_error(
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,

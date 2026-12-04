@@ -10,7 +10,7 @@
   - `data-model.md` and `architecture.md`;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-03) — awaiting pass-2 verification` (pass 1: 9 of 10 resolved; follow-ups `II-01-F1`–`F3` addressed)
+- **Status:** `Addressed (2026-12-03) — awaiting pass-3 verification` (pass 1: 9 of 10 resolved; pass 2: `II-01-F2`/`F3` resolved, `II-01-F1` single-item resolved; follow-up `II-01-F4` addressed)
 
 ## Review outcome
 
@@ -490,5 +490,90 @@ All 3 pass-1 follow-ups (`II-01-F1` Major, `II-01-F2` Minor, `II-01-F3` Nit) hav
 - Exit code **0**:
   - `ruff check`, `ruff format --check`, `mypy src` (93 source files): all pass.
   - Backend: **501 passed, 9 deselected**, total branch coverage **89.49%**, **44/44 critical modules ≥ 90%** (`transcriber.py` 95.61%, `llm_slot.py` 90.86%, `transcribe_audio.py` 90.74%, `fetch_audio.py` 90.91%, `cache.py` 90.63%, `audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%).
+  - Client runner: **32 passed**, **94.87%** (≥ 90%).
+  - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 2 (2026-12-03)
+
+- **Verifier:** Claude Code (Opus 5.5).
+- **Scope:** fix commit `67806f0` (7 files, +351 / −13).
+- **`make check`:** exit **0**. Results:
+  - backend: **501 passed, 9 deselected**, **89.49 %**, all critical modules ≥ 90 % (`transcriber.py` 96 %, `llm_slot.py` 90.86 %);
+  - runner: **32 passed**, 94.87 %;
+  - frontend: **106 passed**.
+
+  These match the pass-2 resolution. The tree was left clean after every revert check (only the pre-existing untracked `.env.1a-1c`).
+
+### Verdicts
+
+| Follow-up | Verdict | Evidence |
+|---|---|---|
+| `II-01-F1` (Major) | ⚠️ partially resolved | The **single** crash-poison case is fixed:<br>• Re-running the pass-1 reproduction gives `inferences=4 job=failed attempts=3 item='failed' breaker_open=False`.<br>• Reverting either path makes `test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker` fail: path A (`post_upload_drop=False` in `transcriber.py`) and path B (the same-item check in `llm_slot.py`).<br><br>**Gap:** the breaker remembers only the *last* crashing item, so two crash-poison items alternate forever → `II-01-F4`. |
+| `II-01-F2` (Minor) | ✅ resolved | Changing `locked_item.transcript_status = "queued"` to `"failed"` now makes `test_ii01_poison_500_fails_item_and_keeps_breaker_closed` fail. |
+| `II-01-F3` (Nit) | ✅ resolved | §5.4/§5.5 now state the four `TranscriberServerError` rules, including the half-open rule under `transcriber_config_error`, and the post-upload crash rule. |
+
+The two-distinct-500-poison-file reproduction from pass 1 still terminates correctly (both items `failed`, breaker closed).
+
+### Follow-ups
+
+#### `II-01-F4` (Minor) — Two crash-poison items alternate as half-open trials and never use an attempt
+
+- **Where:** `worker/llm_slot.py:1124-1154`.
+- **Cause:** `last_post_upload_drop_item_id` holds only one item ID.
+- **What happens:**
+  1. Item A crashes the server. The breaker records A, opens, and releases the job with backoff.
+  2. The next half-open trial claims B, whose `run_after` is earlier. B crashes the server; the breaker records B, overwriting A.
+  3. The next trial claims A. Since A ≠ B, it is a "first occurrence" again, and so on.
+- **Reproduced:** a temporary real-PG test, now deleted. Its clock advances by shifting every queued `run_after` back by 1 h, which preserves the real claim order. Result:
+  ```text
+  ORDER: ['72ca', 'ccce', '72ca', 'ccce', … ×12]
+  TWO-CRASH: inferences=12 item=72ca job=queued attempts=0 item.status='queued' breaker_open=True reason='transcriber_unavailable'
+  TWO-CRASH: inferences=12 item=ccce job=queued attempts=0 item.status='queued' breaker_open=True reason='transcriber_unavailable'
+  ```
+- **Impact:**
+  - Healthy items queued meanwhile still get through, because their earlier `run_after` makes them the trial.
+  - But each success clears the memory, so the two poison files keep crashing `whisper-server`, wasting GPU time, and System Health shows a transcriber outage indefinitely.
+  - The trigger needs two crash-inducing episodes queued at the same time, so this is Minor.
+- **Invariant:** each item whose upload is followed by a crash must reach `failed` within a bounded number of its *own* trials, no matter how other items' trials interleave with it.
+- **Possible mechanism:**
+  - Option 1: keep a bounded set of item IDs that have crashed the server since the last success, instead of a single slot.
+  - Option 2: persist a per-job "post-upload drop seen" marker, for example in the job payload or error column, so the rule also survives a worker restart.
+- **Regression test:** the reproduction above. Assert that both items reach `failed` within `2 × max_attempts + 2` trials and that the breaker ends closed.
+
+### Residual risks for the owner
+
+- These are unchanged from pass 1:
+  - X-A1 (the `NFR-AUD-01` timing on the 395) remains a live-only run;
+  - so does the owner-rated digest-eval dataset.
+- `II-01-F4` needs two crash-inducing episodes queued at the same time, and inputs are already normalized to 16 kHz mono WAV before upload. The owner may accept it as a residual risk instead of requiring the fix. In that case, record the acceptance here; the review can then be set to `Verified`.
+
+### Status
+
+`Addressed — verification found follow-ups` (pass 2: `II-01-F2` and `II-01-F3` resolved; `II-01-F1` resolved for a single item, with follow-up `II-01-F4` (Minor)). Back to Antigravity, unless the owner accepts `II-01-F4` as a residual risk.
+
+---
+
+## Pass 3 Resolutions (2026-12-03)
+
+Pass-2 follow-up `II-01-F4` (Minor) has been addressed on branch `milestone/1i` with 3 independent revert-proven paths, synchronized design documentation, and full `make format && make check` green. Every fixed non-defensive production line in `queue.py` and `llm_slot.py` is covered in `pytest --cov`.
+
+### `II-01-F4` (Minor) — Per-job durable `post_upload_drop_seen` marker handles interleaved crash-poison items
+- **Changes:**
+  - `backend/src/smartrss/jobs/queue.py`: added optional `payload_merge: dict[str, Any] | None = None` to `release_job_without_attempt`, atomically merging JSONB keys into `Job.payload` under the existing lease fence.
+  - `backend/src/smartrss/worker/llm_slot.py`: replaced the single-item process-local `LLMCircuitBreaker.last_post_upload_drop_item_id` slot with a durable per-job `job.payload["post_upload_drop_seen"] = True` marker persisted via `release_job_without_attempt(..., payload_merge={"post_upload_drop_seen": True})` on the first post-upload crash. Because the marker is stored per job in PostgreSQL, alternating crash-poison items, interleaved healthy successes (`record_success()`), and worker restarts can never erase it; each crashing job is guaranteed to reach `failed` within `max_attempts + 1` inferences and close the breaker.
+  - `docs/design/1i-podcast-audio-and-transcripts.md`: updated §5.5 to document the durable `jobs.payload["post_upload_drop_seen"]` mechanism (`II-01-F4`).
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker`: seeds two crash-poison items A and B (`max_attempts = 3`) plus an interleaved healthy item C, advances time uniformly (`Job.run_after - 1 h`) to preserve real claim ordering so A and B genuinely alternate, and asserts both A and B reach `failed` (`attempts == 3`, `transcript_status == "failed"`) within `<= 2 * max_attempts + 2` poison inferences, C reaches `"ready"`, and the breaker ends closed.
+  - **Revert proof (3 independent paths):**
+    - Path A (disabling `if payload_merge:` in `queue.py`): fails `test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker` with `assert 24 <= ((2 * 3) + 2)`.
+    - Path B (disabling `bool((job.payload or {}).get("post_upload_drop_seen"))` in `llm_slot.py`): fails both `test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker` (`assert 10 == 4`) and `test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker` (`assert 24 <= ((2 * 3) + 2)`).
+    - Path C (passing `payload_merge=None` in `llm_slot.py`): fails `test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker` with `assert 24 <= ((2 * 3) + 2)`.
+
+### Pass 3 final verification (`make format && make check`)
+- Exit code **0**:
+  - `ruff check`, `ruff format --check`, `mypy src` (93 source files): all pass.
+  - Backend: **502 passed, 9 deselected**, total branch coverage **89.48%**, **44/44 critical modules ≥ 90%** (`queue.py` 93.77%, `llm_slot.py` 90.69%, `transcriber.py` 95.61%, `transcribe_audio.py` 90.74%, `fetch_audio.py` 90.91%, `cache.py` 90.63%, `audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%).
   - Client runner: **32 passed**, **94.87%** (≥ 90%).
   - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
