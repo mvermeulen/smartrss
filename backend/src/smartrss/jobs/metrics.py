@@ -87,6 +87,9 @@ async def finalize_pipeline_run(
     items_enriched: int = 0,
     jobs_failed: int = 0,
     total_llm_ms: int = 0,
+    audio_fetched: int = 0,
+    audio_transcribed: int = 0,
+    total_audio_gpu_ms: int = 0,
     notes: str | None = None,
 ) -> PipelineRun:
     """Finalize a pipeline_runs row with elapsed duration and counters."""
@@ -106,6 +109,9 @@ async def finalize_pipeline_run(
     run.items_enriched = items_enriched
     run.jobs_failed = jobs_failed
     run.total_llm_ms = total_llm_ms
+    run.audio_fetched = audio_fetched
+    run.audio_transcribed = audio_transcribed
+    run.total_audio_gpu_ms = total_audio_gpu_ms
     run.notes = notes
     await session.flush()
     return run
@@ -140,7 +146,11 @@ async def query_metrics_summary(
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms), 0
             )::float8 AS p95_duration_ms,
             COALESCE(MAX(duration_ms), 0)::int AS max_duration_ms,
-            COALESCE(AVG(queue_wait_ms), 0)::float8 AS avg_queue_wait_ms
+            COALESCE(AVG(queue_wait_ms), 0)::float8 AS avg_queue_wait_ms,
+            COALESCE(SUM(audio_bytes), 0)::bigint AS total_audio_bytes,
+            COALESCE(SUM(audio_duration_s), 0)::float8 AS total_audio_duration_s,
+            AVG(audio_realtime_factor) FILTER (WHERE audio_realtime_factor IS NOT NULL)::float8
+                AS avg_realtime_factor
         FROM stage_metrics
         WHERE created_at >= :since
         GROUP BY job_type
@@ -153,6 +163,10 @@ async def query_metrics_summary(
     for row in stage_rows:
         total = int(row["total_count"])
         failed = int(row["failed_count"])
+        avg_rtf = (
+            float(row["avg_realtime_factor"]) if row["avg_realtime_factor"] is not None else None
+        )
+        avg_speed = round(1.0 / avg_rtf, 2) if avg_rtf is not None and avg_rtf > 0 else None
         stages.append(
             {
                 "job_type": row["job_type"],
@@ -167,6 +181,10 @@ async def query_metrics_summary(
                 "p95_duration_ms": round(float(row["p95_duration_ms"]), 2),
                 "max_duration_ms": int(row["max_duration_ms"]),
                 "avg_queue_wait_ms": round(float(row["avg_queue_wait_ms"]), 2),
+                "total_audio_bytes": int(row["total_audio_bytes"] or 0),
+                "total_audio_duration_s": round(float(row["total_audio_duration_s"] or 0.0), 2),
+                "avg_realtime_factor": round(avg_rtf, 4) if avg_rtf is not None else None,
+                "avg_speed_x_realtime": avg_speed,
             }
         )
 
@@ -179,8 +197,19 @@ async def query_metrics_summary(
             COUNT(*) FILTER (WHERE sm.status = 'failed')::int AS failed_jobs,
             COALESCE(SUM(sm.duration_ms), 0)::bigint AS total_duration_ms,
             COALESCE(AVG(sm.duration_ms), 0)::float8 AS avg_duration_ms,
-            COALESCE(SUM(sm.duration_ms) FILTER (WHERE sm.job_type = 'enrich_item'), 0)::bigint
-                AS llm_duration_ms
+            COALESCE(
+                SUM(sm.duration_ms) FILTER (
+                    WHERE sm.job_type IN (
+                        'enrich_item', 'enrich_digest_entry', 'enrich_digest_entries',
+                        'ground_digest_transcript'
+                    )
+                ),
+                0
+            )::bigint AS llm_duration_ms,
+            COALESCE(
+                SUM(sm.duration_ms) FILTER (WHERE sm.job_type = 'transcribe_audio'),
+                0
+            )::bigint AS audio_gpu_duration_ms
         FROM stage_metrics sm
         LEFT JOIN feeds f ON f.id = sm.feed_id
         WHERE sm.created_at >= :since
@@ -194,6 +223,9 @@ async def query_metrics_summary(
     per_feed = []
     for row in feed_rows:
         llm_ms = int(row["llm_duration_ms"])
+        audio_ms = int(row["audio_gpu_duration_ms"])
+        llm_gpu_s = round((llm_ms / 1000.0) / window_days, 2)
+        audio_gpu_s = round((audio_ms / 1000.0) / window_days, 2)
         per_feed.append(
             {
                 "feed_id": str(row["feed_id"]),
@@ -203,7 +235,10 @@ async def query_metrics_summary(
                 "total_duration_ms": int(row["total_duration_ms"]),
                 "avg_duration_ms": round(float(row["avg_duration_ms"]), 2),
                 "llm_duration_ms": llm_ms,
-                "daily_gpu_seconds": round((llm_ms / 1000.0) / window_days, 2),
+                "audio_gpu_duration_ms": audio_ms,
+                "llm_gpu_seconds": llm_gpu_s,
+                "audio_gpu_seconds": audio_gpu_s,
+                "daily_gpu_seconds": round(llm_gpu_s + audio_gpu_s, 2),
             }
         )
 

@@ -59,11 +59,13 @@ from smartrss.llm.schema import (
 
 
 def test_1d_t01_static_s2_httpx_boundary_guard() -> None:
-    """No production module outside security/safe_http.py and llm/adapter.py uses httpx directly."""
+    """No production module outside safe_http, llm/adapter, audio/transcriber uses httpx."""
     src_root = Path(__file__).resolve().parents[2] / "src" / "smartrss"
+    transcriber_path = (src_root / "audio" / "transcriber.py").resolve()
     allowed = {
         (src_root / "security" / "safe_http.py").resolve(),
         (src_root / "llm" / "adapter.py").resolve(),
+        transcriber_path,
     }
     pattern = re.compile(
         r"\bhttpx\.(AsyncClient|Client|get|post|put|patch|delete|head|options|request|stream)\b"
@@ -77,6 +79,11 @@ def test_1d_t01_static_s2_httpx_boundary_guard() -> None:
         if pattern.search(text):
             violations.append(str(py_file.relative_to(src_root)))
     assert violations == [], f"Unauthorized direct httpx usage outside S2 boundary: {violations}"
+
+    # Verify narrow local-inference exception in audio/transcriber.py enforces S2 guardrails
+    tr_src = transcriber_path.read_text(encoding="utf-8")
+    assert '"follow_redirects": False' in tr_src or "follow_redirects=False" in tr_src
+    assert '"trust_env": False' in tr_src or "trust_env=False" in tr_src
 
 
 def test_1d_t01_settings_llm_validation_and_secret_redaction() -> None:

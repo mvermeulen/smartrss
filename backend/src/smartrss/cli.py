@@ -19,20 +19,46 @@ from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smartrss.audio.cache import evict_audio_cache, get_audio_cache_stats
+from smartrss.audio.transcriber import TranscriberAdapter
+from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
 from smartrss.config import get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
-from smartrss.db.models import AppSettings, Device, PromptConfig, SyncState
+from smartrss.db.models import (
+    DEFAULT_AUDIO_POLICY,
+    AppSettings,
+    Device,
+    Feed,
+    Item,
+    ItemEnrichment,
+    ItemTranscript,
+    PromptConfig,
+    SyncState,
+)
 from smartrss.db.recanonicalize import recanonicalize_all_items
 from smartrss.db.schema_version import find_alembic_ini as _find_alembic_ini
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
+from smartrss.domain.audio import AudioPolicyValidationError, normalize_audio_policy
+from smartrss.domain.audio_config import (
+    AudioConfigValidationError,
+    build_effective_audio_config,
+    parse_cli_audio_setting_value,
+)
 from smartrss.domain.clustering import validate_cluster_model_thresholds
 from smartrss.domain.digest import (
     VALID_CONTENT_KINDS,
     ContentKind,
     validate_digest_coverage_thresholds,
 )
-from smartrss.domain.evaluation import EvalDataset, EvalReport
+from smartrss.domain.evaluation import (
+    DigestEvalDataset,
+    DigestEvalReport,
+    EvalDataset,
+    EvalReport,
+    format_digest_eval_summary_table,
+)
 from smartrss.domain.sync_merge import compute_online_lww_timestamp, parse_field_timestamp
+from smartrss.feedback.service import record_audio_policy_audit
 from smartrss.feeds.discovery import FeedDiscoveryUnreachableError, discover_feeds
 from smartrss.feeds.service import (
     MAX_OPML_BYTES,
@@ -44,8 +70,10 @@ from smartrss.feeds.service import (
     export_opml_xml,
     import_opml_subscriptions,
     list_feeds_query,
+    stamp_audio_policy_fields,
     stamp_online_lww,
 )
+from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
 from smartrss.llm.adapter import LLMAdapter
 from smartrss.llm.prompts import ensure_default_prompts
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
@@ -58,6 +86,7 @@ from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.cluster_item import backfill_unclustered_items, re_embed_items
 from smartrss.worker.stages.enrich_item import backfill_unenriched_items
 from smartrss.worker.stages.extract_content import repair_duplicate_extracted_bodies
+from smartrss.worker.stages.fetch_audio import enqueue_or_merge_audio_job
 
 app = typer.Typer(name="smartrss", no_args_is_help=True)
 pair_app = typer.Typer(help="Device pairing commands", no_args_is_help=True)
@@ -73,6 +102,9 @@ research_app = typer.Typer(help="Mini-research and PDF commands", no_args_is_hel
 eval_app = typer.Typer(help="Offline relevance evaluation commands", no_args_is_help=True)
 feedback_app = typer.Typer(help="Explicit user feedback summary commands", no_args_is_help=True)
 digest_app = typer.Typer(help="Digest and podcast curation commands", no_args_is_help=True)
+audio_app = typer.Typer(help="Podcast audio and transcript commands", no_args_is_help=True)
+audio_config_app = typer.Typer(help="Effective audio configuration commands", no_args_is_help=True)
+audio_app.add_typer(audio_config_app, name="config")
 
 app.add_typer(pair_app, name="pair")
 app.add_typer(devices_app, name="devices")
@@ -87,6 +119,7 @@ app.add_typer(research_app, name="research")
 app.add_typer(eval_app, name="eval")
 app.add_typer(feedback_app, name="feedback")
 app.add_typer(digest_app, name="digest")
+app.add_typer(audio_app, name="audio")
 
 EX_CONFIG = 78
 EX_TEMPFAIL = 75
@@ -266,7 +299,7 @@ def worker_run() -> None:
 @worker_app.command("run-once")
 def worker_run_once_cmd(
     stage: Literal[
-        "all", "poll", "extract", "cluster", "enrich", "expire", "maintenance"
+        "all", "poll", "extract", "cluster", "enrich", "audio", "expire", "maintenance"
     ] = typer.Option("all", "--stage", help="Pipeline stage(s) to run"),
     feed: uuid.UUID | None = typer.Option(None, "--feed", help="Restrict to single feed UUID"),
     force_poll: bool = typer.Option(False, "--force-poll", help="Ignore next_fetch_at"),
@@ -309,7 +342,10 @@ def worker_run_once_cmd(
                 f"ingested={summary.items_ingested} extracted={summary.items_extracted} "
                 f"clustered={summary.items_clustered} researched={summary.items_researched} "
                 f"enriched={summary.items_enriched} "
-                f"llm_ms={summary.total_llm_ms} failed={summary.jobs_failed} "
+                f"audio_fetched={summary.audio_fetched} "
+                f"audio_transcribed={summary.audio_transcribed} "
+                f"llm_ms={summary.total_llm_ms} audio_gpu_ms={summary.total_audio_gpu_ms} "
+                f"failed={summary.jobs_failed} "
                 f"deferred={summary.jobs_deferred}"
             )
         return summary.exit_code
@@ -802,6 +838,21 @@ def feeds_add(
         "--content-kind",
         help="Feed content kind: article | digest | podcast (FR-DIG-01)",
     ),
+    audio_mode: str | None = typer.Option(
+        None,
+        "--audio-mode",
+        help="Per-feed audio policy mode: off | on_demand (FR-AUD-02)",
+    ),
+    audio_language: str | None = typer.Option(
+        None,
+        "--audio-language",
+        help="Per-feed audio language override (ISO-639-1 or 'auto')",
+    ),
+    audio_keep_days: int | None = typer.Option(
+        None,
+        "--audio-keep-days",
+        help="Per-feed audio cache retention days override (0..ceiling)",
+    ),
     discover: bool = typer.Option(
         False,
         "--discover",
@@ -839,6 +890,26 @@ def feeds_add(
         fields_set.add("fetch_full_text")
     if typed_kind != "article":
         fields_set.add("content_kind")
+
+    audio_policy_input: dict[str, object] | None = None
+    if audio_mode is not None or audio_language is not None or audio_keep_days is not None:
+        audio_policy_input = {
+            "mode": audio_mode if audio_mode is not None else "on_demand",
+            "language": audio_language,
+            "keep_audio_days": audio_keep_days,
+        }
+        try:
+            normalize_audio_policy(
+                audio_policy_input,
+                ceiling_max_retention_days=cfg.audio_ceiling_max_retention_days,
+            )
+        except AudioPolicyValidationError as exc:
+            if json_output:
+                typer.echo(json.dumps({"error": str(exc)}))
+            else:
+                typer.echo(f"ERROR: {exc}", err=True)
+            raise typer.Exit(code=2) from None
+        fields_set.add("audio_policy")
 
     async def _run() -> tuple[int, dict[str, object], str | None]:
         policy = SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
@@ -890,7 +961,9 @@ def feeds_add(
                         poll_interval_minutes=poll_interval,
                         fetch_full_text=not no_full_text,
                         content_kind=typed_kind,
+                        audio_policy=audio_policy_input,
                         fields_set=fields_set,
+                        ceiling_max_retention_days=cfg.audio_ceiling_max_retention_days,
                     )
                     await session.commit()
                 except (FeedValidationError, FeedCategoryNotFoundError) as exc:
@@ -946,6 +1019,111 @@ def feeds_add(
 
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
+
+
+@feeds_app.command("set-audio")
+def feeds_set_audio(
+    feed_id: uuid.UUID = typer.Argument(..., help="UUID of the feed to update"),
+    mode: str | None = typer.Option(None, "--mode", help="Audio policy mode: off | on_demand"),
+    language: str | None = typer.Option(
+        None, "--language", help="Language override (ISO-639-1, 'auto', or 'inherit')"
+    ),
+    keep_audio_days: str | None = typer.Option(
+        None,
+        "--keep-audio-days",
+        help="Retention days override (non-negative integer or 'inherit')",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Update feeds.audio_policy with ceiling validation, LWW stamping & audit (FR-AUD-02)."""
+    if mode is None and language is None and keep_audio_days is None:
+        typer.echo("ERROR: Pass at least one of --mode, --language, or --keep-audio-days", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+
+    async def _run() -> tuple[int, dict[str, object], str | None]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                feed = (
+                    await session.execute(
+                        sa.select(Feed).where(Feed.id == feed_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if feed is None:
+                    return 1, {"error": f"Feed {feed_id} not found"}, f"Feed {feed_id} not found"
+
+                old_ap = dict(feed.audio_policy or DEFAULT_AUDIO_POLICY)
+                candidate: dict[str, object] = dict(old_ap)
+                if mode is not None:
+                    candidate["mode"] = mode
+                if language is not None:
+                    candidate["language"] = (
+                        None
+                        if language.strip().lower() in ("inherit", "default", "none", "")
+                        else language
+                    )
+                if keep_audio_days is not None:
+                    cleaned_days = keep_audio_days.strip().lower()
+                    if cleaned_days in ("inherit", "default", "none", ""):
+                        candidate["keep_audio_days"] = None
+                    else:
+                        try:
+                            candidate["keep_audio_days"] = int(cleaned_days)
+                        except ValueError:
+                            msg = f"Invalid --keep-audio-days value: {keep_audio_days!r}"
+                            return 2, {"error": msg}, msg
+
+                try:
+                    new_ap = normalize_audio_policy(
+                        candidate,
+                        ceiling_max_retention_days=cfg.audio_ceiling_max_retention_days,
+                    )
+                except AudioPolicyValidationError as exc:
+                    return 2, {"error": str(exc)}, str(exc)
+
+                now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+                field_ts = dict(feed.field_updated_at or {})
+                stamp_audio_policy_fields(field_ts, old_ap, new_ap, now, feed.created_at)
+                feed.audio_policy = new_ap
+                feed.field_updated_at = field_ts
+                feed.updated_at = now
+                record_audio_policy_audit(
+                    session,
+                    feed_id=feed.id,
+                    previous_policy=old_ap,
+                    new_policy=new_ap,
+                    origin="cli",
+                    effective_ts=now,
+                    server_now=now,
+                )
+                await sync_log.record(session, [SyncEvent("feed", feed.id, "upsert")])
+                await session.commit()
+                return (
+                    0,
+                    {
+                        "feed_id": str(feed.id),
+                        "title": feed.title,
+                        "audio_policy": new_ap,
+                    },
+                    None,
+                )
+        finally:
+            await engine.dispose()
+
+    code, payload, err_msg = asyncio.run(_run())
+    if err_msg is not None:
+        if json_output:
+            typer.echo(json.dumps(payload))
+        else:
+            typer.echo(f"ERROR: {err_msg}", err=True)
+        raise typer.Exit(code=code)
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(f"Updated audio_policy for {payload['feed_id']}: {payload['audio_policy']}")
 
 
 async def _enqueue_digest_reprocess(
@@ -2049,6 +2227,548 @@ def eval_compare_cmd(
         typer.echo(comp.model_dump_json(indent=2))
     else:
         typer.echo(format_eval_comparison_table(comp))
+
+
+@eval_app.command("digest-export")
+def eval_digest_export_cmd(
+    output: Path = typer.Option(
+        ..., "--output", "-o", help="Output JSON path for DigestEvalDataset"
+    ),
+    feed_id: uuid.UUID | None = typer.Option(
+        None, "--feed-id", "--feed", help="Restrict to a single feed UUID"
+    ),
+    limit: int = typer.Option(
+        40, "--limit", min=1, max=500, help="Max timestamped entries to export"
+    ),
+) -> None:
+    """Export timestamped digest entries with current transcripts for tier eval (FR-AUD-10)."""
+    from smartrss.llm.eval_runner import export_digest_eval_dataset
+
+    cfg = get_settings()
+
+    async def _run() -> DigestEvalDataset:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                return await export_digest_eval_dataset(session, feed_id=feed_id, limit=limit)
+        finally:
+            await engine.dispose()
+
+    dataset = asyncio.run(_run())
+    if not dataset.cases:
+        typer.echo(
+            "No timestamped digest entries with current transcripts found.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    _atomic_write_text(output, dataset.model_dump_json(indent=2) + "\n")
+    typer.echo(f"Exported {len(dataset.cases)} digest transcript eval cases to {output}")
+
+
+@eval_app.command("digest-rate")
+def eval_digest_rate_cmd(
+    dataset_path: Path = typer.Argument(..., help="DigestEvalDataset JSON file to rate in-place"),
+) -> None:
+    """Interactively rate exported digest entries (1..5), saving incrementally after each rating."""
+    dataset = DigestEvalDataset.model_validate_json(dataset_path.read_text(encoding="utf-8"))
+    unrated = [c for c in dataset.cases if c.owner_tier is None]
+    if not unrated:
+        typer.echo(f"All {len(dataset.cases)} cases in {dataset_path} are already rated.")
+        return
+
+    rated_now = 0
+    for idx, case in enumerate(dataset.cases, start=1):
+        if case.owner_tier is not None:
+            continue
+        typer.echo("")
+        typer.echo(f"[{idx}/{len(dataset.cases)}] {case.feed_title} — {case.item_title}")
+        typer.echo(f"  Headline:   {case.headline}")
+        if case.source_excerpt:
+            typer.echo(f"  Show notes: {case.source_excerpt[:240]}")
+        preview = (case.transcript_window or "").strip()
+        if preview:
+            typer.echo(f"  Transcript: {preview[:480]}{'...' if len(preview) > 480 else ''}")
+        while True:
+            raw = typer.prompt("Owner tier (1-5, s=skip, q=quit)").strip().lower()
+            if raw == "q":
+                typer.echo(f"Saved {rated_now} ratings to {dataset_path}.")
+                return
+            if raw == "s":
+                break
+            if raw in ("1", "2", "3", "4", "5"):
+                case.owner_tier = int(raw)
+                _atomic_write_text(dataset_path, dataset.model_dump_json(indent=2) + "\n")
+                rated_now += 1
+                break
+            typer.echo("Enter 1, 2, 3, 4, 5, s (skip), or q (quit).")
+
+    typer.echo(f"Completed rating session: saved {rated_now} ratings to {dataset_path}.")
+
+
+@eval_app.command("digest-run")
+def eval_digest_run_cmd(
+    dataset: Path = typer.Option(..., "--dataset", help="Path to rated DigestEvalDataset JSON"),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Write DigestEvalReport JSON to path"
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override LLM model name"),
+    highlight_tier: int = typer.Option(
+        4, "--highlight-tier", min=1, max=5, help="Highlight threshold tier (default 4)"
+    ),
+    exclusive: bool = typer.Option(
+        False, "--exclusive", help="Hold LOCK_LLM_SLOT across entire run"
+    ),
+    no_lock: bool = typer.Option(
+        False, "--no-lock", help="Skip PostgreSQL LOCK_LLM_SLOT (isolated fixture runs only)"
+    ),
+    lock_wait_seconds: int = typer.Option(
+        60, "--lock-wait-seconds", min=1, help="Max seconds to wait for LOCK_LLM_SLOT"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit DigestEvalReport JSON to stdout"),
+) -> None:
+    """Compare headline-only vs transcript-grounded tiers with zero DB mutation (FR-AUD-10)."""
+    from smartrss.db.models import InterestProfile
+    from smartrss.llm.eval_runner import EvalRunner
+
+    cfg = get_settings()
+    loaded = DigestEvalDataset.model_validate_json(dataset.read_text(encoding="utf-8"))
+    if not any(c.owner_tier is not None for c in loaded.cases):
+        typer.echo(
+            "ERROR: Dataset has 0 rated cases. Run `smartrss eval digest-rate` first.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    async def _run() -> DigestEvalReport:
+        engine = build_engine(cfg.database_url) if not no_lock else None
+        factory = build_sessionmaker(engine) if engine is not None else None
+        prof_md = ""
+        prof_ver: int | None = None
+        try:
+            if factory is not None:
+                async with factory() as session:
+                    ip_row = (
+                        await session.execute(
+                            sa.select(InterestProfile).where(InterestProfile.is_active.is_(True))
+                        )
+                    ).scalar_one_or_none()
+                    if ip_row is not None:
+                        prof_md = ip_row.profile_markdown
+                        prof_ver = ip_row.version
+            async with LLMAdapter(cfg) as adapter:
+                runner = EvalRunner(adapter, settings=cfg, engine=None if no_lock else engine)
+                run_task = asyncio.create_task(
+                    runner.run_digest_eval(
+                        loaded,
+                        model_name=model,
+                        interest_profile_markdown=prof_md,
+                        interest_profile_version=prof_ver,
+                        highlight_tier=highlight_tier,
+                        exclusive_lock=exclusive,
+                        lock_wait_seconds=float(lock_wait_seconds),
+                    )
+                )
+                loop = asyncio.get_running_loop()
+                installed_sigs: list[signal.Signals] = []
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, run_task.cancel)
+                        installed_sigs.append(sig)
+                    except (NotImplementedError, ValueError, RuntimeError):
+                        pass
+                try:
+                    return await run_task
+                finally:
+                    for sig in installed_sigs:
+                        loop.remove_signal_handler(sig)
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    report = asyncio.run(_run())
+    if output is not None:
+        _atomic_write_text(output, report.model_dump_json(indent=2) + "\n")
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(format_digest_eval_summary_table(report))
+    if not report.completed:
+        if report.abort_reason == "interrupted":
+            raise typer.Exit(code=130)
+        raise typer.Exit(code=EX_TEMPFAIL)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 1i — Audio & Transcriber CLI Commands (FR-AUD-01, FR-AUD-09, NFR-OPS-03)
+# ---------------------------------------------------------------------------
+
+
+@audio_app.command("health")
+def audio_health_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Check host transcriber connectivity, audio cache usage & effective config (NFR-OPS-03)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                app_settings = await session.get(AppSettings, 1)
+                cache_stats = await get_audio_cache_stats(
+                    session, env_settings=cfg, app_settings=app_settings
+                )
+                eff_entries, warnings = build_effective_audio_config(app_settings, cfg)
+                audio_enabled = (
+                    bool(app_settings.audio_enabled) if app_settings is not None else True
+                )
+                vad_enabled = (
+                    bool(app_settings.audio_vad_enabled) if app_settings is not None else True
+                )
+                unavail_since = (
+                    app_settings.transcriber_unavailable_since
+                    if (audio_enabled and app_settings is not None)
+                    else None
+                )
+                await session.rollback()
+
+            async with TranscriberAdapter(cfg) as adapter:
+                probe = await adapter.check_health(force=True)
+            status_val = probe.status if audio_enabled else "disabled"
+            return {
+                "enabled": audio_enabled,
+                "configured": probe.configured,
+                "runtime": cfg.transcriber_runtime,
+                "engine": probe.engine,
+                "model": probe.model,
+                "engine_build": probe.engine_build or None,
+                "vad_enabled": vad_enabled,
+                "vad_available": probe.vad_available,
+                "status": status_val,
+                "breaker_open": unavail_since is not None,
+                "unavailable_since": unavail_since.isoformat() if unavail_since else None,
+                "checked_at": probe.checked_at.isoformat(),
+                "error": probe.error,
+                "warnings": warnings,
+                "cache": {
+                    "path": cache_stats.path,
+                    "used_bytes": cache_stats.used_bytes,
+                    "cap_bytes": cache_stats.cap_bytes,
+                    "file_count": cache_stats.file_count,
+                    "starred_bytes": cache_stats.starred_bytes,
+                    "starred_count": cache_stats.starred_count,
+                    "free_bytes": cache_stats.free_bytes,
+                    "floor_bytes": cache_stats.floor_bytes,
+                    "below_floor": cache_stats.below_floor,
+                },
+                "effective_config": [e.to_dict() for e in eff_entries],
+            }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        cache = payload["cache"]
+        assert isinstance(cache, dict)
+        typer.echo(
+            f"Audio Transcriber: status={payload['status']} engine={payload['engine']} "
+            f"model={payload['model']} vad={payload['vad_enabled']}/{payload['vad_available']}"
+        )
+        if payload.get("error"):
+            typer.echo(f"  Error: {payload['error']}")
+        typer.echo(
+            f"  Cache: {cache['file_count']} files, {cache['used_bytes']} / {cache['cap_bytes']} B "
+            f"(free={cache['free_bytes']} B, floor={cache['floor_bytes']} B, "
+            f"below_floor={cache['below_floor']})"
+        )
+        raw_warnings = payload.get("warnings")
+        if isinstance(raw_warnings, list):
+            for w in raw_warnings:
+                typer.echo(f"  Warning: {w}")
+
+    if payload["status"] in ("unreachable", "unconfigured"):
+        raise typer.Exit(code=EX_TEMPFAIL)
+
+
+@audio_app.command("transcribe")
+def audio_transcribe_cmd(
+    item_id: uuid.UUID = typer.Argument(..., help="UUID of the audio item to transcribe"),
+    force: bool = typer.Option(False, "--force", help="Re-transcribe even if transcript exists"),
+    ignore_publisher: bool | None = typer.Option(
+        None,
+        "--ignore-publisher/--use-publisher",
+        help="Skip publisher show-note transcript parsing (defaults to --force)",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Queue on-demand transcription (or parse publisher transcript immediately) (FR-AUD-01)."""
+    cfg = get_settings()
+    eff_ignore_pub = force if ignore_publisher is None else bool(ignore_publisher)
+
+    async def _run() -> tuple[int, dict[str, object], str | None]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                item = await session.get(Item, item_id)
+                if item is None:
+                    return 1, {"error": f"Item {item_id} not found"}, f"Item {item_id} not found"
+                if not item.enclosure_url:
+                    msg = "Item has no audio enclosure_url"
+                    return 2, {"error": msg}, msg
+                app_settings = await session.get(AppSettings, 1)
+                if app_settings is not None and not app_settings.audio_enabled:
+                    msg = "Audio transcription is disabled in global settings"
+                    return 1, {"error": msg}, msg
+                feed = await session.get(Feed, item.feed_id)
+                if (
+                    feed is not None
+                    and str((feed.audio_policy or {}).get("mode", "on_demand")) == "off"
+                ):
+                    msg = "Audio transcription is disabled for this feed"
+                    return 1, {"error": msg}, msg
+                cur_tr = (
+                    await session.execute(
+                        sa.select(ItemTranscript.id).where(
+                            ItemTranscript.item_id == item_id,
+                            ItemTranscript.is_current.is_(True),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if cur_tr is not None and not force:
+                    msg = "Item already has a transcript; pass --force to re-transcribe"
+                    return 1, {"error": msg}, msg
+                prefer_pub = (
+                    bool(app_settings.audio_prefer_publisher_transcript)
+                    if app_settings is not None
+                    else True
+                )
+                feed_id = item.feed_id
+                await session.rollback()
+
+                if not eff_ignore_pub and prefer_pub:
+                    pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+                        session,
+                        item_id=item_id,
+                        fts_language=cfg.fts_language,
+                    )
+                    if pub_res.status in ("persisted", "unchanged"):
+                        ground_job_id: int | None = None
+                        cur_enr = (
+                            await session.execute(
+                                sa.select(ItemEnrichment).where(
+                                    ItemEnrichment.item_id == item_id,
+                                    ItemEnrichment.is_current.is_(True),
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if cur_enr is not None and isinstance(cur_enr.digest_entries, list):
+                            has_ts = any(
+                                isinstance(e, dict)
+                                and not e.get("sponsored")
+                                and e.get("timestamp_seconds") is not None
+                                for e in cur_enr.digest_entries
+                            )
+                            if has_ts and pub_res.transcript_id is not None:
+                                gid, r_gid = await enqueue_or_mark_rerun(
+                                    session,
+                                    job_type="ground_digest_transcript",
+                                    dedupe_key=f"item:{item_id}",
+                                    payload={"transcript_id": str(pub_res.transcript_id)},
+                                    feed_id=feed_id,
+                                    item_id=item_id,
+                                    priority=10,
+                                    max_attempts=DEFAULT_ENRICH_MAX_ATTEMPTS,
+                                    bump_existing=True,
+                                )
+                                ground_job_id = gid if gid is not None else r_gid
+                        if pub_events:
+                            await sync_log.record(session, pub_events)
+                        await session.commit()
+                        return (
+                            0,
+                            {
+                                "item_id": str(item_id),
+                                "status": "ready_publisher",
+                                "job_id": ground_job_id,
+                                "source": "publisher",
+                            },
+                            None,
+                        )
+                    await session.rollback()
+
+                locked_item = (
+                    await session.execute(
+                        sa.select(Item).where(Item.id == item_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                assert locked_item is not None
+                job_id, eff_stage = await enqueue_or_merge_audio_job(
+                    session,
+                    item_id=item_id,
+                    feed_id=locked_item.feed_id,
+                    priority=10,
+                    force_refetch=False,
+                    force_transcribe=force,
+                    ground_all_entries=True,
+                )
+                if locked_item.transcript_status not in ("downloading", "transcribing"):
+                    locked_item.transcript_status = "queued"
+                    locked_item.transcript_error = None
+                    await session.flush()
+                    await sync_log.record(session, [SyncEvent("item", item_id, "upsert")])
+                await session.commit()
+                return (
+                    0,
+                    {
+                        "item_id": str(item_id),
+                        "status": "transcribing" if eff_stage == "transcribing" else "queued",
+                        "job_id": job_id,
+                        "source": None,
+                    },
+                    None,
+                )
+        finally:
+            await engine.dispose()
+
+    code, payload, err_msg = asyncio.run(_run())
+    if err_msg is not None:
+        if json_output:
+            typer.echo(json.dumps(payload))
+        else:
+            typer.echo(f"ERROR: {err_msg}", err=True)
+        raise typer.Exit(code=code)
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Item {payload['item_id']}: status={payload['status']} "
+            f"job_id={payload['job_id']} source={payload['source']}"
+        )
+
+
+@audio_config_app.command("get")
+def audio_config_get_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON list to stdout"),
+) -> None:
+    """Display effective Level-1 + Level-2 audio settings with provenance & ceilings (FR-AUD-09)."""
+    cfg = get_settings()
+
+    async def _run() -> tuple[list[dict[str, object]], list[str]]:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                app_settings = await session.get(AppSettings, 1)
+                entries, warnings = build_effective_audio_config(app_settings, cfg)
+                return [e.to_dict() for e in entries], warnings
+        finally:
+            await engine.dispose()
+
+    entries, warnings = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps({"effective_config": entries, "warnings": warnings}, indent=2))
+        return
+    for e in entries:
+        ceil_txt = f" (ceiling={e['ceiling']} via {e['ceiling_env']})" if e.get("ceiling") else ""
+        typer.echo(
+            f"L{e['level']}  {e['key']!s:<38} = {e['value']!r:<24} [{e['source']}]{ceil_txt}"
+        )
+    for w in warnings:
+        typer.echo(f"WARNING: {w}", err=True)
+
+
+@audio_config_app.command("set")
+def audio_config_set_cmd(
+    key: str = typer.Argument(..., help="Level-2 audio setting key"),
+    value: str = typer.Argument(..., help="New setting value"),
+) -> None:
+    """Update a Level-2 audio setting with range & Level-1 ceiling validation (FR-AUD-09)."""
+    cfg = get_settings()
+    try:
+        parsed_val = parse_cli_audio_setting_value(key, value, cfg)
+    except AudioConfigValidationError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    async def _run() -> None:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                row = (
+                    await session.execute(
+                        sa.select(AppSettings).where(AppSettings.id == 1).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    typer.echo("ERROR: app_settings singleton row is missing", err=True)
+                    raise typer.Exit(code=1)
+                setattr(row, key, parsed_val)
+                row.updated_at = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+                await session.flush()
+                await sync_log.record(
+                    session, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")]
+                )
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+    typer.echo(f"Updated {key}={parsed_val!r}")
+
+
+@audio_app.command("evict")
+def audio_evict_cmd(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report evictions without deleting files"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON summary to stdout"),
+) -> None:
+    """Run audio cache eviction sweep (orphans, missing, expired, retention, LRU) (FR-AUD-04)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with factory() as session:
+                res = await evict_audio_cache(
+                    session,
+                    env_settings=cfg,
+                    dry_run=dry_run,
+                )
+                if not dry_run:
+                    await session.commit()
+                return {
+                    "dry_run": dry_run,
+                    "orphans_removed": res.orphans_removed,
+                    "missing_reconciled": res.missing_reconciled,
+                    "expired_evicted": res.expired_evicted,
+                    "retention_evicted": res.retention_evicted,
+                    "lru_evicted": res.lru_evicted,
+                    "bytes_reclaimed": res.bytes_reclaimed,
+                    "starred_bytes": res.starred_bytes,
+                    "starred_exceeds_cap": res.starred_exceeds_cap,
+                }
+        finally:
+            await engine.dispose()
+
+    payload = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        prefix = "[DRY RUN] " if dry_run else ""
+        typer.echo(
+            f"{prefix}Audio cache eviction: reclaimed={payload['bytes_reclaimed']} B "
+            f"(orphans={payload['orphans_removed']}, missing={payload['missing_reconciled']}, "
+            f"expired={payload['expired_evicted']}, retention={payload['retention_evicted']}, "
+            f"lru={payload['lru_evicted']})"
+        )
 
 
 if __name__ == "__main__":

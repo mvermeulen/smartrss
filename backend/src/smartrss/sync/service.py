@@ -14,7 +14,10 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smartrss.audio.transcript_store import load_current_transcript_summaries_batch
+from smartrss.config import get_settings
 from smartrss.db.models import (
+    DEFAULT_AUDIO_POLICY,
     AppSettings,
     Category,
     Cluster,
@@ -32,6 +35,12 @@ from smartrss.db.models import (
     Tag,
 )
 from smartrss.db.sync_log import SyncEvent, execute_synced, sync_log
+from smartrss.domain.audio import (
+    AudioPolicyValidationError,
+    validate_audio_language,
+    validate_audio_mode,
+    validate_keep_audio_days,
+)
 from smartrss.domain.clustering import ENRICHED_STATUSES
 from smartrss.domain.digest import VALID_CONTENT_KINDS
 from smartrss.domain.feedback import (
@@ -62,6 +71,7 @@ from smartrss.feedback.service import (
     load_user_feedback_for_items,
     load_winning_vote_event_for_item,
     maybe_record_fetch_pdfs_audit,
+    record_audio_policy_audit,
 )
 from smartrss.jobs.queue import enqueue_job
 from smartrss.llm.schema import sanitize_error_summary
@@ -78,6 +88,7 @@ from smartrss.sync.schemas import (
     ItemMarkBulkReadMutation,
     ItemSetStarredMutation,
     ItemSetStateMutation,
+    ItemTranscriptSummaryDTO,
     ResearchSourceDTO,
     SplitClusterMutation,
     SyncAppSettingsDTO,
@@ -130,6 +141,8 @@ def _item_hydration_columns() -> tuple[Any, ...]:
         Item.extraction_status,
         Item.enclosure_url,
         Item.enclosure_type,
+        Item.transcript_status,
+        Item.transcript_error,
         Item.state,
         Item.is_starred,
         Item.read_at,
@@ -149,6 +162,7 @@ def _row_to_sync_item_dto(
     enrichment: ItemEnrichmentDTO | None = None,
     tags: list[str] | None = None,
     research_sources: list[ResearchSourceDTO] | None = None,
+    transcript: ItemTranscriptSummaryDTO | None = None,
     user_feedback: UserFeedbackDTO | None = None,
 ) -> SyncItemDTO:
     capped_summary, truncated = cap_raw_summary(row.raw_summary_slice)
@@ -184,9 +198,32 @@ def _row_to_sync_item_dto(
         enrichment=enrichment,
         tags=list(tags) if tags is not None else [],
         research_sources=list(research_sources) if research_sources is not None else [],
+        transcript=transcript,
         user_feedback=user_feedback,
         updated_at=row.updated_at,
     )
+
+
+async def _hydrate_transcript_summaries(
+    session: AsyncSession,
+    rows: Sequence[Any],
+) -> dict[uuid.UUID, ItemTranscriptSummaryDTO | None]:
+    raw_map = await load_current_transcript_summaries_batch(
+        session,
+        [
+            (
+                r.id,
+                getattr(r, "enclosure_url", None),
+                str(getattr(r, "transcript_status", "none") or "none"),
+                getattr(r, "transcript_error", None),
+            )
+            for r in rows
+        ],
+    )
+    return {
+        iid: ItemTranscriptSummaryDTO(**data) if data is not None else None
+        for iid, data in raw_map.items()
+    }
 
 
 def _research_source_row_to_dto(row: Any) -> ResearchSourceDTO:
@@ -603,11 +640,13 @@ async def load_sync_item_view(
         session, [item_id], enrichments_by_item=enr_map
     )
     feedback_map = await load_user_feedback_for_items(session, [item_id])
+    tr_map = await _hydrate_transcript_summaries(session, [row])
     return _row_to_sync_item_dto(
         row,
         enrichment=enr_map.get(item_id),
         tags=tags_map.get(item_id),
         research_sources=research_map.get(item_id),
+        transcript=tr_map.get(item_id),
         user_feedback=feedback_map.get(item_id),
     )
 
@@ -654,12 +693,14 @@ async def sync_bootstrap(
         session, page_item_ids, enrichments_by_item=enr_map
     )
     feedback_map = await load_user_feedback_for_items(session, page_item_ids)
+    tr_map = await _hydrate_transcript_summaries(session, page_items)
     item_dtos = [
         _row_to_sync_item_dto(
             r,
             enrichment=enr_map.get(r.id),
             tags=tags_map.get(r.id),
             research_sources=research_map.get(r.id),
+            transcript=tr_map.get(r.id),
             user_feedback=feedback_map.get(r.id),
         )
         for r in page_items
@@ -871,12 +912,14 @@ async def sync_pull(
                     sa.select(*_item_hydration_columns()).where(Item.id.in_(chunk))
                 )
             ).all()
+            tr_chunk_map = await _hydrate_transcript_summaries(session, item_rows)
             for r in item_rows:
                 items_map[r.id] = _row_to_sync_item_dto(
                     r,
                     enrichment=enr_map.get(r.id),
                     tags=tags_map.get(r.id),
                     research_sources=research_map.get(r.id),
+                    transcript=tr_chunk_map.get(r.id),
                     user_feedback=feedback_map.get(r.id),
                 )
 
@@ -1051,6 +1094,27 @@ def _validate_feed_field_value(
         if not isinstance(value, bool):
             return False, None, "invalid_field_value"
         return True, value, None
+
+    if field == "audio_policy.mode":
+        try:
+            return True, validate_audio_mode(value), None
+        except AudioPolicyValidationError as exc:
+            return False, None, exc.reason
+
+    if field == "audio_policy.language":
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return True, None, None
+        try:
+            return True, validate_audio_language(str(value)), None
+        except AudioPolicyValidationError as exc:
+            return False, None, exc.reason
+
+    if field == "audio_policy.keep_audio_days":
+        try:
+            ceiling = get_settings().audio_ceiling_max_retention_days
+            return True, validate_keep_audio_days(value, ceiling_max_retention_days=ceiling), None
+        except AudioPolicyValidationError as exc:
+            return False, None, exc.reason
 
     return False, None, "invalid_field_value"
 
@@ -1740,6 +1804,11 @@ async def _execute_push_once(
                         effective_ts=effective_ts,
                     )
                     if merge_out == "applied":
+                        prev_ap = (
+                            dict(feed.audio_policy or DEFAULT_AUDIO_POLICY)
+                            if mutation.field.startswith("audio_policy.")
+                            else None
+                        )
                         should_poll = _apply_feed_field_value(
                             feed,
                             field=mutation.field,
@@ -1760,6 +1829,22 @@ async def _execute_push_once(
                                 client_mutation_id=mid,
                             )
                             if audit_evt is not None:
+                                await session.flush()
+                        elif mutation.field.startswith("audio_policy.") and prev_ap is not None:
+                            new_ap = dict(feed.audio_policy or DEFAULT_AUDIO_POLICY)
+                            ap_audit = record_audio_policy_audit(
+                                session,
+                                feed_id=feed.id,
+                                previous_policy=prev_ap,
+                                new_policy=new_ap,
+                                origin="sync_push",
+                                effective_ts=effective_ts,
+                                server_now=server_now,
+                                device_id=device_id,
+                                client_mutation_id=mid,
+                                always_record=False,
+                            )
+                            if ap_audit is not None:
                                 await session.flush()
                         if should_poll:
                             poll_feed_enqueues.append(feed.id)
@@ -1898,6 +1983,13 @@ def _get_feed_field_value(feed: Feed, field: str) -> Any:
         return feed.content_kind
     if field == "content_kind_suggestion_dismissed":
         return bool(feed.content_kind_suggestion_dismissed)
+    ap = feed.audio_policy or DEFAULT_AUDIO_POLICY
+    if field == "audio_policy.mode":
+        return str(ap.get("mode", "on_demand"))
+    if field == "audio_policy.language":
+        return ap.get("language")
+    if field == "audio_policy.keep_audio_days":
+        return ap.get("keep_audio_days")
     raise ValueError(f"Unsupported field: {field}")
 
 
@@ -1950,6 +2042,11 @@ def _apply_feed_field_value(
         feed.content_kind_suggestion_dismissed = bool(value)
         if feed.content_kind_suggestion_dismissed:
             feed.suggested_content_kind = None
+    elif field in ("audio_policy.mode", "audio_policy.language", "audio_policy.keep_audio_days"):
+        subkey = field.split(".", 1)[1]
+        ap = dict(feed.audio_policy or DEFAULT_AUDIO_POLICY)
+        ap[subkey] = value
+        feed.audio_policy = ap
 
     updated_ts[field] = ts.isoformat()
     feed.field_updated_at = updated_ts

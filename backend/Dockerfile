@@ -23,8 +23,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/usr/local/bin:$PATH"
 
-RUN groupadd --gid 1000 smartrss \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash smartrss
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 smartrss \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash smartrss \
+    && mkdir -p /var/lib/smartrss/audio \
+    && chown -R 1000:1000 /var/lib/smartrss/audio
 
 COPY --from=builder /install /usr/local
 WORKDIR /app

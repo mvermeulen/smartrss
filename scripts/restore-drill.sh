@@ -40,6 +40,7 @@ DRILL_TABLES=(
   item_embeddings
   item_enrichments
   item_tags
+  item_transcripts
   research_sources
   feedback_events
   tags

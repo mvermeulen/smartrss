@@ -18,8 +18,16 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.db.models import DEFAULT_RESEARCH_POLICY, AppSettings, Category, Feed
+from smartrss.config import get_settings
+from smartrss.db.models import (
+    DEFAULT_AUDIO_POLICY,
+    DEFAULT_RESEARCH_POLICY,
+    AppSettings,
+    Category,
+    Feed,
+)
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.audio import AudioPolicyValidationError, normalize_audio_policy
 from smartrss.domain.digest import VALID_CONTENT_KINDS, ContentKind
 from smartrss.domain.feedback import (
     FeedInstructionsBudgetExceededError,
@@ -35,6 +43,7 @@ from smartrss.domain.url_canon import canonicalize_url, default_title_from_url
 from smartrss.feedback.service import (
     load_active_feed_instruction_texts,
     maybe_record_fetch_pdfs_audit,
+    record_audio_policy_audit,
 )
 from smartrss.jobs.queue import enqueue_job
 from smartrss.security.safe_http import SafeHttpError, SSRFPolicy, validate_feed_url_syntax
@@ -82,10 +91,25 @@ def stamp_online_lww(
     """Stamp an LWW field monotonically using DB clock (P-02, C5, C7)."""
     stored_ts = parse_field_timestamp(field_ts, field, fallback) if field_ts else None
     if field not in field_ts and not (
-        field.startswith("research_policy.") and "research_policy" in field_ts
+        (field.startswith("research_policy.") and "research_policy" in field_ts)
+        or (field.startswith("audio_policy.") and "audio_policy" in field_ts)
     ):
         stored_ts = None
     field_ts[field] = compute_online_lww_timestamp(db_now, stored_ts).isoformat()
+
+
+def stamp_audio_policy_fields(
+    field_ts: dict[str, str],
+    old_ap: dict[str, Any] | None,
+    new_ap: dict[str, Any],
+    db_now: datetime,
+    fallback: datetime,
+) -> None:
+    """Stamp granular audio_policy.* LWW keys on online updates (1i, FR-AUD-02)."""
+    prev = old_ap or {}
+    for subkey in ("mode", "language", "keep_audio_days"):
+        if prev.get(subkey) != new_ap.get(subkey) or f"audio_policy.{subkey}" not in field_ts:
+            stamp_online_lww(field_ts, f"audio_policy.{subkey}", db_now, fallback)
 
 
 def stamp_research_policy_fields(
@@ -216,6 +240,7 @@ async def _reactivate_or_raise(
     fetch_full_text: bool,
     content_kind: ContentKind,
     research_policy: dict[str, Any] | None,
+    audio_policy: dict[str, Any] | None,
     curation_instructions: str,
     fields_set: Collection[str],
     device_id: uuid.UUID | None = None,
@@ -298,6 +323,24 @@ async def _reactivate_or_raise(
             server_now=now,
             device_id=device_id,
         )
+    old_ap = dict(existing.audio_policy or DEFAULT_AUDIO_POLICY)
+    if audio_policy is not None:
+        new_ap = dict(audio_policy)
+        stamp_audio_policy_fields(field_ts, old_ap, new_ap, now, existing.created_at)
+        existing.audio_policy = new_ap
+    else:
+        new_ap = dict(old_ap)
+    record_audio_policy_audit(
+        session,
+        feed_id=existing.id,
+        previous_policy=old_ap,
+        new_policy=new_ap,
+        origin="reactivate",
+        effective_ts=now,
+        server_now=now,
+        device_id=device_id,
+        always_record=True,
+    )
     if curation_instructions and curation_instructions != existing.curation_instructions:
         existing.curation_instructions = curation_instructions
         existing.config_version += 1
@@ -320,9 +363,11 @@ async def create_or_reactivate_feed(
     fetch_full_text: bool = True,
     content_kind: ContentKind = "article",
     research_policy: dict[str, Any] | None = None,
+    audio_policy: dict[str, Any] | None = None,
     curation_instructions: str = "",
     fields_set: Collection[str] = (),
     device_id: uuid.UUID | None = None,
+    ceiling_max_retention_days: int | None = None,
 ) -> tuple[Feed, bool]:
     """Create a new feed or reactivate an unsubscribed feed. Caller owns session.commit() (C6).
 
@@ -333,6 +378,20 @@ async def create_or_reactivate_feed(
         raise FeedValidationError(f"Invalid content_kind: {content_kind!r}")
     if category_id is not None and category_name is not None:
         raise FeedValidationError("Pass either category_id or category_name, not both")
+
+    eff_ceiling = (
+        ceiling_max_retention_days
+        if ceiling_max_retention_days is not None
+        else get_settings().audio_ceiling_max_retention_days
+    )
+    normalized_audio_policy: dict[str, Any] | None = None
+    if audio_policy is not None:
+        try:
+            normalized_audio_policy = normalize_audio_policy(
+                audio_policy, ceiling_max_retention_days=eff_ceiling
+            )
+        except AudioPolicyValidationError as exc:
+            raise FeedValidationError(str(exc)) from exc
 
     # GD-01-F1: Reject oversized standing instructions up front (and re-check with active notes on
     # reactivation)
@@ -415,6 +474,7 @@ async def create_or_reactivate_feed(
             fetch_full_text=fetch_full_text,
             content_kind=content_kind,
             research_policy=research_policy,
+            audio_policy=normalized_audio_policy,
             curation_instructions=curation_instructions,
             fields_set=fields_set,
             device_id=device_id,
@@ -434,6 +494,14 @@ async def create_or_reactivate_feed(
         initial_rp = (
             dict(research_policy) if research_policy is not None else dict(DEFAULT_RESEARCH_POLICY)
         )
+        initial_ap = (
+            dict(normalized_audio_policy)
+            if normalized_audio_policy is not None
+            else dict(DEFAULT_AUDIO_POLICY)
+        )
+        if normalized_audio_policy is not None:
+            for subkey in ("mode", "language", "keep_audio_days"):
+                field_ts[f"audio_policy.{subkey}"] = now_iso
         feed = Feed(
             id=uuid.uuid4(),
             category_id=resolved_category_id,
@@ -451,6 +519,7 @@ async def create_or_reactivate_feed(
             suggested_content_kind=None,
             content_kind_suggestion_dismissed=False,
             research_policy=initial_rp,
+            audio_policy=initial_ap,
             curation_instructions=curation_instructions,
             field_updated_at=field_ts,
             config_version=1,
@@ -474,6 +543,18 @@ async def create_or_reactivate_feed(
                 server_now=now,
                 device_id=device_id,
             )
+            # FR-AUD-02: Always record initial audio_policy audit row on feed creation
+            record_audio_policy_audit(
+                session,
+                feed_id=feed.id,
+                previous_policy=None,
+                new_policy=initial_ap,
+                origin="create",
+                effective_ts=now,
+                server_now=now,
+                device_id=device_id,
+                always_record=True,
+            )
         except IntegrityError:
             winner = (
                 await session.execute(
@@ -493,6 +574,7 @@ async def create_or_reactivate_feed(
                 fetch_full_text=fetch_full_text,
                 content_kind=content_kind,
                 research_policy=research_policy,
+                audio_policy=normalized_audio_policy,
                 curation_instructions=curation_instructions,
                 fields_set=fields_set,
                 device_id=device_id,
@@ -513,6 +595,7 @@ async def create_or_reactivate_feed(
 
 
 def _apply_opml_reactivation(
+    session: AsyncSession,
     existing: Feed,
     *,
     now: datetime,
@@ -536,6 +619,17 @@ def _apply_opml_reactivation(
         existing.site_url = safe_site_url
     existing.field_updated_at = updated_fields
     existing.updated_at = now
+    cur_ap = dict(existing.audio_policy or DEFAULT_AUDIO_POLICY)
+    record_audio_policy_audit(
+        session,
+        feed_id=existing.id,
+        previous_policy=cur_ap,
+        new_policy=cur_ap,
+        origin="reactivate",
+        effective_ts=now,
+        server_now=now,
+        always_record=True,
+    )
     events.append(SyncEvent("feed", existing.id, "upsert"))
     poll_feed_ids.append(existing.id)
 
@@ -624,6 +718,7 @@ async def import_opml_subscriptions(
                 continue
 
             _apply_opml_reactivation(
+                session,
                 existing,
                 now=now,
                 title=sub.title,
@@ -642,6 +737,7 @@ async def import_opml_subscriptions(
         else:
             title = default_title_from_url(url)
 
+        initial_ap = dict(DEFAULT_AUDIO_POLICY)
         feed = Feed(
             id=uuid.uuid4(),
             category_id=category_id,
@@ -655,6 +751,7 @@ async def import_opml_subscriptions(
             initial_backfill_done=False,
             fetch_full_text=True,
             research_policy=dict(DEFAULT_RESEARCH_POLICY),
+            audio_policy=initial_ap,
             curation_instructions="",
             field_updated_at=field_ts,
             config_version=1,
@@ -666,6 +763,16 @@ async def import_opml_subscriptions(
             async with session.begin_nested():
                 session.add(feed)
                 await session.flush()
+            record_audio_policy_audit(
+                session,
+                feed_id=feed.id,
+                previous_policy=None,
+                new_policy=initial_ap,
+                origin="opml_import",
+                effective_ts=now,
+                server_now=now,
+                always_record=True,
+            )
         except IntegrityError:
             winner = (
                 await session.execute(sa.select(Feed).where(Feed.feed_url == url).with_for_update())
@@ -677,6 +784,7 @@ async def import_opml_subscriptions(
                 skipped_duplicates += 1
                 continue
             _apply_opml_reactivation(
+                session,
                 winner,
                 now=now,
                 title=sub.title,

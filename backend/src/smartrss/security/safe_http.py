@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -12,11 +14,14 @@ import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
+
+from smartrss.extract.audio_ops import AudioContainer, sniff_audio_container
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -107,6 +112,16 @@ class UnsupportedMediaTypeError(SafeHttpError):
 
 
 PDF_MAGIC_SNIFF_BYTES = 1024
+AUDIO_MAGIC_SNIFF_BYTES = 64
+AUDIO_STREAM_CHUNK_BYTES = 65_536
+FREE_SPACE_RECHECK_BYTES = 16_777_216  # 16 MiB streaming disk-space recheck stride (ID-07)
+
+AUDIO_ALLOWED_MEDIA_TYPES: frozenset[str] = frozenset(
+    {
+        "application/octet-stream",
+        "binary/octet-stream",
+    }
+)
 DEFAULT_PER_HOST_MIN_INTERVALS: dict[str, float] = {
     "arxiv.org": 3.0,
     "export.arxiv.org": 3.0,
@@ -418,6 +433,27 @@ class FetchResult:
     headers: dict[str, str]
     body_bytes: bytes
     content_type: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StreamFileFetchResult:
+    status_code: int
+    final_url: str
+    permanent_redirect_url: str | None
+    headers: dict[str, str]
+    content_type: str | None
+    bytes_written: int
+    sha256: str
+    sniffed_container: AudioContainer
+
+
+def _is_allowed_audio_media_type(
+    media_type: str | None,
+    allowed_exact: frozenset[str],
+) -> bool:
+    if not media_type:
+        return False
+    return media_type.startswith("audio/") or media_type in allowed_exact
 
 
 def _normalize_content_encoding(raw_header: str | None) -> str:
@@ -885,6 +921,269 @@ class SafeHttpClient:
             raise SafeHttpTimeoutError(
                 f"Download exceeded {active_wall_timeout:.0f} s wall-clock limit ({prog})"
             ) from exc
+
+    async def fetch_to_file(
+        self,
+        url: str,
+        dest_path: str | Path,
+        *,
+        headers: Mapping[str, str] | None = None,
+        max_bytes: int,
+        total_timeout: float = 600.0,
+        stall_timeout: float = 30.0,
+        allowed_media_types: frozenset[str] = AUDIO_ALLOWED_MEDIA_TYPES,
+        sniff_audio_magic: bool = True,
+        free_space_check_fn: Callable[[], None] | None = None,
+        on_content_length: Callable[[int], Awaitable[None]] | None = None,
+        free_space_recheck_bytes: int = FREE_SPACE_RECHECK_BYTES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> StreamFileFetchResult:
+        """Stream audio directly to disk with SSRF checks, magic sniffing & zero RAM buffering."""
+        target_path = Path(dest_path)
+        req_headers = {
+            "User-Agent": self.user_agent,
+            "Accept-Encoding": "identity",
+        }
+        if headers:
+            for k, v in headers.items():
+                if k.lower() != "accept-encoding":
+                    req_headers[k] = v
+
+        current_url = url
+        redirects_followed = 0
+        all_permanent = True
+        hop_retried = False
+        progress_state: dict[str, int | None] = {"received": 0, "content_length": None}
+        started_at = clock()
+
+        req_timeout = httpx.Timeout(
+            connect=min(10.0, stall_timeout),
+            read=stall_timeout,
+            write=15.0,
+            pool=10.0,
+        )
+
+        file_handle: Any = None
+        completed_ok = False
+        try:
+            async with asyncio.timeout(total_timeout):
+                while True:
+                    self.policy.validate_url(current_url)
+                    stream_cm = self._client.stream(
+                        "GET",
+                        current_url,
+                        headers=req_headers,
+                        timeout=req_timeout,
+                    )
+                    try:
+                        response = await stream_cm.__aenter__()
+                    except (SafeHttpError, httpx.HTTPError) as exc:
+                        if not hop_retried and _is_retryable_stale_connection_error(exc):
+                            hop_retried = True
+                            continue
+                        raise
+
+                    try:
+                        status = response.status_code
+                        if status in REDIRECT_STATUSES:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise SafeHttpError(
+                                    f"Redirect response ({status}) missing Location header"
+                                )
+                            if redirects_followed >= self.max_redirects:
+                                raise TooManyRedirectsError(
+                                    f"Exceeded max redirects ({self.max_redirects}) from {url}"
+                                )
+                            redirects_followed += 1
+                            if status not in PERMANENT_REDIRECT_STATUSES:
+                                all_permanent = False
+                            current_url = urljoin(current_url, location.strip())
+                            hop_retried = False
+                            continue
+
+                        norm_headers = {k.lower(): v for k, v in response.headers.items()}
+                        if not (200 <= status < 300):
+                            permanent_url = (
+                                current_url if (redirects_followed > 0 and all_permanent) else None
+                            )
+                            return StreamFileFetchResult(
+                                status_code=status,
+                                final_url=current_url,
+                                permanent_redirect_url=permanent_url,
+                                headers=norm_headers,
+                                content_type=norm_headers.get("content-type"),
+                                bytes_written=0,
+                                sha256="",
+                                sniffed_container="mp3",
+                            )
+
+                        media_type = parse_media_type(norm_headers.get("content-type"))
+                        if not _is_allowed_audio_media_type(media_type, allowed_media_types):
+                            raise UnsupportedMediaTypeError(
+                                f"Unsupported audio Content-Type: {media_type!r}",
+                                media_type=media_type,
+                            )
+
+                        encoding = _normalize_content_encoding(norm_headers.get("content-encoding"))
+                        if encoding != "identity":
+                            raise UnsupportedEncodingError(
+                                f"Compressed audio Content-Encoding is forbidden: {encoding!r}"
+                            )
+
+                        content_length_raw = norm_headers.get("content-length")
+                        parsed_cl: int | None = None
+                        if content_length_raw:
+                            try:
+                                parsed_cl = int(content_length_raw.strip())
+                                progress_state["content_length"] = parsed_cl
+                                if parsed_cl > max_bytes:
+                                    raise ResponseTooLargeError(
+                                        f"Content-Length {parsed_cl} exceeds limit {max_bytes}"
+                                    )
+                            except ValueError:
+                                parsed_cl = None
+
+                        if (
+                            on_content_length is not None
+                            and parsed_cl is not None
+                            and parsed_cl > 0
+                        ):
+                            await on_content_length(parsed_cl)
+
+                        hasher = hashlib.sha256()
+                        bytes_written = 0
+                        next_space_check_at = max(1, int(free_space_recheck_bytes))
+                        head_buf = bytearray()
+                        sniffed_container: AudioContainer | None = None
+
+                        def _open_temp_file() -> Any:
+                            target_path.parent.mkdir(parents=True, exist_ok=True)
+                            fd = os.open(
+                                str(target_path),
+                                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                0o600,
+                            )
+                            return os.fdopen(fd, "wb")
+
+                        def _write_chunk(fh: Any, data: bytes) -> None:
+                            fh.write(data)
+
+                        chunk_stream = _iter_raw_with_stall_timeout(
+                            response,
+                            stall_timeout=stall_timeout,
+                            wall_timeout=total_timeout,
+                            progress_state=progress_state,
+                            started_at=started_at,
+                            clock=clock,
+                        )
+
+                        async for chunk in chunk_stream:
+                            if not chunk:
+                                continue
+                            bytes_written += len(chunk)
+                            if bytes_written > max_bytes:
+                                raise ResponseTooLargeError(
+                                    f"Audio download exceeded {max_bytes} bytes"
+                                )
+                            hasher.update(chunk)
+
+                            if sniffed_container is None:
+                                head_buf.extend(chunk)
+                                if len(head_buf) < AUDIO_MAGIC_SNIFF_BYTES:
+                                    continue
+                                if sniff_audio_magic:
+                                    detected = sniff_audio_container(
+                                        bytes(head_buf[:AUDIO_MAGIC_SNIFF_BYTES])
+                                    )
+                                    if detected is None:
+                                        raise UnsupportedMediaTypeError(
+                                            "Audio payload failed magic-byte verification "
+                                            "(expected MP3, MP4/M4A, or Ogg)",
+                                            media_type=media_type,
+                                        )
+                                    sniffed_container = detected
+                                else:
+                                    sniffed_container = "mp3"
+                                file_handle = await asyncio.to_thread(_open_temp_file)
+                                await asyncio.to_thread(_write_chunk, file_handle, bytes(head_buf))
+                                head_buf.clear()
+                            else:
+                                assert file_handle is not None
+                                await asyncio.to_thread(_write_chunk, file_handle, chunk)
+
+                            if (
+                                free_space_check_fn is not None
+                                and bytes_written >= next_space_check_at
+                            ):
+                                free_space_check_fn()
+                                next_space_check_at = bytes_written + max(
+                                    1, int(free_space_recheck_bytes)
+                                )
+
+                        if sniffed_container is None:
+                            if not head_buf:
+                                raise UnsupportedMediaTypeError(
+                                    "Empty audio response body", media_type=media_type
+                                )
+                            if sniff_audio_magic:
+                                detected = sniff_audio_container(bytes(head_buf))
+                                if detected is None:
+                                    raise UnsupportedMediaTypeError(
+                                        "Audio payload failed magic-byte verification "
+                                        "(expected MP3, MP4/M4A, or Ogg)",
+                                        media_type=media_type,
+                                    )
+                                sniffed_container = detected
+                            else:
+                                sniffed_container = "mp3"
+                            file_handle = await asyncio.to_thread(_open_temp_file)
+                            await asyncio.to_thread(_write_chunk, file_handle, bytes(head_buf))
+                            head_buf.clear()
+
+                        if file_handle is not None:
+                            fh_to_close = file_handle
+                            file_handle = None
+                            await asyncio.to_thread(fh_to_close.flush)
+                            await asyncio.to_thread(fh_to_close.close)
+
+                        completed_ok = True
+                        permanent_url = (
+                            current_url if (redirects_followed > 0 and all_permanent) else None
+                        )
+                        return StreamFileFetchResult(
+                            status_code=status,
+                            final_url=current_url,
+                            permanent_redirect_url=permanent_url,
+                            headers=norm_headers,
+                            content_type=norm_headers.get("content-type"),
+                            bytes_written=bytes_written,
+                            sha256=hasher.hexdigest(),
+                            sniffed_container=sniffed_container,
+                        )
+                    finally:
+                        await stream_cm.__aexit__(None, None, None)
+        except SafeHttpTimeoutError:
+            raise
+        except TimeoutError as exc:
+            prog = _format_transfer_progress(
+                int(progress_state.get("received") or 0),
+                progress_state.get("content_length"),
+            )
+            raise SafeHttpTimeoutError(
+                f"Download exceeded {total_timeout:.0f} s wall-clock limit ({prog})"
+            ) from exc
+        finally:
+            if file_handle is not None:
+                with contextlib.suppress(OSError):
+                    file_handle.close()
+            if not completed_ok:
+                await asyncio.to_thread(_unlink_quietly, target_path)
+
+
+def _unlink_quietly(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 class DomainRateLimiter:

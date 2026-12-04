@@ -5,10 +5,11 @@ import {
   FEED_INSTRUCTIONS_BUDGET_TOKENS,
   MAX_ACTIVE_FEED_INSTRUCTIONS,
 } from "../../api/normalize";
-import type { LocalItemRecord } from "../../db/schema";
+import { getDefaultDb, type LocalItemRecord, type SmartRSSDB } from "../../db/schema";
 import { safeExternalHref } from "../../security/urlSafety";
 import type { ItemResponse, SearchItemDTO } from "../../types/api";
 import type {
+  AudioPolicyMode,
   FeedContentKind,
   FeedMutableField,
   FeedStatus,
@@ -19,8 +20,10 @@ import type {
   SyncClusterDTO,
   SyncFeedDTO,
 } from "../../types/sync";
+import { ConfirmDialog } from "../common/ConfirmDialog";
 import { DigestTabPanel } from "./DigestTabPanel";
 import { SafeHtml } from "./SafeHtml";
+import { TranscriptTabPanel } from "./TranscriptTabPanel";
 
 const POSITIVE_REASON_CHIPS: readonly string[] = [
   "Deep technical detail",
@@ -102,6 +105,8 @@ export function ReadingPane({
   evictedItemNotice,
   onDismissEvictedNotice,
   onSyncAfterOnlineWrite,
+  db,
+  onTranscriptCached,
 }: {
   item: LocalItemRecord | SearchItemDTO | null;
   isArchiveOnly: boolean;
@@ -132,8 +137,14 @@ export function ReadingPane({
   evictedItemNotice?: string | null;
   onDismissEvictedNotice?: () => void;
   onSyncAfterOnlineWrite?: () => Promise<void>;
+  db?: SmartRSSDB;
+  onTranscriptCached?: (itemId: string, plainText: string, evictedIds: string[]) => void;
 }) {
-  const [bodyTab, setBodyTab] = useState<"digest" | "summary" | "excerpt" | "extracted">("summary");
+  const [bodyTab, setBodyTab] = useState<
+    "digest" | "transcript" | "summary" | "excerpt" | "extracted"
+  >("summary");
+  const [transcribeBusy, setTranscribeBusy] = useState(false);
+  const [retranscribeConfirmOpen, setRetranscribeConfirmOpen] = useState(false);
   const [fullItem, setFullItem] = useState<ItemResponse | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
   const [fullError, setFullError] = useState<string | null>(null);
@@ -164,6 +175,7 @@ export function ReadingPane({
     setNewFeedNoteText("");
     setNoSourcesFoundItemId(null);
     setDigDeeperPendingForItem(null);
+    setRetranscribeConfirmOpen(false);
   }, [item?.id, hasDigestEntries, hasDigestTeaser]);
 
   useEffect(() => {
@@ -261,6 +273,48 @@ export function ReadingPane({
   };
 
   const researchDisabledGlobally = appSettings?.research_enabled === false;
+  const isAudioItem = Boolean(item.enclosure_url);
+  const audioDisabled =
+    appSettings?.audio_enabled === false || (feed?.audio_policy?.mode ?? "on_demand") === "off";
+  const transcriptSummary = item.transcript ?? null;
+  const hasTranscript = Boolean(transcriptSummary?.has_transcript);
+  const transcriptStatus = transcriptSummary?.status ?? "none";
+
+  const handleTriggerTranscribe = async (force: boolean) => {
+    if (!apiClient || !isOnline || audioDisabled || !isAudioItem) return;
+    setTranscribeBusy(true);
+    setReEnrichToast(null);
+    try {
+      const res = await apiClient.triggerItemTranscribe(
+        item.id,
+        force ? { force: true, ignore_publisher: true } : { force: false },
+      );
+      if (res.status === "ready_publisher") {
+        setReEnrichToast("Publisher transcript parsed immediately.");
+        setBodyTab("transcript");
+      } else if (res.status === "transcribing") {
+        setReEnrichToast("Episode is already transcribing on local GPU.");
+      } else {
+        setReEnrichToast(
+          force
+            ? "Local re-transcription queued — existing transcript kept until finished."
+            : "Episode transcription queued.",
+        );
+      }
+      void onSyncAfterOnlineWrite?.();
+    } catch (err) {
+      setReEnrichToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranscribeBusy(false);
+      setRetranscribeConfirmOpen(false);
+    }
+  };
+
+  const formatWordCountShort = (count: number | null): string => {
+    if (count == null) return "";
+    if (count >= 1000) return `${(count / 1000).toFixed(1)}k words`;
+    return `${count} words`;
+  };
 
   const handleDigDeeper = async (includePdfs = true) => {
     if (!apiClient || !isOnline || researchDisabledGlobally) return;
@@ -534,6 +588,62 @@ export function ReadingPane({
             {digDeeperBusy ? "Researching…" : "Dig Deeper"}
           </button>
 
+          {isAudioItem && !audioDisabled && (
+            <button
+              type="button"
+              data-testid={hasTranscript ? "retranscribe-episode-btn" : "transcribe-episode-btn"}
+              disabled={
+                !isOnline ||
+                transcribeBusy ||
+                transcriptStatus === "queued" ||
+                transcriptStatus === "downloading" ||
+                transcriptStatus === "transcribing"
+              }
+              title={
+                !isOnline
+                  ? "Requires home LAN"
+                  : hasTranscript
+                    ? "Force fresh local transcription on host GPU (overrides publisher transcript)"
+                    : "Transcribe episode audio (uses publisher transcript if available)"
+              }
+              onClick={() => {
+                if (hasTranscript) {
+                  setRetranscribeConfirmOpen(true);
+                } else {
+                  void handleTriggerTranscribe(false);
+                }
+              }}
+              className="rounded-md border border-violet-400 bg-violet-50 px-2.5 py-1 font-semibold text-violet-950 hover:bg-violet-100 disabled:opacity-40 dark:border-violet-700 dark:bg-violet-900/50 dark:text-violet-100 dark:hover:bg-violet-800"
+            >
+              {transcribeBusy ? "Queuing…" : hasTranscript ? "Re-transcribe" : "Transcribe episode"}
+            </button>
+          )}
+
+          {isAudioItem && (transcriptStatus !== "none" || hasTranscript) && (
+            <span
+              data-testid="transcript-status-pill"
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                transcriptStatus === "failed"
+                  ? "bg-rose-100 text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                  : hasTranscript && transcriptStatus === "ready"
+                    ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                    : "bg-violet-100 text-violet-900 dark:bg-violet-900/50 dark:text-violet-200"
+              }`}
+            >
+              {transcriptStatus === "queued" && "Queued"}
+              {transcriptStatus === "downloading" && "Downloading…"}
+              {transcriptStatus === "transcribing" && "Transcribing…"}
+              {transcriptStatus === "failed" &&
+                `Transcription failed${transcriptSummary?.error_summary ? `: ${transcriptSummary.error_summary}` : ""}`}
+              {(transcriptStatus === "ready" || (hasTranscript && transcriptStatus === "none")) &&
+                `Transcript ready (${transcriptSummary?.source ?? "local"}${
+                  transcriptSummary?.word_count != null
+                    ? ` · ${formatWordCountShort(transcriptSummary.word_count)}`
+                    : ""
+                })`}
+            </span>
+          )}
+
           {feed && (
             <div className="relative ml-auto">
               <button
@@ -597,6 +707,24 @@ export function ReadingPane({
                       <option value="article">Article (Standard)</option>
                       <option value="digest">Digest / Newsletter</option>
                       <option value="podcast">Podcast Show Notes</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500">Audio Policy</label>
+                    <select
+                      data-testid="quick-feed-audio-mode-select"
+                      value={feed.audio_policy?.mode ?? "on_demand"}
+                      onChange={(e) =>
+                        onMutateFeedField(
+                          feed,
+                          "audio_policy.mode",
+                          e.target.value as AudioPolicyMode,
+                        )
+                      }
+                      className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="on_demand">On demand</option>
+                      <option value="off">Off</option>
                     </select>
                   </div>
                   <div className="flex items-center justify-between">
@@ -1231,6 +1359,12 @@ export function ReadingPane({
             (feed?.content_kind != null && feed.content_kind !== "article") ||
             digestEntries.length > 0 ||
             Boolean(item.enrichment?.digest_teaser_kind);
+          const showTranscriptTab =
+            hasTranscript ||
+            transcriptStatus === "queued" ||
+            transcriptStatus === "downloading" ||
+            transcriptStatus === "transcribing" ||
+            transcriptStatus === "failed";
           return (
             <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
               {showDigestTab && (
@@ -1247,6 +1381,23 @@ export function ReadingPane({
                   Digest
                   {digestEntries.length > 0
                     ? ` (${digestEntries.filter((e) => !e.sponsored).length})`
+                    : ""}
+                </button>
+              )}
+              {showTranscriptTab && (
+                <button
+                  type="button"
+                  data-testid="body-tab-transcript"
+                  onClick={() => setBodyTab("transcript")}
+                  className={`rounded px-2 py-1 font-medium ${
+                    bodyTab === "transcript"
+                      ? "bg-violet-600 text-white"
+                      : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Transcript
+                  {hasTranscript && transcriptSummary?.word_count != null
+                    ? ` (${formatWordCountShort(transcriptSummary.word_count)})`
                     : ""}
                 </button>
               )}
@@ -1304,9 +1455,23 @@ export function ReadingPane({
               feedsById={feedsById}
               isOnline={isOnline}
               researchDisabledGlobally={researchDisabledGlobally}
+              audioEligible={isAudioItem && !audioDisabled}
+              hasTranscript={hasTranscript}
               apiClient={apiClient}
               onSelectItemId={onSelectItemId}
               onSyncAfterOnlineWrite={onSyncAfterOnlineWrite}
+            />
+          )}
+
+          {bodyTab === "transcript" && (
+            <TranscriptTabPanel
+              itemId={item.id}
+              enclosureUrl={item.enclosure_url}
+              summary={transcriptSummary}
+              isOnline={isOnline}
+              apiClient={apiClient}
+              db={db ?? getDefaultDb()}
+              onTranscriptCached={onTranscriptCached}
             />
           )}
 
@@ -1342,6 +1507,14 @@ export function ReadingPane({
             </pre>
           )}
         </div>
+        <ConfirmDialog
+          open={retranscribeConfirmOpen}
+          title="Re-transcribe episode locally?"
+          message="This will download the audio (if not cached) and run local GPU transcription, overriding any existing publisher or local transcript once complete. The current transcript remains visible if re-transcription fails."
+          confirmLabel="Re-transcribe"
+          onConfirm={() => void handleTriggerTranscribe(true)}
+          onCancel={() => setRetranscribeConfirmOpen(false)}
+        />
       </div>
     </main>
   );

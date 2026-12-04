@@ -91,7 +91,8 @@ async def _clean_db_for_integration(
                 sa.text(
                     "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
                     "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
-                    "item_enrichments, item_tags, tags, items, clusters, feeds, categories, "
+                    "item_enrichments, item_tags, tags, item_transcripts, audio_assets, "
+                    "items, clusters, feeds, categories, "
                     "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
                 )
             )
@@ -149,6 +150,24 @@ async def _clean_db_for_integration(
                     "calibration_enabled = TRUE, calibration_max_examples = 6, "
                     "digest_highlight_tier = 4, "
                     "digest_coverage_model_thresholds = '{}'::jsonb, "
+                    "audio_enabled = TRUE, audio_retention_days = 14, "
+                    "audio_cache_max_gb = 20, audio_free_space_floor_gb = 5, "
+                    "audio_max_file_mb = 300, audio_max_duration_minutes = 240, "
+                    "audio_download_stall_seconds = 30, audio_download_wall_seconds = 600, "
+                    "audio_transcribe_wall_seconds = 900, audio_vad_enabled = TRUE, "
+                    "audio_default_language = 'en', "
+                    'audio_analytics_prefixes = \'["chtbl.com/track/", "pdst.fm/e/", '
+                    '"dts.podtrac.com/redirect.mp3/", "dts.podtrac.com/redirect.m4a/", '
+                    '"pscrb.fm/rss/p/", "op3.dev/e/", "chrt.fm/track/", '
+                    '"claritaspod.com/measure/", "tracking.swap.fm/track/"]\'::jsonb, '
+                    "audio_prefer_publisher_transcript = TRUE, "
+                    "audio_publisher_transcript_min_words = 200, "
+                    "audio_transcript_window_pad_seconds = 10, "
+                    "audio_transcript_window_max_words = 900, "
+                    "audio_transcript_max_segments = 5000, "
+                    "audio_transcript_max_chars = 400000, "
+                    "digest_transcript_tiers = FALSE, "
+                    "transcriber_unavailable_since = NULL, transcriber_last_error = NULL, "
                     "updated_at = now() WHERE id = 1"
                 )
             )

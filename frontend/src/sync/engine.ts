@@ -924,11 +924,24 @@ export class SyncEngine {
         const driftMs = computeClockDriftMs(meta.server_now, this.now());
         await this.db.transaction(
           "rw",
-          [this.db.client_meta, this.db.items_base, this.db.items, this.db.bootstrap_meta],
+          [
+            this.db.client_meta,
+            this.db.items_base,
+            this.db.items,
+            this.db.bootstrap_meta,
+            this.db.transcripts,
+          ],
           async () => {
             await lock.assertAndRenewInTx();
+            const staleItemIds = await this.db.items
+              .where("bootstrap_gen")
+              .below(meta.target_gen)
+              .primaryKeys();
             await this.db.items_base.where("bootstrap_gen").below(meta.target_gen).delete();
             await this.db.items.where("bootstrap_gen").below(meta.target_gen).delete();
+            if (staleItemIds.length > 0) {
+              await this.db.transcripts.bulkDelete(staleItemIds);
+            }
             await setSyncMeta(this.db, {
               ...DEFAULT_SYNC_META,
               instance_epoch: meta.page1_epoch,
@@ -1063,6 +1076,7 @@ export class SyncEngine {
           this.db.items_base,
           this.db.items,
           this.db.outbox,
+          this.db.transcripts,
         ],
         async () => {
           await lock.assertAndRenewInTx();
@@ -1096,6 +1110,7 @@ export class SyncEngine {
               if (ch.op === "delete" || !ch.data) {
                 await this.db.items_base.delete(ch.entity_id);
                 await this.db.items.delete(ch.entity_id);
+                await this.db.transcripts.delete(ch.entity_id);
                 deletedItemIds.push(ch.entity_id);
               } else {
                 const itemDto = ch.data as SyncItemDTO;

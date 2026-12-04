@@ -13,6 +13,7 @@ import type {
   OpmlImportResponse,
 } from "../../types/api";
 import type {
+  AudioPolicyMode,
   FeedContentKind,
   FeedMutableField,
   SyncAppSettingsDTO,
@@ -66,6 +67,9 @@ export function FeedManagerView({
   const [newFeedContentKind, setNewFeedContentKind] = useState<FeedContentKind>("article");
   const [newFeedResearchEnabled, setNewFeedResearchEnabled] = useState(false);
   const [newFeedResearchFetchPdfs, setNewFeedResearchFetchPdfs] = useState(false);
+  const [newFeedAudioMode, setNewFeedAudioMode] = useState<AudioPolicyMode>("on_demand");
+  const [newFeedAudioLanguage, setNewFeedAudioLanguage] = useState("");
+  const [newFeedAudioKeepDays, setNewFeedAudioKeepDays] = useState("");
   const [discoverBusy, setDiscoverBusy] = useState(false);
   const [discoveredCandidates, setDiscoveredCandidates] = useState<DiscoveredFeedCandidateDTO[]>(
     [],
@@ -97,6 +101,9 @@ export function FeedManagerView({
   const [editResearchFetchPdfs, setEditResearchFetchPdfs] = useState(false);
   const [editResearchMaxHops, setEditResearchMaxHops] = useState(1);
   const [editResearchGuidance, setEditResearchGuidance] = useState("");
+  const [editAudioMode, setEditAudioMode] = useState<AudioPolicyMode>("on_demand");
+  const [editAudioLanguage, setEditAudioLanguage] = useState("");
+  const [editAudioKeepDays, setEditAudioKeepDays] = useState("");
   const [editInstructions, setEditInstructions] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const [reEnrichStatus, setReEnrichStatus] = useState<string | null>(null);
@@ -174,6 +181,11 @@ export function FeedManagerView({
       typeof feed.research_policy?.max_hops === "number" ? feed.research_policy.max_hops : 1,
     );
     setEditResearchGuidance(feed.research_policy?.guidance ?? "");
+    setEditAudioMode(feed.audio_policy?.mode === "off" ? "off" : "on_demand");
+    setEditAudioLanguage(feed.audio_policy?.language ?? "");
+    setEditAudioKeepDays(
+      feed.audio_policy?.keep_audio_days != null ? String(feed.audio_policy.keep_audio_days) : "",
+    );
     setEditInstructions(feed.curation_instructions);
     setEditError(null);
     setConflictState(null);
@@ -250,6 +262,13 @@ export function FeedManagerView({
       cleanedUrl !== verifiedDiscoveredUrl && looksLikeBareSiteUrl(cleanedUrl);
     try {
       const includeResearchPolicy = newFeedResearchEnabled || newFeedResearchFetchPdfs;
+      const trimmedNewAudioLang = newFeedAudioLanguage.trim();
+      const parsedNewKeepDays =
+        newFeedAudioKeepDays.trim() === "" ? null : Number(newFeedAudioKeepDays.trim());
+      const includeAudioPolicy =
+        newFeedAudioMode !== "on_demand" ||
+        trimmedNewAudioLang.length > 0 ||
+        parsedNewKeepDays !== null;
       await apiClient.createFeed({
         feed_url: cleanedUrl,
         title: newFeedTitle.trim() || null,
@@ -266,12 +285,24 @@ export function FeedManagerView({
               },
             }
           : {}),
+        ...(includeAudioPolicy
+          ? {
+              audio_policy: {
+                mode: newFeedAudioMode,
+                language: trimmedNewAudioLang || null,
+                keep_audio_days: parsedNewKeepDays,
+              },
+            }
+          : {}),
       });
       setNewFeedUrl("");
       setNewFeedTitle("");
       setNewFeedContentKind("article");
       setNewFeedResearchEnabled(false);
       setNewFeedResearchFetchPdfs(false);
+      setNewFeedAudioMode("on_demand");
+      setNewFeedAudioLanguage("");
+      setNewFeedAudioKeepDays("");
       setDiscoveredCandidates([]);
       setVerifiedDiscoveredUrl(null);
       setAddStatus("Feed added and queued for polling.");
@@ -318,10 +349,54 @@ export function FeedManagerView({
     }
   };
 
-  /** Diff-only PATCH (U-21 / D3): sends ONLY fields actually changed by the user! */
+  /** Diff-only PATCH online, or offline outbox mutations for LWW fields when detached (U-21, 1i §8.3). */
   const submitEditPatch = async (overrideVersion?: number, overrideInstructions?: string) => {
-    if (!apiClient || !isOnline || !editingFeed) return;
+    if (!editingFeed) return;
     setEditError(null);
+
+    const origAudioMode: AudioPolicyMode =
+      editingFeed.audio_policy?.mode === "off" ? "off" : "on_demand";
+    const origAudioLang = editingFeed.audio_policy?.language ?? null;
+    const origAudioKeepDays = editingFeed.audio_policy?.keep_audio_days ?? null;
+    const nextAudioLang = editAudioLanguage.trim() || null;
+    const trimmedKeep = editAudioKeepDays.trim();
+    let nextAudioKeepDays: number | null = null;
+    if (trimmedKeep !== "") {
+      const n = Number(trimmedKeep);
+      if (!Number.isInteger(n) || n < 0) {
+        setEditError("Keep audio days must be a non-negative integer or blank to inherit.");
+        return;
+      }
+      nextAudioKeepDays = n;
+    }
+
+    if (!isOnline || !apiClient) {
+      if (!onMutateFeedField) return;
+      const targetCategoryId = editCategoryId || null;
+      if (targetCategoryId !== (editingFeed.category_id ?? null)) {
+        onMutateFeedField(editingFeed, "category_id", targetCategoryId);
+      }
+      if (editContentKind !== (editingFeed.content_kind ?? "article")) {
+        onMutateFeedField(editingFeed, "content_kind", editContentKind);
+      }
+      if (editResearchEnabled !== Boolean(editingFeed.research_policy?.enabled)) {
+        onMutateFeedField(editingFeed, "research_policy.enabled", editResearchEnabled);
+      }
+      if (editResearchFetchPdfs !== Boolean(editingFeed.research_policy?.fetch_pdfs)) {
+        onMutateFeedField(editingFeed, "research_policy.fetch_pdfs", editResearchFetchPdfs);
+      }
+      if (editAudioMode !== origAudioMode) {
+        onMutateFeedField(editingFeed, "audio_policy.mode", editAudioMode);
+      }
+      if (nextAudioLang !== origAudioLang) {
+        onMutateFeedField(editingFeed, "audio_policy.language", nextAudioLang);
+      }
+      if (nextAudioKeepDays !== origAudioKeepDays) {
+        onMutateFeedField(editingFeed, "audio_policy.keep_audio_days", nextAudioKeepDays);
+      }
+      setEditingFeed(null);
+      return;
+    }
 
     const patch: FeedUpdateRequest = {};
     const cleanedEditUrl = cleanPastedFeedUrl(editUrl);
@@ -358,6 +433,18 @@ export function FeedManagerView({
         fetch_pdfs: editResearchFetchPdfs,
         max_hops: editResearchMaxHops,
         guidance: editResearchGuidance,
+      };
+    }
+
+    if (
+      editAudioMode !== origAudioMode ||
+      nextAudioLang !== origAudioLang ||
+      nextAudioKeepDays !== origAudioKeepDays
+    ) {
+      patch.audio_policy = {
+        mode: editAudioMode,
+        language: nextAudioLang,
+        keep_audio_days: nextAudioKeepDays,
       };
     }
 
@@ -702,6 +789,48 @@ export function FeedManagerView({
                   Fetch &amp; parse linked PDFs
                 </label>
               </div>
+              <div
+                data-testid="add-feed-audio-policy"
+                className="space-y-1.5 rounded border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/60"
+              >
+                <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Audio &amp; Transcript Policy
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <select
+                    aria-label="Audio policy mode"
+                    data-testid="add-feed-audio-mode"
+                    disabled={!isOnline}
+                    value={newFeedAudioMode}
+                    onChange={(e) => setNewFeedAudioMode(e.target.value as AudioPolicyMode)}
+                    className="rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="on_demand">On demand</option>
+                    <option value="off">Off</option>
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="Audio language override"
+                    data-testid="add-feed-audio-language"
+                    disabled={!isOnline}
+                    value={newFeedAudioLanguage}
+                    onChange={(e) => setNewFeedAudioLanguage(e.target.value)}
+                    placeholder="Lang (inherit / en / auto)"
+                    className="rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    aria-label="Keep audio days override"
+                    data-testid="add-feed-audio-keep-days"
+                    disabled={!isOnline}
+                    value={newFeedAudioKeepDays}
+                    onChange={(e) => setNewFeedAudioKeepDays(e.target.value)}
+                    placeholder="Keep days (inherit)"
+                    className="rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
               <button
                 type="submit"
                 disabled={!isOnline}
@@ -989,7 +1118,6 @@ export function FeedManagerView({
                           <button
                             type="button"
                             data-testid={`edit-feed-btn-${feed.id}`}
-                            disabled={!isOnline}
                             onClick={() => openEdit(feed)}
                             className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
                           >
@@ -1193,6 +1321,76 @@ export function FeedManagerView({
                         {reprocessDigestMsg}
                       </p>
                     )}
+                  </div>
+                  <div
+                    data-testid="edit-feed-audio-policy-section"
+                    className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-700 dark:text-slate-200">
+                        Audio &amp; Transcript Policy
+                      </span>
+                      {!isOnline && (
+                        <span className="text-[10px] text-amber-700 dark:text-amber-300">
+                          Offline edits queue to sync outbox
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label
+                          htmlFor="edit-feed-audio-mode"
+                          className="block text-[11px] text-slate-500"
+                        >
+                          Mode
+                        </label>
+                        <select
+                          id="edit-feed-audio-mode"
+                          data-testid="edit-feed-audio-mode"
+                          value={editAudioMode}
+                          onChange={(e) => setEditAudioMode(e.target.value as AudioPolicyMode)}
+                          className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                        >
+                          <option value="on_demand">On demand</option>
+                          <option value="off">Off</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-feed-audio-language"
+                          className="block text-[11px] text-slate-500"
+                        >
+                          Language override
+                        </label>
+                        <input
+                          id="edit-feed-audio-language"
+                          data-testid="edit-feed-audio-language"
+                          type="text"
+                          value={editAudioLanguage}
+                          onChange={(e) => setEditAudioLanguage(e.target.value)}
+                          placeholder="Inherit default"
+                          className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-feed-audio-keep-days"
+                          className="block text-[11px] text-slate-500"
+                        >
+                          Keep audio days
+                        </label>
+                        <input
+                          id="edit-feed-audio-keep-days"
+                          data-testid="edit-feed-audio-keep-days"
+                          type="number"
+                          min={0}
+                          value={editAudioKeepDays}
+                          onChange={(e) => setEditAudioKeepDays(e.target.value)}
+                          placeholder="Inherit default"
+                          className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </div>
+                    </div>
                   </div>
                   <div
                     data-testid="edit-feed-research-policy-section"

@@ -20,6 +20,8 @@ import type {
 } from "../types/api";
 import { parseSearchQuery } from "./queryParser";
 
+export const MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS = 100_000;
+
 interface IndexedDoc {
   id: string;
   title: string;
@@ -31,6 +33,7 @@ interface IndexedDoc {
   takeaways_text: string;
   research_source_titles: string;
   lead_excerpt: string;
+  transcript_text: string;
 }
 
 export interface LocalSearchFilters {
@@ -43,6 +46,7 @@ export interface LocalSearchFilters {
   tag?: string | null;
   depth?: string | null;
   min_tier?: number | null;
+  has_transcript?: boolean | null;
   date_from?: string | null;
   date_to?: string | null;
   sort?: "relevance" | "newest";
@@ -78,7 +82,14 @@ function collectResearchSourceTitles(item: LocalItemRecord): string {
   return titles.join(" ");
 }
 
-function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
+function capTranscriptText(raw: string | undefined | null): string {
+  if (!raw) return "";
+  return raw.length > MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS
+    ? raw.slice(0, MAX_CLIENT_SEARCH_TRANSCRIPT_CHARS)
+    : raw;
+}
+
+function toIndexedDoc(item: LocalItemRecord, transcriptText = ""): IndexedDoc {
   const enriched = isItemEnriched(item);
   return {
     id: item.id,
@@ -91,6 +102,7 @@ function toIndexedDoc(item: LocalItemRecord): IndexedDoc {
     takeaways_text: enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
     research_source_titles: collectResearchSourceTitles(item),
     lead_excerpt: item.lead_excerpt ?? "",
+    transcript_text: capTranscriptText(transcriptText),
   };
 }
 
@@ -122,6 +134,7 @@ function toSearchItemDTO(item: LocalItemRecord): SearchItemDTO {
     tags: item.tags,
     research_sources: item.research_sources,
     user_feedback: item.user_feedback,
+    transcript: item.transcript ?? null,
     updated_at: item.updated_at,
   };
 }
@@ -232,6 +245,12 @@ function itemMatchesFacets(item: LocalItemRecord, filters: LocalSearchFilters): 
       return false;
     }
   }
+  if (filters.has_transcript !== undefined && filters.has_transcript !== null) {
+    const hasTr = Boolean(item.transcript?.has_transcript);
+    if (hasTr !== filters.has_transcript) {
+      return false;
+    }
+  }
   if (filters.date_from && item.effective_date < filters.date_from) {
     return false;
   }
@@ -241,7 +260,7 @@ function itemMatchesFacets(item: LocalItemRecord, filters: LocalSearchFilters): 
   return true;
 }
 
-function combinedSearchableLower(item: LocalItemRecord): string {
+function combinedSearchableLower(item: LocalItemRecord, transcriptText = ""): string {
   const enriched = isItemEnriched(item);
   return [
     item.title,
@@ -253,6 +272,7 @@ function combinedSearchableLower(item: LocalItemRecord): string {
     enriched ? (item.enrichment?.takeaways ?? []).join(" ") : "",
     collectResearchSourceTitles(item),
     item.lead_excerpt ?? "",
+    transcriptText,
   ]
     .join(" ")
     .replace(/\s+/g, " ")
@@ -262,6 +282,7 @@ function combinedSearchableLower(item: LocalItemRecord): string {
 export class LocalSearchIndex {
   private mini: MiniSearch<IndexedDoc>;
   private itemsById = new Map<string, LocalItemRecord>();
+  private transcriptsById = new Map<string, string>();
 
   constructor() {
     this.mini = this.createMiniSearch();
@@ -279,6 +300,7 @@ export class LocalSearchIndex {
         "takeaways_text",
         "research_source_titles",
         "lead_excerpt",
+        "transcript_text",
       ],
       storeFields: [],
       searchOptions: {
@@ -292,6 +314,7 @@ export class LocalSearchIndex {
           takeaways_text: 1.5,
           research_source_titles: 1.5,
           lead_excerpt: 1.0,
+          transcript_text: 0.8,
         },
         prefix: true,
         combineWith: "AND",
@@ -303,32 +326,68 @@ export class LocalSearchIndex {
     return this.itemsById.size;
   }
 
-  rebuild(items: readonly LocalItemRecord[]): void {
+  get cachedTranscriptCount(): number {
+    return this.transcriptsById.size;
+  }
+
+  rebuild(items: readonly LocalItemRecord[], transcriptTexts?: ReadonlyMap<string, string>): void {
     this.mini = this.createMiniSearch();
     this.itemsById.clear();
+    this.transcriptsById.clear();
     const docs: IndexedDoc[] = [];
     for (const item of items) {
       this.itemsById.set(item.id, item);
-      docs.push(toIndexedDoc(item));
+      const rawTr = transcriptTexts?.get(item.id);
+      const capped = capTranscriptText(rawTr);
+      if (capped) {
+        this.transcriptsById.set(item.id, capped);
+      }
+      docs.push(toIndexedDoc(item, capped));
     }
     if (docs.length > 0) {
       this.mini.addAll(docs);
     }
   }
 
-  upsert(item: LocalItemRecord): void {
+  upsert(item: LocalItemRecord, transcriptText?: string): void {
+    let tr = this.transcriptsById.get(item.id) ?? "";
+    if (transcriptText !== undefined) {
+      tr = capTranscriptText(transcriptText);
+      if (tr) {
+        this.transcriptsById.set(item.id, tr);
+      } else {
+        this.transcriptsById.delete(item.id);
+      }
+    }
+    const doc = toIndexedDoc(item, tr);
     if (this.itemsById.has(item.id)) {
-      this.mini.replace(toIndexedDoc(item));
+      this.mini.replace(doc);
     } else {
-      this.mini.add(toIndexedDoc(item));
+      this.mini.add(doc);
     }
     this.itemsById.set(item.id, item);
   }
 
+  setTranscriptText(itemId: string, plainText: string | null): void {
+    const id = itemId.toLowerCase();
+    const capped = capTranscriptText(plainText);
+    if (capped) {
+      this.transcriptsById.set(id, capped);
+    } else {
+      this.transcriptsById.delete(id);
+    }
+    const item = this.itemsById.get(id);
+    if (item) {
+      this.mini.replace(toIndexedDoc(item, capped));
+    }
+  }
+
   discard(itemId: string): void {
-    if (this.itemsById.has(itemId)) {
-      this.mini.discard(itemId);
-      this.itemsById.delete(itemId);
+    const id = itemId.toLowerCase();
+    this.transcriptsById.delete(id);
+    if (this.itemsById.has(id)) {
+      this.mini.discard(id);
+      this.itemsById.delete(id);
     }
   }
 
@@ -366,7 +425,7 @@ export class LocalSearchIndex {
         if (!item || !itemMatchesFacets(item, filters)) {
           continue;
         }
-        const hay = combinedSearchableLower(item);
+        const hay = combinedSearchableLower(item, this.transcriptsById.get(item.id) ?? "");
         if (parsed.positivePhrases.some((p) => !hay.includes(p))) {
           continue;
         }
@@ -406,6 +465,7 @@ export class LocalSearchIndex {
           isItemEnriched(item) ? item.enrichment?.tldr : null,
           collectResearchSourceTitles(item),
           item.title,
+          this.transcriptsById.get(item.id) ?? null,
         ];
         for (const candidate of snippetCandidates) {
           if (!candidate) continue;

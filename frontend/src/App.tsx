@@ -98,6 +98,8 @@ export function App() {
   }, []);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [hasTranscriptFilter, setHasTranscriptFilter] = useState<boolean | null>(null);
+  const [cachedTranscriptCount, setCachedTranscriptCount] = useState(0);
   const [localSearchForced, setLocalSearchForced] = useState(false);
   const [archiveResults, setArchiveResults] = useState<SearchResultDTO[]>([]);
   const [archivePreviewItem, setArchivePreviewItem] = useState<SyncItemDTO | null>(null);
@@ -209,8 +211,11 @@ export function App() {
         }
       },
       onFullReindex: async () => {
-        const all = await db.items.toArray();
-        searchIndexRef.current?.rebuild(all);
+        const [all, allTrs] = await Promise.all([db.items.toArray(), db.transcripts.toArray()]);
+        const trMap = new Map<string, string>();
+        for (const tr of allTrs) trMap.set(tr.item_id, tr.plain_text);
+        searchIndexRef.current?.rebuild(all, trMap);
+        setCachedTranscriptCount(searchIndexRef.current?.cachedTranscriptCount ?? 0);
       },
       onArchiveMutationResolved: handleArchiveResolved,
     });
@@ -222,7 +227,12 @@ export function App() {
   useEffect(() => {
     const unsub = engine.subscribe(setEngineSnap);
     attachVersionChangeHandler(db, () => setSchemaUpgradeRequired(true));
-    void db.items.toArray().then((all) => searchIndexRef.current?.rebuild(all));
+    void Promise.all([db.items.toArray(), db.transcripts.toArray()]).then(([all, allTrs]) => {
+      const trMap = new Map<string, string>();
+      for (const tr of allTrs) trMap.set(tr.item_id, tr.plain_text);
+      searchIndexRef.current?.rebuild(all, trMap);
+      setCachedTranscriptCount(searchIndexRef.current?.cachedTranscriptCount ?? 0);
+    });
     void engine.start();
     void registerServiceWorker((applyFn) => setSwUpdateFn(() => applyFn));
 
@@ -305,10 +315,23 @@ export function App() {
     };
   }, [items, unsubscribedFeedIds]);
 
-  const isSearchActive = searchQuery.trim().length > 0;
+  const isSearchActive = searchQuery.trim().length > 0 || hasTranscriptFilter !== null;
   const isExpiredArchiveView = scope.kind === "smart" && scope.smart === "expired";
 
   const useLocalSearch = !isOnline || localSearchForced;
+
+  const handleTranscriptCached = useCallback(
+    (itemId: string, plainText: string, evictedIds: string[]) => {
+      const idx = searchIndexRef.current;
+      if (!idx) return;
+      for (const eid of evictedIds) {
+        idx.setTranscriptText(eid, null);
+      }
+      idx.setTranscriptText(itemId, plainText);
+      setCachedTranscriptCount(idx.cachedTranscriptCount);
+    },
+    [],
+  );
 
   // Detached / forced local MiniSearch effect (re-runs when local cached items change)
   useEffect(() => {
@@ -323,7 +346,7 @@ export function App() {
         return;
       }
       const res = searchIndex.search({
-        q: isSearchActive ? searchQuery : "",
+        q: searchQuery.trim() ? searchQuery : "",
         state: isExpiredArchiveView ? "expired" : null,
         feed_id: scope.kind === "feed" ? scope.feedId : null,
         category_id: scope.kind === "category" ? scope.categoryId : null,
@@ -331,7 +354,8 @@ export function App() {
         tag: tagFilter,
         depth: depthFilter,
         min_tier: tierFilter,
-        sort: isSearchActive ? "relevance" : "newest",
+        has_transcript: hasTranscriptFilter,
+        sort: searchQuery.trim() ? "relevance" : "newest",
         limit: 100,
       });
       setArchiveResults(res.results);
@@ -349,9 +373,11 @@ export function App() {
   }, [
     depthFilter,
     feedCategoryMap,
+    hasTranscriptFilter,
     isExpiredArchiveView,
     isSearchActive,
     items,
+    cachedTranscriptCount,
     scope,
     searchQuery,
     tagFilter,
@@ -376,14 +402,15 @@ export function App() {
     const timer = window.setTimeout(() => {
       void apiClient
         .searchArchive({
-          q: isSearchActive ? searchQuery : null,
+          q: searchQuery.trim() ? searchQuery : null,
           state: isExpiredArchiveView ? "expired" : null,
           feed_id: scope.kind === "feed" ? scope.feedId : null,
           category_id: scope.kind === "category" ? scope.categoryId : null,
           tag: tagFilter,
           depth: depthFilter,
           min_tier: tierFilter,
-          sort: isSearchActive ? "relevance" : "newest",
+          has_transcript: hasTranscriptFilter,
+          sort: searchQuery.trim() ? "relevance" : "newest",
           limit: 50,
         })
         .then((res) => {
@@ -414,6 +441,7 @@ export function App() {
   }, [
     apiClient,
     depthFilter,
+    hasTranscriptFilter,
     isExpiredArchiveView,
     isSearchActive,
     scope,
@@ -974,6 +1002,13 @@ export function App() {
             onDepthFilterChange={setDepthFilter}
             tagFilter={tagFilter}
             onTagFilterChange={handleTagFilterChange}
+            hasTranscriptFilter={hasTranscriptFilter}
+            onHasTranscriptFilterChange={setHasTranscriptFilter}
+            detachedTranscriptNotice={
+              !isOnline
+                ? `Detached: transcript search covers only transcripts you have already opened (${cachedTranscriptCount} cached).`
+                : null
+            }
             hasEnrichedItems={hasEnrichedItems}
             showReadStateFilter={scope.kind === "category" || scope.kind === "feed"}
             readStateFilter={uiPrefs.scope_read_filter}
@@ -1017,6 +1052,8 @@ export function App() {
             evictedItemNotice={evictedItemNotice}
             onDismissEvictedNotice={() => setEvictedItemNotice(null)}
             onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
+            db={db}
+            onTranscriptCached={handleTranscriptCached}
           />
         </div>
       )}

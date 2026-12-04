@@ -28,6 +28,7 @@ from smartrss.db.models import (
     Item,
     ItemEnrichment,
     ItemTag,
+    ItemTranscript,
     Job,
     PipelineRun,
     ResearchSource,
@@ -73,7 +74,8 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 await conn.execute(
                     sa.text(
                         "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
-                        "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
+                        "feedback_events, research_sources, item_transcripts, audio_assets, "
+                        "item_embeddings, cluster_exclusions, "
                         "item_enrichments, item_tags, tags, items, clusters, feeds, categories, "
                         "sync_changes, pairing_codes, devices RESTART IDENTITY CASCADE"
                     )
@@ -121,6 +123,24 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                         "calibration_enabled = TRUE, calibration_max_examples = 6, "
                         "digest_highlight_tier = 4, "
                         "digest_coverage_model_thresholds = '{}'::jsonb, "
+                        "audio_enabled = TRUE, audio_retention_days = 14, "
+                        "audio_cache_max_gb = 20, audio_free_space_floor_gb = 5, "
+                        "audio_max_file_mb = 300, audio_max_duration_minutes = 240, "
+                        "audio_download_stall_seconds = 30, audio_download_wall_seconds = 600, "
+                        "audio_transcribe_wall_seconds = 900, audio_vad_enabled = TRUE, "
+                        "audio_default_language = 'en', "
+                        'audio_analytics_prefixes = \'["chtbl.com/track/", "pdst.fm/e/", '
+                        '"dts.podtrac.com/redirect.mp3/", "dts.podtrac.com/redirect.m4a/", '
+                        '"pscrb.fm/rss/p/", "op3.dev/e/", "chrt.fm/track/", '
+                        '"claritaspod.com/measure/", "tracking.swap.fm/track/"]\'::jsonb, '
+                        "audio_prefer_publisher_transcript = TRUE, "
+                        "audio_publisher_transcript_min_words = 200, "
+                        "audio_transcript_window_pad_seconds = 10, "
+                        "audio_transcript_window_max_words = 900, "
+                        "audio_transcript_max_segments = 5000, "
+                        "audio_transcript_max_chars = 400000, "
+                        "digest_transcript_tiers = FALSE, "
+                        "transcriber_unavailable_since = NULL, transcriber_last_error = NULL, "
                         "updated_at = now() WHERE id = 1"
                     )
                 )
@@ -733,6 +753,139 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
                 out["teaser_item_id"] = str(teaser_item.id)
                 out["suggested_item_id"] = str(suggested_item.id)
 
+            if getattr(args, "audio_fixtures", False):
+                feed_podcast = Feed(
+                    id=uuid.uuid4(),
+                    category_id=cat_tech.id,
+                    feed_url="https://pod.example.net/feed.xml",
+                    site_url="https://pod.example.net",
+                    title="Kernel Sandbox Podcast",
+                    status="active",
+                    health_state="healthy",
+                    poll_interval_minutes=60,
+                    last_fetched_at=now - timedelta(minutes=2),
+                    last_success_at=now - timedelta(minutes=2),
+                    curation_instructions="Focus on Linux security and systems.",
+                    content_kind="podcast",
+                    audio_policy={"mode": "on_demand", "language": None, "keep_audio_days": None},
+                    config_version=1,
+                )
+                session.add(feed_podcast)
+                await session.flush()
+                events.append(SyncEvent("feed", feed_podcast.id, "upsert"))
+
+                pod_ep_ts = now - timedelta(seconds=20)
+                pod_item = Item(
+                    id=uuid.uuid4(),
+                    feed_id=feed_podcast.id,
+                    guid="pod-ep-42-guid",
+                    raw_url="https://pod.example.net/ep-42",
+                    canonical_url="https://pod.example.net/ep-42",
+                    title="Ep 42: Linux Seccomp & Audio Pipelines",
+                    author="Host & Guest",
+                    published_at=pod_ep_ts,
+                    fetched_at=pod_ep_ts,
+                    raw_summary="<p>Short show notes for Ep 42.</p>",
+                    extracted_text="Short show notes for Ep 42.",
+                    extraction_status="ok",
+                    enclosure_url="https://cdn.example.net/ep42.mp3",
+                    enclosure_type="audio/mpeg",
+                    transcript_status="none",
+                    state="unread",
+                    is_starred=False,
+                    read_state_updated_at=pod_ep_ts,
+                    starred_updated_at=pod_ep_ts,
+                )
+                pod_uncached_ts = now - timedelta(seconds=25)
+                pod_uncached = Item(
+                    id=uuid.uuid4(),
+                    feed_id=feed_podcast.id,
+                    guid="pod-ep-43-guid",
+                    raw_url="https://pod.example.net/ep-43",
+                    canonical_url="https://pod.example.net/ep-43",
+                    title="Ep 43: Uncached Server Transcript",
+                    author="Host",
+                    published_at=pod_uncached_ts,
+                    fetched_at=pod_uncached_ts,
+                    raw_summary="<p>Show notes for Ep 43.</p>",
+                    extracted_text="Show notes for Ep 43.",
+                    extraction_status="ok",
+                    enclosure_url="https://cdn.example.net/ep43.mp3",
+                    enclosure_type="audio/mpeg",
+                    transcript_status="ready",
+                    state="unread",
+                    is_starred=False,
+                    read_state_updated_at=pod_uncached_ts,
+                    starred_updated_at=pod_uncached_ts,
+                )
+                session.add_all([pod_item, pod_uncached])
+                await session.flush()
+                items_to_add.extend([pod_item, pod_uncached])
+
+                session.add(
+                    ItemEnrichment(
+                        item_id=pod_item.id,
+                        model_name="qwen3.5:35b-a3b-q8_0-ctx256k",
+                        status="completed",
+                        tldr="Episode covering Linux seccomp BPF isolation.",
+                        takeaways=["Seccomp blocks TCP and io_uring in media subprocesses."],
+                        depth_type="discussion",
+                        relevance_tier=5,
+                        relevance_rationale="Core systems security.",
+                        digest_entries=[
+                            {
+                                "entry_id": "e_spoken",
+                                "ordinal": 0,
+                                "section": "Topics",
+                                "headline": "Zero-link spoken topic on seccomp BPF",
+                                "source_excerpt": "Brief chapter note.",
+                                "gist": "Discusses seccomp BPF syscall filtering.",
+                                "relevance_tier": 5,
+                                "relevance_rationale": "High relevance.",
+                                "links": [],
+                                "timestamp_start_s": 65,
+                                "sponsored": False,
+                                "gist_source": "show_notes",
+                                "research_context": None,
+                                "covered_by_item_ids": [],
+                            }
+                        ],
+                        digest_teaser_kind=None,
+                        is_current=True,
+                    )
+                )
+                uncached_text = "Uncached episode discussing eBPF ring buffers cleanly."
+                session.add(
+                    ItemTranscript(
+                        id=uuid.uuid4(),
+                        item_id=pod_uncached.id,
+                        source="local",
+                        engine="whisper.cpp",
+                        model="large-v3-turbo-q8_0",
+                        language="en",
+                        audio_duration_s=900,
+                        word_count=len(uncached_text.split()),
+                        char_count=len(uncached_text),
+                        segment_count=1,
+                        text=uncached_text,
+                        segments=[
+                            {
+                                "start_ms": 0,
+                                "end_ms": 5000,
+                                "text": uncached_text,
+                                "speaker": "Host",
+                            }
+                        ],
+                        quality_flags=[],
+                        is_current=True,
+                        created_at=now,
+                    )
+                )
+                await session.flush()
+                out["podcast_feed_id"] = str(feed_podcast.id)
+                out["podcast_item_id"] = str(pod_item.id)
+                out["podcast_uncached_item_id"] = str(pod_uncached.id)
+
             for item in items_to_add:
                 events.append(SyncEvent("item", item.id, "upsert"))
 
@@ -947,6 +1100,7 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
                         "is_starred": i.is_starred,
                         "title": i.title,
                         "cluster_id": str(i.cluster_id) if i.cluster_id else None,
+                        "transcript_status": i.transcript_status,
                     }
                     for i in items
                 },
@@ -961,6 +1115,7 @@ async def cmd_query_state(_args: argparse.Namespace) -> dict[str, Any]:
                         "suggested_content_kind": f.suggested_content_kind,
                         "content_kind_suggestion_dismissed": f.content_kind_suggestion_dismissed,
                         "research_policy": dict(f.research_policy or {}),
+                        "audio_policy": dict(f.audio_policy or {}),
                     }
                     for f in feeds
                 },
@@ -1076,6 +1231,79 @@ async def cmd_complete_entry_dig_deeper(args: argparse.Namespace) -> dict[str, A
         await engine.dispose()
 
 
+async def cmd_complete_transcription(args: argparse.Namespace) -> dict[str, Any]:
+    """Simulate worker completing transcription + digest entry grounding for an E2E episode."""
+    engine = build_engine(get_db_url(), strict_sync_guard=True)
+    factory = build_sessionmaker(engine, strict_sync_guard=True)
+    try:
+        item_uuid = uuid.UUID(args.item_id)
+        now = datetime.now(UTC)
+        async with factory() as session:
+            item = await session.get(Item, item_uuid)
+            if item is None:
+                raise RuntimeError(f"Item not found: {item_uuid}")
+            # Mark prior transcripts non-current via ORM (respects strict_sync_guard)
+            existing_trs = (
+                await session.execute(
+                    sa.select(ItemTranscript).where(
+                        ItemTranscript.item_id == item_uuid,
+                        ItemTranscript.is_current.is_(True),
+                    )
+                )
+            ).scalars().all()
+            for old_tr in existing_trs:
+                old_tr.is_current = False
+            await session.flush()
+            seg0 = "Welcome to <script>window.__xssTranscript=1</script> kernel sandboxing."
+            seg1 = "Deep dive into unique_spoken_sandboxing_term and io_uring seccomp BPF filters."
+            full_txt = f"{seg0} {seg1}"
+            session.add(
+                ItemTranscript(
+                    id=uuid.uuid4(),
+                    item_id=item_uuid,
+                    source="local",
+                    engine="whisper.cpp",
+                    model="large-v3-turbo-q8_0",
+                    language="en",
+                    audio_duration_s=1200,
+                    word_count=len(full_txt.split()),
+                    char_count=len(full_txt),
+                    segment_count=2,
+                    text=full_txt,
+                    segments=[
+                        {"start_ms": 0, "end_ms": 5000, "text": seg0, "speaker": "Host"},
+                        {"start_ms": 65000, "end_ms": 72000, "text": seg1, "speaker": "Guest"},
+                    ],
+                    quality_flags=[],
+                    is_current=True,
+                    created_at=now,
+                )
+            )
+            item.transcript_status = "ready"
+            item.transcript_error = None
+            enr = (
+                await session.execute(
+                    sa.select(ItemEnrichment).where(
+                        ItemEnrichment.item_id == item_uuid,
+                        ItemEnrichment.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none()
+            if enr is not None and enr.digest_entries:
+                cloned = [dict(e) for e in enr.digest_entries]
+                cloned[0]["gist_source"] = "transcript"
+                cloned[0]["research_context"] = (
+                    "Grounded from episode transcript: seccomp BPF blocks TCP and io_uring."
+                )
+                enr.digest_entries = cloned
+            await sync_log.record(session, [SyncEvent("item", item_uuid, "upsert")])
+            await session.commit()
+        await reindex_all_items(factory)
+        return {"ok": True}
+    finally:
+        await engine.dispose()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E backend helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1089,6 +1317,7 @@ def main() -> int:
     p_seed.add_argument("--cluster-fixtures", action="store_true")
     p_seed.add_argument("--research-fixtures", action="store_true")
     p_seed.add_argument("--digest-fixtures", action="store_true")
+    p_seed.add_argument("--audio-fixtures", action="store_true")
 
     p_pair = sub.add_parser("pair-code")
     p_pair.add_argument("--name", default="Second Device")
@@ -1111,6 +1340,9 @@ def main() -> int:
     p_dd.add_argument("--source-url", default="https://storage.example.org/nvme-paper")
     p_dd.add_argument("--source-title", default="NVMe Zero-Copy Paper")
 
+    p_tr = sub.add_parser("complete-transcription")
+    p_tr.add_argument("item_id")
+
     sub.add_parser("query-state")
 
     args = parser.parse_args()
@@ -1121,6 +1353,7 @@ def main() -> int:
         "bump-feed-version": cmd_bump_feed_version,
         "bump-interest-profile": cmd_bump_interest_profile,
         "complete-entry-dig-deeper": cmd_complete_entry_dig_deeper,
+        "complete-transcription": cmd_complete_transcription,
         "query-state": cmd_query_state,
     }
     res = asyncio.run(handlers[args.cmd](args))

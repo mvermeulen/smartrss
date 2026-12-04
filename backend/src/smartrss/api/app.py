@@ -25,6 +25,7 @@ from smartrss.api.routes import (
     system,
 )
 from smartrss.api.routes import settings as settings_routes
+from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.config import Settings, get_settings
 from smartrss.db.engine import build_engine, build_sessionmaker
 from smartrss.db.schema_version import DEFAULT_SCHEMA_CACHE_SECONDS, SchemaVersionChecker
@@ -49,6 +50,7 @@ def create_app(
     safe_http_client: SafeHttpClient | None = None,
     pair_rate_limiter: GlobalSlidingWindowRateLimiter | None = None,
     llm_adapter: LLMAdapter | None = None,
+    transcriber_adapter: TranscriberAdapter | None = None,
     schema_checker: SchemaVersionChecker | None = None,
     schema_cache_seconds: float = DEFAULT_SCHEMA_CACHE_SECONDS,
 ) -> FastAPI:
@@ -72,6 +74,8 @@ def create_app(
     )
     owns_adapter = llm_adapter is None
     app_llm_adapter = llm_adapter or LLMAdapter(cfg)
+    owns_transcriber = transcriber_adapter is None
+    app_transcriber_adapter = transcriber_adapter or TranscriberAdapter(cfg)
     app_schema_checker = schema_checker or SchemaVersionChecker(cache_seconds=schema_cache_seconds)
     app_ssrf_policy = ssrf_policy or SSRFPolicy(extra_blocked_cidrs=cfg.ssrf_blocked_cidrs)
     owns_http = safe_http_client is None
@@ -87,6 +91,8 @@ def create_app(
                 await app.state.safe_http_client.aclose()
             if owns_adapter:
                 await app.state.llm_adapter.aclose()
+            if owns_transcriber:
+                await app.state.transcriber_adapter.aclose()
             if owns_engine:
                 await app.state.engine.dispose()
 
@@ -103,6 +109,7 @@ def create_app(
     app.state.safe_http_client = app_http_client
     app.state.pair_rate_limiter = pair_rate_limiter or GlobalSlidingWindowRateLimiter()
     app.state.llm_adapter = app_llm_adapter
+    app.state.transcriber_adapter = app_transcriber_adapter
     app.state.schema_checker = app_schema_checker
 
     # Middleware registration (LAST added runs FIRST on incoming requests):

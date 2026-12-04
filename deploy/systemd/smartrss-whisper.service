@@ -1,0 +1,34 @@
+# SmartRSS Host-Native whisper.cpp Transcriber Service (Milestone 1i, ADR 0007, NFR-SEC-05, NFR-OPS-03)
+# Pinned whisper.cpp commit: 2747e205 (mev_ryzen495, base 19788774)
+# Security invariants:
+#   - Binds strictly to Docker bridge gateway (172.17.0.1:8178), NEVER 0.0.0.0.
+#   - Passes --public pointing at an empty mode-0700 directory so examples/server/public is never served.
+#   - Explicitly omits --convert (worker decodes audio in a seccomp-isolated subprocess).
+#   - Note: whisper-server has NO built-in HTTP authentication; network binding / host firewall is the
+#     primary control protecting /load. TRANSCRIBER_API_KEY applies only behind a user reverse proxy.
+#   - Restart=on-failure + RestartSec=5 recovers both from /load exit(1) and boot before docker0 exists.
+
+[Unit]
+Description=SmartRSS Host-Native whisper-server Transcriber (Docker bridge only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/smartrss-whisper/whisper.env
+Environment=WHISPER_SERVER_BIN=%h/source/whisper.cpp/build-rocm/bin/whisper-server
+Environment=WHISPER_HOST=172.17.0.1
+Environment=WHISPER_PORT=8178
+Environment=WHISPER_THREADS=8
+Environment=WHISPER_MODEL=%h/source/whisper.cpp/models/ggml-large-v3-turbo-q8_0.bin
+Environment=WHISPER_VAD_MODEL=%h/source/whisper.cpp/models/ggml-silero-v6.2.0.bin
+Environment=WHISPER_PUBLIC_DIR=%h/.local/share/smartrss/whisper-empty
+ExecStartPre=/bin/mkdir -p -m 0700 ${WHISPER_PUBLIC_DIR}
+ExecStart=${WHISPER_SERVER_BIN} --host ${WHISPER_HOST} --port ${WHISPER_PORT} --public ${WHISPER_PUBLIC_DIR} --model ${WHISPER_MODEL} --vad-model ${WHISPER_VAD_MODEL} -t ${WHISPER_THREADS}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

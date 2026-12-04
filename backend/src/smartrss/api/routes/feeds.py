@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smartrss.api.deps import (
@@ -39,7 +39,9 @@ from smartrss.api.schemas import (
     ResearchRecentFeedRequest,
     ResearchRecentFeedResponse,
 )
+from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
 from smartrss.db.models import (
+    DEFAULT_AUDIO_POLICY,
     AppSettings,
     Category,
     Device,
@@ -49,6 +51,7 @@ from smartrss.db.models import (
     ResearchSource,
 )
 from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.domain.audio import AudioPolicyValidationError, normalize_audio_policy
 from smartrss.domain.feedback import (
     FeedInstructionsBudgetExceededError,
     validate_feed_instructions_budget,
@@ -69,6 +72,7 @@ from smartrss.feedback.service import (
     load_active_feed_instructions,
     maybe_record_fetch_pdfs_audit,
     promote_feed_instructions,
+    record_audio_policy_audit,
 )
 from smartrss.feeds.discovery import FeedDiscoveryUnreachableError, discover_feeds
 from smartrss.feeds.service import (
@@ -79,6 +83,7 @@ from smartrss.feeds.service import (
     export_opml_xml,
     import_opml_subscriptions,
     list_feeds_query,
+    stamp_audio_policy_fields,
     stamp_online_lww,
     stamp_research_policy_fields,
     validate_feed_url,
@@ -235,6 +240,7 @@ async def discover_feeds_endpoint(
 @router.post("", response_model=FeedResponse, status_code=status.HTTP_201_CREATED)
 async def create_feed(
     body: FeedCreateRequest,
+    request: Request,
     device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
     ssrf_policy: SSRFPolicy = Depends(get_ssrf_policy),
@@ -299,9 +305,13 @@ async def create_feed(
             research_policy=(
                 body.research_policy.model_dump() if body.research_policy is not None else None
             ),
+            audio_policy=(
+                body.audio_policy.model_dump() if body.audio_policy is not None else None
+            ),
             curation_instructions=body.curation_instructions,
             fields_set=body.model_fields_set,
             device_id=device.id,
+            ceiling_max_retention_days=request.app.state.settings.audio_ceiling_max_retention_days,
         )
     except (FeedValidationError, FeedCategoryNotFoundError) as exc:
         raise HTTPException(
@@ -336,6 +346,7 @@ async def get_feed(
 async def update_feed(
     feed_id: uuid.UUID,
     body: FeedUpdateRequest,
+    request: Request,
     device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
     ssrf_policy: SSRFPolicy = Depends(get_ssrf_policy),
@@ -501,6 +512,32 @@ async def update_feed(
             old_value=old_fetch_pdfs,
             new_value=bool(rp_dict.get("fetch_pdfs", False)),
             source="online_patch",
+            effective_ts=now,
+            server_now=now,
+            device_id=device.id,
+        )
+
+    if "audio_policy" in fields_set and body.audio_policy is not None:
+        ceiling_days = int(request.app.state.settings.audio_ceiling_max_retention_days)
+        try:
+            new_ap = normalize_audio_policy(
+                body.audio_policy.model_dump(),
+                ceiling_max_retention_days=ceiling_days,
+            )
+        except AudioPolicyValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        old_ap = dict(feed.audio_policy or DEFAULT_AUDIO_POLICY)
+        stamp_audio_policy_fields(field_ts, old_ap, new_ap, now, feed.created_at)
+        feed.audio_policy = new_ap
+        record_audio_policy_audit(
+            session,
+            feed_id=feed.id,
+            previous_policy=old_ap,
+            new_policy=new_ap,
+            origin="online_patch",
             effective_ts=now,
             server_now=now,
             device_id=device.id,
@@ -843,6 +880,7 @@ async def research_recent_feed_items(
 )
 async def reprocess_digest_feed_endpoint(
     feed_id: uuid.UUID,
+    request: Request,
     body: ReprocessDigestFeedRequest | None = None,
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
@@ -863,7 +901,7 @@ async def reprocess_digest_feed_endpoint(
     recent_items = list(
         (
             await session.execute(
-                sa.select(Item.id, Item.extracted_html)
+                sa.select(Item.id, Item.extracted_html, Item.enclosure_url)
                 .where(Item.feed_id == feed_id, Item.state.in_(("unread", "read")))
                 .order_by(
                     sa.func.coalesce(Item.published_at, Item.fetched_at).desc(), Item.id.desc()
@@ -876,8 +914,11 @@ async def reprocess_digest_feed_endpoint(
     queued_extract = 0
     queued_enrich = 0
     skipped = 0
+    audio_item_ids: list[uuid.UUID] = []
 
     for row in recent_items:
+        if row.enclosure_url:
+            audio_item_ids.append(row.id)
         if feed.fetch_full_text and row.extracted_html is None:
             job_id, rerun_id = await enqueue_or_mark_rerun(
                 session,
@@ -911,6 +952,21 @@ async def reprocess_digest_feed_endpoint(
                 skipped += 1
 
     await session.commit()
+
+    # 1i §5.1 / ID-10: Parse publisher transcripts post-commit (parse-before-lock, zero lock held)
+    fts_language = request.app.state.settings.fts_language
+    for audio_item_id in audio_item_ids:
+        _pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+            session,
+            item_id=audio_item_id,
+            fts_language=fts_language,
+        )
+        if pub_events:
+            await sync_log.record(session, pub_events)
+            await session.commit()
+        else:
+            await session.rollback()
+
     return ReprocessDigestFeedResponse(
         feed_id=feed.id,
         queued_extract=queued_extract,

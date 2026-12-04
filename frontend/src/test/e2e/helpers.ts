@@ -31,6 +31,9 @@ export interface SeedResult {
   digest_item_id?: string;
   teaser_item_id?: string;
   suggested_item_id?: string;
+  podcast_feed_id?: string;
+  podcast_item_id?: string;
+  podcast_uncached_item_id?: string;
 }
 
 export interface DbStateSnapshot {
@@ -39,7 +42,13 @@ export interface DbStateSnapshot {
   clusters?: Record<string, { item_count: number; representative_item_id: string | null }>;
   items: Record<
     string,
-    { state: string; is_starred: boolean; title: string; cluster_id?: string | null }
+    {
+      state: string;
+      is_starred: boolean;
+      title: string;
+      cluster_id?: string | null;
+      transcript_status?: string;
+    }
   >;
   feeds: Record<
     string,
@@ -57,6 +66,11 @@ export interface DbStateSnapshot {
         fetch_pdfs: boolean;
         guidance: string;
         max_hops: number;
+      };
+      audio_policy?: {
+        mode: "off" | "on_demand";
+        language: string | null;
+        keep_audio_days: number | null;
       };
     }
   >;
@@ -95,6 +109,7 @@ export function resetAndSeed(opts?: {
   clusterFixtures?: boolean;
   researchFixtures?: boolean;
   digestFixtures?: boolean;
+  audioFixtures?: boolean;
 }): SeedResult {
   const args = ["reset-and-seed", "--items", String(opts?.items ?? 6)];
   if (opts?.hostile) args.push("--hostile");
@@ -104,6 +119,7 @@ export function resetAndSeed(opts?: {
   if (opts?.clusterFixtures) args.push("--cluster-fixtures");
   if (opts?.researchFixtures) args.push("--research-fixtures");
   if (opts?.digestFixtures) args.push("--digest-fixtures");
+  if (opts?.audioFixtures) args.push("--audio-fixtures");
   return runBackendHelper<SeedResult>(args);
 }
 
@@ -136,6 +152,10 @@ export function completeEntryDigDeeperInDb(
     "--research-context",
     researchContext,
   ]);
+}
+
+export function completeTranscriptionInDb(itemId: string): void {
+  runBackendHelper(["complete-transcription", itemId]);
 }
 
 export function queryDbState(): DbStateSnapshot {

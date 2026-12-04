@@ -463,6 +463,7 @@ async def run_extract_content(
                     Item.canonical_url,
                     Item.title,
                     Item.raw_summary,
+                    Item.enclosure_url,
                     Item.fetched_at,
                     Feed.fetch_full_text,
                     Feed.content_kind,
@@ -735,6 +736,35 @@ async def run_extract_content(
         from smartrss.worker.stages.poll_feed import maybe_update_feed_content_kind_suggestion
 
         await maybe_update_feed_content_kind_suggestion(session_factory, row.feed_id)
+
+    # 1i FR-AUD-03 (ID-10): Parse publisher transcript from fetched page HTML for ALL audio items
+    # regardless of content_kind (strict parse-before-lock in try_parse_and_persist_publisher...)
+    if row.enclosure_url:
+        from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
+
+        page_html_str = (
+            html_input.decode("utf-8", errors="replace")
+            if isinstance(html_input, bytes)
+            else html_input
+        )
+        try:
+            async with session_factory() as pub_session:
+                _pub_res, pub_events = await try_parse_and_persist_publisher_transcript(
+                    pub_session,
+                    item_id=item_id,
+                    page_html=page_html_str,
+                    fts_language=get_settings().fts_language,
+                )
+                if pub_events:
+                    await sync_log.record(pub_session, pub_events)
+                await pub_session.commit()
+        except Exception:
+            logger.warning(
+                "Publisher transcript parse failed during extract_content",
+                extra={"item_id": str(item_id)},
+                exc_info=True,
+            )
+
     return ExtractContentOutcome(metric_status="ok", extraction_status="ok")
 
 

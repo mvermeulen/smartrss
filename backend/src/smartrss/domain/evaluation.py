@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 EVAL_SCHEMA_VERSION = "1g-eval-v1"
+DIGEST_EVAL_SCHEMA_VERSION = "1i-digest-eval-v1"
 MAX_EVAL_EXTRACTED_CHARS = 24_000
 MAX_EVAL_RAW_SUMMARY_CHARS = 32_768
 
@@ -514,4 +515,241 @@ def format_eval_comparison_table(comp: EvalComparison) -> str:
                 f"    - [{d.label}] T{d.baseline_tier}->T{d.candidate_tier} "
                 f"({d.feed_title}) {d.title}"
             )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 1i — Digest-Entry Tier Evaluation Mode (FR-AUD-10, DP-17)
+# ---------------------------------------------------------------------------
+
+
+class DigestEvalCase(BaseModel):
+    item_id: uuid.UUID
+    feed_id: uuid.UUID
+    feed_title: str
+    item_title: str
+    entry_id: str
+    section: str | None = None
+    headline: str
+    source_excerpt: str = ""
+    link_domains: list[str] = Field(default_factory=list)
+    timestamp_seconds: int | None = None
+    stored_headline_tier: int | None = Field(default=None, ge=1, le=5)
+    stored_headline_gist: str | None = None
+    transcript_window: str = ""
+    owner_tier: int | None = Field(default=None, ge=1, le=5)
+    owner_note: str | None = None
+
+
+class DigestEvalDataset(BaseModel):
+    schema_version: Literal["1i-digest-eval-v1"] = "1i-digest-eval-v1"
+    exported_at: datetime
+    source: Literal["database", "fixture"]
+    feed_curation_instructions_by_feed: dict[str, str] = Field(default_factory=dict)
+    cases: list[DigestEvalCase]
+
+
+class DigestEvalCasePrediction(BaseModel):
+    item_id: uuid.UUID
+    entry_id: str
+    owner_tier: int = Field(ge=1, le=5)
+    predicted_tier: int | None = Field(default=None, ge=1, le=5)
+    predicted_gist: str | None = None
+    predicted_rationale: str | None = None
+    latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    error: str | None = None
+
+
+class DigestEvalCaseComparison(BaseModel):
+    item_id: uuid.UUID
+    feed_id: uuid.UUID
+    feed_title: str
+    item_title: str
+    entry_id: str
+    headline: str
+    owner_tier: int = Field(ge=1, le=5)
+    headline_tier: int | None = Field(default=None, ge=1, le=5)
+    transcript_tier: int | None = Field(default=None, ge=1, le=5)
+    headline_gist: str | None = None
+    transcript_gist: str | None = None
+    headline_error: str | None = None
+    transcript_error: str | None = None
+
+
+class DigestEvalModeMetrics(BaseModel):
+    evaluated_cases: int
+    failed_cases: int
+    exact_tier_agreement: float | None = None
+    within_one_agreement: float | None = None
+    mae: float | None = None
+    pairwise_concordance: float | None = None
+    highlight_threshold: int = 4
+    highlight_share: float | None = None
+    owner_highlight_share: float | None = None
+    delta_highlight_share: float | None = None
+    highlight_accuracy: float | None = None
+    highlight_precision: float | None = None
+    highlight_recall: float | None = None
+    highlight_f1: float | None = None
+    tier_histogram: dict[str, int]
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    p50_latency_ms: int | None = None
+
+
+class DigestEvalReport(BaseModel):
+    schema_version: Literal["1i-digest-eval-v1"] = "1i-digest-eval-v1"
+    completed: bool = True
+    abort_reason: Literal["lock_timeout", "max_duration", "interrupted"] | None = None
+    provenance: EvalProvenance
+    highlight_tier: int = Field(default=4, ge=1, le=5)
+    headline_metrics: DigestEvalModeMetrics
+    transcript_metrics: DigestEvalModeMetrics
+    delta_highlight_share_transcript_vs_headline: float | None = None
+    delta_highlight_agreement: float | None = None
+    cases: list[DigestEvalCaseComparison] = Field(default_factory=list)
+
+
+def compute_digest_eval_metrics(
+    predictions: Sequence[DigestEvalCasePrediction],
+    *,
+    highlight_tier: int = 4,
+) -> DigestEvalModeMetrics:
+    """Compute agreement, MAE, pairwise concordance & highlight-share metrics vs owner_tier."""
+    evaluated = [p for p in predictions if p.predicted_tier is not None and p.error is None]
+    failed = len(predictions) - len(evaluated)
+    histogram = {str(t): 0 for t in range(1, 6)}
+
+    eval_n = len(evaluated)
+    exact = 0
+    within_one = 0
+    abs_err_sum = 0
+    tp = fp = tn = fn = 0
+    pred_highlights = 0
+    owner_highlights = 0
+
+    for p in evaluated:
+        pt = p.predicted_tier
+        assert pt is not None
+        ot = p.owner_tier
+        histogram[str(pt)] += 1
+        diff = abs(pt - ot)
+        abs_err_sum += diff
+        if diff == 0:
+            exact += 1
+        if diff <= 1:
+            within_one += 1
+        pred_hi = pt >= highlight_tier
+        owner_hi = ot >= highlight_tier
+        if pred_hi:
+            pred_highlights += 1
+        if owner_hi:
+            owner_highlights += 1
+        if pred_hi and owner_hi:
+            tp += 1
+        elif pred_hi and not owner_hi:
+            fp += 1
+        elif not pred_hi and owner_hi:
+            fn += 1
+        else:
+            tn += 1
+
+    # Pairwise concordance across all pairs with strictly ordered owner_tier
+    concordance: float | None = None
+    if eval_n >= 2:
+        wins = 0.0
+        pairs = 0
+        for i in range(eval_n):
+            for j in range(i + 1, eval_n):
+                pi = evaluated[i]
+                pj = evaluated[j]
+                if pi.owner_tier == pj.owner_tier:
+                    continue
+                pairs += 1
+                assert pi.predicted_tier is not None and pj.predicted_tier is not None
+                if (pi.owner_tier > pj.owner_tier and pi.predicted_tier > pj.predicted_tier) or (
+                    pj.owner_tier > pi.owner_tier and pj.predicted_tier > pi.predicted_tier
+                ):
+                    wins += 1.0
+                elif pi.predicted_tier == pj.predicted_tier:
+                    wins += 0.5
+        if pairs > 0:
+            concordance = wins / pairs
+
+    highlight_share = (pred_highlights / eval_n) if eval_n else None
+    owner_highlight_share = (owner_highlights / eval_n) if eval_n else None
+    delta_highlight_share = (
+        (highlight_share - owner_highlight_share)
+        if (highlight_share is not None and owner_highlight_share is not None)
+        else None
+    )
+    highlight_accuracy = ((tp + tn) / eval_n) if eval_n else None
+    highlight_precision = (tp / (tp + fp)) if (tp + fp) > 0 else None
+    highlight_recall = (tp / (tp + fn)) if (tp + fn) > 0 else None
+    highlight_f1: float | None = None
+    if (
+        highlight_precision is not None
+        and highlight_recall is not None
+        and (highlight_precision + highlight_recall) > 0
+    ):
+        highlight_f1 = (
+            2.0 * highlight_precision * highlight_recall / (highlight_precision + highlight_recall)
+        )
+
+    latencies = sorted(p.latency_ms for p in evaluated)
+    return DigestEvalModeMetrics(
+        evaluated_cases=eval_n,
+        failed_cases=failed,
+        exact_tier_agreement=(exact / eval_n) if eval_n else None,
+        within_one_agreement=(within_one / eval_n) if eval_n else None,
+        mae=(abs_err_sum / eval_n) if eval_n else None,
+        pairwise_concordance=concordance,
+        highlight_threshold=highlight_tier,
+        highlight_share=highlight_share,
+        owner_highlight_share=owner_highlight_share,
+        delta_highlight_share=delta_highlight_share,
+        highlight_accuracy=highlight_accuracy,
+        highlight_precision=highlight_precision,
+        highlight_recall=highlight_recall,
+        highlight_f1=highlight_f1,
+        tier_histogram=histogram,
+        total_prompt_tokens=sum(p.prompt_tokens for p in predictions),
+        total_completion_tokens=sum(p.completion_tokens for p in predictions),
+        p50_latency_ms=_percentile(latencies, 0.50),
+    )
+
+
+def format_digest_eval_summary_table(report: DigestEvalReport) -> str:
+    """Render a concise side-by-side comparison of headline vs transcript tiering (FR-AUD-10)."""
+    hm = report.headline_metrics
+    tm = report.transcript_metrics
+    status_line = (
+        "COMPLETED" if report.completed else f"PARTIAL (abort_reason={report.abort_reason})"
+    )
+    lines = [
+        f"SmartRSS Digest-Entry Tier Evaluation [{status_line}]",
+        f"  Model:             {report.provenance.model_name} ({report.provenance.runtime})",
+        f"  Highlight Tier:    >= T{report.highlight_tier}  "
+        f"(owner highlight share={_fmt_pct(hm.owner_highlight_share)})",
+        f"  Cases Evaluated:   headline={hm.evaluated_cases} (failed={hm.failed_cases}) | "
+        f"transcript={tm.evaluated_cases} (failed={tm.failed_cases})",
+        f"  Exact Agreement:   headline={_fmt_pct(hm.exact_tier_agreement)} | "
+        f"transcript={_fmt_pct(tm.exact_tier_agreement)}",
+        f"  Within-1 Agree:    headline={_fmt_pct(hm.within_one_agreement)} | "
+        f"transcript={_fmt_pct(tm.within_one_agreement)}",
+        f"  MAE (tiers):       headline={_fmt_float(hm.mae)} | transcript={_fmt_float(tm.mae)}",
+        f"  Concordance:       headline={_fmt_pct(hm.pairwise_concordance)} | "
+        f"transcript={_fmt_pct(tm.pairwise_concordance)}",
+        f"  Highlight Share:   headline={_fmt_pct(hm.highlight_share)} | "
+        f"transcript={_fmt_pct(tm.highlight_share)} "
+        f"(delta={_fmt_pct(report.delta_highlight_share_transcript_vs_headline)})",
+        f"  Highlight Acc/F1:  "
+        f"headline={_fmt_pct(hm.highlight_accuracy)}/{_fmt_pct(hm.highlight_f1)} | "
+        f"transcript={_fmt_pct(tm.highlight_accuracy)}/{_fmt_pct(tm.highlight_f1)} "
+        f"(delta_acc={_fmt_pct(report.delta_highlight_agreement)})",
+        f"  Tokens (P/C):      headline={hm.total_prompt_tokens}/{hm.total_completion_tokens} | "
+        f"transcript={tm.total_prompt_tokens}/{tm.total_completion_tokens}",
+    ]
     return "\n".join(lines)

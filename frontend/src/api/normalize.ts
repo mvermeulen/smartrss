@@ -23,6 +23,7 @@ import type {
   ItemFeedbackResponse,
   ItemResearchSourcesResponse,
   ItemResponse,
+  ItemTranscriptResponse,
   PipelineRunResponse,
   PromoteFeedInstructionsResponse,
   PromptConfigResponse,
@@ -35,9 +36,11 @@ import type {
 } from "../types/api";
 import type {
   ActiveFeedInstructionDTO,
+  AudioPolicy,
   DigestCoverageMatchDTO,
   DigestEntryDTO,
   ItemEnrichmentDTO,
+  ItemTranscriptSummaryDTO,
   ResearchSourceDTO,
   SyncAppSettingsDTO,
   SyncBootstrapResponse,
@@ -154,7 +157,77 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   calibration_max_examples: 6,
   digest_highlight_tier: 4,
   digest_coverage_model_thresholds: {},
+  audio_enabled: true,
+  audio_retention_days: 14,
+  audio_cache_max_gb: 20,
+  audio_free_space_floor_gb: 5,
+  audio_max_file_mb: 300,
+  audio_max_duration_minutes: 240,
+  audio_download_stall_seconds: 30,
+  audio_download_wall_seconds: 600,
+  audio_transcribe_wall_seconds: 900,
+  audio_vad_enabled: true,
+  audio_default_language: "en",
+  audio_analytics_prefixes: [
+    "chtbl.com/track/",
+    "dts.podtrac.com/redirect.mp3/",
+    "pdst.fm/e/",
+    "op3.dev/e/",
+    "pscrb.fm/rss/p/",
+  ],
+  audio_prefer_publisher_transcript: true,
+  audio_publisher_transcript_min_words: 200,
+  audio_transcript_window_pad_seconds: 10,
+  audio_transcript_window_max_words: 900,
+  audio_transcript_max_segments: 5000,
+  audio_transcript_max_chars: 400000,
+  digest_transcript_tiers: false,
 };
+
+function normalizeAudioPolicy(policy: AudioPolicy | null | undefined): AudioPolicy {
+  return {
+    mode: policy?.mode === "off" ? "off" : "on_demand",
+    language: policy?.language ?? null,
+    keep_audio_days: policy?.keep_audio_days ?? null,
+  };
+}
+
+function normalizeTranscriptSummary(
+  dto: ItemTranscriptSummaryDTO | null | undefined,
+): ItemTranscriptSummaryDTO | null {
+  if (!dto) return null;
+  return {
+    has_transcript: Boolean(dto.has_transcript),
+    source: dto.source ?? null,
+    word_count: dto.word_count ?? null,
+    language: dto.language ?? null,
+    status: dto.status ?? "none",
+    error_summary: dto.error_summary ?? null,
+  };
+}
+
+export function normalizeItemTranscriptResponse(
+  dto: ItemTranscriptResponse,
+): ItemTranscriptResponse {
+  return {
+    ...dto,
+    id: dto.id.toLowerCase(),
+    item_id: dto.item_id.toLowerCase(),
+    model: dto.model ?? null,
+    engine_build: dto.engine_build ?? null,
+    vad_enabled: dto.vad_enabled ?? null,
+    audio_duration_s: dto.audio_duration_s ?? null,
+    transcribe_wall_ms: dto.transcribe_wall_ms ?? null,
+    quality_flags: dto.quality_flags ?? [],
+    created_at: toCanonicalIso(dto.created_at),
+    segments: (dto.segments ?? []).map((seg) => ({
+      start_ms: seg.start_ms,
+      end_ms: seg.end_ms,
+      text: seg.text,
+      speaker: seg.speaker ?? null,
+    })),
+  };
+}
 
 function normalizeDigestCoverageMatch(dto: DigestCoverageMatchDTO): DigestCoverageMatchDTO {
   return {
@@ -292,6 +365,7 @@ export function normalizeSyncFeed(dto: SyncFeedDTO): SyncFeedDTO {
     content_kind: dto.content_kind ?? "article",
     suggested_content_kind: dto.suggested_content_kind ?? null,
     content_kind_suggestion_dismissed: Boolean(dto.content_kind_suggestion_dismissed),
+    audio_policy: normalizeAudioPolicy(dto.audio_policy),
     active_feed_instructions: (dto.active_feed_instructions ?? []).map((note) => ({
       ...note,
       id: note.id.toLowerCase(),
@@ -328,6 +402,7 @@ export function normalizeSyncItem(dto: SyncItemDTO): SyncItemDTO {
           created_at: toCanonicalIso(dto.user_feedback.created_at),
         }
       : null,
+    transcript: normalizeTranscriptSummary(dto.transcript),
   };
 }
 
@@ -384,6 +459,43 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
     digest_highlight_tier: dto.digest_highlight_tier ?? DEFAULT_APP_SETTINGS.digest_highlight_tier,
     digest_coverage_model_thresholds:
       dto.digest_coverage_model_thresholds ?? DEFAULT_APP_SETTINGS.digest_coverage_model_thresholds,
+    audio_enabled: dto.audio_enabled ?? DEFAULT_APP_SETTINGS.audio_enabled,
+    audio_retention_days: dto.audio_retention_days ?? DEFAULT_APP_SETTINGS.audio_retention_days,
+    audio_cache_max_gb: dto.audio_cache_max_gb ?? DEFAULT_APP_SETTINGS.audio_cache_max_gb,
+    audio_free_space_floor_gb:
+      dto.audio_free_space_floor_gb ?? DEFAULT_APP_SETTINGS.audio_free_space_floor_gb,
+    audio_max_file_mb: dto.audio_max_file_mb ?? DEFAULT_APP_SETTINGS.audio_max_file_mb,
+    audio_max_duration_minutes:
+      dto.audio_max_duration_minutes ?? DEFAULT_APP_SETTINGS.audio_max_duration_minutes,
+    audio_download_stall_seconds:
+      dto.audio_download_stall_seconds ?? DEFAULT_APP_SETTINGS.audio_download_stall_seconds,
+    audio_download_wall_seconds:
+      dto.audio_download_wall_seconds ?? DEFAULT_APP_SETTINGS.audio_download_wall_seconds,
+    audio_transcribe_wall_seconds:
+      dto.audio_transcribe_wall_seconds ?? DEFAULT_APP_SETTINGS.audio_transcribe_wall_seconds,
+    audio_vad_enabled: dto.audio_vad_enabled ?? DEFAULT_APP_SETTINGS.audio_vad_enabled,
+    audio_default_language:
+      dto.audio_default_language ?? DEFAULT_APP_SETTINGS.audio_default_language,
+    audio_analytics_prefixes:
+      dto.audio_analytics_prefixes ?? DEFAULT_APP_SETTINGS.audio_analytics_prefixes,
+    audio_prefer_publisher_transcript:
+      dto.audio_prefer_publisher_transcript ??
+      DEFAULT_APP_SETTINGS.audio_prefer_publisher_transcript,
+    audio_publisher_transcript_min_words:
+      dto.audio_publisher_transcript_min_words ??
+      DEFAULT_APP_SETTINGS.audio_publisher_transcript_min_words,
+    audio_transcript_window_pad_seconds:
+      dto.audio_transcript_window_pad_seconds ??
+      DEFAULT_APP_SETTINGS.audio_transcript_window_pad_seconds,
+    audio_transcript_window_max_words:
+      dto.audio_transcript_window_max_words ??
+      DEFAULT_APP_SETTINGS.audio_transcript_window_max_words,
+    audio_transcript_max_segments:
+      dto.audio_transcript_max_segments ?? DEFAULT_APP_SETTINGS.audio_transcript_max_segments,
+    audio_transcript_max_chars:
+      dto.audio_transcript_max_chars ?? DEFAULT_APP_SETTINGS.audio_transcript_max_chars,
+    digest_transcript_tiers:
+      dto.digest_transcript_tiers ?? DEFAULT_APP_SETTINGS.digest_transcript_tiers,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }
@@ -461,6 +573,9 @@ function normalizePushFeedSnapshot(snap: SyncPushFeedSnapshot): SyncPushFeedSnap
     ...snap,
     id: snap.id.toLowerCase(),
     category_id: snap.category_id ? snap.category_id.toLowerCase() : null,
+    ...(snap.audio_policy !== undefined
+      ? { audio_policy: normalizeAudioPolicy(snap.audio_policy) }
+      : {}),
     ...(snap.active_feed_instructions !== undefined
       ? { active_feed_instructions: normalizeActiveFeedInstructions(snap.active_feed_instructions) }
       : {}),
@@ -521,6 +636,7 @@ export function normalizeSearchItem(dto: SearchItemDTO): SearchItemDTO {
     tags: dto.tags ?? [],
     research_sources: (dto.research_sources ?? []).map(normalizeResearchSource),
     user_feedback: normalizeUserFeedback(dto.user_feedback),
+    transcript: normalizeTranscriptSummary(dto.transcript),
   };
 }
 
@@ -542,6 +658,7 @@ export function normalizeFeedResponse(dto: FeedResponse): FeedResponse {
     content_kind: dto.content_kind ?? "article",
     suggested_content_kind: dto.suggested_content_kind ?? null,
     content_kind_suggestion_dismissed: Boolean(dto.content_kind_suggestion_dismissed),
+    audio_policy: normalizeAudioPolicy(dto.audio_policy),
     active_feed_instructions: normalizeActiveFeedInstructions(dto.active_feed_instructions),
     last_fetched_at: toCanonicalIsoOrNull(dto.last_fetched_at),
     last_success_at: toCanonicalIsoOrNull(dto.last_success_at),
@@ -619,6 +736,15 @@ export function normalizeSystemHealth(dto: SystemHealthResponse): SystemHealthRe
           checked_at: toCanonicalIso(dto.embedding.checked_at),
           unavailable_since: toCanonicalIsoOrNull(dto.embedding.unavailable_since),
           warnings: dto.embedding.warnings ?? [],
+        }
+      : undefined,
+    audio: dto.audio
+      ? {
+          ...dto.audio,
+          checked_at: toCanonicalIso(dto.audio.checked_at),
+          unavailable_since: toCanonicalIsoOrNull(dto.audio.unavailable_since),
+          warnings: dto.audio.warnings ?? [],
+          effective_config: dto.audio.effective_config ?? [],
         }
       : undefined,
   };

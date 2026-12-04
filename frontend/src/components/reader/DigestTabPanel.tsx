@@ -69,6 +69,8 @@ export function DigestTabPanel({
   feedsById,
   isOnline,
   researchDisabledGlobally,
+  audioEligible = false,
+  hasTranscript = false,
   apiClient,
   onSelectItemId,
   onSyncAfterOnlineWrite,
@@ -82,6 +84,8 @@ export function DigestTabPanel({
   feedsById?: ReadonlyMap<string, SyncFeedDTO>;
   isOnline: boolean;
   researchDisabledGlobally: boolean;
+  audioEligible?: boolean;
+  hasTranscript?: boolean;
   apiClient: SmartRSSApiClient | null;
   onSelectItemId?: (itemId: string) => void;
   onSyncAfterOnlineWrite?: () => Promise<void>;
@@ -163,7 +167,15 @@ export function DigestTabPanel({
   }, [entries, feedsById, hideCovered, highlightTier, onlyHighlighted, showSponsored]);
 
   const handleEntryDigDeeper = async (entry: DigestEntryDTO) => {
-    if (!apiClient || !isOnline || researchDisabledGlobally || entry.links.length === 0) return;
+    const entryAudioEligible = audioEligible && entry.timestamp_seconds != null;
+    if (
+      !apiClient ||
+      !isOnline ||
+      researchDisabledGlobally ||
+      (entry.links.length === 0 && !entryAudioEligible)
+    ) {
+      return;
+    }
     setBusyEntryId(entry.entry_id);
     setEntryToastById((prev) =>
       Object.fromEntries(Object.entries(prev).filter(([k]) => k !== entry.entry_id)),
@@ -175,10 +187,13 @@ export function DigestTabPanel({
       });
       setEntryToastById((prev) => ({
         ...prev,
-        [entry.entry_id]:
-          res.status === "rerun_marked"
-            ? "Entry research rerun queued."
-            : "Entry research queued — will update shortly.",
+        [entry.entry_id]: res.transcription_triggered
+          ? "Transcription & entry analysis queued — will update once transcribed."
+          : res.publisher_transcript_used
+            ? "Publisher transcript parsed — entry analysis queued."
+            : res.status === "rerun_marked"
+              ? "Entry research rerun queued."
+              : "Entry research queued — will update shortly.",
       }));
       void onSyncAfterOnlineWrite?.();
     } catch (err) {
@@ -378,11 +393,12 @@ export function DigestTabPanel({
                   const tsHref = formatPodcastTimestampHref(enclosureUrl, entry.timestamp_seconds);
                   const liveCoverage = resolveLiveCoverage(entry.also_in_feeds ?? []);
                   const bodyText = entry.gist || entry.source_excerpt;
+                  const entryAudioEligible = audioEligible && entry.timestamp_seconds != null;
                   const canDigDeeper =
                     !entry.sponsored &&
                     isOnline &&
                     !researchDisabledGlobally &&
-                    entry.links.length > 0 &&
+                    (entry.links.length > 0 || entryAudioEligible) &&
                     busyEntryId !== entry.entry_id;
                   const entryToast = entryToastById[entry.entry_id];
 
@@ -445,6 +461,14 @@ export function DigestTabPanel({
                               Grounded from linked article
                             </span>
                           )}
+                          {entry.gist_source === "transcript" && (
+                            <span
+                              data-testid={`digest-entry-transcript-badge-${entry.entry_id}`}
+                              className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-900 dark:bg-violet-900/50 dark:text-violet-200"
+                            >
+                              Audio transcript
+                            </span>
+                          )}
                           <h4 className="text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100">
                             {primaryHref ? (
                               <a
@@ -471,9 +495,13 @@ export function DigestTabPanel({
                                 ? "Requires home LAN connection"
                                 : researchDisabledGlobally
                                   ? "Mini-research is disabled in Settings"
-                                  : entry.links.length === 0
+                                  : entry.links.length === 0 && !entryAudioEligible
                                     ? "No linked source URL on this entry"
-                                    : "Fetch this entry's linked article/paper and synthesize context"
+                                    : entry.links.length === 0 && entryAudioEligible
+                                      ? hasTranscript
+                                        ? "Analyze this segment from the audio transcript"
+                                        : "Transcribe & analyze"
+                                      : "Fetch this entry's linked article/paper and synthesize context"
                             }
                             onClick={() => void handleEntryDigDeeper(entry)}
                             className="shrink-0 rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-900 hover:bg-sky-100 disabled:opacity-40 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"

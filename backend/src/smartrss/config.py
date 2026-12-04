@@ -96,6 +96,33 @@ class Settings(BaseSettings):
     )
     llm_embed_batch_size: int = Field(default=16, alias="LLM_EMBED_BATCH_SIZE", ge=1, le=64)
 
+    # Milestone 1i: Level-1 host-native transcriber & audio cache infra (env-only, FR-AUD-09)
+    transcriber_runtime: Literal["whisper_server"] = Field(
+        default="whisper_server", alias="TRANSCRIBER_RUNTIME"
+    )
+    transcriber_base_url: str = Field(default="", alias="TRANSCRIBER_BASE_URL")
+    transcriber_api_key: str = Field(default="", alias="TRANSCRIBER_API_KEY")
+    transcriber_engine: str = Field(default="whisper.cpp", alias="TRANSCRIBER_ENGINE")
+    transcriber_model: str = Field(default="large-v3-turbo-q8_0", alias="TRANSCRIBER_MODEL")
+    transcriber_build: str = Field(default="", alias="TRANSCRIBER_BUILD")
+    transcriber_vad_available: bool = Field(default=True, alias="TRANSCRIBER_VAD_AVAILABLE")
+    transcriber_health_cache_seconds: int = Field(
+        default=30, alias="TRANSCRIBER_HEALTH_CACHE_SECONDS", ge=5, le=300
+    )
+    audio_cache_dir: str = Field(default="/var/lib/smartrss/audio", alias="AUDIO_CACHE_DIR")
+    audio_ceiling_max_file_mb: int = Field(
+        default=500, alias="AUDIO_CEILING_MAX_FILE_MB", ge=50, le=2048
+    )
+    audio_ceiling_max_duration_minutes: int = Field(
+        default=360, alias="AUDIO_CEILING_MAX_DURATION_MINUTES", ge=30, le=720
+    )
+    audio_ceiling_max_cache_gb: int = Field(
+        default=100, alias="AUDIO_CEILING_MAX_CACHE_GB", ge=1, le=1000
+    )
+    audio_ceiling_max_retention_days: int = Field(
+        default=365, alias="AUDIO_CEILING_MAX_RETENTION_DAYS", ge=1, le=3650
+    )
+
     synclog_strict_guard: bool = Field(default=False, alias="SYNCLOG_STRICT_GUARD")
     fts_language: str = Field(default="english", alias="FTS_LANGUAGE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -121,7 +148,7 @@ class Settings(BaseSettings):
             raise ValueError("Wildcards are forbidden in ALLOWED_HOSTS")
         return value
 
-    @field_validator("llm_base_url", "llm_embed_base_url")
+    @field_validator("llm_base_url", "llm_embed_base_url", "transcriber_base_url")
     @classmethod
     def _validate_llm_base_url(cls, value: str) -> str:
         cleaned = value.strip()
@@ -129,14 +156,53 @@ class Settings(BaseSettings):
             return ""
         parsed = urlsplit(cleaned)
         if parsed.scheme.lower() not in ("http", "https"):
-            raise ValueError("LLM base URL must use http:// or https:// scheme")
+            raise ValueError("Base URL must use http:// or https:// scheme")
         if not parsed.hostname:
-            raise ValueError("LLM base URL must include a non-empty host")
+            raise ValueError("Base URL must include a non-empty host")
         if parsed.username is not None or parsed.password is not None:
-            raise ValueError("LLM base URL must not embed credentials")
+            raise ValueError("Base URL must not embed credentials")
         if parsed.query or parsed.fragment:
-            raise ValueError("LLM base URL must not contain a query string or fragment")
+            raise ValueError("Base URL must not contain a query string or fragment")
         return cleaned.rstrip("/")
+
+    @field_validator("transcriber_api_key")
+    @classmethod
+    def _validate_transcriber_api_key(cls, value: str) -> str:
+        if len(value) > 512:
+            raise ValueError("TRANSCRIBER_API_KEY must be <= 512 characters")
+        return value
+
+    @field_validator("transcriber_engine")
+    @classmethod
+    def _validate_transcriber_engine(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 64:
+            raise ValueError("TRANSCRIBER_ENGINE must be 1..64 non-whitespace characters")
+        return cleaned
+
+    @field_validator("transcriber_model")
+    @classmethod
+    def _validate_transcriber_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 200:
+            raise ValueError("TRANSCRIBER_MODEL must be 1..200 non-whitespace characters")
+        return cleaned
+
+    @field_validator("transcriber_build")
+    @classmethod
+    def _validate_transcriber_build(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) > 128:
+            raise ValueError("TRANSCRIBER_BUILD must be <= 128 characters")
+        return cleaned
+
+    @field_validator("audio_cache_dir")
+    @classmethod
+    def _validate_audio_cache_dir(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not cleaned.startswith("/"):
+            raise ValueError("AUDIO_CACHE_DIR must be a non-empty absolute path")
+        return cleaned
 
     @field_validator("llm_chat_model")
     @classmethod
@@ -200,6 +266,10 @@ class Settings(BaseSettings):
     @property
     def embed_configured(self) -> bool:
         return bool(self.effective_embed_base_url and self.llm_embed_model)
+
+    @property
+    def transcriber_configured(self) -> bool:
+        return bool(self.transcriber_base_url)
 
 
 @lru_cache(maxsize=1)

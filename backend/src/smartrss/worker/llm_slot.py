@@ -10,11 +10,23 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from smartrss.audio.cache import AudioDiskSpaceError
+from smartrss.audio.transcriber import (
+    AudioDecodeGuardrailError,
+    TranscriberAdapter,
+    TranscriberAuthError,
+    TranscriberBadAudioError,
+    TranscriberConfigError,
+    TranscriberItemTimeoutError,
+    TranscriberServerError,
+    TranscriberUnavailableError,
+    TranscriberUnconfiguredError,
+)
 from smartrss.config import Settings, get_settings
 from smartrss.db.models import AppSettings, Item, Job, PromptConfig
 from smartrss.db.schema_version import SchemaVersionChecker
@@ -61,12 +73,20 @@ from smartrss.worker.stages.cluster_item import (
 )
 from smartrss.worker.stages.enrich_digest_entry import (
     run_enrich_digest_entry,
+    run_ground_digest_transcript,
     run_refresh_digest_coverage,
 )
 from smartrss.worker.stages.enrich_item import (
     EnrichContextMetadata,
     mark_enrich_item_failed,
     run_enrich_item,
+)
+from smartrss.worker.stages.transcribe_audio import (
+    clear_worker_transcriber_outage,
+    mark_transcribe_audio_failed,
+    mark_transcribe_audio_queued_after_release,
+    record_worker_transcriber_outage,
+    run_transcribe_audio,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +95,8 @@ LLM_JOB_TYPES: tuple[str, ...] = (
     "cluster_item",
     "enrich_digest_entry",
     "refresh_digest_coverage",
+    "transcribe_audio",
+    "ground_digest_transcript",
     "enrich_item",
 )
 BREAKER_BACKOFF_SECONDS: tuple[int, ...] = (30, 60, 120, 240, 480, 600)
@@ -100,6 +122,7 @@ class LLMCircuitBreaker:
     next_probe_mono: float = 0.0
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
+    last_server_error_item_id: uuid.UUID | None = None
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -119,6 +142,7 @@ class LLMCircuitBreaker:
         self.next_probe_mono = 0.0
         self.last_client_error_sig = None
         self.last_client_error_item_id = None
+        self.last_server_error_item_id = None
 
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
@@ -931,6 +955,376 @@ async def execute_refresh_digest_coverage_with_breaker(
             await hb_task
 
 
+async def execute_ground_digest_transcript_with_breaker(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_adapter: LLMAdapter,
+    *,
+    job: Job,
+    worker_id: str,
+    breaker: LLMCircuitBreaker,
+    counters: LLMCountersLike | None = None,
+    heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
+    lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+) -> str | None:
+    """Execute claimed ground_digest_transcript job inside LOCK_LLM_SLOT (1i §6.2, ID-04/ID-09)."""
+    claimed_attempt = job.attempts
+    queue_wait_ms = compute_queue_wait_ms(job)
+    started_monotonic = time.monotonic()
+
+    hb_task = asyncio.create_task(
+        _llm_heartbeat_loop(
+            session_factory,
+            job_id=job.id,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            interval_seconds=heartbeat_interval,
+            lease_seconds=lease_seconds,
+        )
+    )
+    try:
+        outcome = await run_ground_digest_transcript(
+            session_factory,
+            llm_adapter,
+            job=job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            queue_wait_ms=queue_wait_ms,
+            run_id=job.run_id,
+        )
+        if outcome.metric_status == "ok":
+            breaker.record_success()
+            await clear_worker_llm_outage(session_factory)
+        elif outcome.metric_status == "failed" and counters is not None:
+            counters.jobs_failed += 1
+        return None
+    except asyncio.CancelledError:
+        raise
+    except (
+        LLMUnconfiguredError,
+        LLMUnavailableError,
+        LLMModelNotFoundError,
+        LLMAuthError,
+        LLMConfigOverflowError,
+    ) as exc:
+        if isinstance(exc, LLMUnconfiguredError):
+            reason = "llm_unconfigured"
+        elif isinstance(exc, LLMModelNotFoundError):
+            reason = "model_missing"
+        elif isinstance(exc, LLMAuthError):
+            reason = "auth_failed"
+        elif isinstance(exc, LLMConfigOverflowError):
+            reason = "config_overflow"
+        else:
+            reason = "llm_unavailable"
+        delay = breaker.record_outage(reason=reason, error=str(exc))
+        async with session_factory() as session:
+            await release_job_without_attempt(
+                session,
+                job_id=job.id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_after_delay_seconds=delay,
+                error=str(exc),
+            )
+            await session.commit()
+        if reason != "llm_unconfigured":
+            await record_worker_llm_outage(session_factory, error=str(exc))
+        return reason
+    except Exception as exc:
+        logger.exception("Unexpected error in ground_digest_transcript job %s", job.id)
+        duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        if counters is not None:
+            counters.jobs_failed += 1
+        async with session_factory() as session:
+            await fail_job_with_payload(
+                session,
+                job_id=job.id,
+                job_type=job.job_type,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                max_attempts=job.max_attempts,
+                error=f"{type(exc).__name__}: {exc}",
+                queue_wait_ms=queue_wait_ms,
+                duration_ms=duration_ms,
+                permanent=False,
+                feed_id=job.feed_id,
+                item_id=job.item_id,
+                run_id=job.run_id,
+            )
+            await session.commit()
+        return None
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await hb_task
+
+
+async def execute_transcribe_audio_with_breaker(
+    session_factory: async_sessionmaker[AsyncSession],
+    transcriber: TranscriberAdapter,
+    *,
+    job: Job,
+    worker_id: str,
+    transcriber_breaker: LLMCircuitBreaker,
+    settings: Settings | None = None,
+    counters: Any | None = None,
+    heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
+    lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+) -> str | None:
+    """Execute claimed transcribe_audio job with independent transcriber_breaker (ID-01, N-1)."""
+    claimed_attempt = job.attempts
+    started_monotonic = time.monotonic()
+
+    hb_task = asyncio.create_task(
+        _llm_heartbeat_loop(
+            session_factory,
+            job_id=job.id,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            interval_seconds=heartbeat_interval,
+            lease_seconds=lease_seconds,
+        )
+    )
+    try:
+        outcome = await run_transcribe_audio(
+            session_factory,
+            transcriber,
+            job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            env_settings=settings,
+            run_id=job.run_id,
+        )
+        if outcome.status == "ok":
+            transcriber_breaker.record_success()
+            await clear_worker_transcriber_outage(session_factory)
+            if counters is not None:
+                if hasattr(counters, "audio_transcribed"):
+                    counters.audio_transcribed += 1
+                if hasattr(counters, "total_audio_gpu_ms"):
+                    counters.total_audio_gpu_ms += outcome.duration_ms
+        elif outcome.status == "failed" and counters is not None:
+            counters.jobs_failed += 1
+        return None
+    except asyncio.CancelledError:
+        if job.item_id is not None:
+            with contextlib.suppress(Exception):
+                await mark_transcribe_audio_queued_after_release(
+                    session_factory, job.item_id, error_reason=None
+                )
+        raise
+    except (
+        TranscriberUnconfiguredError,
+        TranscriberUnavailableError,
+        TranscriberAuthError,
+        TranscriberConfigError,
+    ) as exc:
+        # II-01-F1 / II-01-F4: A poison file that crashes whisper-server (post-upload drop +
+        # immediate /health unreachable during systemd RestartSec=5) sets a durable
+        # post_upload_drop_seen marker on Job.payload on its first occurrence; if that job
+        # triggers a post-upload drop again (even interleaved with other crashing or healthy
+        # items, or across worker restarts), attribute it to Class 2 and close the breaker.
+        is_post_upload_drop = isinstance(exc, TranscriberUnavailableError) and exc.post_upload_drop
+        if is_post_upload_drop and bool((job.payload or {}).get("post_upload_drop_seen")):
+            duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+            if counters is not None:
+                counters.jobs_failed += 1
+            await mark_transcribe_audio_failed(
+                session_factory,
+                job=job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                error=str(exc),
+                run_id=job.run_id,
+                duration_ms=duration_ms,
+                permanent=False,
+            )
+            if transcriber_breaker.half_open or transcriber_breaker.is_open:
+                transcriber_breaker.record_success()
+                await clear_worker_transcriber_outage(session_factory)
+            return None
+
+        if isinstance(exc, TranscriberUnconfiguredError):
+            reason = "transcriber_unconfigured"
+        elif isinstance(exc, TranscriberAuthError):
+            reason = "transcriber_auth_failed"
+        elif isinstance(exc, TranscriberConfigError):
+            reason = "transcriber_config_error"
+        else:
+            reason = "transcriber_unavailable"
+        delay = transcriber_breaker.record_outage(reason=reason, error=str(exc))
+        async with session_factory() as session:
+            await release_job_without_attempt(
+                session,
+                job_id=job.id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_after_delay_seconds=delay,
+                error=str(exc),
+                payload_merge={"post_upload_drop_seen": True} if is_post_upload_drop else None,
+            )
+            await session.commit()
+        if job.item_id is not None:
+            await mark_transcribe_audio_queued_after_release(
+                session_factory,
+                job.item_id,
+                error_reason="Transcriber unavailable; retrying automatically",
+            )
+        if reason != "transcriber_unconfigured":
+            await record_worker_transcriber_outage(session_factory, error=str(exc))
+        return reason
+    except TranscriberServerError as exc:
+        # II-01: Distinguish poison file (Class 2) vs server misconfig (2 distinct items -> Class 1)
+        if (
+            transcriber_breaker.half_open
+            and transcriber_breaker.reason == "transcriber_config_error"
+        ):
+            err_msg = f"Transcriber config/server error persists: {exc}"
+            delay = transcriber_breaker.record_outage(
+                reason="transcriber_config_error", error=err_msg
+            )
+            async with session_factory() as session:
+                await release_job_without_attempt(
+                    session,
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    claimed_attempt=claimed_attempt,
+                    run_after_delay_seconds=delay,
+                    error=err_msg,
+                )
+                await session.commit()
+            if job.item_id is not None:
+                await mark_transcribe_audio_queued_after_release(
+                    session_factory,
+                    job.item_id,
+                    error_reason="Transcriber configuration error; retrying automatically",
+                )
+            await record_worker_transcriber_outage(session_factory, error=err_msg)
+            return "transcriber_config_error"
+
+        is_same_item_repeat = (
+            job.item_id is not None and transcriber_breaker.last_server_error_item_id == job.item_id
+        )
+        if transcriber_breaker.half_open or is_same_item_repeat:
+            # Class 2: attribute to this item, consume attempt, keep breaker closed
+            duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+            if counters is not None:
+                counters.jobs_failed += 1
+            await mark_transcribe_audio_failed(
+                session_factory,
+                job=job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                error=str(exc),
+                run_id=job.run_id,
+                duration_ms=duration_ms,
+                permanent=False,
+            )
+            if transcriber_breaker.half_open:
+                transcriber_breaker.record_success()
+                await clear_worker_transcriber_outage(session_factory)
+            if claimed_attempt >= job.max_attempts:
+                transcriber_breaker.last_server_error_item_id = None
+            else:
+                transcriber_breaker.last_server_error_item_id = job.item_id
+            return None
+
+        if transcriber_breaker.last_server_error_item_id is not None and (
+            job.item_id is None or transcriber_breaker.last_server_error_item_id != job.item_id
+        ):
+            # Repeated across 2 distinct items -> Class 1 config/server outage
+            err_msg = (
+                "Transcriber server error repeated across distinct items "
+                f"(check whisper-server / VAD model config): {exc}"
+            )
+            delay = transcriber_breaker.record_outage(
+                reason="transcriber_config_error", error=err_msg
+            )
+            async with session_factory() as session:
+                await release_job_without_attempt(
+                    session,
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    claimed_attempt=claimed_attempt,
+                    run_after_delay_seconds=delay,
+                    error=err_msg,
+                )
+                await session.commit()
+            if job.item_id is not None:
+                await mark_transcribe_audio_queued_after_release(
+                    session_factory,
+                    job.item_id,
+                    error_reason="Transcriber configuration error; retrying automatically",
+                )
+            await record_worker_transcriber_outage(session_factory, error=err_msg)
+            return "transcriber_config_error"
+
+        # First 500/post-upload crash since last success: record item_id, release without attempt
+        transcriber_breaker.last_server_error_item_id = job.item_id
+        async with session_factory() as session:
+            await release_job_without_attempt(
+                session,
+                job_id=job.id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_after_delay_seconds=5,
+                error=str(exc),
+            )
+            await session.commit()
+        if job.item_id is not None:
+            await mark_transcribe_audio_queued_after_release(
+                session_factory,
+                job.item_id,
+                error_reason="Transcriber error; retrying",
+            )
+        return None
+    except (
+        TranscriberItemTimeoutError,
+        TranscriberBadAudioError,
+        AudioDecodeGuardrailError,
+        AudioDiskSpaceError,
+    ) as exc:
+        # Class 2 item-deterministic failure (N-1: fast-fail on timeout; L10: keep breaker closed)
+        duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+        if counters is not None:
+            counters.jobs_failed += 1
+        await mark_transcribe_audio_failed(
+            session_factory,
+            job=job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            error=str(exc),
+            run_id=job.run_id,
+            duration_ms=duration_ms,
+            permanent=True,
+        )
+        if transcriber_breaker.half_open:
+            # Poison-trial guard (L10, ID-01): item failure while healthy keeps breaker closed
+            transcriber_breaker.record_success()
+            await clear_worker_transcriber_outage(session_factory)
+        return None
+    except Exception as exc:
+        logger.exception("Unexpected error in transcribe_audio job %s", job.id)
+        duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+        if counters is not None:
+            counters.jobs_failed += 1
+        await mark_transcribe_audio_failed(
+            session_factory,
+            job=job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            error=f"{type(exc).__name__}: {exc}",
+            run_id=job.run_id,
+            duration_ms=duration_ms,
+            permanent=True,
+        )
+        return None
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await hb_task
+
+
 async def run_llm_daemon_loop(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -942,200 +1336,262 @@ async def run_llm_daemon_loop(
     in_flight: dict[str, tuple[int, int]] | None = None,
     breaker: LLMCircuitBreaker | None = None,
     embed_breaker: LLMCircuitBreaker | None = None,
+    transcriber_breaker: LLMCircuitBreaker | None = None,
+    transcriber_adapter: TranscriberAdapter | None = None,
     idle_poll_seconds: float = 1.0,
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
     schema_checker: SchemaVersionChecker | None = None,
 ) -> None:
-    """Dedicated single-concurrency daemon loop for cluster_item + enrich_item (1e §6.2)."""
+    """Dedicated single-concurrency daemon loop for cluster/enrich/transcribe jobs (1i §5.5)."""
     cfg = settings or get_settings()
     chat_breaker = breaker or LLMCircuitBreaker()
     slot_embed_breaker = embed_breaker or LLMCircuitBreaker()
+    slot_transcriber_breaker = transcriber_breaker or LLMCircuitBreaker()
+    owns_transcriber = transcriber_adapter is None
+    active_transcriber = transcriber_adapter or TranscriberAdapter(cfg)
     checker = schema_checker or SchemaVersionChecker()
     embed_outage_cleared = cfg.embed_configured
+    transcriber_outage_cleared = cfg.transcriber_configured
 
-    while not stop.is_set():
-        try:
-            schema_status = await checker.check(engine)
-            if schema_status.is_behind:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
-                continue
+    try:
+        while not stop.is_set():
+            try:
+                schema_status = await checker.check(engine)
+                if schema_status.is_behind:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                    continue
 
-            if not embed_outage_cleared:
-                # X-11: Clear any stale worker-owned embed outage marker when embeddings disabled
-                await clear_worker_embed_outage(session_factory)
-                embed_outage_cleared = True
+                if not embed_outage_cleared:
+                    # X-11: Clear stale worker-owned embed outage marker when embeddings disabled
+                    await clear_worker_embed_outage(session_factory)
+                    embed_outage_cleared = True
 
-            now_mono = time.monotonic()
+                if not transcriber_outage_cleared:
+                    await clear_worker_transcriber_outage(session_factory)
+                    transcriber_outage_cleared = True
 
-            # 1. Independent breaker probes (embed & chat never block each other, J-04)
-            if slot_embed_breaker.is_open and now_mono >= slot_embed_breaker.next_probe_mono:
-                e_health = await llm_adapter.check_embed_health(force=True)
-                if e_health.status == "ok":
-                    slot_embed_breaker.enter_half_open()
-                else:
-                    err_msg = e_health.error or f"Embed health status={e_health.status}"
-                    slot_embed_breaker.record_outage(reason=e_health.status, error=err_msg)
-                    await record_worker_embed_outage(session_factory, error=err_msg)
+                now_mono = time.monotonic()
 
-            if chat_breaker.is_open and now_mono >= chat_breaker.next_probe_mono:
+                # 1. Independent breaker probes (embed, chat & transcriber never block each other)
+                if slot_embed_breaker.is_open and now_mono >= slot_embed_breaker.next_probe_mono:
+                    e_health = await llm_adapter.check_embed_health(force=True)
+                    if e_health.status == "ok":
+                        slot_embed_breaker.enter_half_open()
+                    else:
+                        err_msg = e_health.error or f"Embed health status={e_health.status}"
+                        slot_embed_breaker.record_outage(reason=e_health.status, error=err_msg)
+                        await record_worker_embed_outage(session_factory, error=err_msg)
+
+                if chat_breaker.is_open and now_mono >= chat_breaker.next_probe_mono:
+                    async with session_factory() as session:
+                        effective_model = await load_effective_model(session, cfg)
+                    c_health = await llm_adapter.check_llm_health(force=True, model=effective_model)
+                    if c_health.status == "ok":
+                        chat_breaker.enter_half_open()
+                    else:
+                        err_msg = c_health.error or f"LLM health status={c_health.status}"
+                        chat_breaker.record_outage(reason=c_health.status, error=err_msg)
+                        await record_worker_llm_outage(session_factory, error=err_msg)
+
+                if (
+                    slot_transcriber_breaker.is_open
+                    and now_mono >= slot_transcriber_breaker.next_probe_mono
+                ):
+                    t_health = await active_transcriber.check_health(force=True)
+                    if t_health.status == "ok":
+                        slot_transcriber_breaker.enter_half_open()
+                    else:
+                        err_msg = t_health.error or f"Transcriber health status={t_health.status}"
+                        slot_transcriber_breaker.record_outage(
+                            reason=t_health.status, error=err_msg
+                        )
+                        await record_worker_transcriber_outage(session_factory, error=err_msg)
+
+                # 2. Per-stage gate & claim-filter computation (job_type_max_priorities, J-04, L9)
                 async with session_factory() as session:
-                    effective_model = await load_effective_model(session, cfg)
-                c_health = await llm_adapter.check_llm_health(force=True, model=effective_model)
-                if c_health.status == "ok":
-                    chat_breaker.enter_half_open()
-                else:
-                    err_msg = c_health.error or f"LLM health status={c_health.status}"
-                    chat_breaker.record_outage(reason=c_health.status, error=err_msg)
-                    await record_worker_llm_outage(session_factory, error=err_msg)
+                    cluster_gate, enrich_gate = await load_slot_gates(
+                        session,
+                        is_run_once=False,
+                        llm_configured=llm_adapter.configured,
+                        embed_configured=cfg.embed_configured,
+                        embed_breaker_open=slot_embed_breaker.is_open,
+                    )
+                    app_s = await session.get(AppSettings, 1)
+                    audio_enabled = bool(app_s.audio_enabled) if app_s is not None else True
 
-            # 2. Per-stage gate & claim-filter computation (job_type_max_priorities, J-04)
-            async with session_factory() as session:
-                cluster_gate, enrich_gate = await load_slot_gates(
-                    session,
-                    is_run_once=False,
-                    llm_configured=llm_adapter.configured,
+                job_type_max_priorities: dict[str, int | None] = {}
+                if cluster_gate.allow_any:
+                    job_type_max_priorities["cluster_item"] = cluster_gate.max_priority
+                    job_type_max_priorities["refresh_digest_coverage"] = cluster_gate.max_priority
+                if enrich_gate.allow_any and not chat_breaker.is_open:
+                    job_type_max_priorities["enrich_item"] = enrich_gate.max_priority
+                    job_type_max_priorities["enrich_digest_entry"] = enrich_gate.max_priority
+                    job_type_max_priorities["ground_digest_transcript"] = enrich_gate.max_priority
+                    if "refresh_digest_coverage" not in job_type_max_priorities:
+                        job_type_max_priorities["refresh_digest_coverage"] = (
+                            enrich_gate.max_priority
+                        )
+                if (
+                    audio_enabled
+                    and active_transcriber.configured
+                    and not slot_transcriber_breaker.is_open
+                ):
+                    job_type_max_priorities["transcribe_audio"] = None
+
+                if not job_type_max_priorities:
+                    wait_s = idle_poll_seconds
+                    now_after = time.monotonic()
+                    for b in (slot_embed_breaker, chat_breaker, slot_transcriber_breaker):
+                        if b.is_open:
+                            rem = max(0.05, b.next_probe_mono - now_after)
+                            wait_s = min(wait_s, rem)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=wait_s)
+                    continue
+
+                eligible_recovery = _compute_eligible_recovery_reasons(
                     embed_configured=cfg.embed_configured,
-                    embed_breaker_open=slot_embed_breaker.is_open,
+                    llm_configured=llm_adapter.configured,
+                    embed_breaker=slot_embed_breaker,
+                    chat_breaker=chat_breaker,
+                    cluster_gate=cluster_gate,
+                    enrich_gate=enrich_gate,
                 )
 
-            job_type_max_priorities: dict[str, int | None] = {}
-            if cluster_gate.allow_any:
-                job_type_max_priorities["cluster_item"] = cluster_gate.max_priority
-                job_type_max_priorities["refresh_digest_coverage"] = cluster_gate.max_priority
-            if enrich_gate.allow_any and not chat_breaker.is_open:
-                job_type_max_priorities["enrich_item"] = enrich_gate.max_priority
-                job_type_max_priorities["enrich_digest_entry"] = enrich_gate.max_priority
-                if "refresh_digest_coverage" not in job_type_max_priorities:
-                    job_type_max_priorities["refresh_digest_coverage"] = enrich_gate.max_priority
+                # 3. Acquire cross-process LOCK_LLM_SLOT per claim+execute cycle (L5, W-17)
+                async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
+                    if not locked:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                        continue
 
-            if not job_type_max_priorities:
-                wait_s = idle_poll_seconds
-                now_after = time.monotonic()
-                for b in (slot_embed_breaker, chat_breaker):
-                    if b.is_open:
-                        rem = max(0.05, b.next_probe_mono - now_after)
-                        wait_s = min(wait_s, rem)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=wait_s)
-                continue
-
-            eligible_recovery = _compute_eligible_recovery_reasons(
-                embed_configured=cfg.embed_configured,
-                llm_configured=llm_adapter.configured,
-                embed_breaker=slot_embed_breaker,
-                chat_breaker=chat_breaker,
-                cluster_gate=cluster_gate,
-                enrich_gate=enrich_gate,
-            )
-
-            # 3. Acquire cross-process LOCK_LLM_SLOT per claim+execute cycle (L5, W-17)
-            async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
-                if not locked:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
-                    continue
-
-                async with session_factory() as session:
-                    job = await claim_next_job(
-                        session,
-                        worker_id=worker_id,
-                        job_types=tuple(job_type_max_priorities.keys()),
-                        lease_seconds=lease_seconds,
-                        job_type_max_priorities=job_type_max_priorities,
-                    )
-                    enqueued_recovery = 0
-                    if job is None and eligible_recovery:
-                        is_trial = slot_embed_breaker.half_open or (
-                            chat_breaker.half_open and "chat_outage" in eligible_recovery
-                        )
-                        enqueued_recovery = await enqueue_semantic_recovery_chunk(
-                            session,
-                            eligible_reasons=eligible_recovery,
-                            limit=1 if is_trial else SEMANTIC_RECOVERY_BATCH_SIZE,
-                        )
-                        if enqueued_recovery > 0:
-                            job = await claim_next_job(
-                                session,
-                                worker_id=worker_id,
-                                job_types=tuple(job_type_max_priorities.keys()),
-                                lease_seconds=lease_seconds,
-                                job_type_max_priorities=job_type_max_priorities,
-                            )
-                    await session.commit()
-
-                if job is None:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
-                    continue
-
-                if in_flight is not None:
-                    in_flight[worker_id] = (job.id, job.attempts)
-                try:
-                    if job.job_type == "cluster_item":
-                        await execute_cluster_job_with_breaker(
-                            session_factory,
-                            llm_adapter,
-                            job=job,
-                            worker_id=worker_id,
-                            embed_breaker=slot_embed_breaker,
-                            chat_breaker=chat_breaker,
-                            settings=cfg,
-                            heartbeat_interval=heartbeat_interval_seconds,
-                            lease_seconds=lease_seconds,
-                        )
-                    elif job.job_type == "enrich_digest_entry":
-                        await execute_enrich_digest_entry_with_breaker(
-                            session_factory,
-                            llm_adapter,
-                            job=job,
-                            worker_id=worker_id,
-                            breaker=chat_breaker,
-                            heartbeat_interval=heartbeat_interval_seconds,
-                            lease_seconds=lease_seconds,
-                        )
-                    elif job.job_type == "refresh_digest_coverage":
-                        await execute_refresh_digest_coverage_with_breaker(
-                            session_factory,
-                            llm_adapter,
-                            job=job,
-                            worker_id=worker_id,
-                            embed_breaker=slot_embed_breaker,
-                            heartbeat_interval=heartbeat_interval_seconds,
-                            lease_seconds=lease_seconds,
-                        )
-                    else:
-                        await execute_enrich_job_with_breaker(
-                            session_factory,
-                            llm_adapter,
-                            job=job,
-                            worker_id=worker_id,
-                            breaker=chat_breaker,
-                            embed_breaker_open=slot_embed_breaker.is_open,
-                            settings=cfg,
-                            heartbeat_interval=heartbeat_interval_seconds,
-                            lease_seconds=lease_seconds,
-                        )
-                except asyncio.CancelledError:
                     async with session_factory() as session:
-                        await release_job_on_shutdown(
+                        job = await claim_next_job(
                             session,
-                            job_id=job.id,
                             worker_id=worker_id,
-                            claimed_attempt=job.attempts,
+                            job_types=tuple(job_type_max_priorities.keys()),
+                            lease_seconds=lease_seconds,
+                            job_type_max_priorities=job_type_max_priorities,
                         )
+                        enqueued_recovery = 0
+                        if job is None and eligible_recovery:
+                            is_trial = slot_embed_breaker.half_open or (
+                                chat_breaker.half_open and "chat_outage" in eligible_recovery
+                            )
+                            enqueued_recovery = await enqueue_semantic_recovery_chunk(
+                                session,
+                                eligible_reasons=eligible_recovery,
+                                limit=1 if is_trial else SEMANTIC_RECOVERY_BATCH_SIZE,
+                            )
+                            if enqueued_recovery > 0:
+                                job = await claim_next_job(
+                                    session,
+                                    worker_id=worker_id,
+                                    job_types=tuple(job_type_max_priorities.keys()),
+                                    lease_seconds=lease_seconds,
+                                    job_type_max_priorities=job_type_max_priorities,
+                                )
                         await session.commit()
-                    raise
-                finally:
+
+                    if job is None:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                        continue
+
                     if in_flight is not None:
-                        in_flight.pop(worker_id, None)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Transient error in LLM daemon loop; continuing after backoff (L1)")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+                        in_flight[worker_id] = (job.id, job.attempts)
+                    try:
+                        if job.job_type == "cluster_item":
+                            await execute_cluster_job_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                embed_breaker=slot_embed_breaker,
+                                chat_breaker=chat_breaker,
+                                settings=cfg,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        elif job.job_type == "enrich_digest_entry":
+                            await execute_enrich_digest_entry_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                breaker=chat_breaker,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        elif job.job_type == "ground_digest_transcript":
+                            await execute_ground_digest_transcript_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                breaker=chat_breaker,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        elif job.job_type == "transcribe_audio":
+                            await execute_transcribe_audio_with_breaker(
+                                session_factory,
+                                active_transcriber,
+                                job=job,
+                                worker_id=worker_id,
+                                transcriber_breaker=slot_transcriber_breaker,
+                                settings=cfg,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        elif job.job_type == "refresh_digest_coverage":
+                            await execute_refresh_digest_coverage_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                embed_breaker=slot_embed_breaker,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        else:
+                            await execute_enrich_job_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                breaker=chat_breaker,
+                                embed_breaker_open=slot_embed_breaker.is_open,
+                                settings=cfg,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                    except asyncio.CancelledError:
+                        async with session_factory() as session:
+                            await release_job_on_shutdown(
+                                session,
+                                job_id=job.id,
+                                worker_id=worker_id,
+                                claimed_attempt=job.attempts,
+                            )
+                            await session.commit()
+                        raise
+                    finally:
+                        if in_flight is not None:
+                            in_flight.pop(worker_id, None)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Transient error in LLM daemon loop; continuing after backoff (L1)"
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
+    finally:
+        if owns_transcriber:
+            await active_transcriber.aclose()
 
 
 async def _has_pending_semantic_reasons(
@@ -1173,11 +1629,12 @@ async def run_llm_once_slot(
     allowed_job_types: Sequence[str] = LLM_JOB_TYPES,
     feed_id: uuid.UUID | None = None,
     settings: Settings | None = None,
+    transcriber_adapter: TranscriberAdapter | None = None,
     counters: LLMCountersLike | None = None,
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
 ) -> LLMSlotOnceResult:
-    """Single concurrency-1 LLM drain slot for worker run-once with dual breakers (1e §6.2)."""
+    """Single concurrency-1 LLM drain slot for worker run-once with independent breakers (1i)."""
     cfg = settings or get_settings()
     allowed_set = {jt for jt in allowed_job_types if jt in LLM_JOB_TYPES}
     if not allowed_set:
@@ -1186,11 +1643,19 @@ async def run_llm_once_slot(
     if not cfg.embed_configured:
         # X-11: Clear any stale worker-owned embed outage marker when embeddings are disabled
         await clear_worker_embed_outage(session_factory)
+    if not cfg.transcriber_configured:
+        await clear_worker_transcriber_outage(session_factory)
+
+    owns_transcriber = transcriber_adapter is None
+    active_transcriber = transcriber_adapter or TranscriberAdapter(cfg)
 
     chat_breaker = LLMCircuitBreaker()
     embed_breaker = LLMCircuitBreaker()
+    transcriber_breaker = LLMCircuitBreaker()
     enrich_enabled = "enrich_item" in allowed_set
     digest_entry_enabled = "enrich_digest_entry" in allowed_set
+    ground_transcript_enabled = "ground_digest_transcript" in allowed_set
+    transcribe_enabled = "transcribe_audio" in allowed_set
     coverage_refresh_enabled = "refresh_digest_coverage" in allowed_set
     cluster_enabled = "cluster_item" in allowed_set
     gate_reasons: list[str] = []
@@ -1206,7 +1671,7 @@ async def run_llm_once_slot(
     async def _evaluate_active_filters() -> tuple[
         dict[str, int | None], EnrichmentGateDecision, EnrichmentGateDecision
     ]:
-        nonlocal enrich_enabled, digest_entry_enabled
+        nonlocal enrich_enabled, digest_entry_enabled, ground_transcript_enabled, transcribe_enabled
         async with session_factory() as session:
             c_gate, e_gate = await load_slot_gates(
                 session,
@@ -1215,6 +1680,8 @@ async def run_llm_once_slot(
                 embed_configured=cfg.embed_configured,
                 embed_breaker_open=embed_breaker.is_open,
             )
+            app_s = await session.get(AppSettings, 1)
+            audio_enabled = bool(app_s.audio_enabled) if app_s is not None else True
         filters: dict[str, int | None] = {}
         if cluster_enabled:
             if c_gate.allow_any:
@@ -1239,6 +1706,26 @@ async def run_llm_once_slot(
                     "enrich_digest_entry",
                     chat_breaker.reason if chat_breaker.is_open else e_gate.reason,
                 )
+        if ground_transcript_enabled:
+            if e_gate.allow_any and not chat_breaker.is_open:
+                filters["ground_digest_transcript"] = e_gate.max_priority
+            else:
+                ground_transcript_enabled = False
+                _record_gate(
+                    "ground_digest_transcript",
+                    chat_breaker.reason if chat_breaker.is_open else e_gate.reason,
+                )
+        if transcribe_enabled:
+            if audio_enabled and active_transcriber.configured and not transcriber_breaker.is_open:
+                filters["transcribe_audio"] = None
+            else:
+                transcribe_enabled = False
+                t_reason = (
+                    transcriber_breaker.reason
+                    if transcriber_breaker.is_open
+                    else ("audio_disabled" if not audio_enabled else "transcriber_unconfigured")
+                )
+                _record_gate("transcribe_audio", t_reason)
         if coverage_refresh_enabled:
             if c_gate.allow_any:
                 filters["refresh_digest_coverage"] = c_gate.max_priority
@@ -1319,161 +1806,211 @@ async def run_llm_once_slot(
         return count
 
     # Evaluate gates immediately before acquiring LOCK_LLM_SLOT
-    init_filters, _, _ = await _evaluate_active_filters()
-    if not init_filters:
-        return LLMSlotOnceResult(
-            gate_reason="; ".join(gate_reasons) if gate_reasons else None,
-            gated_job_types=tuple(sorted(gated_types)),
-        )
-
-    async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
-        if not locked:
+    try:
+        init_filters, _, _ = await _evaluate_active_filters()
+        if not init_filters:
             return LLMSlotOnceResult(
-                gate_reason="llm_slot_busy",
-                gated_job_types=tuple(sorted(allowed_set)),
+                gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                gated_job_types=tuple(sorted(gated_types)),
             )
 
-        while True:
-            if time.monotonic() >= deadline:
+        async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
+            if not locked:
                 return LLMSlotOnceResult(
-                    gate_reason="; ".join(gate_reasons) if gate_reasons else None,
-                    timed_out=True,
-                    gated_job_types=tuple(sorted(gated_types)),
+                    gate_reason="llm_slot_busy",
+                    gated_job_types=tuple(sorted(allowed_set)),
                 )
 
-            filters, c_gate, e_gate = await _evaluate_active_filters()
-            if not filters:
-                return LLMSlotOnceResult(
-                    gate_reason="; ".join(gate_reasons) if gate_reasons else None,
-                    gated_job_types=tuple(sorted(gated_types)),
-                )
-
-            async with session_factory() as session:
-                job = await claim_next_job(
-                    session,
-                    worker_id=worker_id,
-                    job_types=tuple(filters.keys()),
-                    lease_seconds=lease_seconds,
-                    feed_id=feed_id,
-                    job_type_max_priorities=filters,
-                )
-                await session.commit()
-
-            if job is None:
-                # Sweep next steady-state semantic recovery chunk when queue is clear (J-03-F1)
-                if "cluster_item" in filters:
-                    swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
-                    if swept > 0:
-                        continue
-
-                if io_done.is_set():
-                    async with session_factory() as session:
-                        job = await claim_next_job(
-                            session,
-                            worker_id=worker_id,
-                            job_types=tuple(filters.keys()),
-                            lease_seconds=lease_seconds,
-                            feed_id=feed_id,
-                            job_type_max_priorities=filters,
-                        )
-                        await session.commit()
-                    if job is None:
-                        if "cluster_item" in filters:
-                            swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
-                            if swept > 0:
-                                continue
-                        return LLMSlotOnceResult(
-                            gate_reason="; ".join(gate_reasons) if gate_reasons else None,
-                            gated_job_types=tuple(sorted(gated_types)),
-                        )
-                else:
-                    work_changed.clear()
-                    wait_budget = min(0.5, max(0.05, deadline - time.monotonic()))
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(work_changed.wait(), timeout=wait_budget)
-                    continue
-
-            try:
-                if job.job_type == "cluster_item":
-                    await execute_cluster_job_with_breaker(
-                        session_factory,
-                        llm_adapter,
-                        job=job,
-                        worker_id=worker_id,
-                        embed_breaker=embed_breaker,
-                        chat_breaker=chat_breaker,
-                        settings=cfg,
-                        counters=counters,
-                        probe_verified_healthy=embed_health_verified,
-                        heartbeat_interval=heartbeat_interval_seconds,
-                        lease_seconds=lease_seconds,
+            while True:
+                if time.monotonic() >= deadline:
+                    return LLMSlotOnceResult(
+                        gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                        timed_out=True,
+                        gated_job_types=tuple(sorted(gated_types)),
                     )
-                    if not embed_breaker.is_open and cfg.embed_configured:
-                        embed_health_verified = True
-                    if chat_breaker.is_open and enrich_enabled:
-                        enrich_enabled = False
-                        _record_gate("enrich_item", chat_breaker.reason)
-                    if chat_breaker.is_open and digest_entry_enabled:
-                        digest_entry_enabled = False
-                        _record_gate("enrich_digest_entry", chat_breaker.reason)
-                elif job.job_type == "enrich_digest_entry":
-                    outage_reason = await execute_enrich_digest_entry_with_breaker(
-                        session_factory,
-                        llm_adapter,
-                        job=job,
-                        worker_id=worker_id,
-                        breaker=chat_breaker,
-                        counters=counters,
-                        heartbeat_interval=heartbeat_interval_seconds,
-                        lease_seconds=lease_seconds,
+
+                filters, c_gate, e_gate = await _evaluate_active_filters()
+                if not filters:
+                    return LLMSlotOnceResult(
+                        gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                        gated_job_types=tuple(sorted(gated_types)),
                     )
-                    if outage_reason is not None:
-                        digest_entry_enabled = False
-                        _record_gate("enrich_digest_entry", outage_reason)
-                        if enrich_enabled:
-                            enrich_enabled = False
-                            _record_gate("enrich_item", outage_reason)
-                    else:
-                        chat_health_verified = True
-                elif job.job_type == "refresh_digest_coverage":
-                    await execute_refresh_digest_coverage_with_breaker(
-                        session_factory,
-                        llm_adapter,
-                        job=job,
-                        worker_id=worker_id,
-                        embed_breaker=embed_breaker,
-                        counters=counters,
-                        heartbeat_interval=heartbeat_interval_seconds,
-                        lease_seconds=lease_seconds,
-                    )
-                else:
-                    outage_reason = await execute_enrich_job_with_breaker(
-                        session_factory,
-                        llm_adapter,
-                        job=job,
-                        worker_id=worker_id,
-                        breaker=chat_breaker,
-                        embed_breaker_open=embed_breaker.is_open,
-                        settings=cfg,
-                        counters=counters,
-                        heartbeat_interval=heartbeat_interval_seconds,
-                        lease_seconds=lease_seconds,
-                    )
-                    if outage_reason is not None:
-                        enrich_enabled = False
-                        _record_gate("enrich_item", outage_reason)
-                        if digest_entry_enabled:
-                            digest_entry_enabled = False
-                            _record_gate("enrich_digest_entry", outage_reason)
-                    else:
-                        chat_health_verified = True
-            except asyncio.CancelledError:
+
                 async with session_factory() as session:
-                    await release_job_on_shutdown(
+                    job = await claim_next_job(
                         session,
-                        job_id=job.id,
                         worker_id=worker_id,
-                        claimed_attempt=job.attempts,
+                        job_types=tuple(filters.keys()),
+                        lease_seconds=lease_seconds,
+                        feed_id=feed_id,
+                        job_type_max_priorities=filters,
                     )
                     await session.commit()
-                raise
+
+                if job is None:
+                    # Sweep next steady-state semantic recovery chunk when queue is clear (J-03-F1)
+                    if "cluster_item" in filters:
+                        swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
+                        if swept > 0:
+                            continue
+
+                    if io_done.is_set():
+                        async with session_factory() as session:
+                            job = await claim_next_job(
+                                session,
+                                worker_id=worker_id,
+                                job_types=tuple(filters.keys()),
+                                lease_seconds=lease_seconds,
+                                feed_id=feed_id,
+                                job_type_max_priorities=filters,
+                            )
+                            await session.commit()
+                        if job is None:
+                            if "cluster_item" in filters:
+                                swept = await _maybe_enqueue_cron_recovery(c_gate, e_gate)
+                                if swept > 0:
+                                    continue
+                            return LLMSlotOnceResult(
+                                gate_reason="; ".join(gate_reasons) if gate_reasons else None,
+                                gated_job_types=tuple(sorted(gated_types)),
+                            )
+                    else:
+                        work_changed.clear()
+                        wait_budget = min(0.5, max(0.05, deadline - time.monotonic()))
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(work_changed.wait(), timeout=wait_budget)
+                        continue
+
+                try:
+                    if job.job_type == "cluster_item":
+                        await execute_cluster_job_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            embed_breaker=embed_breaker,
+                            chat_breaker=chat_breaker,
+                            settings=cfg,
+                            counters=counters,
+                            probe_verified_healthy=embed_health_verified,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                        if not embed_breaker.is_open and cfg.embed_configured:
+                            embed_health_verified = True
+                        if chat_breaker.is_open and enrich_enabled:
+                            enrich_enabled = False
+                            _record_gate("enrich_item", chat_breaker.reason)
+                        if chat_breaker.is_open and digest_entry_enabled:
+                            digest_entry_enabled = False
+                            _record_gate("enrich_digest_entry", chat_breaker.reason)
+                        if chat_breaker.is_open and ground_transcript_enabled:
+                            ground_transcript_enabled = False
+                            _record_gate("ground_digest_transcript", chat_breaker.reason)
+                    elif job.job_type == "enrich_digest_entry":
+                        outage_reason = await execute_enrich_digest_entry_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            breaker=chat_breaker,
+                            counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                        if outage_reason is not None:
+                            digest_entry_enabled = False
+                            _record_gate("enrich_digest_entry", outage_reason)
+                            if enrich_enabled:
+                                enrich_enabled = False
+                                _record_gate("enrich_item", outage_reason)
+                            if ground_transcript_enabled:
+                                ground_transcript_enabled = False
+                                _record_gate("ground_digest_transcript", outage_reason)
+                        else:
+                            chat_health_verified = True
+                    elif job.job_type == "ground_digest_transcript":
+                        outage_reason = await execute_ground_digest_transcript_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            breaker=chat_breaker,
+                            counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                        if outage_reason is not None:
+                            ground_transcript_enabled = False
+                            _record_gate("ground_digest_transcript", outage_reason)
+                            if enrich_enabled:
+                                enrich_enabled = False
+                                _record_gate("enrich_item", outage_reason)
+                            if digest_entry_enabled:
+                                digest_entry_enabled = False
+                                _record_gate("enrich_digest_entry", outage_reason)
+                        else:
+                            chat_health_verified = True
+                    elif job.job_type == "transcribe_audio":
+                        t_outage = await execute_transcribe_audio_with_breaker(
+                            session_factory,
+                            active_transcriber,
+                            job=job,
+                            worker_id=worker_id,
+                            transcriber_breaker=transcriber_breaker,
+                            settings=cfg,
+                            counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                        if t_outage is not None:
+                            transcribe_enabled = False
+                            _record_gate("transcribe_audio", t_outage)
+                    elif job.job_type == "refresh_digest_coverage":
+                        await execute_refresh_digest_coverage_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            embed_breaker=embed_breaker,
+                            counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                    else:
+                        outage_reason = await execute_enrich_job_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            breaker=chat_breaker,
+                            embed_breaker_open=embed_breaker.is_open,
+                            settings=cfg,
+                            counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                        if outage_reason is not None:
+                            enrich_enabled = False
+                            _record_gate("enrich_item", outage_reason)
+                            if digest_entry_enabled:
+                                digest_entry_enabled = False
+                                _record_gate("enrich_digest_entry", outage_reason)
+                            if ground_transcript_enabled:
+                                ground_transcript_enabled = False
+                                _record_gate("ground_digest_transcript", outage_reason)
+                        else:
+                            chat_health_verified = True
+                except asyncio.CancelledError:
+                    async with session_factory() as session:
+                        await release_job_on_shutdown(
+                            session,
+                            job_id=job.id,
+                            worker_id=worker_id,
+                            claimed_attempt=job.attempts,
+                        )
+                        await session.commit()
+                    raise
+    finally:
+        if owns_transcriber:
+            await active_transcriber.aclose()

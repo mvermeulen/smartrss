@@ -9,6 +9,7 @@ import type { LocalItemBaseRecord, LocalItemRecord, OutboxRow, SmartRSSDB } from
 import { uuidv4 } from "../security/uuid";
 import type { SearchItemDTO } from "../types/api";
 import type {
+  AudioPolicyMode,
   FeedContentKind,
   FeedStatus,
   ItemMarkBulkReadMutation,
@@ -17,6 +18,7 @@ import type {
   SyncPushFeedSnapshot,
   SyncPushItemSnapshot,
 } from "../types/sync";
+import { DEFAULT_AUDIO_POLICY } from "../types/sync";
 
 export const EVICTION_WINDOW_MS = 14 * 86_400_000;
 export const CLOCK_DRIFT_WARN_MS = 5 * 60 * 1_000;
@@ -147,6 +149,7 @@ export function applyOutboxToFeed(
   const current: SyncFeedDTO = {
     ...base,
     research_policy: { ...base.research_policy },
+    audio_policy: { ...DEFAULT_AUDIO_POLICY, ...(base.audio_policy ?? {}) },
     active_feed_instructions: (base.active_feed_instructions ?? []).map((n) => ({ ...n })),
     field_updated_at: { ...base.field_updated_at },
   };
@@ -190,6 +193,27 @@ export function applyOutboxToFeed(
           break;
         case "research_policy.fetch_pdfs":
           current.research_policy.fetch_pdfs = Boolean(m.value);
+          break;
+        case "audio_policy.mode":
+          current.audio_policy = {
+            ...DEFAULT_AUDIO_POLICY,
+            ...(current.audio_policy ?? {}),
+            mode: m.value === "off" ? "off" : ("on_demand" as AudioPolicyMode),
+          };
+          break;
+        case "audio_policy.language":
+          current.audio_policy = {
+            ...DEFAULT_AUDIO_POLICY,
+            ...(current.audio_policy ?? {}),
+            language: typeof m.value === "string" ? m.value : null,
+          };
+          break;
+        case "audio_policy.keep_audio_days":
+          current.audio_policy = {
+            ...DEFAULT_AUDIO_POLICY,
+            ...(current.audio_policy ?? {}),
+            keep_audio_days: typeof m.value === "number" ? m.value : null,
+          };
           break;
       }
       current.field_updated_at[m.field] = m.client_timestamp;
@@ -248,6 +272,7 @@ export function mergeFeedSnapshotIntoBase(
       ? { content_kind_suggestion_dismissed: snap.content_kind_suggestion_dismissed }
       : {}),
     research_policy: { ...snap.research_policy },
+    ...(snap.audio_policy !== undefined ? { audio_policy: { ...snap.audio_policy } } : {}),
     ...(snap.active_feed_instructions !== undefined
       ? {
           active_feed_instructions: snap.active_feed_instructions.map((n) => ({ ...n })),
@@ -350,7 +375,7 @@ export async function evictStaleLocalItems(
   const evictedIds: string[] = [];
   await db.transaction(
     "rw",
-    [db.client_meta, db.items_base, db.items, db.clusters, db.outbox],
+    [db.client_meta, db.items_base, db.items, db.clusters, db.outbox, db.transcripts],
     async () => {
       if (assertLockInTx) {
         await assertLockInTx();
@@ -371,6 +396,7 @@ export async function evictStaleLocalItems(
       if (evictedIds.length > 0) {
         await db.items.bulkDelete(evictedIds);
         await db.items_base.bulkDelete(evictedIds);
+        await db.transcripts.bulkDelete(evictedIds);
 
         // Evict orphan clusters referenced by zero remaining items/items_base and zero pending split_cluster rows (1e §8.1)
         const allClusters = await db.clusters.toArray();
@@ -431,6 +457,8 @@ export function humanizeRejectionReason(reason: string | null): string {
       return "This feed already has the maximum of 20 active notes. Archive or promote existing notes first.";
     case "instruction_id_conflict":
       return "Feed note ID conflicted with an existing note on the server.";
+    case "above_ceiling":
+      return "Value exceeds server infrastructure ceiling configured by the operator.";
     default:
       return reason ? `Server rejected change (${reason}).` : "Server rejected change.";
   }

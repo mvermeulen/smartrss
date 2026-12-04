@@ -1,0 +1,10 @@
+<article>
+  <p>Latent Space episode notes: building reliable local-first research tools and podcast search indexes.</p>
+  <h3>Transcript</h3>
+  <p><b>0:00</b> <strong>Swyx:</strong> Welcome to Latent Space. Today we are unpacking how local-first developer tools combine PostgreSQL full-text search on a home server with lightweight browser indexes for fast offline reading and archive queries while travelling without LAN connectivity.</p>
+  <p><b>0:52</b> <strong>Alessio:</strong> One of the trickiest engineering boundaries is deciding what data belongs permanently in the server database versus what replicates to a laptop cache so incremental sync payloads stay compact, gap-free, and responsive even across thousands of episodes.</p>
+  <p><b>1:44</b> Keeping full episode transcripts loaded on demand rather than broadcasting megabytes of spoken text in every sync pull prevents browser IndexedDB storage bloat, avoids service-worker memory pressure, and still keeps every opened episode fully searchable offline.</p>
+  <p><b>2:38</b> <strong>Swyx:</strong> And when a reader clicks Dig Deeper on a timestamped chapter with zero external links in the show notes, slicing a bounded transcript window around that chapter timestamp gives the synthesis model concrete primary evidence from the actual discussion.</p>
+  <p><b>3:30</b> <strong>Alessio:</strong> Bounding each transcript window by the next strictly greater chapter timestamp, including sponsor markers, stops sponsor reads from contaminating technical gists, keeps prompt token budgets predictable, and preserves clean attribution across every section of the digest.</p>
+  <p><b>4:25</b> Before wrapping up, we also recommend locking relevance tier updates behind an explicit offline evaluation harness so higher spoken text volume does not silently inflate highlight counts compared against headline-scored articles and newsletters in the same feed.</p>
+</article>

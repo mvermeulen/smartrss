@@ -47,6 +47,7 @@ class ReapResult:
     dead_lettered_enrich_items: tuple[uuid.UUID, ...] = ()
     dead_lettered_cluster_items: tuple[uuid.UUID, ...] = ()
     dead_lettered_research_items: tuple[uuid.UUID, ...] = ()
+    dead_lettered_audio_items: tuple[tuple[uuid.UUID, str], ...] = ()
 
 
 def _requeue_priority_expr() -> Any:
@@ -678,6 +679,9 @@ async def complete_job_with_payload(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     readiness_lag_ms: int | None = None,
+    audio_bytes: int | None = None,
+    audio_duration_s: float | None = None,
+    audio_realtime_factor: float | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Mark a job done under lease fence, returning (completed, job_payload) & recording metrics."""
     clamped_wait = max(0, queue_wait_ms)
@@ -730,6 +734,9 @@ async def complete_job_with_payload(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             readiness_lag_ms=readiness_lag_ms,
+            audio_bytes=audio_bytes,
+            audio_duration_s=audio_duration_s,
+            audio_realtime_factor=audio_realtime_factor,
         )
     )
     payload_dict = dict(row[0]) if isinstance(row[0], dict) else {}
@@ -761,6 +768,9 @@ async def complete_job(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     readiness_lag_ms: int | None = None,
+    audio_bytes: int | None = None,
+    audio_duration_s: float | None = None,
+    audio_realtime_factor: float | None = None,
 ) -> bool:
     """Mark a job done under lease fence and record stage_metrics only if still lease owner."""
     completed, _ = await complete_job_with_payload(
@@ -787,6 +797,9 @@ async def complete_job(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         readiness_lag_ms=readiness_lag_ms,
+        audio_bytes=audio_bytes,
+        audio_duration_s=audio_duration_s,
+        audio_realtime_factor=audio_realtime_factor,
     )
     return completed
 
@@ -959,9 +972,18 @@ async def release_job_without_attempt(
     run_after_delay_seconds: int = 30,
     error: str | None = None,
     keep_attempt_count: bool = False,
+    payload_merge: dict[str, Any] | None = None,
 ) -> bool:
-    """Release a running job back to queued (W-01, Q-4, W-02-F1, 1f F-02)."""
+    """Release a running job back to queued (W-01, Q-4, W-02-F1, 1f F-02, II-01-F4)."""
     delay = max(0, int(run_after_delay_seconds))
+    payload_expr: Any = _strip_rerun_payload_expr()
+    if payload_merge:
+        payload_expr = sa.cast(payload_expr, postgresql.JSONB).op("||")(
+            sa.cast(
+                sa.bindparam("payload_merge_val", value=payload_merge, type_=postgresql.JSONB),
+                postgresql.JSONB,
+            )
+        )
     values: dict[str, Any] = {
         "status": "queued",
         "locked_by": None,
@@ -971,7 +993,7 @@ async def release_job_without_attempt(
         "heartbeat_at": None,
         "run_after": sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, delay),
         "priority": _requeue_priority_expr(),
-        "payload": _strip_rerun_payload_expr(),
+        "payload": payload_expr,
         "updated_at": sa.func.now(),
     }
     if not keep_attempt_count:
@@ -1082,6 +1104,7 @@ async def reap_stale_leases(
         Callable[[uuid.UUID, str, dict[str, Any]], Awaitable[None]] | None
     ) = None,
     on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
+    on_audio_dead_letter: Callable[[uuid.UUID, str, str], Awaitable[None]] | None = None,
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
     requeued = 0
@@ -1091,6 +1114,7 @@ async def reap_stale_leases(
     dead_cluster_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     dead_research_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
     dead_enrich_items: list[uuid.UUID] = []
+    dead_audio_items: list[tuple[uuid.UUID, str]] = []
 
     async with session_factory() as session:
         locked = await try_advisory_xact_lock(session, LOCK_REAPER)
@@ -1158,6 +1182,10 @@ async def reap_stale_leases(
                     )
                 elif job.job_type == "enrich_item" and job.item_id is not None:
                     dead_enrich_items.append(job.item_id)
+                elif (
+                    job.job_type in ("fetch_audio", "transcribe_audio") and job.item_id is not None
+                ):
+                    dead_audio_items.append((job.item_id, job.job_type))
 
         await session.commit()
 
@@ -1271,6 +1299,9 @@ async def reap_stale_leases(
     if on_enrich_dead_letter is not None:
         for item_id in dead_enrich_items:
             await on_enrich_dead_letter(item_id, LEASE_EXPIRED_ERROR)
+    if on_audio_dead_letter is not None:
+        for item_id, jtype in dead_audio_items:
+            await on_audio_dead_letter(item_id, jtype, LEASE_EXPIRED_ERROR)
 
     return ReapResult(
         requeued_count=requeued,
@@ -1280,6 +1311,7 @@ async def reap_stale_leases(
         dead_lettered_enrich_items=tuple(dead_enrich_items),
         dead_lettered_cluster_items=tuple(iid for iid, _ in dead_cluster_items),
         dead_lettered_research_items=tuple(iid for iid, _ in dead_research_items),
+        dead_lettered_audio_items=tuple(dead_audio_items),
     )
 
 

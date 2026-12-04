@@ -1,0 +1,10 @@
+<article>
+  <p>Show notes intro discussing open-weight post-training and inference evaluation.</p>
+  <h2>Transcript</h2>
+  <p><strong>00:00:00 Nathan Lambert:</strong> Welcome back to Interconnects Audio. Today we are walking through recent open-weight model releases, post-training trade-offs, and how local evaluation suites measure reasoning regressions across quantization levels, prompt lengths, and hardware tiers without relying on hosted benchmark leaderboards.</p>
+  <p><strong>00:00:42 Guest Researcher:</strong> Thanks for having me on the show. When teams evaluate quantized models on local hardware, the biggest surprise is usually not raw perplexity on textbook prose but subtle formatting drift on long structured JSON prompts with multi-document retrieval context.</p>
+  <p><strong>00:01:28 Nathan Lambert:</strong> That lines up with what we saw when testing eight-bit quantized mixture-of-experts checkpoints on consumer workstations. Token generation latency stayed surprisingly fast while memory bandwidth and context-window prefill time became the primary bottlenecks across multi-article digest batches.</p>
+  <p><strong>00:02:15 Guest Researcher:</strong> Exactly. Once you move past short benchmark snippets and run full document synthesis with primary-source research excerpts, KV-cache allocation, prompt caching reuse, and deterministic schema validation matter far more than theoretical peak throughput reported on synthetic microbenchmarks.</p>
+  <p><strong>00:03:04 Nathan Lambert:</strong> Let us talk about data curation next. How much of the recent jump in coding, technical reading, and summarization quality comes from synthetic preference pairs versus cleaner domain filtering and explicit user feedback calibration loops?</p>
+  <p><strong>00:03:51 Guest Researcher:</strong> Filtering still drives most of the reliability gain in production pipelines. Removing boilerplate navigation pages, truncated paywall teasers, and repetitive press releases prevents the model from hallucinating generic filler summaries during offline evaluation and daily curation runs.</p>
+</article>

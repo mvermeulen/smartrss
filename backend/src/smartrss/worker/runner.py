@@ -19,6 +19,8 @@ import sqlalchemy as sa
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from smartrss.audio.cache import evict_audio_cache
+from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.config import Settings, get_settings
 from smartrss.db.models import Job
 from smartrss.db.schema_version import DEFAULT_SCHEMA_CACHE_SECONDS, SchemaVersionChecker
@@ -56,6 +58,11 @@ from smartrss.worker.stages.extract_content import (
     mark_extract_content_failed,
     run_extract_content,
 )
+from smartrss.worker.stages.fetch_audio import (
+    handle_fetch_audio_unexpected_error,
+    handle_reaped_audio_dead_letter,
+    run_fetch_audio,
+)
 from smartrss.worker.stages.maintenance import run_retention_cleanup
 from smartrss.worker.stages.mini_research import (
     handle_reaped_research_dead_letter,
@@ -73,6 +80,7 @@ IO_JOB_TYPES: tuple[str, ...] = (
     "poll_feed",
     "extract_content",
     "mini_research",
+    "fetch_audio",
     "expire_items",
     "retention_cleanup",
 )
@@ -86,7 +94,13 @@ STAGE_TO_JOB_TYPES: dict[str, tuple[str, ...]] = {
     "extract": ("extract_content",),
     "cluster": ("cluster_item",),
     "research": ("mini_research",),
-    "enrich": ("enrich_item", "enrich_digest_entry", "refresh_digest_coverage"),
+    "audio": ("fetch_audio", "transcribe_audio", "ground_digest_transcript"),
+    "enrich": (
+        "enrich_item",
+        "enrich_digest_entry",
+        "refresh_digest_coverage",
+        "ground_digest_transcript",
+    ),
     "expire": ("expire_items",),
     "maintenance": ("retention_cleanup",),
 }
@@ -107,6 +121,9 @@ class _RunCounters:
     items_researched: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
+    audio_fetched: int = 0
+    audio_transcribed: int = 0
+    total_audio_gpu_ms: int = 0
     jobs_failed: int = 0
 
 
@@ -126,6 +143,9 @@ class RunOnceSummary:
     items_researched: int = 0
     items_enriched: int = 0
     total_llm_ms: int = 0
+    audio_fetched: int = 0
+    audio_transcribed: int = 0
+    total_audio_gpu_ms: int = 0
     jobs_failed: int = 0
     jobs_deferred: int = 0
     reaped_requeued: int = 0
@@ -256,12 +276,35 @@ async def execute_claimed_job(
             if res_outcome.completed_atomically:
                 return
             metric_status = res_outcome.metric_status
+        elif job.job_type == "fetch_audio":
+            audio_outcome = await run_fetch_audio(
+                session_factory,
+                http_client,
+                rate_limiter,
+                job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_id=job.run_id,
+            )
+            if counters is not None:
+                if audio_outcome.status in ("ok", "cache_hit"):
+                    counters.audio_fetched += 1
+                elif audio_outcome.status == "failed":
+                    counters.jobs_failed += 1
+            return
         elif job.job_type == "expire_items":
             await run_expire_items(session_factory)
         elif job.job_type == "retention_cleanup":
             async with session_factory() as session:
                 await run_retention_cleanup(session)
                 await session.commit()
+            try:
+                async with session_factory() as evict_session:
+                    await evict_audio_cache(evict_session, env_settings=get_settings())
+            except Exception:
+                logger.warning(
+                    "Audio cache eviction during retention_cleanup failed", exc_info=True
+                )
         else:
             raise ValueError(f"Unknown job_type: {job.job_type!r}")
 
@@ -384,6 +427,13 @@ async def execute_claimed_job(
                     err_str,
                     dict(job.payload) if isinstance(job.payload, dict) else {},
                 )
+            elif job.job_type == "fetch_audio" and job.item_id is not None:
+                await handle_fetch_audio_unexpected_error(
+                    session_factory,
+                    job.item_id,
+                    err_str,
+                    dead_lettered=dead_lettered,
+                )
     finally:
         hb_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -476,6 +526,7 @@ async def _reap_stale_leases_with_handlers(
         on_enrich_dead_letter=lambda iid, err: mark_enrich_item_failed(
             session_factory, iid, error_message=err
         ),
+        on_audio_dead_letter=partial(handle_reaped_audio_dead_letter, session_factory),
     )
 
 
@@ -491,6 +542,7 @@ async def run_worker_once(
     concurrency: int = 4,
     rate_limiter: DomainRateLimiter | None = None,
     llm_adapter: LLMAdapter | None = None,
+    transcriber_adapter: TranscriberAdapter | None = None,
     settings: Settings | None = None,
     install_signals: bool = True,
     schema_checker: SchemaVersionChecker | None = None,
@@ -652,6 +704,7 @@ async def run_worker_once(
                         allowed_job_types=llm_job_types,
                         feed_id=feed_id,
                         settings=cfg,
+                        transcriber_adapter=transcriber_adapter,
                         counters=counters,
                     )
                 )
@@ -778,6 +831,9 @@ async def run_worker_once(
                     items_enriched=counters.items_enriched,
                     jobs_failed=counters.jobs_failed,
                     total_llm_ms=counters.total_llm_ms,
+                    audio_fetched=counters.audio_fetched,
+                    audio_transcribed=counters.audio_transcribed,
+                    total_audio_gpu_ms=counters.total_audio_gpu_ms,
                     notes=notes,
                 )
                 await session.commit()
@@ -797,6 +853,9 @@ async def run_worker_once(
                 items_researched=counters.items_researched,
                 items_enriched=counters.items_enriched,
                 total_llm_ms=counters.total_llm_ms,
+                audio_fetched=counters.audio_fetched,
+                audio_transcribed=counters.audio_transcribed,
+                total_audio_gpu_ms=counters.total_audio_gpu_ms,
                 jobs_failed=counters.jobs_failed,
                 jobs_deferred=deferred_count,
                 reaped_requeued=reap_res.requeued_count,

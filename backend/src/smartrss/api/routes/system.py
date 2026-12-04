@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from smartrss.api.deps import get_current_device, get_db_session, get_engine, get_llm_adapter
+from smartrss.api.deps import (
+    get_current_device,
+    get_db_session,
+    get_engine,
+    get_llm_adapter,
+    get_transcriber_adapter,
+)
 from smartrss.api.schemas import (
+    AudioBacklogHealthDTO,
+    AudioCacheHealthDTO,
+    AudioHealthResponse,
     DeadLetterJobResponse,
     DeadLetterListResponse,
+    EffectiveAudioConfigEntryDTO,
     EmbeddingHealthResponse,
     LLMHealthResponse,
     PipelineRunResponse,
     SystemHealthResponse,
 )
+from smartrss.audio.cache import get_audio_cache_stats
+from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.db.engine import check_db_health
 from smartrss.db.models import (
     AppSettings,
@@ -27,6 +40,7 @@ from smartrss.db.models import (
     PipelineRun,
     SyncState,
 )
+from smartrss.domain.audio_config import build_effective_audio_config
 from smartrss.jobs.metrics import query_metrics_summary
 from smartrss.jobs.queue import (
     ActiveJobCollisionError,
@@ -41,10 +55,12 @@ router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
 @router.get("/health", response_model=SystemHealthResponse)
 async def system_health(
+    request: Request,
     _device: Device = Depends(get_current_device),
     engine: AsyncEngine = Depends(get_engine),
     session: AsyncSession = Depends(get_db_session),
     llm_adapter: LLMAdapter = Depends(get_llm_adapter),
+    transcriber_adapter: TranscriberAdapter = Depends(get_transcriber_adapter),
 ) -> SystemHealthResponse:
     """Strictly read-only system health combining DB state + cached LLM probe (W-01-F2, C6)."""
     db_ok = await check_db_health(engine)
@@ -116,7 +132,8 @@ async def system_health(
     else:
         semantic_pending_count = 0
 
-    # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM probes (H-05, C6)
+    # Materialize DB-derived fields and end read-only tx BEFORE outbound LLM/audio probes (H-05, C6)
+    cfg = request.app.state.settings
     instance_epoch = sync_state.instance_epoch
     current_seq = sync_state.current_seq
     unavailable_since = settings_row.llm_unavailable_since if settings_row is not None else None
@@ -129,6 +146,32 @@ async def system_health(
     embed_worker_err = (
         settings_row.embed_last_error if (embed_active and settings_row is not None) else None
     )
+    audio_enabled = bool(settings_row.audio_enabled) if settings_row is not None else True
+    audio_vad_enabled = bool(settings_row.audio_vad_enabled) if settings_row is not None else True
+    transcriber_unavailable_since = (
+        settings_row.transcriber_unavailable_since
+        if (audio_enabled and settings_row is not None)
+        else None
+    )
+    transcriber_worker_err = (
+        settings_row.transcriber_last_error
+        if (audio_enabled and settings_row is not None)
+        else None
+    )
+    audio_cache_stats = await get_audio_cache_stats(
+        session,
+        env_settings=cfg,
+        app_settings=settings_row,
+    )
+    effective_audio_entries, audio_config_warnings = build_effective_audio_config(settings_row, cfg)
+    fetch_q = queue_counts.get("fetch_audio", {})
+    transcribe_q = queue_counts.get("transcribe_audio", {})
+    audio_backlog = AudioBacklogHealthDTO(
+        fetch_queued=int(fetch_q.get("queued", 0)),
+        fetch_running=int(fetch_q.get("running", 0)),
+        transcribe_queued=int(transcribe_q.get("queued", 0)),
+        transcribe_running=int(transcribe_q.get("running", 0)),
+    )
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
     await session.rollback()
 
@@ -138,6 +181,40 @@ async def system_health(
     combined_error = llm_probe.error or worker_err
     embed_breaker_open = embed_active and embed_unavailable_since is not None
     embed_combined_error = embed_probe.error or embed_worker_err
+
+    audio_warnings = list(audio_config_warnings)
+    if audio_cache_stats.below_floor:
+        audio_warnings.append(
+            f"Audio cache free disk space ({audio_cache_stats.free_bytes} B) is below floor "
+            f"({audio_cache_stats.floor_bytes} B)"
+        )
+    if audio_cache_stats.starred_exceeds_cap:
+        audio_warnings.append(
+            "Starred cached audio exceeds audio_cache_max_gb; starred files are preserved"
+        )
+    if audio_enabled:
+        t_probe = await transcriber_adapter.check_health(force=False)
+        audio_status: Literal["ok", "loading", "unconfigured", "disabled", "unreachable"] = (
+            t_probe.status
+        )
+        audio_checked_at = t_probe.checked_at
+        audio_error = t_probe.error or transcriber_worker_err
+        audio_engine = t_probe.engine
+        audio_model = t_probe.model
+        audio_build = t_probe.engine_build or None
+        audio_vad_available = t_probe.vad_available
+        audio_configured = t_probe.configured
+        audio_breaker_open = transcriber_unavailable_since is not None
+    else:
+        audio_status = "disabled"
+        audio_checked_at = datetime.now(UTC)
+        audio_error = None
+        audio_engine = cfg.transcriber_engine
+        audio_model = cfg.transcriber_model
+        audio_build = cfg.transcriber_build or None
+        audio_vad_available = cfg.transcriber_vad_available
+        audio_configured = cfg.transcriber_configured
+        audio_breaker_open = False
 
     return SystemHealthResponse(
         db="ok" if db_ok else "error",
@@ -172,6 +249,27 @@ async def system_health(
             checked_at=embed_probe.checked_at,
             error=embed_combined_error,
             warnings=embed_probe.warnings,
+        ),
+        audio=AudioHealthResponse(
+            enabled=audio_enabled,
+            configured=audio_configured,
+            runtime=cfg.transcriber_runtime,
+            engine=audio_engine,
+            model=audio_model,
+            engine_build=audio_build,
+            vad_enabled=audio_vad_enabled,
+            vad_available=audio_vad_available,
+            status=audio_status,
+            breaker_open=audio_breaker_open,
+            unavailable_since=transcriber_unavailable_since,
+            checked_at=audio_checked_at,
+            error=audio_error,
+            warnings=audio_warnings,
+            cache=AudioCacheHealthDTO.model_validate(audio_cache_stats),
+            backlog=audio_backlog,
+            effective_config=[
+                EffectiveAudioConfigEntryDTO.model_validate(e) for e in effective_audio_entries
+            ],
         ),
     )
 
