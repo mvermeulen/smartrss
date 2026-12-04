@@ -149,7 +149,11 @@ def test_domain_audio_validation_and_truncation_edge_cases() -> None:
 
     # detect_transcript_quality_flags immediate repeat ratio >= 15% (over >= 10 segments)
     adj_repeats = [
-        {"start_ms": i * 1000, "end_ms": (i + 1) * 1000, "text": f"line {i // 2}"}
+        {
+            "start_ms": i * 1000,
+            "end_ms": (i + 1) * 1000,
+            "text": f"repeated hallucinated phrase {i // 2}",
+        }
         for i in range(12)
     ]
     flags_rep = detect_transcript_quality_flags(

@@ -59,6 +59,7 @@ from smartrss.worker.stages.extract_content import (
     run_extract_content,
 )
 from smartrss.worker.stages.fetch_audio import (
+    handle_fetch_audio_unexpected_error,
     handle_reaped_audio_dead_letter,
     run_fetch_audio,
 )
@@ -425,6 +426,13 @@ async def execute_claimed_job(
                     job.item_id,
                     err_str,
                     dict(job.payload) if isinstance(job.payload, dict) else {},
+                )
+            elif job.job_type == "fetch_audio" and job.item_id is not None:
+                await handle_fetch_audio_unexpected_error(
+                    session_factory,
+                    job.item_id,
+                    err_str,
+                    dead_lettered=dead_lettered,
                 )
     finally:
         hb_task.cancel()

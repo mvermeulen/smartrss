@@ -18,6 +18,7 @@ from smartrss.audio.transcriber import (
     TranscriberBadAudioError,
     TranscriberConfigError,
     TranscriberItemTimeoutError,
+    TranscriberServerError,
     TranscriberUnavailableError,
     TranscriberUnconfiguredError,
     compute_effective_read_timeout,
@@ -224,7 +225,7 @@ async def test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap(
 
     async def _handler(req: httpx.Request, _body: bytes) -> httpx.Response:
         if req.url.path == "/health":
-            if scenario[0] == "read_timeout_healthy":
+            if scenario[0] in ("read_timeout_healthy", "drop_after_upload_healthy"):
                 return httpx.Response(200, content=health_ok, request=req)
             raise httpx.ConnectError("whisper down", request=req)
         sc = scenario[0]
@@ -246,9 +247,9 @@ async def test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap(
             )
         if sc in ("read_timeout_healthy", "read_timeout_down"):
             raise httpx.ReadTimeout("timed out reading inference response", request=req)
-        if sc == "vad_500_msg":
-            return httpx.Response(500, content=b"error: failed to load vad model", request=req)
-        return httpx.Response(500, content=b"err", request=req)
+        if sc in ("drop_after_upload_healthy", "drop_after_upload_down"):
+            raise httpx.RemoteProtocolError("peer closed connection mid-response", request=req)
+        return httpx.Response(500, content=err_500, request=req)
 
     adapter = TranscriberAdapter(
         Settings(
@@ -266,16 +267,23 @@ async def test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )
 
-        # 500 no_vad fixture -> Class-1 TranscriberUnavailableError
+        # 500 recorded fixture ({"error":"failed to process audio"}) -> TranscriberServerError
         scenario[0] = "500_no_vad"
-        with pytest.raises(TranscriberUnavailableError):
+        with pytest.raises(TranscriberServerError, match="failed to process audio"):
             await adapter.transcribe_wav(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )
 
-        # 500 mentioning vad model -> TranscriberConfigError
-        scenario[0] = "vad_500_msg"
-        with pytest.raises(TranscriberConfigError):
+        # Post-upload RemoteProtocolError with /health == ok -> TranscriberServerError (II-01)
+        scenario[0] = "drop_after_upload_healthy"
+        with pytest.raises(TranscriberServerError, match="dropped connection after upload"):
+            await adapter.transcribe_wav(
+                wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
+            )
+
+        # Post-upload RemoteProtocolError with /health != ok -> TranscriberUnavailableError (II-01)
+        scenario[0] = "drop_after_upload_down"
+        with pytest.raises(TranscriberUnavailableError):
             await adapter.transcribe_wav(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )

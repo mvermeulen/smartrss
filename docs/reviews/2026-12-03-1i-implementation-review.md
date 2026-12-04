@@ -10,7 +10,7 @@
   - `data-model.md` and `architecture.md`;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Open`
+- **Status:** `Addressed (2026-12-03) — awaiting verification`
 
 ## Review outcome
 
@@ -255,3 +255,105 @@
 - **Quality-flag detector on the 5 stored X-A3 transcripts:** no flags.
 - **Reproductions for `II-01` and `II-03`:** temporary real-PG tests in `backend/tests/integration/`, run in isolation (not during `make check`), then deleted. The working tree is clean apart from the pre-existing untracked `.env.1a-1c`.
 - **Found by code reading:** `II-04`, `II-05`, `II-08`–`II-10`.
+
+---
+
+## Resolutions (2026-12-03)
+
+All 10 findings (`II-01`–`II-10`: 1 Major, 6 Minor, 3 Nit) have been addressed on branch `milestone/1i` with revert-proven regression tests, live verification against the pinned `whisper-server` (`2747e205`), and synchronized documentation. Every fixed production line is covered in the `pytest --cov` report (no non-defensive fix lines in `Missing`).
+
+### II-01 (Major) — HTTP 500 & post-upload connection drop classification
+- **Changes:**
+  - `backend/src/smartrss/audio/transcriber.py`: introduced `TranscriberServerError(TranscriberError)`; mapped generic HTTP `>= 500` (other than `502`/`503`/`504`) and post-upload `httpx.RemoteProtocolError` / `httpx.ReadError` (when follow-up `GET /health` returns `ok`) to `TranscriberServerError`; removed the dead `"vad" in body and "model" in body` heuristic.
+  - `backend/src/smartrss/worker/stages/transcribe_audio.py`: updated `mark_transcribe_audio_failed` to call `fail_job` before updating `item.transcript_status` so non-final retries (`permanent=False` and `not dead_lettered`) keep `item.transcript_status = 'queued'` (`ID-03`), while dead-lettering sets `'ready'` if a current transcript exists else `'failed'`.
+  - `backend/src/smartrss/worker/llm_slot.py`: added `last_server_error_item_id: uuid.UUID | None = None` on `LLMCircuitBreaker` (cleared on `record_success()`) and handled `TranscriberServerError` in `execute_transcribe_audio_with_breaker`:
+    - half-open under `transcriber_config_error` → re-opens `transcriber_config_error` without consuming attempts;
+    - half-open (after outage) or same `item_id` repeating → Class 2 (`mark_transcribe_audio_failed(..., permanent=False)` consuming attempts until `failed`, closing the breaker if `half_open`, and clearing `last_server_error_item_id` once exhausted);
+    - second *distinct* `item_id` before any success → escalates to `transcriber_config_error` (Class 1, opens breaker, releases without attempt, records outage with configuration hint);
+    - first occurrence → records `last_server_error_item_id`, releases without attempt (`run_after_delay_seconds=5`), keeps breaker closed.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_poison_500_fails_item_and_keeps_breaker_closed`: reproduces the exact recorded `error_500_no_vad.json` 500 loop across retries, verifies item reaches `failed` within `max_attempts`, breaker ends closed, and a healthy second item transcribes. **Revert proof:** reverting the `TranscriberServerError` handler in `llm_slot.py` fails with `assert 5 == 3` (5 inferences, job stuck `queued`, `attempts=0`, breaker open).
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_two_distinct_items_500_escalate_to_config_error`: two distinct items returning `error_500_no_vad.json` escalate to `transcriber_config_error` with 0 attempts consumed. **Revert proof:** reverting distinct-item escalation fails with `assert None == 'transcriber_config_error'`.
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_post_upload_connection_drop_poison_and_distinct_items`: same poison-vs-distinct-item pair for post-upload `RemoteProtocolError` with `/health == ok`. **Revert proof:** reverting post-upload `RemoteProtocolError` mapping to `TranscriberServerError` in `transcriber.py` fails with `assert True is False` (`breaker.is_open`).
+  - `backend/tests/unit/test_1i_transcriber_and_eval.py::test_1i_t07_transcriber_adapter_and_error_classification`: updated to verify recorded `error_500_no_vad.json` and post-upload `RemoteProtocolError` raise `TranscriberServerError`.
+
+### II-02 (Minor) — Live transcriber test & §6 live exit criteria (`1i-T18`)
+- **Changes:**
+  - Removed `backend/tests/integration/test_1i_live_transcriber.py` (which failed in setup due to conflicting `@pytest.mark.asyncio` under `asyncio_mode = "auto"`).
+  - Created `backend/tests/live/test_1i_live_transcriber.py` without `@pytest.mark.asyncio`, containing:
+    1. `test_1i_t18_live_whisper_server_health_and_jfk_sample` (health + WAV inference smoke test);
+    2. `test_1i_t18_live_nfr_aud_01_and_xa3_wer_contract` (probe → decode → transcribe with `NFR-AUD-01` assertion `<= 5.0 min / 100 audio-min` and X-A3 normalizer + Levenshtein WER check within `<= baseline + 0.02`, configurable via `SMARTRSS_LIVE_AUDIO_CLIP_PATH` and `SMARTRSS_LIVE_REFERENCE_TRANSCRIPT_PATH`);
+    3. `test_1i_t18_live_digest_eval_report` (runs `evaluate_digest_transcript_modes` and `format_digest_eval_summary_table` when `SMARTRSS_LIVE_DIGEST_EVAL_DATASET` is provided).
+- **Live verification results** (run against pinned `/home/mev/source/whisper.cpp/build-rocm/bin/whisper-server` at `2747e205` with `ggml-large-v3-turbo-q8_0.bin` + `for-tests-silero-v6.2.0-ggml.bin` on `127.0.0.1:18178`, cleanly stopped afterwards):
+  - `pytest -m live_llm tests/live/test_1i_live_transcriber.py -v -s`:
+    - `test_1i_t18_live_whisper_server_health_and_jfk_sample`: **PASSED** (`wall=0.44s words=22 segments=1 flags=[]`).
+    - `test_1i_t18_live_nfr_aud_01_and_xa3_wer_contract` (with `jfk.mp3` + reference transcript): **PASSED** (`audio=0.18m wall=0.50s speed=21.8x min_per_100m=4.59 words=22 segments=1 flags=[]`, `wer=0.0000 <= 0.1440`).
+    - `test_1i_t18_live_digest_eval_report`: **SKIPPED** (requires owner-rated `SMARTRSS_LIVE_DIGEST_EVAL_DATASET`).
+  - Note: `X-A1` target-395 timing and the owner-rated digest eval dataset remain environment/owner-provided live runs when on target hardware.
+
+### II-03 (Minor) — Unexpected `fetch_audio` exception dead-letter hook (`ID-03`)
+- **Changes:**
+  - `backend/src/smartrss/worker/stages/fetch_audio.py`: added `handle_fetch_audio_unexpected_error(session_factory, item_id, error, *, dead_lettered: bool)` — on non-final attempts keeps `transcript_status = 'queued'` with a short error; on dead-letter sets `'ready'` if a current transcript exists else `'failed'` and resets any `'downloading'` `AudioAsset` row.
+  - `backend/src/smartrss/worker/runner.py`: wired `handle_fetch_audio_unexpected_error` into the generic `except Exception` branch of `execute_claimed_job` for `job.job_type == "fetch_audio"`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii03_unexpected_fetch_audio_exception_clears_transcript_status`: patches `ensure_audio_cache_dirs` to raise `PermissionError` and runs 3 claims through the real `execute_claimed_job`, verifying non-final attempts record the error and keep `queued`, while dead-letter moves `transcript_status` to `'failed'` and resets the asset.
+  - **Revert proof:** reverting the `fetch_audio` hook in `runner.py` fails on attempt 1 with `assert 'PermissionError' in (None or '')` (and dead-letter leaves `transcript_status = 'queued'`).
+
+### II-04 (Minor) — Stale re-download file & root-level orphan audio sweep
+- **Changes:**
+  - `backend/src/smartrss/worker/stages/fetch_audio.py`: in Step 2 upsert, captures any superseded `storage_path`, clears `storage_path = None, bytes = None, sha256 = None`, and unlinks the superseded file via `_unlink_quiet` after commit.
+  - `backend/src/smartrss/audio/cache.py`: added `cleanup_orphan_root_audio_files(cache_root, referenced_names, ...)` matching `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp3|m4a|ogg)$` older than `ORPHAN_TEMP_MAX_AGE_SECONDS` and unreferenced by `present`/`downloading` rows, and wired it as Rule 7 in `evict_audio_cache`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii04_redownload_stale_and_root_orphan_audio_files_swept`: verifies both (a) re-download with changed enclosure URL that fails immediately unlinks the superseded file, and (b) an old unreferenced root `<uuid>.mp3` is swept on eviction while a `present` file and a fresh unreferenced file are preserved.
+  - **Revert proof (2 paths):**
+    - Path A (Step 2 stale unlink reverted in `fetch_audio.py`): fails with `AssertionError: Superseded file must be unlinked on re-download`.
+    - Path B (Rule 7 `cleanup_orphan_root_audio_files` call reverted in `cache.py`): fails with `assert 0 >= 1` (`orphans_removed`).
+
+### II-05 (Minor) — Publisher re-parse during active local transcription
+- **Changes:**
+  - `backend/src/smartrss/audio/transcript_store.py`: `persist_parsed_publisher_transcript_under_lock` now returns `"unchanged"` whenever the existing current publisher transcript has an identical `text_sha256` regardless of `item.transcript_status`; and when *new* publisher text arrives while a `fetch_audio` or `transcribe_audio` job is `queued`/`running`, it persists the row and rebuilds FTS without overwriting `item.transcript_status`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii05_publisher_reparse_during_active_audio_job_preserves_status_and_no_dup`: tests both identical re-parse (no duplicate version, status stays `'queued'`) and updated publisher text (new version persisted, status stays `'queued'`) while a `fetch_audio` job is active.
+  - **Revert proof (2 paths):**
+    - Path A (identical-hash status guard reverted): fails with `assert 'persisted' == 'unchanged'`.
+    - Path B (active-audio-job status preservation reverted): fails with `assert 'ready' == 'queued'`.
+
+### II-06 (Minor) — Production-layout publisher fixtures & recorded 500 tests
+- **Changes:**
+  - Replaced `backend/tests/fixtures/audio/publisher_transcript_{strong,span,substack}.html` with sanitized excerpts (`>= 220` words, 6 timestamped segments each) matching the 3 observed production layouts: Interconnects `<p><strong>00:00:00 Nathan Lambert:</strong>`, Interconnects `<p><strong><span>00:00:00 Nathan Lambert:</span></strong><span> …</span></p>`, and Latent Space Substack `<h3>Transcript</h3>` + `<p><b>0:00</b> <strong>Swyx:</strong> …</p>`.
+  - Corrected fixture provenance in `backend/tests/fixtures/audio/README.md`.
+  - Updated `backend/tests/unit/test_1i_audio_domain_and_ops.py` (with explicit segment count, start timestamps, and speaker assertions across all 3 fixtures plus fallback inline layout) and `backend/tests/integration/test_1i_audio_pipeline.py` to match the sanitized fixtures; replaced the invented `vad_500_msg` body in `backend/tests/unit/test_1i_transcriber_and_eval.py` with the recorded `error_500_no_vad.json` body.
+
+### II-07 (Minor) — `repeated_segment_loop` false positive on short backchannels
+- **Changes:**
+  - `backend/src/smartrss/domain/audio.py`: `detect_transcript_quality_flags` now counts a consecutive repeat toward `repeated_segment_loop` only for substantive segments (`len(cur.split()) >= 3 or len(cur) >= 15`), so short one-word backchannels like four `"Yeah."` utterances do not trigger the warning while genuine phrase hallucination loops still do.
+- **Tests & revert proof:**
+  - `backend/tests/unit/test_1i_audio_domain_and_ops.py::test_1i_t09_audio_policy_rejects_auto_and_window_slicing_respects_sponsors`: added the four-`"Yeah."` negative case alongside the substantive 4-repeat positive case.
+  - **Revert proof:** reverting the substantive-segment check in `domain/audio.py` fails with `assert 'repeated_segment_loop' not in ['repeated_segment_loop']`.
+
+### II-08 (Nit) — Doc drift
+- **Changes:**
+  - Updated `docs/data-model.md` (`:22`, `:254`, `:282`) to `Implemented — In Implementation Review 2026-12-03`.
+  - Updated `docs/design/1i-podcast-audio-and-transcripts.md` §5.4 (`repeated_segment_loop` substantive-segment threshold, `II-07`) and §7.1 (`MAX_FTS_TRANSCRIPT_CHARS = 250_000` characters instead of "400 KiB").
+
+### II-09 (Nit) — Pre-download free-space check uses known `Content-Length`
+- **Changes:**
+  - `backend/src/smartrss/security/safe_http.py`: added optional `on_content_length: Callable[[int], Awaitable[None]] | None = None` callback to `fetch_to_file`, invoked right after `Content-Length` is parsed and before opening/streaming any response chunks.
+  - `backend/src/smartrss/worker/stages/fetch_audio.py`: wired `_header_space_check` into `fetch_to_file` calling `ensure_free_space_for_download(..., expected_bytes=expected_bytes)`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii09_content_length_header_triggers_free_space_check_before_streaming`: serves an audio response with `Content-Length` exceeding available headroom while asserting `expected_bytes` is passed to the free-space check and the download fails before streaming.
+  - **Revert proof:** reverting `on_content_length=_header_space_check` in `fetch_audio.py` fails with `assert 'ok' == 'failed'`.
+
+### II-10 (Nit) — Eviction re-checks `is_starred` and active jobs under `FOR UPDATE`
+- **Changes:**
+  - `backend/src/smartrss/audio/cache.py`: `evict_audio_cache` locks `(AudioAsset, Item.is_starred)` with `.with_for_update(of=Item)`, reloads `_load_active_audio_job_item_ids(session)` after acquiring the row locks, and skips any newly starred or active-job rows (adjusting reclaimed bytes and reason counters); `evict_audio_cache_for_items` likewise loads active audio jobs after `FOR UPDATE`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii10_evict_audio_cache_rechecks_starred_and_active_job_under_lock`: simulates an item being starred and another getting an active `fetch_audio` job between the unlocked scan and `FOR UPDATE` lock acquisition; verifies neither file is evicted and `expired_evicted == 0`.
+  - **Revert proof:** reverting the locked re-check in `cache.py` fails with `assert 2 == 0` (`expired_evicted`).
+
+### Final verification (`make format && make check`)
+- Exit code **0**:
+  - `ruff check`, `ruff format --check`, `mypy src` (93 source files): all pass.
+  - Backend: **500 passed, 9 deselected**, total branch coverage **89.49%**, **44/44 critical modules ≥ 90%** (`audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%, `cache.py` 90.63%, `transcriber.py` 95.87%, `fetch_audio.py` 90.91%, `transcribe_audio.py` 90.74%, `llm_slot.py` 90.92%, `safe_http.py` 91.36%).
+  - Client runner: **32 passed**, **94.87%** (≥ 90%).
+  - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.

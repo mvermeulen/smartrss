@@ -150,32 +150,30 @@ async def mark_transcribe_audio_failed(
     duration_ms: int = 1,
     permanent: bool = True,
 ) -> bool:
-    """Record Class-2 permanent failure on item & job (preserving any prior transcript, N-1)."""
+    """Record Class-2 failure on item & job (respecting ID-03 retries & prior transcript)."""
     clean_err = sanitize_transcript_error(error) or "Transcription failed"
     queue_wait_ms = compute_queue_wait_ms(job)
     async with session_factory() as session:
         now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
         events: list[SyncEvent] = []
+        locked_item: Item | None = None
+        has_current_tr = False
         if job.item_id is not None:
-            item = (
+            locked_item = (
                 await session.execute(
                     sa.select(Item).where(Item.id == job.item_id).with_for_update()
                 )
             ).scalar_one_or_none()
-            if item is not None:
+            if locked_item is not None:
                 has_current_tr = (
                     await session.execute(
                         sa.select(ItemTranscript.id).where(
-                            ItemTranscript.item_id == item.id,
+                            ItemTranscript.item_id == locked_item.id,
                             ItemTranscript.is_current.is_(True),
                         )
                     )
                 ).scalar_one_or_none() is not None
-                item.transcript_status = "ready" if has_current_tr else "failed"
-                item.transcript_error = clean_err
-                item.updated_at = now
-                events.append(SyncEvent("item", item.id, "upsert"))
-        fenced, _dl = await fail_job(
+        fenced, dead_lettered = await fail_job(
             session,
             job_id=job.id,
             job_type="transcribe_audio",
@@ -193,6 +191,14 @@ async def mark_transcribe_audio_failed(
         if not fenced:
             await session.rollback()
             return False
+        if locked_item is not None:
+            if dead_lettered:
+                locked_item.transcript_status = "ready" if has_current_tr else "failed"
+            else:
+                locked_item.transcript_status = "queued"
+            locked_item.transcript_error = clean_err
+            locked_item.updated_at = now
+            events.append(SyncEvent("item", locked_item.id, "upsert"))
         if events:
             await sync_log.record(session, events)
         await session.commit()

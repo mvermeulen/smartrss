@@ -6,6 +6,7 @@ Critical module (>= 90% coverage gate).
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 ORPHAN_TEMP_MAX_AGE_SECONDS = 7_200  # 2 hours (ID-14)
 ACTIVE_AUDIO_JOB_TYPES: tuple[str, ...] = ("fetch_audio", "transcribe_audio")
 ACTIVE_JOB_STATUSES: tuple[str, ...] = ("queued", "running")
+_ROOT_AUDIO_FILE_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp3|m4a|ogg)$"
+)
 
 
 class AudioDiskSpaceError(RuntimeError):
@@ -132,6 +136,40 @@ def cleanup_orphan_temp_files(
     return removed, reclaimed
 
 
+def cleanup_orphan_root_audio_files(
+    cache_dir: str | Path,
+    *,
+    referenced_names: set[str],
+    max_age_seconds: int = ORPHAN_TEMP_MAX_AGE_SECONDS,
+    now_epoch: float | None = None,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Unlink root-level <uuid>.(mp3|m4a|ogg) files unreferenced by present/downloading rows."""
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return 0, 0
+    cutoff = (time.time() if now_epoch is None else now_epoch) - max_age_seconds
+    removed = 0
+    reclaimed = 0
+    for entry in root.iterdir():
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if not _ROOT_AUDIO_FILE_RE.match(entry.name):
+                continue
+            if entry.name in referenced_names:
+                continue
+            st = entry.stat()
+            if st.st_mtime < cutoff:
+                reclaimed += int(st.st_size)
+                removed += 1
+                if not dry_run:
+                    entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return removed, reclaimed
+
+
 async def _load_active_audio_job_item_ids(session: AsyncSession) -> set[uuid.UUID]:
     rows = (
         (
@@ -171,7 +209,6 @@ async def evict_audio_cache_for_items(
         return 0, 0
     root = Path(cache_dir)
     now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
-    active_ids = await _load_active_audio_job_item_ids(session) if skip_active_jobs else set()
 
     rows = (
         await session.execute(
@@ -185,6 +222,8 @@ async def evict_audio_cache_for_items(
             .with_for_update(of=Item)
         )
     ).all()
+    # II-10: Check active jobs AFTER acquiring Item FOR UPDATE locks
+    active_ids = await _load_active_audio_job_item_ids(session) if skip_active_jobs else set()
 
     files_to_unlink: list[Path] = []
     evicted = 0
@@ -330,26 +369,35 @@ async def evict_audio_cache(
     # Commit DB transitions first (C10: Item FOR UPDATE -> AudioAsset), then unlink disk files
     if not dry_run and evict_reasons:
         target_ids = sorted(evict_reasons.keys())
-        locked_assets = (
-            (
-                await session.execute(
-                    sa.select(AudioAsset)
-                    .join(Item, Item.id == AudioAsset.item_id)
-                    .where(
-                        AudioAsset.item_id == sa.any_(sa.cast(target_ids, sa.ARRAY(sa.UUID()))),
-                        AudioAsset.cache_status == "present",
-                    )
-                    .order_by(Item.id.asc())
-                    .with_for_update(of=Item)
+        locked_rows = (
+            await session.execute(
+                sa.select(AudioAsset, Item.is_starred)
+                .join(Item, Item.id == AudioAsset.item_id)
+                .where(
+                    AudioAsset.item_id == sa.any_(sa.cast(target_ids, sa.ARRAY(sa.UUID()))),
+                    AudioAsset.cache_status == "present",
                 )
+                .order_by(Item.id.asc())
+                .with_for_update(of=Item)
             )
-            .scalars()
-            .all()
-        )
+        ).all()
+        # II-10: Re-check active jobs & starred state AFTER acquiring Item FOR UPDATE locks
+        locked_active_ids = await _load_active_audio_job_item_ids(session)
         unlink_paths: list[Path] = []
-        for asset in locked_assets:
+        for asset, locked_is_starred in locked_rows:
+            reason = evict_reasons.get(asset.item_id)
+            if reason != "missing" and (locked_is_starred or asset.item_id in locked_active_ids):
+                sz = int(asset.bytes or 0)
+                bytes_reclaimed = max(0, bytes_reclaimed - sz)
+                if reason == "expired":
+                    expired_evicted = max(0, expired_evicted - 1)
+                elif reason == "retention":
+                    retention_evicted = max(0, retention_evicted - 1)
+                elif reason == "lru":
+                    lru_evicted = max(0, lru_evicted - 1)
+                continue
             fpath = _safe_cache_file_path(root, asset.storage_path)
-            if fpath is not None and evict_reasons.get(asset.item_id) != "missing":
+            if fpath is not None and reason != "missing":
                 unlink_paths.append(fpath)
             asset.cache_status = "evicted"
             asset.storage_path = None
@@ -361,6 +409,29 @@ async def evict_audio_cache(
                 fpath.unlink(missing_ok=True)
             except OSError:
                 logger.warning("Failed to unlink evicted audio file %s", fpath, exc_info=True)
+
+    # Rule 7 (II-04, §5.2): Sweep root-level orphan audio files not referenced by any active row
+    referenced_rows = (
+        (
+            await session.execute(
+                sa.select(AudioAsset.storage_path).where(
+                    AudioAsset.cache_status.in_(("present", "downloading")),
+                    AudioAsset.storage_path.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    referenced_names = {str(p) for p in referenced_rows if p}
+    root_orphans, root_orphan_bytes = cleanup_orphan_root_audio_files(
+        root,
+        referenced_names=referenced_names,
+        now_epoch=now_epoch,
+        dry_run=dry_run,
+    )
+    orphans_removed += root_orphans
+    bytes_reclaimed += root_orphan_bytes
 
     return EvictionSummary(
         orphans_removed=orphans_removed,

@@ -1,8 +1,8 @@
 # Milestone 1i Audio & Whisper-Server Recorded Fixtures
 
 This directory contains verbatim HTTP responses captured from the host-native
-`whisper.cpp` `whisper-server` binary plus synthetic publisher-transcript HTML
-fixtures used by unit and integration tests (`1i-T05`, `1i-T07`).
+`whisper.cpp` `whisper-server` binary plus sanitized publisher-transcript HTML
+fixtures matching the 3 observed production layouts (`1i-T05`, `1i-T07`, `II-06`).
 
 ## Provenance of `whisper-server` Fixtures
 
@@ -24,10 +24,9 @@ fixtures used by unit and integration tests (`1i-T05`, `1i-T07`).
   `language=en`, `vad=true`, `token_timestamps=false`, `no_language_probabilities=true`.
 - `error_400.json`: Verbatim `400 Bad Request` plain-text body (`Invalid request`)
   when uploading non-WAV bytes without `--convert`.
-- `error_500_no_vad.json`: Verbatim `500 Internal Server Error` body when
-  `whisper-server` is started without `--vad-model` and receives `vad=true`.
-- `health_loading_503.json`: Synthetic `503 Service Unavailable` model-loading
-  response matching `whisper-server` startup state.
-- `publisher_transcript_strong.html`: Synthetic `<h2>Transcript</h2>` + `<p><strong>Speaker (MM:SS)</strong></p>` layout (Lenny's Podcast / Podbean style).
-- `publisher_transcript_span.html`: Synthetic `<h2>Full Transcript</h2>` + `<p><span>Speaker</span> (<span>HH:MM:SS</span>)</p>` layout (Simplecast / Megaphone style).
-- `publisher_transcript_substack.html`: Synthetic `<h3>Transcript</h3>` + `<b>M:SS</b>` layout (Substack style).
+- `error_500_no_vad.json`: Verbatim `500 Internal Server Error` body (`{"error":"failed to process audio"}`)
+  returned by `whisper-server` both when started without `--vad-model` (`vad=true`) and on `whisper_full_parallel` failure.
+- `health_loading_503.json`: `503 Service Unavailable` model-loading response matching `whisper-server` startup state.
+- `publisher_transcript_strong.html`: Sanitized excerpt matching the observed Interconnects plain-`<p><strong>HH:MM:SS Name:</strong> …</p>` layout (6 timestamped segments, 2 speakers).
+- `publisher_transcript_span.html`: Sanitized excerpt matching the observed Interconnects `<span>`-wrapped `<p><strong><span>HH:MM:SS Name:</span></strong><span> …</span></p>` layout (6 timestamped segments, 2 speakers).
+- `publisher_transcript_substack.html`: Sanitized excerpt matching the observed Latent Space Substack `<h3>Transcript</h3>` + `<p><b>M:SS</b> [<strong>Speaker:</strong>] …</p>` layout (6 timestamped segments, mixed speaker-labelled and unlabelled turns).

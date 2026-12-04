@@ -934,6 +934,7 @@ class SafeHttpClient:
         allowed_media_types: frozenset[str] = AUDIO_ALLOWED_MEDIA_TYPES,
         sniff_audio_magic: bool = True,
         free_space_check_fn: Callable[[], None] | None = None,
+        on_content_length: Callable[[int], Awaitable[None]] | None = None,
         free_space_recheck_bytes: int = FREE_SPACE_RECHECK_BYTES,
         clock: Callable[[], float] = time.monotonic,
     ) -> StreamFileFetchResult:
@@ -1031,6 +1032,7 @@ class SafeHttpClient:
                             )
 
                         content_length_raw = norm_headers.get("content-length")
+                        parsed_cl: int | None = None
                         if content_length_raw:
                             try:
                                 parsed_cl = int(content_length_raw.strip())
@@ -1040,7 +1042,14 @@ class SafeHttpClient:
                                         f"Content-Length {parsed_cl} exceeds limit {max_bytes}"
                                     )
                             except ValueError:
-                                pass
+                                parsed_cl = None
+
+                        if (
+                            on_content_length is not None
+                            and parsed_cl is not None
+                            and parsed_cl > 0
+                        ):
+                            await on_content_length(parsed_cl)
 
                         hasher = hashlib.sha256()
                         bytes_written = 0

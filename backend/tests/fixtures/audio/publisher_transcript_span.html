@@ -1,18 +1,10 @@
-<!doctype html>
-<html>
-<body>
-<main>
-  <h1>Distributed Storage Deep Dive</h1>
-  <p>Overview paragraph mentioning 00:12 in the intro notes without being a transcript.</p>
-  <section>
-    <h2>Full Transcript</h2>
-    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:00:05</span>) Hello everyone and welcome to the distributed storage engineering podcast where we review real-world durability failures and recovery drills.</p>
-    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:01:20</span>) Glad to be here. Whenever you design an append-only replication log, the hardest bug class is split-brain sequence numbers after a point-in-time backup restore.</p>
-    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:02:45</span>) Right, and monotonic database sequence counters alone do not protect detached clients unless you pair the watermark with an instance epoch identifier.</p>
-    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:04:10</span>) Exactly. Once the client detects an epoch mismatch, it can discard stale sync cursors, re-bootstrap cleanly, and preserve any queued offline mutations with deterministic last-write-wins merging.</p>
-    <p><span class="speaker">Alex Rivera</span> (<span class="ts">00:05:30</span>) And what about large binary caches like audio files that should never bloat the primary relational database backups?</p>
-    <p><span class="speaker">Sam Patel</span> (<span class="ts">00:06:40</span>) Store only small durable text artifacts in Postgres and keep replaceable media blobs in an ephemeral LRU volume with explicit disk-space floor enforcement.</p>
-  </section>
-</main>
-</body>
-</html>
+<article>
+  <p>Episode overview covering inference scheduling, voice activity detection, and transcript alignment.</p>
+  <h2>Transcript</h2>
+  <p><strong><span>00:00:00 Nathan Lambert:</span></strong><span> Welcome to another episode where we dig into practical speech-to-text pipelines for long technical interviews, weekly news roundups, and self-hosted local-first reading tools running on home workstations with dedicated AMD or NVIDIA graphics cards.</span></p>
+  <p><strong><span>00:00:48 Alex Chen:</span></strong><span> Happy to be here. Running Silero voice activity detection ahead of Whisper significantly reduces hallucination loops during music intros, sponsor breaks, and long silent pauses between speakers while preserving natural punctuation and sentence boundaries throughout multi-hour episodes.</span></p>
+  <p><strong><span>00:01:36 Nathan Lambert:</span></strong><span> One interesting result from our empirical experiments was that seeding Whisper with raw show notes actually hurt word error rate substantially because chapter timestamps bled directly into the decoded transcript text and triggered repetitive numeric loops.</span></p>
+  <p><strong><span>00:02:22 Alex Chen:</span></strong><span> Yes, leaving the acoustic initial prompt completely empty and letting the downstream language model resolve proper-noun spelling from the show-note headlines is much cleaner, avoids runaway token repetition, and keeps word error rates stable across different hosts.</span></p>
+  <p><strong><span>00:03:11 Nathan Lambert:</span></strong><span> What about audio decoding safety when polling third-party podcast feeds? Processing untrusted podcast enclosures requires strict container and codec allow-lists, bounded virtual memory limits, disk free-space floors, and kernel-level network isolation around FFprobe and FFmpeg subprocesses.</span></p>
+  <p><strong><span>00:04:05 Alex Chen:</span></strong><span> Agreed. Installing a fail-closed seccomp filter before executing FFprobe and FFmpeg ensures a malformed media file can never open an outbound network socket, bypass SSRF checks, or reach unauthenticated localhost inference services on the host machine.</span></p>
+</article>

@@ -638,26 +638,53 @@ async def test_1i_t04_real_isolated_decode_mp3_m4a_ogg_and_guardrails(tmp_path: 
 
 
 def test_1i_t05_publisher_transcript_parser_all_three_layouts_and_rejections() -> None:
-    """All 3 synthetic layouts parse cleanly; non-transcripts & malformed timestamps rejected."""
-    for fname, expect_speakers in (
-        ("publisher_transcript_strong.html", True),
-        ("publisher_transcript_span.html", True),
-        ("publisher_transcript_substack.html", False),
-    ):
+    """All 3 observed production layouts (II-06) parse cleanly with exact counts & speakers."""
+    cases = (
+        (
+            "publisher_transcript_strong.html",
+            6,
+            [0, 42_000, 88_000, 135_000, 184_000, 231_000],
+            ["Nathan Lambert", "Guest Researcher"],
+        ),
+        (
+            "publisher_transcript_span.html",
+            6,
+            [0, 48_000, 96_000, 142_000, 191_000, 245_000],
+            ["Nathan Lambert", "Alex Chen"],
+        ),
+        (
+            "publisher_transcript_substack.html",
+            6,
+            [0, 52_000, 104_000, 158_000, 210_000, 265_000],
+            ["Swyx", "Alessio"],
+        ),
+    )
+    for fname, exp_count, exp_starts, exp_speakers in cases:
         html = (FIXTURES_DIR / fname).read_text(encoding="utf-8")
         parsed = parse_publisher_transcript(html, min_words=50)
         assert parsed is not None, f"Failed to parse {fname}"
-        assert parsed.word_count >= 50
-        assert len(parsed.segments) >= 5
-        # Strictly non-decreasing timestamps
+        assert parsed.word_count >= 150
+        assert len(parsed.segments) == exp_count
         starts = [s["start_ms"] for s in parsed.segments]
-        assert starts == sorted(starts)
-        if expect_speakers:
-            assert any(s.get("speaker") for s in parsed.segments)
+        assert starts == exp_starts
+        found_speakers = {s.get("speaker") for s in parsed.segments if s.get("speaker")}
+        for sp in exp_speakers:
+            assert sp in found_speakers, f"Missing speaker {sp!r} in {fname}: {found_speakers}"
 
     # Body text mentioning "transcript" without a heading is ignored
     no_heading = "<article><p>Read our transcript at 00:10 where we talk.</p></article>"
     assert parse_publisher_transcript(no_heading, min_words=5) is None
+
+    # Fallback layout: inline "Speaker (HH:MM:SS) body" without <strong> wrapper
+    inline_speaker_ts = (
+        "<h2>Full Transcript</h2>"
+        "<p><span>Alice</span> (<span>00:00:05</span>) " + ("systems " * 15) + "</p>"
+        "<p><span>Bob</span> (<span>00:00:45</span>) " + ("kernels " * 15) + "</p>"
+        "<p><span>Alice</span> (<span>00:01:25</span>) " + ("compilers " * 15) + "</p>"
+    )
+    parsed_inline = parse_publisher_transcript(inline_speaker_ts, min_words=10)
+    assert parsed_inline is not None and len(parsed_inline.segments) == 3
+    assert parsed_inline.segments[0]["speaker"] == "Alice"
 
     # Fewer than min_words rejected
     short_html = (
@@ -792,6 +819,24 @@ def test_1i_t09_audio_policy_rejects_auto_and_window_slicing_respects_sponsors()
     assert "high_no_speech_ratio" in flags
     assert "low_word_density" in flags
     assert "truncated" in flags
+
+    # II-07 regression: 4 short "Yeah." backchannels on a real clean episode do NOT flag loop
+    backchannel_episode = [
+        {"start_ms": 0, "end_ms": 5000, "text": "We discussed quantization and latency."},
+        {"start_ms": 61_350, "end_ms": 61_500, "text": "Yeah."},
+        {"start_ms": 61_600, "end_ms": 61_800, "text": "Yeah."},
+        {"start_ms": 61_900, "end_ms": 62_100, "text": "Yeah."},
+        {"start_ms": 62_200, "end_ms": 62_500, "text": "Yeah."},
+        {"start_ms": 63_000, "end_ms": 70_000, "text": "Then we covered memory bandwidth limits."},
+    ]
+    clean_flags = detect_transcript_quality_flags(
+        backchannel_episode,
+        word_count=400,
+        audio_duration_s=120.0,
+        no_speech_probs=[0.05] * 6,
+        truncated=False,
+    )
+    assert "repeated_segment_loop" not in clean_flags
 
     # Window slicing stops BEFORE a sponsor timestamp (no sponsor spillover into editorial entry)
     entries = [

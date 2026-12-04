@@ -498,7 +498,11 @@ def detect_transcript_quality_flags(
         cur_run = 1
         immediate_repeats = 0
         for i in range(1, len(norm_texts)):
-            if norm_texts[i] and norm_texts[i] == norm_texts[i - 1]:
+            cur = norm_texts[i]
+            # II-07: Only count substantive phrases (>= 3 words or >= 15 chars) so natural
+            # single-word backchannels ("Yeah.", "Right.") on clean episodes do not false-positive.
+            is_substantive = bool(cur) and (len(cur.split()) >= 3 or len(cur) >= 15)
+            if is_substantive and cur == norm_texts[i - 1]:
                 cur_run += 1
                 immediate_repeats += 1
                 if cur_run > max_run:

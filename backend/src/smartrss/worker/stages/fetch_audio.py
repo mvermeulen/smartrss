@@ -70,6 +70,13 @@ def _existing_file_size(path: Path) -> int | None:
     return None
 
 
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Ignoring unlink failure for superseded cache file %s", path)
+
+
 @dataclass(frozen=True, slots=True)
 class FetchAudioOutcome:
     status: str  # "ok" | "cache_hit" | "skipped" | "failed" | "retrying" | "lease_lost"
@@ -311,6 +318,55 @@ async def handle_reaped_audio_dead_letter(
         await session.commit()
 
 
+async def handle_fetch_audio_unexpected_error(
+    session_factory: async_sessionmaker[AsyncSession],
+    item_id: uuid.UUID,
+    error: str,
+    *,
+    dead_lettered: bool,
+) -> None:
+    """Runner generic-exception hook keeping ID-03 invariant on unexpected fetch_audio errors."""
+    async with session_factory() as session:
+        item = (
+            await session.execute(sa.select(Item).where(Item.id == item_id).with_for_update())
+        ).scalar_one_or_none()
+        if item is None:
+            await session.commit()
+            return
+        now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()
+        reason = sanitize_transcript_error(error) or "Audio fetch failed"
+        if dead_lettered:
+            has_current_tr = (
+                await session.execute(
+                    sa.select(ItemTranscript.id).where(
+                        ItemTranscript.item_id == item.id,
+                        ItemTranscript.is_current.is_(True),
+                    )
+                )
+            ).scalar_one_or_none() is not None
+            next_status = "ready" if has_current_tr else "failed"
+        else:
+            next_status = "queued"
+        events: list[SyncEvent] = []
+        if item.transcript_status != next_status or item.transcript_error != reason:
+            item.transcript_status = next_status
+            item.transcript_error = reason
+            item.updated_at = now
+            events.append(SyncEvent("item", item.id, "upsert"))
+        asset = (
+            await session.execute(
+                sa.select(AudioAsset).where(AudioAsset.item_id == item_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if asset is not None and asset.cache_status == "downloading":
+            asset.cache_status = "failed" if dead_lettered else "absent"
+            asset.error_message = reason[:500]
+            asset.updated_at = now
+        if events:
+            await sync_log.record(session, events)
+        await session.commit()
+
+
 async def run_fetch_audio(
     session_factory: async_sessionmaker[AsyncSession],
     http_client: SafeHttpClient,
@@ -498,6 +554,7 @@ async def run_fetch_audio(
                 return FetchAudioOutcome(status="cache_hit", audio_bytes=cached_bytes)
 
         # --- Step 2 (combined into Step 1 lock): mark downloading & upsert audio_assets ---
+        stale_storage_path = asset.storage_path if asset is not None else None
         item.transcript_status = "downloading"
         item.transcript_error = None
         item.updated_at = now
@@ -509,6 +566,9 @@ async def run_fetch_audio(
                 enclosure_url=enclosure_url,
                 fetch_url=fetch_url,
                 cache_status="downloading",
+                storage_path=None,
+                bytes=None,
+                sha256=None,
                 error_message=None,
                 created_at=now,
                 updated_at=now,
@@ -519,6 +579,9 @@ async def run_fetch_audio(
                     "enclosure_url": enclosure_url,
                     "fetch_url": fetch_url,
                     "cache_status": "downloading",
+                    "storage_path": None,
+                    "bytes": None,
+                    "sha256": None,
                     "error_message": None,
                     "updated_at": now,
                 },
@@ -527,6 +590,15 @@ async def run_fetch_audio(
         await session.execute(upsert_stmt)
         await sync_log.record(session, [SyncEvent("item", item.id, "upsert")])
         await session.commit()
+
+    # II-04: Unlink any superseded prior cache file now that DB no longer references it
+    if (
+        stale_storage_path
+        and "/" not in stale_storage_path
+        and "\\" not in stale_storage_path
+        and ".." not in stale_storage_path
+    ):
+        await asyncio.to_thread(_unlink_quiet, cache_dir / stale_storage_path)
 
     # --- Step 3: Free-space check + streaming download (ZERO DB tx open, C1) ---
     tmp_path = cache_dir / ".tmp" / f"{uuid.uuid4()}.part"
@@ -548,6 +620,19 @@ async def run_fetch_audio(
                 disk_usage_fn=disk_usage_fn,
             )
 
+        async def _header_space_check(expected_bytes: int) -> None:
+            # II-09: Re-check free-space floor with known Content-Length before writing bytes
+            async with session_factory() as hdr_space_session:
+                hdr_app_s = await hdr_space_session.get(AppSettings, 1)
+                await ensure_free_space_for_download(
+                    hdr_space_session,
+                    env_settings=cfg,
+                    app_settings=hdr_app_s,
+                    expected_bytes=expected_bytes,
+                    cache_dir=cache_dir,
+                    disk_usage_fn=disk_usage_fn,
+                )
+
         def _mid_stream_space_check() -> None:
             check_free_space_floor(
                 cache_dir,
@@ -567,6 +652,7 @@ async def run_fetch_audio(
                 allowed_media_types=AUDIO_ALLOWED_MEDIA_TYPES,
                 sniff_audio_magic=True,
                 free_space_check_fn=_mid_stream_space_check,
+                on_content_length=_header_space_check,
             )
         http_status = fetch_res.status_code
         if not (200 <= fetch_res.status_code < 300):

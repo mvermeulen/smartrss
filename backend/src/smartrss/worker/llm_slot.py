@@ -23,6 +23,7 @@ from smartrss.audio.transcriber import (
     TranscriberBadAudioError,
     TranscriberConfigError,
     TranscriberItemTimeoutError,
+    TranscriberServerError,
     TranscriberUnavailableError,
     TranscriberUnconfiguredError,
 )
@@ -121,6 +122,7 @@ class LLMCircuitBreaker:
     next_probe_mono: float = 0.0
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
+    last_server_error_item_id: uuid.UUID | None = None
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -140,6 +142,7 @@ class LLMCircuitBreaker:
         self.next_probe_mono = 0.0
         self.last_client_error_sig = None
         self.last_client_error_item_id = None
+        self.last_server_error_item_id = None
 
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
@@ -1144,6 +1147,111 @@ async def execute_transcribe_audio_with_breaker(
         if reason != "transcriber_unconfigured":
             await record_worker_transcriber_outage(session_factory, error=str(exc))
         return reason
+    except TranscriberServerError as exc:
+        # II-01: Distinguish poison file (Class 2) vs server misconfig (2 distinct items -> Class 1)
+        if (
+            transcriber_breaker.half_open
+            and transcriber_breaker.reason == "transcriber_config_error"
+        ):
+            err_msg = f"Transcriber config/server error persists: {exc}"
+            delay = transcriber_breaker.record_outage(
+                reason="transcriber_config_error", error=err_msg
+            )
+            async with session_factory() as session:
+                await release_job_without_attempt(
+                    session,
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    claimed_attempt=claimed_attempt,
+                    run_after_delay_seconds=delay,
+                    error=err_msg,
+                )
+                await session.commit()
+            if job.item_id is not None:
+                await mark_transcribe_audio_queued_after_release(
+                    session_factory,
+                    job.item_id,
+                    error_reason="Transcriber configuration error; retrying automatically",
+                )
+            await record_worker_transcriber_outage(session_factory, error=err_msg)
+            return "transcriber_config_error"
+
+        is_same_item_repeat = (
+            job.item_id is not None and transcriber_breaker.last_server_error_item_id == job.item_id
+        )
+        if transcriber_breaker.half_open or is_same_item_repeat:
+            # Class 2: attribute to this item, consume attempt, keep breaker closed
+            duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+            if counters is not None:
+                counters.jobs_failed += 1
+            await mark_transcribe_audio_failed(
+                session_factory,
+                job=job,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                error=str(exc),
+                run_id=job.run_id,
+                duration_ms=duration_ms,
+                permanent=False,
+            )
+            if transcriber_breaker.half_open:
+                transcriber_breaker.record_success()
+                await clear_worker_transcriber_outage(session_factory)
+            if claimed_attempt >= job.max_attempts:
+                transcriber_breaker.last_server_error_item_id = None
+            else:
+                transcriber_breaker.last_server_error_item_id = job.item_id
+            return None
+
+        if transcriber_breaker.last_server_error_item_id is not None and (
+            job.item_id is None or transcriber_breaker.last_server_error_item_id != job.item_id
+        ):
+            # Repeated across 2 distinct items -> Class 1 config/server outage
+            err_msg = (
+                "Transcriber server error repeated across distinct items "
+                f"(check whisper-server / VAD model config): {exc}"
+            )
+            delay = transcriber_breaker.record_outage(
+                reason="transcriber_config_error", error=err_msg
+            )
+            async with session_factory() as session:
+                await release_job_without_attempt(
+                    session,
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    claimed_attempt=claimed_attempt,
+                    run_after_delay_seconds=delay,
+                    error=err_msg,
+                )
+                await session.commit()
+            if job.item_id is not None:
+                await mark_transcribe_audio_queued_after_release(
+                    session_factory,
+                    job.item_id,
+                    error_reason="Transcriber configuration error; retrying automatically",
+                )
+            await record_worker_transcriber_outage(session_factory, error=err_msg)
+            return "transcriber_config_error"
+
+        # First 500/post-upload crash since last success: record item_id, release without attempt
+        transcriber_breaker.last_server_error_item_id = job.item_id
+        async with session_factory() as session:
+            await release_job_without_attempt(
+                session,
+                job_id=job.id,
+                worker_id=worker_id,
+                claimed_attempt=claimed_attempt,
+                run_after_delay_seconds=5,
+                error=str(exc),
+            )
+            await session.commit()
+        if job.item_id is not None:
+            await mark_transcribe_audio_queued_after_release(
+                session_factory,
+                job.item_id,
+                error_reason="Transcriber error; retrying",
+            )
+        return None
     except (
         TranscriberItemTimeoutError,
         TranscriberBadAudioError,

@@ -564,7 +564,7 @@ New critical module: **`backend/src/smartrss/audio/transcriber.py`** (`>= 90%` c
       - Validates JSON object with `segments[]`, normalizes `start_ms = max(0, int(round(seg["start"] * 1000)))`, `end_ms = max(start_ms, int(round(seg["end"] * 1000)))`, cleaned `text`, `speaker = None`.
       - Enforces `audio_transcript_max_segments`, `audio_transcript_max_chars`, and `<= 2 MiB` serialized JSON (`S6`).
       - Flags:
-        - `"repeated_segment_loop"`: `>= 4` consecutive normalized identical non-empty segments, OR `>= 15%` of segments (`>= 10` total) are exact immediate repeats.
+        - `"repeated_segment_loop"`: `>= 4` consecutive normalized identical substantive segments (`>= 3` words or `>= 15` chars, preventing false positives on short natural backchannels like `"Yeah."` per `II-07`), OR `>= 15%` of segments (`>= 10` total) are exact immediate repeats of substantive segments.
         - `"high_no_speech_ratio"`: `> 50%` of segments report `no_speech_prob >= 0.85`.
         - `"low_word_density"`: `audio_duration_s >= 60` and `< 20` words/min.
         - `"truncated"`: hit segment or char cap.
@@ -741,7 +741,7 @@ Extend `smartrss/domain/evaluation.py` and `smartrss/llm/eval_runner.py` (both c
     - `has_transcript=true` → `EXISTS (SELECT 1 FROM item_transcripts it WHERE it.item_id = items.id AND it.is_current = TRUE)`.
     - `has_transcript=false` → `NOT EXISTS (...)`.
   - **Transcript snippets & duplication note (`ID-12`)**:
-    - For `source = "publisher"` items whose `raw_summary` already contains the transcript, we explicitly accept the weight-`'C'`/`'D'` overlap in `items.search_vector` (`N-3`): PostgreSQL `tsvector` `||` retains both position sets with their respective weights, bounded by PG's 256-positions-per-lexeme cap (~7% size overhead on a 100-minute transcript), while avoiding brittle HTML stripping heuristics. Both single-item and batch FTS writers cap `raw_summary` consistently at 64 KiB (`MAX_FTS_SUMMARY_CHARS = 65_536`) alongside the 400 KiB transcript cap, keeping `search_vector` safely under PostgreSQL's 1 MiB `tsvector` limit.
+    - For `source = "publisher"` items whose `raw_summary` already contains the transcript, we explicitly accept the weight-`'C'`/`'D'` overlap in `items.search_vector` (`N-3`): PostgreSQL `tsvector` `||` retains both position sets with their respective weights, bounded by PG's 256-positions-per-lexeme cap (~7% size overhead on a 100-minute transcript), while avoiding brittle HTML stripping heuristics. Both single-item and batch FTS writers cap `raw_summary` consistently at 64 KiB (`MAX_FTS_SUMMARY_CHARS = 65_536`) alongside the `MAX_FTS_TRANSCRIPT_CHARS = 250_000`-char transcript FTS cap (§4.5, `II-08`), keeping `search_vector` safely under PostgreSQL's 1 MiB `tsvector` limit.
     - When `cleaned_q` is set and a matched item on the page has a current transcript, batch-load a bounded transcript slice (`left(ItemTranscript.text, MAX_HEADLINE_TRANSCRIPT_CHARS)` where **`MAX_HEADLINE_TRANSCRIPT_CHARS = 32_768`**) and feed it to `ts_headline` ONLY when the title/summary/body snippet returned no highlighted match — keeping page search latency fast (`1i-T13` measures and asserts page latency over 20 × 200 KB transcript hits on real PG16).
   - Hydrate `transcript: ItemTranscriptSummaryDTO | None` on `SearchItemDTO` (batch-loaded, zero N+1).
 

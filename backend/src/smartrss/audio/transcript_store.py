@@ -17,7 +17,16 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.db.models import AppSettings, Feed, Item, ItemEnrichment, ItemTag, ItemTranscript, Tag
+from smartrss.db.models import (
+    AppSettings,
+    Feed,
+    Item,
+    ItemEnrichment,
+    ItemTag,
+    ItemTranscript,
+    Job,
+    Tag,
+)
 from smartrss.db.sync_log import SyncEvent
 from smartrss.domain.audio_transcript import ParsedPublisherTranscript, parse_publisher_transcript
 from smartrss.domain.clustering import ENRICHED_STATUSES
@@ -165,11 +174,8 @@ async def persist_parsed_publisher_transcript_under_lock(
     new_hash = hashlib.sha256(parsed.text.encode("utf-8")).hexdigest()
     if current is not None and current.source == "publisher":
         old_hash = hashlib.sha256(current.text.encode("utf-8")).hexdigest()
-        if (
-            old_hash == new_hash
-            and item.transcript_status == "ready"
-            and item.transcript_error is None
-        ):
+        # II-05: Never version a byte-identical publisher transcript regardless of status
+        if old_hash == new_hash:
             return (
                 PublisherTranscriptPersistResult(
                     status="unchanged",
@@ -203,8 +209,22 @@ async def persist_parsed_publisher_transcript_under_lock(
         created_at=now,
     )
     session.add(tr)
-    item.transcript_status = "ready"
-    item.transcript_error = None
+
+    # II-05: Never overwrite transcript_status while an active audio job owns the transition
+    has_active_audio_job = (
+        await session.execute(
+            sa.select(Job.id)
+            .where(
+                Job.item_id == item.id,
+                Job.job_type.in_(("fetch_audio", "transcribe_audio")),
+                Job.status.in_(("queued", "running")),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none() is not None
+    if not has_active_audio_job:
+        item.transcript_status = "ready"
+        item.transcript_error = None
     item.updated_at = now
     await session.flush()
 

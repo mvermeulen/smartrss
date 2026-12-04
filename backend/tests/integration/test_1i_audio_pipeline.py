@@ -486,7 +486,7 @@ async def test_1i_t05_auto_publisher_transcript_poll_extract_id10_and_no_clobber
             )
         ).scalar_one()
         assert art_tr.source == "publisher"
-        assert "seccomp" in art_tr.text
+        assert "PostgreSQL" in art_tr.text
 
         # 3. Never clobber an existing source="local" transcript!
         art_tr.source = "local"

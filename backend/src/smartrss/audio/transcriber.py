@@ -59,6 +59,10 @@ class TranscriberConfigError(TranscriberError):
     """Raised on operator misconfig (e.g. VAD requested when unavailable, repeated 500)."""
 
 
+class TranscriberServerError(TranscriberError):
+    """Ambiguous HTTP 500 or post-upload drop while /health is ok (classified by slot, II-01)."""
+
+
 # --- Class 2: Item-deterministic errors (fail this item only, keep breaker CLOSED) ---
 
 
@@ -395,13 +399,25 @@ class TranscriberAdapter:
             raise TranscriberUnavailableError(
                 self._safe_err(f"Transcriber timed out after {int(round(read_timeout))} s")
             ) from exc
+        except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+            # II-01: Post-upload connection drop with healthy /health may be a per-file crash
+            if upload_completed:
+                health = await self.check_health(force=True)
+                if health.status == "ok":
+                    raise TranscriberServerError(
+                        self._safe_err(
+                            f"Transcriber dropped connection after upload: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    ) from exc
+            raise TranscriberUnavailableError(
+                self._safe_err(f"Transcriber connection failed: {type(exc).__name__}: {exc}")
+            ) from exc
         except (
             httpx.ConnectError,
             httpx.ConnectTimeout,
             httpx.WriteTimeout,
             httpx.PoolTimeout,
-            httpx.RemoteProtocolError,
-            httpx.ReadError,
             httpx.WriteError,
         ) as exc:
             raise TranscriberUnavailableError(
@@ -426,11 +442,7 @@ class TranscriberAdapter:
         if status_code == 400:
             raise TranscriberBadAudioError(f"Transcriber rejected audio (HTTP 400): {body_preview}")
         if status_code >= 500:
-            if "vad" in body_preview.lower() and "model" in body_preview.lower():
-                raise TranscriberConfigError(
-                    f"Transcriber VAD configuration error (HTTP {status_code}): {body_preview}"
-                )
-            raise TranscriberUnavailableError(
+            raise TranscriberServerError(
                 f"Transcriber internal error (HTTP {status_code}): {body_preview}"
             )
         if status_code != 200:
