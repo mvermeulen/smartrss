@@ -212,7 +212,7 @@ async def test_ii01_poison_500_fails_item_and_keeps_breaker_closed(
     breaker.enter_half_open()
 
     async with TranscriberAdapter(cfg, transport=_Transport()) as adapter:
-        for _ in range(5):
+        for round_idx in range(5):
             if breaker.is_open:
                 breaker.enter_half_open()
             async with session_factory() as session:
@@ -237,6 +237,16 @@ async def test_ii01_poison_500_fails_item_and_keeps_breaker_closed(
                 transcriber_breaker=breaker,
                 settings=cfg,
             )
+            if round_idx == 0:
+                # II-01-F2: Non-final Class-2 retry must keep transcript_status == 'queued'
+                async with session_factory() as session:
+                    ja_mid = (
+                        await session.execute(sa.select(Job).where(Job.item_id == item_a))
+                    ).scalar_one()
+                    ia_mid = await session.get(Item, item_a)
+                    assert ja_mid.status == "queued"
+                    assert ja_mid.attempts == 1
+                    assert ia_mid is not None and ia_mid.transcript_status == "queued"
 
         assert inferences[0] == 3
         assert breaker.is_open is False
@@ -275,6 +285,140 @@ async def test_ii01_poison_500_fails_item_and_keeps_breaker_closed(
         async with session_factory() as session:
             ib = await session.get(Item, item_b)
             assert ib is not None and ib.transcript_status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """II-01-F1: A poison file that crashes whisper-server after upload (so immediate /health
+    fails while systemd RestartSec=5 restarts it) must be attributed to Class 2 once it recurs
+    after recovery, reach failed within max_attempts trials, leave the breaker closed, and allow
+    a subsequent healthy item to transcribe."""
+    mp3 = _synth_mp3_bytes(tmp_path)
+    health_ok = (FIXTURES_DIR / "health_ok.json").read_bytes()
+    ok_inf = (FIXTURES_DIR / "inference_verbose_json.json").read_bytes()
+
+    feed_a, item_a = await _seed_audio_item(session_factory, cache_dir=tmp_path, mp3_bytes=mp3)
+    feed_b, item_b = await _seed_audio_item(session_factory, cache_dir=tmp_path, mp3_bytes=mp3)
+
+    async with session_factory() as session:
+        await enqueue_job(
+            session,
+            job_type="transcribe_audio",
+            dedupe_key=f"item:{item_a}",
+            payload={"ground_all_entries": False},
+            feed_id=feed_a,
+            item_id=item_a,
+            max_attempts=3,
+        )
+        await session.commit()
+
+    # Transport models whisper-server crashing on poison item A:
+    # - /inference drops connection after upload and marks server_down=True
+    # - Immediate /health fails with ConnectError while server_down=True
+    # - Subsequent daemon probe simulates systemd RestartSec=5 recovery (server_down=False)
+    server_down = [False]
+    mode = ["poison_crash"]
+    inferences = [0]
+
+    class _CrashTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if server_down[0]:
+                raise httpx.ConnectError("whisper-server restarting (systemd)", request=request)
+            if request.url.path == "/health":
+                return httpx.Response(200, content=health_ok, request=request)
+            async for _ in request.stream:
+                pass
+            inferences[0] += 1
+            if mode[0] == "poison_crash":
+                server_down[0] = True
+                raise httpx.RemoteProtocolError("server process crashed", request=request)
+            return httpx.Response(200, content=ok_inf, request=request)
+
+    cfg = Settings(
+        TRANSCRIBER_BASE_URL="http://172.17.0.1:8178",
+        TRANSCRIBER_VAD_AVAILABLE=True,
+        AUDIO_CACHE_DIR=str(tmp_path),
+    )
+    breaker = LLMCircuitBreaker()
+
+    async with TranscriberAdapter(cfg, transport=_CrashTransport()) as adapter:
+        for _ in range(10):
+            if breaker.is_open:
+                # Simulate systemd RestartSec=5 completing before daemon probe
+                server_down[0] = False
+                probe = await adapter.check_health(force=True)
+                assert probe.status == "ok"
+                breaker.enter_half_open()
+            async with session_factory() as session:
+                await session.execute(
+                    sa.update(Job)
+                    .where(Job.item_id == item_a, Job.status == "queued")
+                    .values(run_after=datetime.now(UTC) - timedelta(seconds=1))
+                )
+                await session.commit()
+            async with session_factory() as session:
+                ja = await claim_next_job(
+                    session, worker_id="w-crash", job_types=("transcribe_audio",)
+                )
+                await session.commit()
+            if ja is None:
+                break
+            await execute_transcribe_audio_with_breaker(
+                session_factory,
+                adapter,
+                job=ja,
+                worker_id="w-crash",
+                transcriber_breaker=breaker,
+                settings=cfg,
+            )
+
+        # 1 initial outage + 3 attempt-consuming Class-2 crashes = 4 inferences total
+        assert inferences[0] == 4
+        assert breaker.is_open is False
+        assert breaker.half_open is False
+        async with session_factory() as session:
+            ja_row = (
+                await session.execute(sa.select(Job).where(Job.item_id == item_a))
+            ).scalar_one()
+            ia_row = await session.get(Item, item_a)
+            assert ja_row.status == "failed"
+            assert ja_row.attempts == 3
+            assert ia_row is not None and ia_row.transcript_status == "failed"
+
+        # Once systemd finishes its restart after item A's final crash, a healthy item B
+        # transcribes immediately (breaker is already closed).
+        server_down[0] = False
+        mode[0] = "ok"
+        async with session_factory() as session:
+            await enqueue_job(
+                session,
+                job_type="transcribe_audio",
+                dedupe_key=f"item:{item_b}",
+                payload={"ground_all_entries": False},
+                feed_id=feed_b,
+                item_id=item_b,
+                max_attempts=3,
+            )
+            await session.commit()
+        async with session_factory() as session:
+            jb = await claim_next_job(session, worker_id="w-crash", job_types=("transcribe_audio",))
+            await session.commit()
+        assert jb is not None
+        out_b = await execute_transcribe_audio_with_breaker(
+            session_factory,
+            adapter,
+            job=jb,
+            worker_id="w-crash",
+            transcriber_breaker=breaker,
+            settings=cfg,
+        )
+        assert out_b is None
+        async with session_factory() as session:
+            ib_row = await session.get(Item, item_b)
+            assert ib_row is not None and ib_row.transcript_status == "ready"
 
 
 @pytest.mark.asyncio

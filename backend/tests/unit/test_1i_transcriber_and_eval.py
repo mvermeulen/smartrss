@@ -281,12 +281,13 @@ async def test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )
 
-        # Post-upload RemoteProtocolError with /health != ok -> TranscriberUnavailableError (II-01)
+        # Post-upload RemoteProtocolError with /health != ok -> post_upload_drop=True (II-01-F1)
         scenario[0] = "drop_after_upload_down"
-        with pytest.raises(TranscriberUnavailableError):
+        with pytest.raises(TranscriberUnavailableError) as exc_drop:
             await adapter.transcribe_wav(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )
+        assert exc_drop.value.post_upload_drop is True
 
         # 401 -> TranscriberAuthError with secret redacted
         scenario[0] = "401"
@@ -296,12 +297,13 @@ async def test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap(
             )
         assert "tok-secret" not in str(exc_info.value)
 
-        # 503 -> TranscriberUnavailableError
+        # 503 -> TranscriberUnavailableError (not post_upload_drop)
         scenario[0] = "503"
-        with pytest.raises(TranscriberUnavailableError):
+        with pytest.raises(TranscriberUnavailableError) as exc_503:
             await adapter.transcribe_wav(
                 wav, language="en", vad_enabled=True, wall_timeout_seconds=120, audio_duration_s=2.0
             )
+        assert exc_503.value.post_upload_drop is False
 
         # Invalid JSON -> TranscriberBadAudioError
         scenario[0] = "bad_json"

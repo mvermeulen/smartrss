@@ -48,7 +48,11 @@ class TranscriberUnconfiguredError(TranscriberError):
 
 
 class TranscriberUnavailableError(TranscriberError):
-    """Raised on connect/DNS/TLS/write failure, 502/503/504/429, or timeout with failed health."""
+    """Connect/DNS/TLS/write failure, 502/503/504/429, or timeout/drop with failed health."""
+
+    def __init__(self, message: str, *, post_upload_drop: bool = False) -> None:
+        super().__init__(message)
+        self.post_upload_drop = post_upload_drop
 
 
 class TranscriberAuthError(TranscriberError):
@@ -400,7 +404,10 @@ class TranscriberAdapter:
                 self._safe_err(f"Transcriber timed out after {int(round(read_timeout))} s")
             ) from exc
         except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-            # II-01: Post-upload connection drop with healthy /health may be a per-file crash
+            # II-01 / II-01-F1: Post-upload connection drop may be a per-file crash.
+            # If /health is ok -> TranscriberServerError; if /health fails (e.g. server crashed
+            # and awaits systemd RestartSec=5) -> TranscriberUnavailableError(post_upload_drop=True)
+            # so the slot can track repeats on the same item across a breaker recovery cycle.
             if upload_completed:
                 health = await self.check_health(force=True)
                 if health.status == "ok":
@@ -410,6 +417,13 @@ class TranscriberAdapter:
                             f"{type(exc).__name__}: {exc}"
                         )
                     ) from exc
+                raise TranscriberUnavailableError(
+                    self._safe_err(
+                        f"Transcriber dropped connection after upload (server unreachable): "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    post_upload_drop=True,
+                ) from exc
             raise TranscriberUnavailableError(
                 self._safe_err(f"Transcriber connection failed: {type(exc).__name__}: {exc}")
             ) from exc

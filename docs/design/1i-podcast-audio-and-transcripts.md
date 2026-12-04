@@ -568,12 +568,14 @@ New critical module: **`backend/src/smartrss/audio/transcriber.py`** (`>= 90%` c
         - `"high_no_speech_ratio"`: `> 50%` of segments report `no_speech_prob >= 0.85`.
         - `"low_word_density"`: `audio_duration_s >= 60` and `< 20` words/min.
         - `"truncated"`: hit segment or char cap.
-- **Exception hierarchy (split timeout classification, `ID-01`)**:
+- **Exception hierarchy (split timeout & server-error classification, `ID-01`, `II-01`, `II-01-F1`, `II-01-F3`)**:
   - **Class 1 (Slot-level / Outage / Config — release WITHOUT consuming attempt, open `transcriber_breaker`, NEVER dead-letter)**:
     - `TranscriberUnconfiguredError` (`TRANSCRIBER_BASE_URL` empty)
-    - `TranscriberUnavailableError` (connect error, connect/write timeout before upload completes, post-upload read timeout ONLY when follow-up `GET /health` is unreachable/loading, HTTP `502`/`503`/`504`/`429`)
+    - `TranscriberUnavailableError` (connect error, connect/write timeout before upload completes, post-upload read timeout ONLY when follow-up `GET /health` is unreachable/loading, HTTP `502`/`503`/`504`/`429`; carries `post_upload_drop=True` when a post-upload `RemoteProtocolError`/`ReadError` occurs and immediate `GET /health` fails — e.g., `whisper-server` crashed and awaits systemd `RestartSec=5` — so the slot can track per-item crash loops across recovery cycles per `II-01-F1`)
     - `TranscriberAuthError` (HTTP `401`/`403`)
-    - `TranscriberConfigError` (e.g. `audio_vad_enabled=True` when `not TRANSCRIBER_VAD_AVAILABLE`, or `500` `"failed to process audio"` repeating across 2 distinct items / in half-open, `L7`/`L8`)
+    - `TranscriberConfigError` (e.g. `audio_vad_enabled=True` when `not TRANSCRIBER_VAD_AVAILABLE`, or `TranscriberServerError` escalated across 2 distinct items)
+  - **Ambiguous Server Error (classified by `execute_transcribe_audio_with_breaker`, `II-01`)**:
+    - `TranscriberServerError` (HTTP `>= 500` other than `502`/`503`/`504`, or post-upload `RemoteProtocolError`/`ReadError` while follow-up `GET /health` returns `200 ok`): first occurrence releases without consuming an attempt (`5 s` delay, breaker closed); repeat on the same item or during a half-open trial after an outage is Class 2 (`permanent=False`); occurrence on a second *distinct* item before any success escalates to Class 1 `transcriber_config_error`; half-open trial under `transcriber_config_error` re-opens `transcriber_config_error` without consuming an attempt.
   - **Class 2 (Item-deterministic — fail this item only, keep breaker CLOSED, preserve prior transcript)**:
     - `TranscriberItemTimeoutError` (**post-upload read timeout while follow-up `GET /health` returns `200 ok`** — fast-fails item with `"Transcription took longer than {N} s"` without reopening `transcriber_breaker`, `ID-01`!)
     - `TranscriberBadAudioError` (HTTP `400` `"failed to read audio data"` on a single corrupt file, or invalid/empty response JSON, or response `> 32 MiB`)
@@ -590,7 +592,14 @@ New critical module: **`backend/src/smartrss/worker/stages/transcribe_audio.py`*
     - Maintained separately from `chat_breaker` and `embed_breaker` inside `run_llm_daemon_loop` and `run_llm_once_slot`.
     - When `transcriber_breaker.is_open`, `"transcribe_audio"` is omitted from the `claim_next_job(job_types=...)` filter until `now_mono >= transcriber_breaker.next_probe_mono` (`L9` — zero head-of-queue spinning, zero blocking of `enrich_item`/`cluster_item`!).
     - When probe time arrives, `transcriber.check_health(force=True)` moves `transcriber_breaker` to **half-open** (`L7`); only a real trial transcription succeeding clears `transcriber_unavailable_since` and closes the breaker!
-    - **Poison-trial guard (`L10`, `ID-01`)**: If the trial item fails in half-open while `GET /health` passes — whether via `400`/decode error, **post-upload read timeout (`TranscriberItemTimeoutError`)**, or repeated `500` on the same item — attribute the failure to that item (Class 2), keep the breaker **closed** (clearing `half_open` without opening), and let subsequent queued items run immediately!
+    - **Poison-trial & server-error classification (`L10`, `ID-01`, `II-01`, `II-01-F1`, `II-01-F3`)**:
+      - **Item-deterministic Class-2 errors** (`400`/decode error, `TranscriberItemTimeoutError`, `AudioDiskSpaceError`) during a half-open trial fail the item immediately (`permanent=True`), keep the breaker **closed** (clearing `half_open`), and let subsequent queued items run.
+      - **`TranscriberServerError`** (generic `500` or post-upload connection drop with `/health == ok`):
+        1. First occurrence since last success: record `last_server_error_item_id`, release without consuming an attempt (`5 s` delay), keep breaker closed.
+        2. Repeat on the same item, or during a half-open trial after a non-config outage (`reason != "transcriber_config_error"`): attribute to Class 2 (`permanent=False` — keeps `transcript_status = 'queued'` while retries remain, transitions to `'ready'`/`'failed'` on final dead-letter), close breaker if `half_open`.
+        3. Second *distinct* item before any success: escalate to Class 1 `transcriber_config_error` (open breaker, release without attempt, surface config hint in System Health).
+        4. Half-open trial while `reason == "transcriber_config_error"`: re-open `transcriber_config_error` without consuming an attempt (misconfiguration persists).
+      - **Post-upload server crash (`TranscriberUnavailableError(post_upload_drop=True)`, `II-01-F1`)**: First occurrence records `last_post_upload_drop_item_id` and opens `transcriber_unavailable` without consuming an attempt (giving systemd `RestartSec=5` time to restart `whisper-server`). If the *same* item triggers a post-upload drop again after `/health` recovers, attribute it to Class 2 (`permanent=False`, consume attempts until `failed`, close breaker) so a crashing episode never loops forever or keeps the breaker open.
 - **Execution flow**:
   - **Step 1 (Short read tx, `ID-03`, `ID-08`)**: Load `Item`, `Feed`, `AppSettings`, `AudioAsset`.
     - If `not app_settings.audio_enabled` or `feed.audio_policy.mode == "off"` or `item.enclosure_url is None`: transition `item.transcript_status` per §5.6 (`ready` if an `is_current` transcript exists, else `failed` with short reason), emit `SyncEvent("item", item_id, "upsert")`, and complete cleanly (`ID-03`).

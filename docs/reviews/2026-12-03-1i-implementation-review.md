@@ -10,7 +10,7 @@
   - `data-model.md` and `architecture.md`;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-03) — awaiting verification`
+- **Status:** `Addressed (2026-12-03) — awaiting pass-2 verification` (pass 1: 9 of 10 resolved; follow-ups `II-01-F1`–`F3` addressed)
 
 ## Review outcome
 
@@ -355,5 +355,140 @@ All 10 findings (`II-01`–`II-10`: 1 Major, 6 Minor, 3 Nit) have been addressed
 - Exit code **0**:
   - `ruff check`, `ruff format --check`, `mypy src` (93 source files): all pass.
   - Backend: **500 passed, 9 deselected**, total branch coverage **89.49%**, **44/44 critical modules ≥ 90%** (`audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%, `cache.py` 90.63%, `transcriber.py` 95.87%, `fetch_audio.py` 90.91%, `transcribe_audio.py` 90.74%, `llm_slot.py` 90.92%, `safe_http.py` 91.36%).
+  - Client runner: **32 passed**, **94.87%** (≥ 90%).
+  - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass (2026-12-03)
+
+- **Verifier:** Claude Code (Opus 5.5), fresh session.
+- **Scope:** fix commit `50c5225` on `milestone/1i` (24 files, +1,777 / −172).
+- **`make check`:** exit **0**. Results:
+  - backend: **500 passed, 9 deselected**, **89.49 %**, all critical modules ≥ 90 %;
+  - runner: **32 passed**, 94.87 %;
+  - frontend: **106 passed**.
+
+  These match the numbers in the resolution exactly. All fixed production lines are covered except counter increments such as `llm_slot.py:1186`.
+- **Revert method:** for each fixed path, I copied the file, disabled that path's fix with a minimal edit, and ran the cited test with `-k`. I then restored the file and confirmed with `git diff --quiet` that it was unchanged. The tree was left clean (only the pre-existing untracked `.env.1a-1c`).
+
+### Verdicts
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| `II-01` (Major) | ⚠️ partially resolved | 500 handling is fixed and revert-proven on four paths:<br>• `llm_slot.py` Class-2 branch → `test_ii01_poison_500…` fails<br>• distinct-item escalation → `test_ii01_two_distinct…` fails<br>• post-upload drop mapping in `transcriber.py` → `test_ii01_post_upload…` fails<br>• 500 → `TranscriberServerError` mapping → `test_ii01_poison_500…` fails<br><br>A new reproduction with **two distinct poison files** and `/health` always `ok` terminates correctly (both items `failed` after 3 attempts; breaker closed).<br><br>**Gaps:**<br>• the server-crash variant still loops forever → `II-01-F1`<br>• the new non-final `queued` status is untested → `II-01-F2`<br>• the design text is stale → `II-01-F3` |
+| `II-02` (Minor) | ✅ resolved | The old test is removed. `tests/live/test_1i_live_transcriber.py` collects and skips cleanly without the event-loop error. Live run against the pinned `whisper-server` (`2747e205`, large-v3-turbo q8_0 + Silero, `127.0.0.1:18178`): `test_1i_t18_live_whisper_server_health_and_jfk_sample` passed (`wall=0.47s words=22`). The `NFR-AUD-01`/WER and digest-eval tests skip unless the owner supplies a clip or dataset. That matches the design: X-A1 on the 395 and the owner-rated eval remain live-only runs. |
+| `II-03` (Minor) | ✅ resolved | Reverting the `runner.py` `fetch_audio` hook makes `test_ii03_unexpected_fetch_audio_exception_clears_transcript_status` fail. |
+| `II-04` (Minor) | ✅ resolved | Two paths, each revert-proven by `test_ii04_redownload_stale_and_root_orphan_audio_files_swept`:<br>• Step-2 superseded-file unlink in `fetch_audio.py`<br>• Rule-7 root sweep in `cache.py` (reverted to `dry_run=True`)<br><br>The sweep regex matches every `CONTAINER_TO_EXT` extension (`mp3`/`m4a`/`ogg`). The 2 h mtime guard protects a file renamed into the root just before its row is committed. |
+| `II-05` (Minor) | ✅ resolved | Two paths, each revert-proven by `test_ii05_publisher_reparse_during_active_audio_job_preserves_status_and_no_dup`:<br>• identical-hash guard<br>• active-audio-job status preservation |
+| `II-06` (Minor) | ✅ resolved | The three fixtures now use the recorded production markup (Interconnects `<strong>`, Interconnects `<strong><span>`, and Substack `<h3>Transcript</h3>` + `<b>M:SS</b>`). README provenance is corrected. The unit test asserts segment counts, timestamps and speakers. The invented `vad_500_msg` body is replaced by the recorded `error_500_no_vad.json`. |
+| `II-07` (Minor) | ✅ resolved | Reverting the substantive-segment check makes `test_1i_t09_audio_policy_rejects_auto_and_window_slicing_respects_sponsors` fail. |
+| `II-08` (Nit) | ✅ resolved | `data-model.md` markers and design §5.4/§7.1 are updated. |
+| `II-09` (Nit) | ✅ resolved | Removing `on_content_length=_header_space_check` makes `test_ii09_content_length_header_triggers_free_space_check_before_streaming` fail (`ok` ≠ `failed`). |
+| `II-10` (Nit) | ✅ resolved | Disabling the locked re-check in `evict_audio_cache` makes `test_ii10_evict_audio_cache_rechecks_starred_and_active_job_under_lock` fail. The matching reorder in `evict_audio_cache_for_items` (active jobs loaded after `FOR UPDATE`) is correct by reading; it was not revert-tested (Nit, optional). |
+
+**Totals:** 9 ✅, 1 ⚠️, 0 ❌.
+
+### Repo-wide drift checks
+
+- The status headers agree:
+  - root `README.md`;
+  - `docs/design/README.md`;
+  - the design header;
+  - the `data-model.md` markers.
+
+  All read `Implemented — In Implementation Review 2026-12-03`.
+- There is no duplicate index row.
+- No new untracked files besides `.env.1a-1c`, which must not be committed.
+
+### Follow-ups
+
+#### `II-01-F1` (Major) — A poison file that crashes `whisper-server` is still retried forever
+
+- **Where:** `audio/transcriber.py:402-415`.
+- **What happens:**
+  1. After a post-upload `RemoteProtocolError`/`ReadError`, the adapter re-checks `/health` immediately.
+  2. When the server has crashed on the file, systemd needs `RestartSec=5` to bring it back, so that check fails.
+  3. The error is therefore classed as `TranscriberUnavailableError` (Class 1): the job is released without an attempt and the breaker opens.
+  4. After systemd restarts the server, the daemon probe passes and the breaker goes half-open.
+  5. The same item is claimed as the trial and crashes the server again.
+- **Original finding:** `II-01` named this path explicitly ("which is what a server crash on one file looks like before systemd restarts it"). The fix's `health == ok` gate excludes exactly that case.
+- **Reproduced:** a temporary real-PG test, now deleted. The transport drops the connection after upload and refuses connections until the next daemon probe, which plays the part of the systemd restart. After 6 rounds:
+  ```text
+  CRASH: inferences=6 job.status=queued attempts=0 item.status='queued' breaker_open=True reason='transcriber_unavailable'
+  ```
+  This is the same terminal state as the original `II-01` reproduction.
+- **Invariant:** a post-upload drop or crash that recurs on the *same item* across a breaker cycle, where `/health` recovers in between, must be attributed to that item (Class 2: attempts consumed, then `failed`). The breaker must not stay open because of it.
+- **Possible mechanism** (any equivalent is fine):
+  - Record the item on the breaker for every post-upload drop, even when the immediate health check fails.
+  - If the half-open trial is that same item and drops again after upload, treat it as Class 2 regardless of the immediate health result, and close the breaker.
+- **Regression test:** the reproduction above. Assert:
+  - the item reaches `failed` within `max_attempts` trials;
+  - the breaker ends closed;
+  - a healthy item then transcribes.
+
+#### `II-01-F2` (Minor) — The non-final Class-2 `queued` status is untested
+
+- **Where:** `worker/stages/transcribe_audio.py:194-198`.
+- **What changed:** `mark_transcribe_audio_failed` now keeps `transcript_status = 'queued'` on non-final retries. This applies to `permanent=False`, which is new with `II-01` and implements `ID-03`.
+- **Test gap:** I changed that line to set `'failed'`, and the **full** suite stayed green (500 passed). The `II-01` tests only assert the final state.
+- **Fix:** in `test_ii01_poison_500…`, after the first attempt-consuming trial, assert:
+  - `transcript_status == 'queued'`;
+  - `job.status == 'queued'`;
+  - `attempts == 1`.
+
+#### `II-01-F3` (Nit) — Design §5.4/§5.5 doesn't describe the implemented `TranscriberServerError` classification
+
+The implemented behaviour is:
+
+- the first 500 or post-upload drop releases the job without consuming an attempt;
+- a repeat on the same item, or any failure during a half-open trial after an outage, is Class 2;
+- a 500 on a second distinct item is `transcriber_config_error`;
+- a half-open trial under `transcriber_config_error` re-opens the breaker without consuming an attempt.
+
+The last rule conflicts with the literal §5.5 text: "repeated `500` on the same item" in half-open → Class 2. Update §5.4/§5.5 to state the rules as implemented, together with the `F1` fix.
+
+### Residual risks for the owner
+
+- **X-A1** (the `NFR-AUD-01` timing on the target 395) and the owner-rated digest-eval dataset are still live-only runs, as the design allows.
+- `II-01-F1`'s trigger depends on `whisper-server` crashing on a specific input. Inputs are already normalized to 16 kHz mono WAV by our decoder, so a per-file crash is uncommon but plausible (for example, a GPU abort on a very long episode). The owner may accept it as a residual risk instead of requiring the fix. In that case, record the acceptance here.
+
+### Status
+
+`Addressed — verification found follow-ups` (`II-01-F1` Major, `II-01-F2` Minor, `II-01-F3` Nit). Back to Antigravity (`address-review-findings`).
+
+---
+
+## Pass 2 Resolutions (2026-12-03)
+
+All 3 pass-1 follow-ups (`II-01-F1` Major, `II-01-F2` Minor, `II-01-F3` Nit) have been addressed on branch `milestone/1i` with 3 independent revert-proven paths, synchronized design documentation, and full `make format && make check` green. Every fixed non-defensive production line in `transcriber.py` and `llm_slot.py` is covered in `pytest --cov`.
+
+### `II-01-F1` (Major) — Poison file crashing `whisper-server` (post-upload drop + failed immediate `/health`)
+- **Changes:**
+  - `backend/src/smartrss/audio/transcriber.py`: added keyword-only `post_upload_drop: bool = False` attribute on `TranscriberUnavailableError`; when a post-upload `httpx.RemoteProtocolError` / `httpx.ReadError` occurs and the immediate `check_health(force=True)` does not return `ok` (e.g., `whisper-server` crashed and awaits systemd `RestartSec=5`), raises `TranscriberUnavailableError(..., post_upload_drop=True)`.
+  - `backend/src/smartrss/worker/llm_slot.py`: added `last_post_upload_drop_item_id: uuid.UUID | None = None` on `LLMCircuitBreaker` (cleared on `record_success()`, preserved across `record_outage()` / `enter_half_open()`). In `execute_transcribe_audio_with_breaker`, on `TranscriberUnavailableError(post_upload_drop=True)`:
+    - First occurrence records `last_post_upload_drop_item_id = job.item_id` and opens `transcriber_unavailable` without consuming an attempt (giving systemd `RestartSec=5` time to restart).
+    - If the *same* `item_id` triggers a post-upload drop again after `/health` recovers, attributes it to Class 2 (`mark_transcribe_audio_failed(..., permanent=False)` consuming attempts until `failed`), closes the breaker (`record_success()` + `clear_worker_transcriber_outage`), and clears `last_post_upload_drop_item_id` once `claimed_attempt >= job.max_attempts`.
+- **Tests & revert proof:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker`: reproduces the exact server-crash transport (drops connection after upload, refuses connections including immediate `/health` until the next daemon probe simulates systemd `RestartSec=5` recovery); asserts 4 inferences total (1 initial outage + 3 attempt-consuming Class-2 crashes), `job.status == "failed"`, `attempts == 3`, `item.transcript_status == "failed"`, breaker closed (`is_open is False`, `half_open is False`), and a subsequent healthy item transcribes immediately to `"ready"`.
+  - `backend/tests/unit/test_1i_transcriber_and_eval.py::test_1i_t07_error_classification_fixtures_timeouts_and_32mib_cap`: asserts `post_upload_drop is True` on `drop_after_upload_down` and `post_upload_drop is False` on `503`.
+  - **Revert proof (2 independent paths):**
+    - Path A (setting `post_upload_drop=False` in `transcriber.py`): fails `test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker` with `assert 10 == 4` (loops all 10 rounds).
+    - Path B (disabling `last_post_upload_drop_item_id == job.item_id` in `llm_slot.py`): fails `test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker` with `assert 10 == 4` (loops all 10 rounds).
+
+### `II-01-F2` (Minor) — Non-final Class-2 `queued` status tested
+- **Changes:**
+  - `backend/tests/integration/test_1i_review_regressions.py::test_ii01_poison_500_fails_item_and_keeps_breaker_closed`: after the first attempt-consuming trial (`round_idx == 0`), queries PostgreSQL and asserts `job.status == "queued"`, `job.attempts == 1`, and `item.transcript_status == "queued"`.
+- **Revert proof:**
+  - Changing `locked_item.transcript_status = "queued"` to `"failed"` in `backend/src/smartrss/worker/stages/transcribe_audio.py:198` fails `test_ii01_poison_500_fails_item_and_keeps_breaker_closed` with `AssertionError: assert (... and 'failed' == 'queued')`.
+
+### `II-01-F3` (Nit) — Design §5.4/§5.5 synchronized
+- **Changes:**
+  - Updated `docs/design/1i-podcast-audio-and-transcripts.md` §5.4 and §5.5 to document `TranscriberServerError`, `TranscriberUnavailableError(post_upload_drop=True)`, the 4-branch `TranscriberServerError` slot rules (including half-open re-open under `transcriber_config_error`), and the `II-01-F1` same-item post-upload crash recovery rule.
+
+### Pass 2 final verification (`make format && make check`)
+- Exit code **0**:
+  - `ruff check`, `ruff format --check`, `mypy src` (93 source files): all pass.
+  - Backend: **501 passed, 9 deselected**, total branch coverage **89.49%**, **44/44 critical modules ≥ 90%** (`transcriber.py` 95.61%, `llm_slot.py` 90.86%, `transcribe_audio.py` 90.74%, `fetch_audio.py` 90.91%, `cache.py` 90.63%, `audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%).
   - Client runner: **32 passed**, **94.87%** (≥ 90%).
   - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
