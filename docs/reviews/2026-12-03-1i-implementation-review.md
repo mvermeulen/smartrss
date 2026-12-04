@@ -10,7 +10,8 @@
   - `data-model.md` and `architecture.md`;
   - the [review checklist](../review-checklist.md).
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** `Addressed (2026-12-03) — awaiting pass-3 verification` (pass 1: 9 of 10 resolved; pass 2: `II-01-F2`/`F3` resolved, `II-01-F1` single-item resolved; follow-up `II-01-F4` addressed)
+- **Status:** `Verified (2026-12-03)` (pass 1: 9 of 10 resolved; pass 2: follow-ups `II-01-F1`–`F3`; pass 3: `II-01-F4` resolved — all findings and follow-ups resolved and revert-proven)
+- **Owner decision:** The project owner approved the `1i` implementation on 2026-12-03 (**Implementation Approved**), accepting the residual risks listed in verification pass 3.
 
 ## Review outcome
 
@@ -577,3 +578,35 @@ Pass-2 follow-up `II-01-F4` (Minor) has been addressed on branch `milestone/1i` 
   - Backend: **502 passed, 9 deselected**, total branch coverage **89.48%**, **44/44 critical modules ≥ 90%** (`queue.py` 93.77%, `llm_slot.py` 90.69%, `transcriber.py` 95.61%, `transcribe_audio.py` 90.74%, `fetch_audio.py` 90.91%, `cache.py` 90.63%, `audio.py` 93.81%, `audio_config.py` 94.84%, `audio_transcript.py` 91.36%, `audio_ops.py` 91.84%).
   - Client runner: **32 passed**, **94.87%** (≥ 90%).
   - Frontend: `eslint`, `prettier`, `tsc --noEmit`, **106 passed** (13 test files), all critical (≥ 90%) and core (≥ 80%) coverage gates passed.
+
+---
+
+## Verification pass 3 (2026-12-03)
+
+- **Verifier:** Claude Code (Opus 5.5).
+- **Scope:** fix commit `08b190a` (6 files, +280 / −38).
+- **`make check`:** exit **0**. Results:
+  - backend: **502 passed, 9 deselected**, **89.50 %**, all critical modules ≥ 90 % (`queue.py` 93.77 %);
+  - runner: **32 passed**, 94.87 %;
+  - frontend: **106 passed**.
+
+  These match the pass-3 resolution; the 0.02-point coverage difference is normal run-to-run variation. The tree was left clean after every revert check (only the pre-existing untracked `.env.1a-1c`).
+
+### Verdicts
+
+| Follow-up | Verdict | Evidence |
+|---|---|---|
+| `II-01-F4` (Minor), which also closes `II-01-F1` | ✅ resolved | **Mechanism:** the crash marker is now durable, per job, in `jobs.payload.post_upload_drop_seen`, written by `release_job_without_attempt(payload_merge=…)` under the existing lease fence. It doesn't depend on in-memory breaker state.<br><br>**Scope of the marker:** `enqueue_job` dedupes only against `queued`/`running` rows, so a later user re-request creates a fresh job without the marker, and the marker cannot leak across requests. `transcribe_audio` reads its payload with `.get()`, so the extra key is harmless.<br><br>**My pass-2 reproduction**, unchanged: `ORDER` alternates A/B for 8 rounds, after which both jobs are `failed` with `attempts=3`, both items `failed`, and the breaker closed. The pass-1 single-crash and two-distinct-500 reproductions also still terminate correctly.<br><br>**Revert proof:** each path, reverted alone, makes its test fail:<br>• `queue.py` `if payload_merge:` → `test_ii01_f4_two_alternating_crash_poison_items_both_fail_and_close_breaker` fails<br>• the `llm_slot.py` marker check → `test_ii01_f1_poison_server_crash_with_restart_fails_item_and_closes_breaker` fails<br>• `payload_merge=None` at the call site → `test_ii01_f4…` fails<br><br>**Docs:** design §5.5 documents the marker. |
+
+### Final tally
+
+All ten findings (`II-01`–`II-10`) and the four follow-ups (`II-01-F1`–`F4`) are resolved and revert-proven. There are 0 ⚠️ and 0 ❌.
+
+### Residual risks for owner acceptance (unchanged)
+
+- **X-A1** (the `NFR-AUD-01` timing on the target 395) and the owner-rated digest-eval dataset remain live-only runs. The automated live test `tests/live/test_1i_live_transcriber.py` supports both when given a clip, a reference transcript, or the dataset. The 495 dev box meets `NFR-AUD-01` (1.78–1.91 min per 100 audio-min).
+- A post-upload drop caused by an unrelated server restart costs that job one attempt the next time it drops. This is bounded and acceptable.
+
+### Status
+
+`Verified (2026-12-03)`. The project owner approved the `1i` implementation on 2026-12-03 (**Implementation Approved**).
