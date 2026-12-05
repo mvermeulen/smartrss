@@ -74,7 +74,7 @@ flowchart LR
   - `GET /api/v1/sync/bootstrap`: Returns active working set + `watermark` + `instance_epoch`.
   - `GET /api/v1/sync/pull?since_seq=<N>&limit=<K>`: Returns strictly commit-ordered aggregate upserts & tombstones from `sync_changes`, plus `watermark` and `instance_epoch`.
   - `POST /api/v1/sync/push`: Applies idempotent client mutations (`client_mutation_id`), returning per-mutation `{status: applied|superseded|rejected, reason?, server_state?}`.
-- **Interactive / Management Endpoints**: Feed CRUD (online-only add/OPML, per-feed `research_policy` and `research-recent` backfill), Feed Health, server-side full-archive FTS search, versioned prompt/Interest Profile & standing feed-instruction editor, explicit feedback & feed-instruction notes (`GET /api/v1/feedback`, `GET /api/v1/feedback/summary`, `POST /api/v1/items/{id}/feedback`, `GET/POST/DELETE /api/v1/feeds/{id}/instructions`, atomic `POST /api/v1/feeds/{id}/instructions/promote`), manual re-process / on-demand mini-research ("Dig Deeper") / batch pipeline trigger, and System Health + Pipeline Performance Metrics / dead-letter queue management.
+- **Interactive / Management Endpoints**: Feed CRUD (online-only add/OPML, per-feed `research_policy` and `research-recent` backfill), Feed Health, server-side full-archive FTS search, versioned prompt/Interest Profile & standing feed-instruction editor, explicit feedback & feed-instruction notes (`GET /api/v1/feedback`, `GET /api/v1/feedback/summary`, `POST /api/v1/items/{id}/feedback`, `GET/POST/DELETE /api/v1/feeds/{id}/instructions`, atomic `POST /api/v1/feeds/{id}/instructions/promote`), manual re-process / on-demand mini-research ("Dig Deeper") / batch pipeline trigger, audited installed-only LLM model & context settings (`/api/v1/llm/{models,config,config/revert,re-enrich-estimate,re-enrich-unread}`, Milestone `1k` — In Design Review), and System Health + Pipeline Performance Metrics / dead-letter queue management.
 
 ### 3.3 Background Worker (`worker`)
 Supports **two complementary execution modes** sharing the same PostgreSQL job queue, advisory locks (`pg_try_advisory_lock`), `dedupe_key` uniqueness, and `SKIP LOCKED` lease heartbeats:
@@ -123,7 +123,7 @@ The worker executes six idempotent stages, recording per-stage `queue_wait_ms` a
 
 ### 5.2 Per-Stage Token Budgets, Prompt Precedence & Truncation Policy
 - **Embedding input**: Canonical `title + first 1,500 chars of extracted_text (or raw_summary)` (~400 tokens).
-- **Standard enrichment prompt budget** (target <= 8k tokens default, configurable per model):
+- **Standard enrichment prompt budget** (default `8,192` floor; in Milestone `1k` — In Design Review, article, research-excerpt, calibration, and digest batch budgets scale monotonically with effective `num_ctx` via `compute_context_scaled_budgets()` while preserving exact `8,192` behavior):
   - System rubric + JSON schema + untrusted-content rules: ~600 tokens
   - **Per-feed curation instructions & active written feedback notes** (`feeds.curation_instructions` + active `feed_instruction` events): capped at ~450 tokens
   - Global Interest Profile: capped at ~800 tokens
@@ -149,7 +149,7 @@ The worker executes six idempotent stages, recording per-stage `queue_wait_ms` a
 
 ### 5.4 `LLMAdapter` Runtime Contract (`Ollama` & `llama.cpp`)
 Because Ollama and `llama.cpp` diverge on structured-output parameters, reasoning tags, embeddings, and timing fields:
-- Define an internal `LLMAdapter` abstraction with explicit runtime profiles (`ollama`, `llamacpp`) and capability flags (`structured_output_mode`, `disable_thinking_param`, `strip_think_tags`, `max_embed_batch`, `normalize_embeddings`).
+- Define an internal `LLMAdapter` abstraction with explicit runtime profiles (`ollama`, `llamacpp`) and capability flags (`structured_output_mode`, `disable_thinking_param`, `strip_think_tags`, `max_embed_batch`, `normalize_embeddings`). In Milestone `1k` *(In Design Review)*, `LLMAdapter` also provides live installed-model discovery (`GET /api/tags` + bounded cached `POST /api/show` on Ollama; `GET /v1/models` + `GET /props` on `llama.cpp`), per-call `num_ctx` and per-model `thinking_mode` dispatch seeded from the checked-in `catalog.yaml`, and strictly enforces the `NFR-SEC-06` boundary (zero pull/delete operations).
 - Normalize runtime telemetry into a uniform `LLMCallMetrics` struct (`prompt_tokens`, `completion_tokens`, `prompt_eval_ms`, `generation_ms`, `total_latency_ms`, derived `tokens_per_sec`), parsing Ollama's `prompt_eval_duration`/`eval_duration` and `llama.cpp`'s `timings.prompt_ms`/`timings.predicted_ms` with wall-clock fallback.
 - Both runtimes are covered by recorded contract-test fixtures (valid JSON, malformed JSON recovery, `<think>` stripping, timing telemetry parsing, embedding L2 normalization, timeouts, HTTP 503).
 
