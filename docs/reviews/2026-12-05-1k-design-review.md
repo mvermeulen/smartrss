@@ -12,7 +12,7 @@
   - every caller of `resolve_effective_model`.
 - **Live checks:** the host Ollama `/api/tags` (0.40.21, 82 tags) and sysfs inside the `worker` container.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed (2026-12-05, pass 2) — awaiting verification (`MC-03-F1` and owner decisions `1k-Q1`–`Q4` addressed)
+- **Status:** Verified (2026-12-05) — 11 of 11 resolved plus follow-up `MC-03-F1` (2 passes); owner decisions `1k-Q1`–`Q4` recorded; `1k` design **Approved** by project owner 2026-12-05
 
 ## Review outcome
 
@@ -371,3 +371,21 @@ All 11 findings (`MC-01`–`MC-11`, 2 Major / 7 Minor / 2 Nit) have been address
   - **(c) Source shown next to fit badge**: Updated §10 (`ModelSettingsPanel` and `SystemHealthView` `llm-health-card`) to pair `gpu_budget_source` next to every fit badge (`fits (env)`, `does not fit (detected)`, `unknown (unconfigured)`).
   - **(d) Owner decisions recorded**: Recorded `1k-Q1`–`1k-Q4` in design §12 and cited them in `1k-D02`, `1k-D06`, and `1k-D09`.
   - **Tests updated**: `1k-T03` (two-card fake sysfs `4 GiB` + `160 GiB` → `160.0 GiB` max), `1k-T05` (`detected` + `does_not_fit` → `409` then `200` with `confirm_fit=true`; `env` + `does_not_fit` → `422` even with `confirm_fit=true`), and `1k-T15` (fit badge paired with `gpu_budget_source`, `does_not_fit` disabled only under `env`).
+
+## Verification pass 2 (2026-12-05)
+
+**Scope:** `3c306f7` (`docs(1k): address verification follow-up MC-03-F1 and record 1k-Q1..Q4`), diffed against `7216667`.
+
+**`make check`:** exit 0. Backend 502 passed / 9 deselected, 89.49 % total, all critical modules ≥ 90 %; runner 32 passed (94.87 %); frontend 106 passed, all gates green.
+
+| Finding | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `MC-03-F1` (Minor) | ✅ | (a) §5.2 `detect_gpu_budget_gib` and the §9.4 host sysfs fallback both take `max(card_bytes)`, not the sum. (b) §6.4 `does_not_fit` is a `422` only when `gpu_budget_source == "env"`, and a `409 confirmation_required` with the "set `LLM_GPU_BUDGET_GIB`" message when it is `"detected"`. The same rule covers revert, the CLI (shared `config_service`) and `max_fitting_num_ctx` as a ceiling (§1.1 item 3). Hard ceilings (`LLM_MAX_NUM_CTX`, `trained_ctx`, `server_n_ctx`) stay `422` whatever the source, so `NFR-SEC-06` "level 1 ceilings" still hold. (c) The §10 Settings rows and the Health card pair every fit badge with its source; rows are disabled only under `env`. (d) §12 records `1k-Q1`–`Q4`, cited from `1k-D02`/`D06`/`D09`. Tests: `1k-T03` (4 + 160 GiB → 160.0), `1k-T05` (detected → `409` → `200` with `confirm_fit`; env → `422` even with `confirm_fit`), `1k-T15`. |
+
+**Drift checks:** one `1k` row each in `docs/README.md` and `docs/design/README.md`; the design status header, the design index and the review agree. Pass 1 text in this review is unchanged. No new untracked files apart from the owner's pre-existing `.env.1a-1c`.
+
+**Result:** all 11 findings (`MC-01`–`MC-11`) and follow-up `MC-03-F1` are resolved, and owner decisions `1k-Q1`–`Q4` are recorded in the design. **Verified.** Approving the `1k` design is the project owner's decision.
+
+**Residual risk (owner awareness, unchanged):** the fit calibration is APU/Vulkan only. The 16 and 32 GiB presets stay `provisional` until they are checked on a discrete GPU.
+
+**Owner decision (2026-12-05):** the project owner approved the `1k` component design. Implementation may begin on `milestone/1k`.
