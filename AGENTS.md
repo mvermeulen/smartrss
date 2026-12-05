@@ -11,7 +11,7 @@
 Read the relevant design docs before making changes or proposing implementations:
 
 - [Documentation Index](docs/README.md) — Status tracker for all specs and reviews
-- [Requirements](docs/requirements.md) — User stories, requirement IDs, acceptance criteria, non-goals, and milestones (`1a`–`1h`, `1i` noted, Phase 2–3)
+- [Requirements](docs/requirements.md) — User stories, requirement IDs, acceptance criteria, non-goals, and milestones (`1a`–`1l`, `1j` noted, Phase 2–3)
 - [Architecture](docs/architecture.md) — Container topology, `LLMAdapter`, capacity/context budgets, security, and backup/restore ops
 - [Data Model](docs/data-model.md) — Entities, state machines, sync surface, per-field conflict rules, job queue, and lifecycle
 - [Component Designs](docs/design/README.md) — Milestone-sequenced subsystem design specs

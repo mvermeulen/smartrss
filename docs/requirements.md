@@ -1,6 +1,6 @@
 # Requirements
 
-> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02; §4.9 `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved by project owner 2026-12-03, `1j` noted)*
+> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02; §4.9 `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved by project owner 2026-12-03, `1j` noted); §4.10 `FR-MOD-01`–`FR-MOD-06`, `FR-EVAL-01`–`FR-EVAL-06`, `NFR-SEC-06`, `NFR-OPS-04` and milestones `1k`/`1l` approved by project owner 2026-12-05)*
 
 ## 1. Problem Statement
 Standard RSS readers fetch raw feeds chronologically and leave all triage, organization, and enrichment to the user. High-volume or overlapping feeds create noise and duplication, RSS entries often contain only short teasers or commentary pointing to deeper primary sources (such as research papers or technical reports), and client-only readers repeat fetching/processing across devices without shared intelligence.
@@ -244,6 +244,88 @@ Source: [audio and podcast investigation](investigations/2026-12-03-audio-podcas
   - **No separate service:** no separate audio service or repository (DP-2). An ADR records the transcriber boundary at design time.
   - **No transcript-only search on detached clients**, beyond transcripts already opened.
 
+### 4.10 Model Selection & Evaluation *(Approved 2026-12-05 by project owner; milestones `1k` and `1l`)*
+
+From the [model selection and evaluation investigation](investigations/2026-12-05-llm-model-selection-and-evaluation.md) (owner decisions R1–R4 and Q-A–Q-G). The chat model and one context length become choosable from a curated catalog, with GPU-fit estimates for the 96, 32 and 16 GiB tiers. Candidate models are evaluated with objective checks, a local faithfulness classifier, a blind A/B in the app, and a larger model as judge. The 2026-12-05 X-L0 bake-off found `qwen4:35b-a3b` a safe drop-in but not shown better than `qwen3.5:35b-a3b-q8_0`, so production stays on `qwen3.5` until `1l` decides.
+
+**Milestone `1k`: Model Catalog and Settings**
+
+- **`FR-MOD-01` Model catalog** (R1):
+  - A checked-in catalog of chat models, generated from `~/source/2604` (`model_meta.json`, `model_tiers.tsv`) by a script, then curated by hand.
+  - Each entry has:
+    - its name and family;
+    - weight size and KV cost per 1K tokens;
+    - trained context;
+    - supported runtimes and how to disable thinking;
+    - status (`vetted`, `experimental` or `retired`, with a date);
+    - the GPU tiers it is recommended for;
+    - a link to its last evaluation report;
+    - informational public links ([investigation §5.1](investigations/2026-12-05-llm-model-selection-and-evaluation.md#51-public-ratings-useful-for-picking-candidates-not-for-deciding)). These are never used to make decisions.
+  - The script fails loudly when an entry is missing size or KV data.
+- **`FR-MOD-02` Discovery and fit:**
+  - SmartRSS lists the chat models the runtime reports as installed. Catalog entries come first, and anything else is labelled `unvetted`.
+  - For each model and context it shows an **estimated memory need** and compares it with the **GPU budget**. The estimate is weights plus KV at the context, plus co-resident models (the embedder, and the transcriber when it shares the GPU), plus headroom. The budget is `LLM_GPU_BUDGET_GIB`, or the detected value.
+  - Each model shows as *fits*, *tight* or *does not fit*.
+  - `smartrss llm models` prints the same list.
+- **`FR-MOD-03` Model and context settings** (R4, Q-B):
+  - **Level 1, environment (unchanged plus ceilings):**
+    - runtime, base URL and API key;
+    - the embedding model;
+    - `LLM_GPU_BUDGET_GIB`;
+    - `LLM_MAX_NUM_CTX` (replacing the hard-coded 65,536).
+  - **Level 2, app settings** (a "Model" card in Settings plus `smartrss llm config get|set`; online-only edits):
+    - `chat_model`: only models that are installed and do not fall in *does not fit*. *Tight* asks for confirmation.
+    - `num_ctx`: one value, between 2,048 and the smallest of `LLM_MAX_NUM_CTX`, the model's trained context, the server's `n_ctx` (on llama.cpp) and the largest that fits.
+  - **Precedence** (documented once): active prompt-config `model_override` → app setting → environment. The design may fold `model_override` into the app setting.
+  - **Taking effect:** changes apply to new LLM jobs without a restart. Running jobs finish with the model they started with.
+  - **Audit and rollback:** each change writes an audit row. "Revert to previous" is one action.
+  - **Health and the card** show the effective model and context and where each comes from.
+  - **No pulling or deleting** models through the API or UI.
+- **`FR-MOD-04` Prompt budgets scaled to the context:** the article, research-excerpt and calibration budgets, and the digest batch size, scale with the effective `num_ctx`. The constants become floors. Behaviour at 8,192 is unchanged (a regression test pins it).
+- **`FR-MOD-05` Optional re-enrichment after a change:** after a model change, Settings offers "re-enrich unread items" (all feeds or one feed, with a count and time estimate), reusing the `1g` re-enrichment path. It never happens automatically.
+- **`FR-MOD-06` Presets for each GPU tier** (R2): the catalog names a recommended model and context for the 96, 32 and 16 GiB tiers. `make setup` and `smartrss llm models --suggest` propose the preset for the detected or configured budget.
+
+**Milestone `1l`: Model Evaluation**
+
+- **`FR-EVAL-01` Frozen bake-off dataset:**
+  - `smartrss eval bakeoff-export` writes a portable dataset of recent items, stratified by feed, content kind and depth. Digests are included.
+  - It needs no labels.
+  - Every candidate is scored on the same frozen input.
+  - By default each case uses the calibration examples production would use at that time (Q-G), so the comparison is like-for-like. `--calibration off` is an option.
+- **`FR-EVAL-02` Objective bake-off** (`smartrss eval bakeoff --models a,b[,c]`):
+  - It reuses the `1g` zero-mutation runner and the `LOCK_LLM_SLOT` rules: `--exclusive` runs, or yielding to production work.
+  - It reports, for each model, the [investigation §6.1](investigations/2026-12-05-llm-model-selection-and-evaluation.md#61-e-1-objective-bake-off-no-labels) metrics:
+    - validity (including the digest ID contract and invented URLs);
+    - behaviour, including tier agreement with the current model and a **self-consistency noise floor** from re-running the current model;
+    - cost (latency, tokens per second, load time, peak memory, and **headroom against the measured daily volume**).
+  - `eval compare` extends to bake-off reports.
+- **`FR-EVAL-03` Faithfulness classifier:**
+  - An opt-in compose profile (`eval`) runs HHEM-2.1-open on the CPU and scores TL;DR and takeaways against the source text.
+  - Long sources are chunked. The model version is pinned and recorded in the report.
+  - The production images and dependencies don't change.
+- **`FR-EVAL-04` Blind A/B in the app:**
+  - A trial names one candidate model and a daily shadow quota (default 10 items, configurable, default off).
+  - Shadow enrichments are stored as non-current `item_enrichments` rows tagged with the trial. They are never shown in normal reading and never become current.
+  - An online-only **Compare** view shows the current and candidate results in random order with the models hidden.
+  - The owner votes A, B, "same" or "both bad", and can also pick the better tier.
+  - Votes are stored, and the report shows the win rate with a 95 % interval.
+  - A tier pick also records an ordinary feedback label, so the `1g` dataset grows.
+- **`FR-EVAL-05` A larger model as judge:**
+  - A pairwise judge (default `qwen3.5:122b`, configurable, 96 GiB tier only) scores faithfulness and usefulness against the source, in both orders, with a fixed versioned rubric.
+  - It runs only in exclusive windows.
+  - Its verdicts count toward a decision only after its agreement with HHEM and with the owner's A/B votes reaches the threshold (default κ ≥ 0.6).
+- **`FR-EVAL-06` Decision record:**
+  - Promoting a model to `vetted` or `recommended` for a tier follows the [investigation §6.4](investigations/2026-12-05-llm-model-selection-and-evaluation.md#64-decision-rule-lean-for-owner-approval) rule.
+  - The record lists the reports used (bake-off, HHEM, A/B, judge), and the catalog entry links to it.
+
+- **Non-goals for `1k` and `1l`:**
+  - **No model management from the UI or API:** pulling, deleting or naming arbitrary weights stays a host-side CLI task (`NFR-SEC-06`).
+  - **Embedding and transcription models stay environment and CLI settings** (R4). Changing the embedding model still means re-embedding and recalibrating `1e` thresholds.
+  - **One context length only.** A separate long-call context arrives with `1j` (Q-B).
+  - **No automatic re-enrichment** after a model change (`FR-MOD-05`).
+  - **Public ratings are informational only.** They never decide a promotion (`FR-MOD-01`, `FR-EVAL-06`).
+  - **No owner labelling session** as an evaluation source (R3). Owner judgment comes from the blind A/B.
+
 ## 5. Non-Functional Requirements
 
 ### Security & Isolation
@@ -256,6 +338,9 @@ Source: [audio and podcast investigation](investigations/2026-12-03-audio-podcas
   - **Untrusted text:** transcripts are untrusted text. They are delimited in prompts (`NFR-SEC-03`) and rendered as plain text.
   - **Network exposure:** the transcriber is bound like the LLM (`NFR-SEC-04`): the Docker bridge, or a firewall-restricted host port, never an unrestricted `0.0.0.0`.
   - **Who can fetch audio:** the cache volume is never served to clients in `1i`.
+- **`NFR-SEC-06` Model choice boundary:**
+  - The API can only select among models the runtime already has. It can't pull, delete or name arbitrary weights.
+  - Model and context changes need an authenticated, paired device. They are audited and rejected when they break any level 1 ceiling.
 
 ### Sync, Performance & Reliability
 - **`NFR-SYNC-01` Gap-Free Sync**: Concurrent server transactions must never cause `sync/pull` to skip or duplicate records; backup restores must safely trigger client resync via `instance_epoch`.
@@ -281,10 +366,13 @@ Source: [audio and podcast investigation](investigations/2026-12-03-audio-podcas
 - **`NFR-OPS-03` Transcriber Setup & Pinning** (DP-15):
   - **Setup:** the setup documentation and `make setup` cover installing and checking a pinned `whisper-server` (commit and model files), with a `systemd` user unit like the client runner.
   - **Health check:** `smartrss audio health` checks connectivity and reports the engine and model versions.
+- **`NFR-OPS-04` Evaluation must not starve production:**
+  - Shadow enrichment counts against the LLM slot like normal work and stops when the pending queue is above a threshold.
+  - Judge runs and `--exclusive` bake-offs log the pause at the start and at the end.
 
 ## 6. Milestones / Phasing
 
-### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1i`; `1j` noted)
+### Phase 1 — Ubuntu Server & Local-First Laptop Client (Vertical Slices `1a`–`1i`; `1j` noted; `1k`–`1l`)
 | Milestone | Scope | Key Exit / Acceptance Criteria |
 | :--- | :--- | :--- |
 | **1a — Backend Foundation, Auth, Polling & Extraction** | Docker Compose (`db`, `api`, `worker`), Alembic migrations, Postgres job queue (dedupe, leases, reclaim, leader lock) + cron-friendly `worker run-once` batch CLI + `stage_metrics`/`pipeline_runs` timing capture, device pairing auth + `Host`/CORS, polite polling + feed health + OPML, SSRF-safe & isolated full-text extraction, backfill cap (`N=10`), expiration sweeper, backup script. | Real-Postgres integration tests & SSRF/auth/backoff/expiration/batch-idempotency invariants pass (`>= 90%` core coverage); 25 real feeds poll and extract cleanly via daemon or `worker run-once` with recorded per-stage timings. |
@@ -298,6 +386,8 @@ Source: [audio and podcast investigation](investigations/2026-12-03-audio-podcas
 | **1h — Digests, Newsletters & Podcast Show Notes** | `FR-DIG-01`–`FR-DIG-08`: per-feed content kind (`article`/`digest`/`podcast`) plus suggestions, sanitised and capped page HTML kept for digest feeds, deterministic entry extraction (feed HTML, then page HTML, then captured links) with sponsor and boilerplate filtering, per-entry LLM gist and tier (ID-only references), Digest tab (highlight tier ≥ 4, only-highlighted filter, offline), per-entry Dig Deeper (podcast entries fetch the linked article), "Also in your feeds" (exact URL match plus a calibrated embedding threshold), and feed discovery on subscribe for newsletter platforms. | On a recorded fixture set from at least three publishers (Substack newsletter, Substack podcast notes, beehiiv), entry counts are within ±1 of hand counts and links are exact. Per-entry LLM output has no missing or extra IDs. The "Also in your feeds" threshold is calibrated on a labelled sample to ≥ 85 % precision. Digest entries sync and render offline. Discovery finds the beehiiv feed for a site URL that has no `<link rel=alternate>`. |
 | **1i — Podcast Transcripts on Request** | `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03`:<br>• "Transcribe episode" on any audio item<br>• per-feed `audio_policy` (`off` / `on_demand`) with an audit row<br>• publisher-transcript parsing<br>• `SafeHttpClient` streaming-to-file audio mode with sniffing and analytics-prefix stripping<br>• audio cache with retention, cap and eviction<br>• `TranscriberAdapter` to a host-native `whisper-server` holding the LLM slot<br>• `item_transcripts`<br>• transcript-grounded podcast entry gists, and Dig Deeper that transcribes<br>• transcript search and Transcript view, with the full text on demand<br>• three-level configurable settings<br>• digest-entry tier evaluation<br>• audio metrics and health | • Recorded fixtures cover Substack (307 → CDN, `binary/octet-stream`) and beehiiv (no `Content-Length`). Hostile audio (wrong magic bytes, oversized, endless stream, redirect to a private IP) is rejected.<br>• The publisher-transcript parser recovers all paragraphs of the 3 recorded Interconnects layouts.<br>• On a recorded 15-minute clip, the transcriber contract test matches the X-A3 transcript (WER within 2 points).<br>• Cache eviction, starred retention and the free-space floor are proven by tests.<br>• Transcripts survive backup and restore, and audio is excluded from backups.<br>• Every setting rejects out-of-range and above-ceiling values, and health shows the effective values.<br>• The digest-entry eval report runs on the owner's rated sample.<br>• `NFR-AUD-01` is met on the target host. |
 | **1j — Automatic Transcription & Episode Summaries** *(noted only)* | `audio_policy.mode = auto` with a weekly GPU-minutes budget and quiet hours; whole-episode enrichment from the transcript (one long call, DP-12); LLM chapters for episodes without timestamped show notes, as digest entries; clustering and "Also in your feeds" from transcript entries | To be defined in a later requirements pass, after `1i` ships |
+| **1k — Model Catalog & Settings** | `FR-MOD-01`–`FR-MOD-06`, `NFR-SEC-06`: checked-in model catalog generated from `~/source/2604`, discovery of installed models with GPU-fit estimates, chat model and one `num_ctx` in Settings with level 1 ceilings, audit and rollback, context-scaled prompt budgets, optional unread re-enrichment, presets for the 96/32/16 GiB tiers | The catalog is generated from `2604` and passes its schema checks. Fit estimates are within 10 % of measured peak memory for 3 models (X-L3). Switching the model or context in Settings takes effect for the next job without a restart, and is audited and reversible. Budgets are unchanged at 8K and scale at 32K. Presets exist for the 96, 32 and 16 GiB tiers. |
+| **1l — Model Evaluation** | `FR-EVAL-01`–`FR-EVAL-06`, `NFR-OPS-04`: frozen bake-off dataset, objective bake-off with a self-consistency noise floor and calibration matching production, opt-in HHEM-2.1-open faithfulness profile, blind A/B with shadow enrichment and votes, larger-model judge behind an agreement gate, decision records in the catalog | Bake-off reports reproduce within noise on a re-run. The HHEM profile scores a 50-item sample. Blind A/B collects votes, and its win-rate interval is correct on fixtures. The judge's agreement gate is enforced. The first decision record (current model vs `qwen4`) is written. |
 
 ### Phase 2 — Android Detached Client
 - Android client (Capacitor native-HTTP wrapper or native Kotlin) consuming `/api/v1/sync/*` with QR device pairing, `networkSecurityConfig` for LAN HTTP, `WorkManager` home-Wi-Fi background sync, detached reading, local search, browser link handoff, and queued offline mutations.
@@ -311,4 +401,4 @@ All initial architectural questions (`Q-01`–`Q-11`) have been answered by the 
 Remaining design-level choices to finalize inside the milestone component specs (`docs/design/`):
 1. ~~**Phase 1 Localhost Launcher**~~ *(Resolved in `1c`, [1c-client-ui-and-offline-shell.md](design/1c-client-ui-and-offline-shell.md) §2)*: Zero-dependency Python 3.12 stdlib static runner (`client-runner/smartrss_client_runner.py`, port `4180`) installed via `make install-client` / `scripts/install-client.sh` with a user `systemd` service (`smartrss-client.service`) and XDG desktop launcher (`smartrss.desktop`), plus the Docker Nginx `web` service as a connected LAN fallback.
 2. **Phase 2 Android Wrapper Choice**: Capacitor (with native HTTP plugin) vs. native Kotlin client — to finalize before Phase 2.
-3. ~~**Default Candidate MoE & Embedding Models**~~ *(Resolved: chat 2026-11-28 `1d` `Q-1`; embedding 2026-11-28 `1e` `Q-1`)*: Chat model Ollama `qwen3.5:35b-a3b-q8_0-ctx256k` (`LLM_NUM_CTX=8192`, `LLM_DISABLE_THINKING=true`); default embedding model Ollama `nomic-embed-text:latest` (`LLM_EMBED_MODEL`, 768d, `"clustering: "` task prefix, empirically calibrated thresholds `(0.81, 0.88)` in `1e` §5.4, with `qwen3-embedding:8b-q8_0` supported as a higher-capacity option). Provisional `1e-T16` benchmark on Ryzen AI Max+ PRO 495 (Ollama `0.40.18`): `nomic-embed-text:latest` p50 `9.7 ms`/item, 60-pair `same_story` min `0.8905` vs negative max `0.8241` (`100%` separation); borderline `confirm_same_story` `2/2` accurate (`1.4 s` warm) — re-verify on target Ryzen AI Max+ 395 (`RR-J3`).
+3. ~~**Default Candidate MoE & Embedding Models**~~ *(Resolved: chat 2026-11-28 `1d` `Q-1`; embedding 2026-11-28 `1e` `Q-1`)*: Chat model Ollama `qwen3.5:35b-a3b-q8_0-ctx256k` (`LLM_NUM_CTX=8192`, `LLM_DISABLE_THINKING=true`); default embedding model Ollama `nomic-embed-text:latest` (`LLM_EMBED_MODEL`, 768d, `"clustering: "` task prefix, empirically calibrated thresholds `(0.81, 0.88)` in `1e` §5.4, with `qwen3-embedding:8b-q8_0` supported as a higher-capacity option). Provisional `1e-T16` benchmark on Ryzen AI Max+ PRO 495 (Ollama `0.40.18`): `nomic-embed-text:latest` p50 `9.7 ms`/item, 60-pair `same_story` min `0.8905` vs negative max `0.8241` (`100%` separation); borderline `confirm_same_story` `2/2` accurate (`1.4 s` warm) — re-verify on target Ryzen AI Max+ 395 (`RR-J3`). *(2026-12-05: model selection moves to the `1k` catalog and Settings (`FR-MOD-*`); the chat default stays `qwen3.5:35b-a3b-q8_0` after the X-L0 bake-off against `qwen4:35b-a3b`, until `1l` decides.)*

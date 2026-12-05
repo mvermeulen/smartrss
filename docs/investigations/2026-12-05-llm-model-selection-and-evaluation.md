@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-05
 - **Author:** Claude Code (Opus 5.5), at the project owner's request
-- **Status:** In progress. Owner answers from rounds 1–3 are recorded in §2. X-L0 ran (§8.1): `qwen4` is a safe drop-in but not shown to be better, so production stays on `qwen3.5` (Q-E). Draft requirements are in §10, **awaiting the owner's review** before they are applied to `requirements.md`.
+- **Status:** Complete (2026-12-05). Owner answers from rounds 1–3 are recorded in §2. X-L0 ran (§8.1): `qwen4` is a safe drop-in but not shown to be better, so production stays on `qwen3.5` (Q-E). The §10 requirements were **approved by the owner and applied to `requirements.md` §4.10, §5 and §6 on 2026-12-05**. Next: the `1k` component design (Antigravity), then `1l`. X-L1 to X-L4 are still to run, during design.
 - **Starting points from the owner:**
   1. Pick from a **predefined set of LLMs**, so SmartRSS is easier to set up on systems with different amounts of GPU memory (for example 32 GB). Candidate lists and memory sizes are in `~/source/2604`.
   2. **Evaluate how well the choices perform.** Example: `qwen4` just came out and is installed on loveland. Is it better, or do we keep what we have?
@@ -267,9 +267,9 @@ The promotion and its report are recorded in the catalog entry.
 
 ## 9. Open questions for the owner
 
-Rounds 1–3 are answered (§2). Open: the owner's review of the draft requirements (§10).
+Rounds 1–3 are answered (§2). The §10 requirements were approved on 2026-12-05. No questions are open.
 
-## 10. Draft requirements (for owner approval)
+## 10. Requirements (approved by the owner 2026-12-05, applied to `requirements.md` §4.10, §5 and §6)
 
 These would become a new `requirements.md` §4.10 plus §5 and §6 entries. IDs: `FR-MOD-*` (catalog and settings, milestone `1k`) and `FR-EVAL-*` (evaluation, milestone `1l`).
 
