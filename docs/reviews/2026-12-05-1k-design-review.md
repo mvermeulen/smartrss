@@ -12,7 +12,7 @@
   - every caller of `resolve_effective_model`.
 - **Live checks:** the host Ollama `/api/tags` (0.40.21, 82 tags) and sysfs inside the `worker` container.
 - **Reviewer:** Claude Code (Opus 5.5)
-- **Status:** Addressed (2026-12-05) — awaiting verification
+- **Status:** Addressed (2026-12-05, pass 2) — awaiting verification (`MC-03-F1` and owner decisions `1k-Q1`–`Q4` addressed)
 
 ## Review outcome
 
@@ -309,3 +309,65 @@ All 11 findings (`MC-01`–`MC-11`, 2 Major / 7 Minor / 2 Nit) have been address
 
 ### Owner Decisions Needed
 - **`1k-Q1`–`1k-Q3`**: Reviewer agrees with all three proposed defaults (fold `model_override` into `app_settings.llm_chat_model`, allow `unknown` budget switches with `confirm_fit=true` + warning for non-sysfs hosts, and collapse redundant `-ctx*k` siblings). Ready for owner sign-off alongside Claude Code's verification pass.
+
+---
+
+## Owner decisions (2026-12-05)
+
+| # | Decision |
+| :--- | :--- |
+| `1k-Q1` | **Fold** `prompt_configs.model_override` into `app_settings.llm_chat_model` (`1k-D02` as written, plus `MC-08`). |
+| `1k-Q2` | **Allow with confirmation**: when the budget is `unknown` (no env value, no sysfs value), a switch needs `confirm_fit=true`, and Health/Settings warn. |
+| `1k-Q3` | **Collapse** redundant `-ctx*k` siblings when the base tag is installed; always show the active tag; the CLI `--all-variants` shows everything. |
+| `1k-Q4` *(raised in verification, see `MC-03-F1`)* | **A detected budget asks for confirmation; it never hard-blocks.** When the budget comes from sysfs (`source="detected"`), a `does_not_fit` verdict needs `confirm_fit=true` instead of a `422`. Only an env budget (`LLM_GPU_BUDGET_GIB`) hard-blocks `does_not_fit`. Detection uses the largest single card, not the sum. |
+
+## Verification pass (2026-12-05)
+
+**Scope:** the design at `7216667` (`docs(1k): address design review findings MC-01..MC-11`), diffed against `d378820`, plus the `docs/README.md` and `docs/design/README.md` updates.
+
+**`make check`:** exit 0. Backend 502 passed / 9 deselected, 89.48 % total, all critical modules ≥ 90 %; runner 32 passed (94.87 %); frontend 106 passed, all gates green. This is unchanged from the `1i` baseline, as expected for a docs-only change. This is a design review, so the revert-the-fix check does not apply. Each fix was checked by reading the revised text and re-deriving its numbers.
+
+| Finding | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `MC-01` (Major) | ✅ | §6.4 Phase 2 compares the locked row with `(snap_chat_model, snap_num_ctx)` and returns `409 config_changed`; `prev_*` comes from the locked row. Revert has the same snapshot check *and* the latest-audit-id guard (§6.4 item 2). `1k-T05` adds a barrier test (chat-model-only PATCH vs `num_ctx`-only PATCH → one `200`, one `409`). The UI and `1k-T15` handle `config_changed`. |
+| `MC-02` (Major) | ✅ | `GPU_TIER_MIN_GIB` ranges `[15,30)`, `[30,90)`, `[90,∞)`; `< 15` → no preset, with defined CLI and `make setup` behaviour. Invariant 2 is now checked at the range floor. Re-derived: 16 tier 15.0 − 10.20 = **+4.80** ≥ 2.0; 32 tier 30.0 − 25.43 = **+4.57** ≥ max(2.0, 1.5); 96 tier +50.15. All `fits`. Two-decimal GiB precision is kept in `_render_env.py`. Tests: `1k-T01`/`T12`/`T13` with {15.99, 31.84, 95.5, 160, 11.7}. |
+| `MC-03` (Minor) | ⚠️ | Env → sysfs (`detected`) → `unconfigured` resolver (`1k-D09`, §5.2), with fake-sysfs tests in `1k-T03`/`T11`. Two gaps: (1) §5.2 **sums** `mem_info_vram_total` across all DRM cards; (2) a detected budget feeds the hard `does_not_fit` → `422`. See `MC-03-F1`, and owner decision `1k-Q4`. |
+| `MC-04` (Minor) | ✅ | 5 held-out points with no re-fitting, including a 32,020-token full prefill and `whisper-server` measured alone (1.30 GiB ≤ 1.50). Re-derived `chat_est`: `gemma4:26b` 8K 18.39, 32K 18.70; `gpt-oss:20b` 8K 13.71; errors −5.5 % … +9.4 %, matching the table. The columns are relabelled (`chat_est` vs the shipped total), the 16/32 presets are `provisional`, and `1k-T03` includes the held-out points. Note: the formula now **under**-predicts `gemma4:26b` by up to 1.09 GiB. That is absorbed by the 1.50 GiB reserve plus the 2.0 GiB tight margin, and the design has dropped its earlier claim that the formula never under-predicts. Accepted as is. |
+| `MC-05` (Minor) | ✅ | `1k-D08` and §8.2: when the model changes, the worker unloads the previous model while holding `LOCK_LLM_SLOT`, before the first job on the new one. The API still never unloads mid-flight. `1k-T07` asserts `keep_alive: 0` happens before the first request to model B. The alias reload hint is in §10. |
+| `MC-06` (Minor) | ✅ | §7 drops the example-count scaling; only `calibration_budget_tokens` scales. `enrich_item` passes the user's `calibration_max_examples` through unchanged. `1k-T08` asserts 6 at 32K. |
+| `MC-07` (Minor) | ✅ | §9.1 defines the staleness rule: canonical names via `match_catalog_entry`, and `COALESCE(num_ctx, LLM_NUM_CTX)`. `1k-T10` covers the pre-`1k` alias/`NULL` case → 0 eligible. |
+| `MC-08` (Minor) | ✅ | The migration reads `LLM_CHAT_MODEL`/`LLM_NUM_CTX` from `os.environ` with `Settings` defaults (the `api` container that runs `smartrss db migrate` has the `.env`). `downgrade()` writes `llm_chat_model` back to the active `enrichment_system.model_override`. The §8.2 call-site table was checked against `grep` for `load_effective_model\|resolve_effective_model\|.model_override` in `backend/src`: every caller is listed (`llm_slot.py:243/1389/1776`, `runner.py:923`, `system.py:93`, `cluster_item.py:856`, `enrich_item.py:1161`, `enrich_digest_entry.py:502/1229`, `settings.py:132`, `cli.py:500/1470/2016/2125`, `prompts.py:987`, `api/routes/prompts.py:177`). The remaining hits (`prompts.py:68/161`) are read-only response DTOs for the kept column. `1k-T09` covers up → down → up; `1k-T17` adds a zero-caller guard. |
+| `MC-09` (Minor) | ✅ | §5.1 items 1–2: on llama.cpp an unvetted model with no size → `unknown`; KV is computed at `kv_ctx = server_n_ctx`. §10 adds a banner that `num_ctx` sets prompt budgets only. `1k-T04`/`T15`. |
+| `MC-10` (Nit) | ✅ | Revert toggles and its button labels the target; `migrated_prompt_override` is excluded from revert targets (`1k-T06` → `404`); `notes` ≤ 500 (API and `CHECK`); the `num_ctx` query is bounded; there is a 5 s cooldown on `?refresh=true`. |
+| `MC-11` (Nit) | ✅ | No `confirm_tight` is left in the design, architecture, data-model or index docs (`grep` → 0); the field is now `confirm_fit` / `--confirm-fit`; the exclamation marks are gone; §6.2 item 3 is reworded. |
+
+**Drift checks:** `docs/README.md` has one `1k` review row and one design row, and `docs/design/README.md` has one `1k` entry; the status texts agree ("In Design Review", findings addressed). The root `README.md` "Current Implementation" line correctly omits `1k`. No new untracked files apart from the owner's pre-existing `.env.1a-1c`.
+
+### Follow-ups
+
+- **`MC-03-F1` (Minor) — sysfs detection can read too low and hard-block valid switches.**
+  - **Problem:**
+    - §5.2 sums `mem_info_vram_total` across every DRM card, and a detected budget is then treated like an env budget: `does_not_fit` → `422` (§6.4).
+    - **Case 1: AMD iGPU next to an NVIDIA dGPU.** sysfs shows only the iGPU carve-out (for example 4–8 GiB), but the model runs on the NVIDIA card. Every real model then shows as `does_not_fit` and cannot be selected.
+    - **Case 2: APU with a small BIOS carve-out.** Ollama on Vulkan RADV actually allocates GTT, so the same thing happens.
+  - **Fix (per owner decision `1k-Q4`):**
+    - (a) Take the **largest single card**, not the sum.
+    - (b) When `gpu_budget_source == "detected"`, downgrade a hard `does_not_fit` rejection to `409 confirmation_required` (`confirm_fit=true`), with the reason "detected budget may be inaccurate; set `LLM_GPU_BUDGET_GIB`". Only `source == "env"` hard-blocks.
+    - (c) Show the source next to the fit badge in Settings and Health.
+    - (d) Record owner decisions `1k-Q1`–`Q4` in design §12 / `1k-D02`/`D06`/`D09`.
+  - **Tests:** extend `1k-T03` (two-card fake sysfs → max) and `1k-T05` (detected budget + `does_not_fit` → `409`, then `200` with `confirm_fit`; env budget + `does_not_fit` → `422`).
+
+### Residual risks (for owner awareness)
+
+- The calibration is still APU/Vulkan-only. The 16/32 GiB presets are flagged `provisional` until they are checked on a discrete GPU.
+
+---
+
+## Follow-Up Resolutions (2026-12-05, pass 2)
+
+- **`MC-03-F1` (Minor)** — Fixed per owner decision `1k-Q4` in [`docs/design/1k-model-catalog-and-settings.md`](../design/1k-model-catalog-and-settings.md):
+  - **(a) Largest single card**: Updated `detect_gpu_budget_gib` (§5.2) and the host sysfs fallback in `scripts/_render_env.py` (§9.4) to take `max(card_bytes)` across DRM cards instead of summing across cards.
+  - **(b) Detected budget confirms rather than hard-blocks**: Updated §1.1 item 3, `1k-D09`, §6.4 (`apply_llm_config_change` & `revert_llm_config_change`), §9.1, and §10 so only `gpu_budget_source == "env"` (`LLM_GPU_BUDGET_GIB`) hard-blocks `does_not_fit` (`422` and disabled UI rows); `gpu_budget_source == "detected"` downgrades `does_not_fit` to `409 confirmation_required` (`confirm_fit=true`) with the message `"Detected GPU budget ({gpu_budget_gib} GiB from sysfs) may be inaccurate; set LLM_GPU_BUDGET_GIB in .env to enforce hard fit limits."`
+  - **(c) Source shown next to fit badge**: Updated §10 (`ModelSettingsPanel` and `SystemHealthView` `llm-health-card`) to pair `gpu_budget_source` next to every fit badge (`fits (env)`, `does not fit (detected)`, `unknown (unconfigured)`).
+  - **(d) Owner decisions recorded**: Recorded `1k-Q1`–`1k-Q4` in design §12 and cited them in `1k-D02`, `1k-D06`, and `1k-D09`.
+  - **Tests updated**: `1k-T03` (two-card fake sysfs `4 GiB` + `160 GiB` → `160.0 GiB` max), `1k-T05` (`detected` + `does_not_fit` → `409` then `200` with `confirm_fit=true`; `env` + `does_not_fit` → `422` even with `confirm_fit=true`), and `1k-T15` (fit badge paired with `gpu_budget_source`, `does_not_fit` disabled only under `env`).
