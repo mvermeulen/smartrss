@@ -1631,7 +1631,16 @@ async def enqueue_unread_re_enrich(
             ItemEnrichment.model_name.in_(sorted(fresh_raw_models)),
             sa.func.coalesce(ItemEnrichment.num_ctx, env_settings.llm_num_ctx) == eff_cfg.num_ctx,
         )
-        stmt = stmt.where(sa.or_(ItemEnrichment.id.is_(None), sa.not_(is_fresh_expr)))
+        # NULL-safe exclusion (MI-04-F1): rows with NULL status or NULL model_name are stale
+        # and must not be dropped when `NOT (status IN ... AND model_name IN ...)` yields NULL.
+        stmt = stmt.where(
+            sa.or_(
+                ItemEnrichment.id.is_(None),
+                ItemEnrichment.status.is_(None),
+                ItemEnrichment.model_name.is_(None),
+                sa.not_(is_fresh_expr),
+            )
+        )
 
     selected = [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
 

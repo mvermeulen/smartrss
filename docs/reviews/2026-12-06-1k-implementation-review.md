@@ -3,7 +3,7 @@
 - **Date**: 2026-12-06
 - **Scope**: Branch `milestone/1k` at `7e7c649` (implementation commit) against base `main` at `8290e6c`: 72 files, +14,849 / −326. Covers `backend/` (catalog, fit engine, config service, `/api/v1/llm/*` routes, adapter, worker slot and stages, migration `0011`, CLI), `scripts/` (`_render_env.py`, `setup-server.sh`, `sync_model_catalog.py`), `frontend/` (Model card, Health card) and the docs. Checked against the approved design [`1k-model-catalog-and-settings.md`](../design/1k-model-catalog-and-settings.md), `requirements.md` §4.10, ADRs `0001`–`0006`, and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-06) — awaiting verification
+- **Status**: Addressed (2026-12-06) — awaiting verification (pass-1 follow-ups addressed)
 
 ## Review outcome
 
@@ -235,3 +235,86 @@ All 14 findings (`MI-01`–`MI-14`, including both Majors and all owner decision
   - Client runner: **32 passed**, **94.87%** (gate 90%).
   - Frontend: **111 passed** across 14 files; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed; `eslint`, `prettier`, and `tsc --noEmit` clean.
 - **`make test-e2e`**: **15/15** Playwright E2E specs passed in 57.5 s (including `1k-T16`).
+
+## Verification pass (2026-12-06)
+
+Verifier: Claude Code (Opus 5.5), on `milestone/1k` at `83faeac`. Every finding has a resolution entry.
+
+**`make check`**: exit 0. Backend 530 passed, 10 deselected, 89.95% (the resolution records 89.96%). Scripts 32 passed, 94.87%. Frontend 111 passed in 14 files, all coverage gates passed. Critical modules: `llm_catalog` 99.81%, `llm_config` 90.85%, `config_service` 94.25%, `adapter` 92.11%, `prompts` 92.69%, `llm_slot` 90.32%, `enrich_item` 91.83%, `enrich_digest_entry` 91.52%, `eval_runner` 95.49%. These match the resolution's numbers.
+
+**`make test-e2e`**: exit 0, 15 passed in 56.9 s, including `1k-T16`.
+
+Revert checks were done one edit at a time; each file was restored from a copy and `git status` was clean afterwards.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `MI-01` | ✅ resolved | Four separate reverts (runner enrichment call, runner digest path, CLI `eval run` forwarding, CLI `eval digest-run` forwarding) each fail `test_mi01_…` with `assert 8192 == 32768`. |
+| `MI-02` | ✅ resolved | Disabling the single-model branch fails `test_mi02_…` with the original `422 … is not installed`. The original direct reproduction now returns the sole model; multi-model llama.cpp and Ollama still return `None`. |
+| `MI-03` | ⚠️ partially resolved | Bypassing the post-claim sync in the daemon loop fails `test_mi03_…` (the unload is missing before the first chat on the new model). The same bypass in `run_llm_once_slot` leaves 191 selected slot and `1k` tests green (`MI-03-F2`). The new step also opens a window in which a claimed job is not released (`MI-03-F1`). |
+| `MI-04` | ✅ resolved | Frontend: forcing the banner closed, and forcing the old label, each fail the Vitest `MI-04` case. Backend: removing the active-job exclusion fails `test_mi06_and_mi13_…`. One edge noted as `MI-04-F1` (Nit). |
+| `MI-05` | ⚠️ partially resolved | Disabling the floor on the apply path fails `test_mi05_…`. Disabling it on the revert path leaves the full suite green, 530 passed (`MI-05-F1`). The original reproduction now returns `422 … minimum workable num_ctx is 2589`; 3,072 and 4,096 pass. |
+| `MI-06` | ✅ resolved | Removing `llm_adapter` from the estimate route, and separately from the enqueue route, each fail `test_mi06_and_mi13_…`. |
+| `MI-07` | ✅ resolved | Disabling the runtime-model lookup in `compute_active_llm_fit` fails `test_mi07_…`. Health, config state and the CLI all call the one function. |
+| `MI-08` | ✅ resolved | Disabling the hint fails `test_mi08_mi14_…` (`'ollama pull qwen3.6:35b'` missing). |
+| `MI-09` | ✅ resolved | Disabling the revert fence fails `test_mi09_…` (`'ok' == 'conflict'`). |
+| `MI-10` | ✅ resolved | Reverting to `confirm_fit=confirm_fit` fails `test_mi10_…`. |
+| `MI-11` | ✅ resolved | Read: `1k-T05` now asserts the stored pair, one new audit row and its `prev_*` values. No revert check (test-only change). |
+| `MI-12` | ✅ resolved | Disabling the llama.cpp branch fails `test_mi12_…` (`262144 == 16384`). Design §9.3 now describes the container-only probe. |
+| `MI-13` | ✅ resolved | Read: the estimate uses a grouped count and the enqueue a `LIMIT` query. No revert check (performance change; behaviour covered by `test_mi06_and_mi13_…`). |
+| `MI-14` | ✅ resolved | Writing the detected value in the non-interactive branch, and separately accepting any prompt answer, each fail `test_mi08_mi14_…` (`'32' == ''`). Design §9.4 and `1k-Q5` are updated. |
+
+### Follow-ups
+
+**`MI-03-F1` (Minor) — a claimed job is not released if the worker is cancelled or errors during the new post-claim sync.**
+
+- **Location**: `backend/src/smartrss/worker/llm_slot.py:1583-1597` (daemon loop) and `:2013-2019` (`run_llm_once_slot`). Both calls to `_sync_slot_llm_config_for_dispatch` sit after the claim is committed and before the `try` that releases the job on `CancelledError`.
+- **Found by**: reproduction. A temporary test replaced the helper with a slow coroutine, cancelled the task inside it, and read the job. In both modes the job was `('running', attempts=1)`; `H-08` requires `('queued', 0)`. The real helper awaits a DB read and, after a model change, an unload HTTP call, so the window is real; it is longest right after a model switch.
+- **Impact**: on shutdown or a transient DB error in that window, the job stays `running` until its lease expires and has used one attempt. Before the fix there was no await between the claim and the `try`.
+- **Expected fix**: the invariant is that every await between a committed claim and the end of the job is covered by the same release-on-cancel and error handling as the stage call. Move the sync inside the `try`, or do it before the claim under `LOCK_LLM_SLOT` and pass the snapshot on.
+- **Test**: cancel during the post-claim sync in both loops and assert `('queued', 0)`; raise from it in the daemon loop and assert the job is not left `running`.
+
+**`MI-03-F2` (Minor) — the `run_llm_once_slot` half of the fix has no test.** Bypassing the call at `llm_slot.py:2013` leaves the selected suite green. Add the `test_mi03_…` scenario for the once slot (cron mode): a config change between the top-of-loop read and the claim, asserting the unload precedes the first chat on the new model.
+
+**`MI-05-F1` (Minor) — the prompt floor on the revert path has no test.** With `prompt_inputs=None` in `revert_llm_config_change` (`config_service.py:1291`), the full suite stays green. Add a case where the revert target is below the floor (for example: set 4,096, grow the active interest profile, set 8,192, then revert) and assert `422` naming the minimum.
+
+**`MI-04-F1` (Nit) — the count and the enqueue query disagree for a `completed` row with a NULL `model_name`.** The Python count treats it as stale; the SQL filter `NOT (status IN … AND model_name IN … AND ctx = …)` evaluates to NULL and drops it. Reproduced with one such row: estimate 1, enqueued 0, estimate still 1, so the banner would not close. No current writer produces a completed row without a model name, so this needs old or hand-edited data. Fix by making the SQL predicate NULL-safe (`model_name IS NULL OR …`).
+
+### Notes (no action required)
+
+- **`MI-02`**: on a single-model `llama-server` the write path now accepts any non-embedding name, including an explicit new `chat_model`. That is the invariant the finding asked for and matches the health probe, which warns on the mismatch. The name is stored and shown but never used as a path.
+- **`MI-01`**: `eval run --no-lock` with `--model` and all three prompt and profile overrides opens no database, so it uses the env context length. Every other combination reads the Settings values.
+
+### Repo-wide checks
+
+- `docs/README.md` has one row for this review; the design, `docs/design/README.md`, root `README.md` and `AGENTS.md` all say `In Implementation Review`.
+- Untracked: `.env.1a-1c` only (must stay uncommitted).
+
+### Outcome
+
+11 resolved, 2 partially resolved (`MI-03`, `MI-05`), 1 resolved with an optional nit (`MI-04`). Both Majors are resolved. The review stays at `Addressed — verification found follow-ups` until `MI-03-F1`, `MI-03-F2` and `MI-05-F1` are addressed or accepted by the owner.
+
+## Follow-up resolutions (2026-12-06)
+
+Addressed all 4 pass-1 verification follow-ups (`MI-03-F1`, `MI-03-F2`, `MI-05-F1`, `MI-04-F1`) on branch `milestone/1k`:
+
+- **`MI-03-F1`** — Fixed. Moved `_sync_slot_llm_config_for_dispatch(...)` inside the post-claim `try:` block in both `run_llm_daemon_loop()` (`backend/src/smartrss/worker/llm_slot.py:1584-1601`) and `run_llm_once_slot()` (`backend/src/smartrss/worker/llm_slot.py:2019-2032`), and widened the claim-release handler in both loops from `except asyncio.CancelledError:` to `except BaseException:` (`llm_slot.py:1671-1680` and `:2156-2164`) so any cancellation or unexpected error during post-claim config sync or before stage completion runs fenced `release_job_on_shutdown(...)` (restoring `('queued', attempts - 1)` when `status='running'`).
+  Test: `test_mi03_f1_cancel_and_error_during_post_claim_sync_release_job` (`backend/tests/integration/test_1k_review_regressions.py`), exercising all 4 paths (daemon cancel, once-slot cancel, daemon `RuntimeError`, once-slot `RuntimeError`) and asserting `('queued', 0)` on each.
+  Evidence (4 independent reverts):
+  1. Moved daemon `_sync_slot_llm_config_for_dispatch` back outside `try:` → failed (`('running', 1) == ('queued', 0)`); restored, passed.
+  2. Reverted daemon `except BaseException:` to `except asyncio.CancelledError:` → failed (`('running', 1) == ('queued', 0)`); restored, passed.
+  3. Moved once-slot `_sync_slot_llm_config_for_dispatch` back outside `try:` → failed (`('running', 1) == ('queued', 0)`); restored, passed.
+  4. Reverted once-slot `except BaseException:` to `except asyncio.CancelledError:` → failed (`('running', 1) == ('queued', 0)`); restored, passed.
+  Fixed lines covered (`llm_slot.py` **90.19%**, lines `1584-1601`, `1671-1680`, `2019-2032`, `2156-2164` not in `Missing`).
+- **`MI-03-F2`** — Fixed. Added optional `before_claim_hook` to `run_llm_once_slot()` (`backend/src/smartrss/worker/llm_slot.py:1738, 1971-1972`) and added `test_mi03_f2_run_llm_once_slot_unloads_previous_model_on_mid_claim_config_change` (`backend/tests/integration/test_1k_review_regressions.py`), changing `app_settings` between the top-of-loop read and `claim_next_job` in cron/run-once mode and asserting `("unload", "mistral-small:24b", 0)` precedes `("chat", "gemma4:26b", 32768)`.
+  Evidence: bypassed `_sync_slot_llm_config_for_dispatch` in `run_llm_once_slot` (`dispatch_eff_cfg = None`) → failed (`('chat', 'gemma4:26b', 32768) != ('unload', 'mistral-small:24b', 0)`); restored, passed. Fixed lines covered (`llm_slot.py` `1971-1972`, `2019-2032`).
+- **`MI-05-F1`** — Fixed. Added `test_mi05_f1_revert_rejects_target_below_active_prompt_floor` (`backend/tests/integration/test_1k_review_regressions.py`): sets `num_ctx=3072` under an empty profile, grows the active `InterestProfile`, raises `num_ctx` to `4096`, then calls `POST /api/v1/llm/config/revert` and asserts HTTP `422` naming `minimum workable num_ctx`.
+  Evidence: passed `prompt_inputs=None` in `revert_llm_config_change()` (`backend/src/smartrss/llm/config_service.py:1291`) → failed (`assert 200 == 422`); restored, passed. Fixed lines covered (`config_service.py` **94.25%**, lines `1276-1292` not in `Missing`).
+- **`MI-04-F1`** — Fixed. Made the SQL freshness exclusion in `enqueue_unread_re_enrich()` (`backend/src/smartrss/llm/config_service.py:1634-1643`) NULL-safe by adding `ItemEnrichment.status.is_(None)` and `ItemEnrichment.model_name.is_(None)` to the `sa.or_(...)` predicate so `completed` rows with `model_name IS NULL` match `_count_eligible_unread_items_sql()` instead of being dropped by SQL three-valued `NOT (NULL)`.
+  Test: `test_mi04_f1_completed_row_with_null_model_name_is_enqueued` (`backend/tests/integration/test_1k_review_regressions.py`), asserting estimate `1` → enqueue `1` → estimate `0`.
+  Evidence: reverted `sa.or_(...)` to `sa.or_(ItemEnrichment.id.is_(None), sa.not_(is_fresh_expr))` → failed (`assert 0 == 1`); restored, passed. Fixed lines covered (`config_service.py` `1634-1643` not in `Missing`).
+
+### Follow-up verification summary (`make check`)
+- **`make check`**: exit `0`
+  - Backend: **534 passed**, 10 `live_llm` deselected; total coverage **89.95%** (gate 80%); **47/47** critical modules `>= 90%` (`llm_catalog.py` **99.81%**, `eval_runner.py` **95.49%**, `config_service.py` **94.25%**, `adapter.py` **92.11%**, `llm_config.py` **90.85%**, `llm_slot.py` **90.19%**; lowest overall: `extract_content.py` **90.14%**).
+  - Client runner: **32 passed**, **94.87%** (gate 90%).
+  - Frontend: **111 passed** across 14 files (`89.42%` statements/lines); all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed; `eslint`, `prettier`, and `tsc --noEmit` clean.

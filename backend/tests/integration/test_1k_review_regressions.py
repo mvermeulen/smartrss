@@ -30,6 +30,7 @@ from smartrss.db.models import (
     InterestProfile,
     Item,
     ItemEnrichment,
+    Job,
     LlmConfigAudit,
 )
 from smartrss.db.sync_log import (
@@ -53,7 +54,7 @@ from smartrss.llm.config_service import (
     revert_llm_config_change,
 )
 from smartrss.llm.eval_runner import EvalRunner
-from smartrss.worker.llm_slot import run_llm_daemon_loop
+from smartrss.worker.llm_slot import run_llm_daemon_loop, run_llm_once_slot
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES_DIR = REPO_ROOT / "backend" / "tests" / "fixtures" / "llm"
@@ -1016,6 +1017,530 @@ async def test_mi10_noop_patch_on_tight_or_unknown_does_not_require_confirm(
         )
         assert r_noop.status_code == 200, r_noop.text
         assert r_noop.json()["changed"] is False
+    finally:
+        await client.aclose()
+        await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-03-F1: Cancellation or error during post-claim sync releases claimed job
+# ---------------------------------------------------------------------------
+
+
+async def test_mi03_f1_cancel_and_error_during_post_claim_sync_release_job(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MI-03-F1: Cancel or error in _sync_slot_llm_config_for_dispatch releases job to queued/0."""
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_response(_default_test_tags()))
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_NUM_CTX=8192,
+        LLM_MAX_NUM_CTX=65536,
+        LLM_GPU_BUDGET_GIB=96.0,
+        LLM_EMBED_MODEL="",
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_handler))
+
+    now = datetime.now(UTC)
+    feed_id = uuid.uuid4()
+    item_id = uuid.uuid4()
+    async with session_factory() as s:
+        s.add(Feed(id=feed_id, title="F1", feed_url="https://ex.test/mi03f1.xml", status="active"))
+        s.add(
+            Item(
+                id=item_id,
+                feed_id=feed_id,
+                guid="mi03f1-1",
+                title="Cancel Test",
+                raw_url="https://ex.test/mi03f1-1",
+                canonical_url="https://ex.test/mi03f1-1",
+                fetched_at=now,
+                read_state_updated_at=now,
+                starred_updated_at=now,
+                extraction_status="ok",
+                extracted_text="Body text. " * 20,
+            )
+        )
+        await sync_log.record(
+            s, [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item_id, "upsert")]
+        )
+        job_id = await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_id}",
+            feed_id=feed_id,
+            item_id=item_id,
+            priority=10,
+        )
+        await s.commit()
+    assert job_id is not None
+
+    try:
+        # 1. Daemon loop cancelled inside _sync_slot_llm_config_for_dispatch -> ('queued', 0)
+        entered_daemon = asyncio.Event()
+
+        async def _slow_sync_daemon(*_a: Any, **_kw: Any) -> Any:
+            entered_daemon.set()
+            await asyncio.sleep(30.0)
+
+        monkeypatch.setattr(
+            "smartrss.worker.llm_slot._sync_slot_llm_config_for_dispatch", _slow_sync_daemon
+        )
+        stop_d = asyncio.Event()
+        d_task = asyncio.create_task(
+            run_llm_daemon_loop(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f1-daemon-cancel",
+                stop=stop_d,
+                settings=cfg,
+                idle_poll_seconds=0.05,
+            )
+        )
+        await asyncio.wait_for(entered_daemon.wait(), timeout=5.0)
+        d_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await d_task
+        async with session_factory() as s:
+            j = await s.get(Job, job_id)
+            assert j is not None and (j.status, j.attempts) == ("queued", 0)
+
+        # 2. run_llm_once_slot cancelled inside _sync_slot_llm_config_for_dispatch -> ('queued', 0)
+        entered_once = asyncio.Event()
+
+        async def _slow_sync_once(*_a: Any, **_kw: Any) -> Any:
+            entered_once.set()
+            await asyncio.sleep(30.0)
+
+        monkeypatch.setattr(
+            "smartrss.worker.llm_slot._sync_slot_llm_config_for_dispatch", _slow_sync_once
+        )
+        io_done = asyncio.Event()
+        io_done.set()
+        work_changed = asyncio.Event()
+        o_task = asyncio.create_task(
+            run_llm_once_slot(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f1-once-cancel",
+                allowed_job_types=("enrich_item",),
+                deadline=asyncio.get_running_loop().time() + 30.0,
+                io_done=io_done,
+                work_changed=work_changed,
+                settings=cfg,
+            )
+        )
+        await asyncio.wait_for(entered_once.wait(), timeout=5.0)
+        o_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await o_task
+        async with session_factory() as s:
+            j = await s.get(Job, job_id)
+            assert j is not None and (j.status, j.attempts) == ("queued", 0)
+
+        # 3. Daemon loop raises RuntimeError in _sync_slot_llm_config_for_dispatch -> ('queued', 0)
+        errored_daemon = asyncio.Event()
+
+        async def _err_sync_daemon(*_a: Any, **_kw: Any) -> Any:
+            errored_daemon.set()
+            raise RuntimeError("transient post-claim db blip")
+
+        monkeypatch.setattr(
+            "smartrss.worker.llm_slot._sync_slot_llm_config_for_dispatch", _err_sync_daemon
+        )
+        stop_e = asyncio.Event()
+        de_task = asyncio.create_task(
+            run_llm_daemon_loop(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f1-daemon-err",
+                stop=stop_e,
+                settings=cfg,
+                idle_poll_seconds=0.5,
+            )
+        )
+        await asyncio.wait_for(errored_daemon.wait(), timeout=5.0)
+        await asyncio.sleep(0.05)
+        stop_e.set()
+        await asyncio.wait_for(de_task, timeout=5.0)
+        async with session_factory() as s:
+            j = await s.get(Job, job_id)
+            assert j is not None and (j.status, j.attempts) == ("queued", 0)
+
+        # 4. run_llm_once_slot raises RuntimeError in post-claim sync -> ('queued', 0)
+        with pytest.raises(RuntimeError, match="transient post-claim db blip"):
+            await run_llm_once_slot(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f1-once-err",
+                allowed_job_types=("enrich_item",),
+                deadline=asyncio.get_running_loop().time() + 30.0,
+                io_done=io_done,
+                work_changed=work_changed,
+                settings=cfg,
+            )
+        async with session_factory() as s:
+            j = await s.get(Job, job_id)
+            assert j is not None and (j.status, j.attempts) == ("queued", 0)
+    finally:
+        await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-03-F2: run_llm_once_slot unloads previous model on mid-claim config switch
+# ---------------------------------------------------------------------------
+
+
+async def test_mi03_f2_run_llm_once_slot_unloads_previous_model_on_mid_claim_config_change(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """MI-03-F2: Cron run_llm_once_slot unloads prev model before chat when config changes."""
+    events_log: list[tuple[str, str, int]] = []
+    job_count = 0
+    hook_calls = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal job_count
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_response(_default_test_tags()))
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content.decode("utf-8"))
+            if body.get("keep_alive") == 0 and body.get("messages") == []:
+                events_log.append(("unload", body["model"], 0))
+                return httpx.Response(200, json={"done": True})
+            job_count += 1
+            events_log.append(("chat", body["model"], body["options"]["num_ctx"]))
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "tldr": f"Once {job_count}",
+                                "takeaways": ["A", "B"],
+                                "depth_type": "news-brief",
+                                "tags": ["tech"],
+                                "relevance_tier": 3,
+                                "relevance_rationale": "Ok",
+                            }
+                        ),
+                    },
+                    "done": True,
+                    "done_reason": "stop",
+                    "prompt_eval_count": 100,
+                    "eval_count": 30,
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_NUM_CTX=8192,
+        LLM_MAX_NUM_CTX=65536,
+        LLM_GPU_BUDGET_GIB=96.0,
+        LLM_EMBED_MODEL="",
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_handler))
+
+    now = datetime.now(UTC)
+    feed_id = uuid.uuid4()
+    item1_id = uuid.uuid4()
+    item2_id = uuid.uuid4()
+    async with session_factory() as s:
+        s.add(Feed(id=feed_id, title="F2", feed_url="https://ex.test/mi03f2.xml", status="active"))
+        s.add_all(
+            [
+                Item(
+                    id=item1_id,
+                    feed_id=feed_id,
+                    guid="mi03f2-1",
+                    title="Once 1",
+                    raw_url="https://ex.test/mi03f2-1",
+                    canonical_url="https://ex.test/mi03f2-1",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                    extraction_status="ok",
+                    extracted_text="Once body 1. " * 20,
+                ),
+                Item(
+                    id=item2_id,
+                    feed_id=feed_id,
+                    guid="mi03f2-2",
+                    title="Once 2",
+                    raw_url="https://ex.test/mi03f2-2",
+                    canonical_url="https://ex.test/mi03f2-2",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                    extraction_status="ok",
+                    extracted_text="Once body 2. " * 20,
+                ),
+            ]
+        )
+        await sync_log.record(
+            s,
+            [
+                SyncEvent("feed", feed_id, "upsert"),
+                SyncEvent("item", item1_id, "upsert"),
+                SyncEvent("item", item2_id, "upsert"),
+            ],
+        )
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item1_id}",
+            feed_id=feed_id,
+            item_id=item1_id,
+            priority=10,
+        )
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item2_id}",
+            feed_id=feed_id,
+            item_id=item2_id,
+            priority=20,
+        )
+        await s.commit()
+
+    async def _before_claim() -> None:
+        nonlocal hook_calls
+        hook_calls += 1
+        if hook_calls == 2:
+            async with session_factory() as ps:
+                await apply_llm_config_change(
+                    ps,
+                    adapter,
+                    cfg,
+                    chat_model="gemma4:26b",
+                    set_chat_model=True,
+                    num_ctx=32768,
+                    set_num_ctx=True,
+                    actor_type="api",
+                )
+
+    io_done = asyncio.Event()
+    io_done.set()
+    work_changed = asyncio.Event()
+    try:
+        await run_llm_once_slot(
+            db_engine,
+            session_factory,
+            adapter,
+            worker_id="mi03f2-once",
+            allowed_job_types=("enrich_item",),
+            deadline=asyncio.get_running_loop().time() + 30.0,
+            io_done=io_done,
+            work_changed=work_changed,
+            settings=cfg,
+            before_claim_hook=_before_claim,
+        )
+        assert job_count == 2
+        assert events_log == [
+            ("chat", "mistral-small:24b", 8192),
+            ("unload", "mistral-small:24b", 0),
+            ("chat", "gemma4:26b", 32768),
+        ]
+    finally:
+        await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-05-F1: Revert rejects a target num_ctx below the active prompt floor
+# ---------------------------------------------------------------------------
+
+
+async def test_mi05_f1_revert_rejects_target_below_active_prompt_floor(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """MI-05-F1: Revert back to a num_ctx below the grown active prompt floor returns 422."""
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_response(_default_test_tags()))
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="gemma4:26b",
+        LLM_NUM_CTX=8192,
+        LLM_MAX_NUM_CTX=65536,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_handler))
+    app = create_app(
+        settings=cfg, engine=db_engine, session_factory=session_factory, llm_adapter=adapter
+    )
+    client, _, _ = await _pair_client(session_factory, app)
+    try:
+        # 1. Set num_ctx=3072 while interest profile is empty -> 200
+        assert (await client.patch("/api/v1/llm/config", json={"num_ctx": 3072})).status_code == 200
+
+        # 2. Grow active InterestProfile so floor exceeds 3072
+        async with session_factory() as s:
+            existing = list(
+                (
+                    await s.execute(
+                        sa.select(InterestProfile).where(InterestProfile.is_active.is_(True))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ep in existing:
+                ep.is_active = False
+            s.add(
+                InterestProfile(
+                    id=uuid.uuid4(),
+                    version=101,
+                    profile_markdown=("# Interests\n- " + ("distributed consensus " * 600)),
+                    is_active=True,
+                )
+            )
+            await sync_log.record(
+                s, [SyncEvent("interest_profile", INTEREST_PROFILE_ENTITY_ID, "upsert")]
+            )
+            await s.commit()
+
+        # 3. Raise num_ctx to 4096 -> 200 (latest audit now has prev_num_ctx=3072)
+        assert (await client.patch("/api/v1/llm/config", json={"num_ctx": 4096})).status_code == 200
+
+        # 4. Revert back to 3072 MUST fail with 422 naming minimum workable num_ctx!
+        r_rev = await client.post("/api/v1/llm/config/revert", json={})
+        assert r_rev.status_code == 422, r_rev.text
+        assert "minimum workable num_ctx" in r_rev.json()["detail"]["message"]
+    finally:
+        await client.aclose()
+        await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-04-F1: Completed row with NULL model_name is both counted AND enqueued
+# ---------------------------------------------------------------------------
+
+
+async def test_mi04_f1_completed_row_with_null_model_name_is_enqueued(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """MI-04-F1: NULL-safe SQL filter enqueues a completed row whose model_name is NULL."""
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_response(_default_test_tags()))
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="gemma4:26b",
+        LLM_NUM_CTX=8192,
+        LLM_MAX_NUM_CTX=65536,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_handler))
+    app = create_app(
+        settings=cfg, engine=db_engine, session_factory=session_factory, llm_adapter=adapter
+    )
+    client, _, _ = await _pair_client(session_factory, app)
+    try:
+        now = datetime.now(UTC)
+        feed_id = uuid.uuid4()
+        fresh_id = uuid.uuid4()
+        null_model_id = uuid.uuid4()
+        async with session_factory() as s:
+            s.add(
+                Feed(id=feed_id, title="F4", feed_url="https://ex.test/mi04f1.xml", status="active")
+            )
+            s.add_all(
+                [
+                    Item(
+                        id=fresh_id,
+                        feed_id=feed_id,
+                        guid="mi04f1-fresh",
+                        title="Fresh",
+                        raw_url="https://ex.test/mi04f1-fresh",
+                        canonical_url="https://ex.test/mi04f1-fresh",
+                        fetched_at=now,
+                        read_state_updated_at=now,
+                        starred_updated_at=now,
+                        state="unread",
+                    ),
+                    Item(
+                        id=null_model_id,
+                        feed_id=feed_id,
+                        guid="mi04f1-null",
+                        title="Null Model",
+                        raw_url="https://ex.test/mi04f1-null",
+                        canonical_url="https://ex.test/mi04f1-null",
+                        fetched_at=now,
+                        read_state_updated_at=now,
+                        starred_updated_at=now,
+                        state="unread",
+                    ),
+                ]
+            )
+            s.add_all(
+                [
+                    # Fresh row ensures fresh_raw_models is non-empty (enters SQL exclusion path)
+                    ItemEnrichment(
+                        id=uuid.uuid4(),
+                        item_id=fresh_id,
+                        is_current=True,
+                        status="completed",
+                        model_name="gemma4:26b",
+                        num_ctx=8192,
+                    ),
+                    # Legacy/hand-edited completed row with NULL model_name
+                    ItemEnrichment(
+                        id=uuid.uuid4(),
+                        item_id=null_model_id,
+                        is_current=True,
+                        status="completed",
+                        model_name=None,
+                        num_ctx=8192,
+                    ),
+                ]
+            )
+            await sync_log.record(
+                s,
+                [
+                    SyncEvent("feed", feed_id, "upsert"),
+                    SyncEvent("item", fresh_id, "upsert"),
+                    SyncEvent("item", null_model_id, "upsert"),
+                ],
+            )
+            await s.commit()
+
+        est_before = (await client.get("/api/v1/llm/re-enrich-estimate")).json()
+        assert est_before["eligible_count"] == 1
+
+        enq = (await client.post("/api/v1/llm/re-enrich-unread", json={"limit": 50})).json()
+        assert enq["enqueued_count"] == 1
+
+        est_after = (await client.get("/api/v1/llm/re-enrich-estimate")).json()
+        assert est_after["eligible_count"] == 0
     finally:
         await client.aclose()
         await adapter.aclose()
