@@ -93,10 +93,10 @@ def _default_test_tags() -> list[dict[str, Any]]:
             "capabilities": ["completion", "thinking"],
         },
         {
-            "name": "mistral-small:24b",
-            "size": int(13.35 * 2**30),
-            "digest": "sha256:mistral24b",
-            "details": {"family": "llama", "context_length": 32768},
+            "name": "llama3.2:3b",
+            "size": int(1.88 * 2**30),
+            "digest": "sha256:llama323b",
+            "details": {"family": "llama", "context_length": 131072},
             "capabilities": ["completion"],
         },
         {
@@ -168,7 +168,7 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
         LLM_BASE_URL="http://127.0.0.1:11434",
         LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0-ctx256k",
         LLM_NUM_CTX=8192,
-        LLM_MAX_NUM_CTX=65536,
+        LLM_MAX_NUM_CTX=196608,
         LLM_GPU_BUDGET_GIB=32.0,
         LLM_EMBED_MODEL="nomic-embed-text:latest",
     )
@@ -228,14 +228,14 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
 
         # num_ctx > LLM_MAX_NUM_CTX -> 422 naming ceiling
         r_ceil = await client.patch(
-            "/api/v1/llm/config", json={"chat_model": "qwen3.5:9b", "num_ctx": 131072}
+            "/api/v1/llm/config", json={"chat_model": "qwen3.5:9b", "num_ctx": 262144}
         )
         assert r_ceil.status_code == 422
         assert "LLM_MAX_NUM_CTX" in r_ceil.json()["detail"]["message"]
 
-        # num_ctx > trained_ctx (mistral-small:24b trained_ctx = 32768) -> 422
+        # num_ctx > trained_ctx (llama3.2:3b trained_ctx = 131072) -> 422
         r_train = await client.patch(
-            "/api/v1/llm/config", json={"chat_model": "mistral-small:24b", "num_ctx": 65536}
+            "/api/v1/llm/config", json={"chat_model": "llama3.2:3b", "num_ctx": 196608}
         )
         assert r_train.status_code == 422
         assert "trained_ctx" in r_train.json()["detail"]["message"]
@@ -476,7 +476,7 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
                         s1,
                         conc_adapter,
                         conc_cfg,
-                        chat_model="mistral-small:24b",
+                        chat_model="llama3.2:3b",
                         set_chat_model=True,
                         before_phase2_hook=_barrier,
                     )
@@ -509,7 +509,7 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
             assert post_row is not None
             post_pair = (post_row.llm_chat_model, post_row.llm_num_ctx)
             if res_m == "model_ok":
-                assert post_pair == ("mistral-small:24b", pre_pair[1])
+                assert post_pair == ("llama3.2:3b", pre_pair[1])
             else:
                 assert post_pair == (pre_pair[0], 16384)
             post_audit_count = int(
@@ -691,7 +691,7 @@ async def test_1k_t07_hot_switch_inflight_isolation_slot_unload_and_breaker_rese
             num_ctx = body.get("options", {}).get("num_ctx")
             think_val = body.get("think", "__omitted__")
             events_log.append(("chat", model, (num_ctx, think_val)))
-            if model == "mistral-small:24b":
+            if model == "llama3.2:3b":
                 job1_started.set()
                 await asyncio.wait_for(allow_job1_finish.wait(), timeout=5.0)
             else:
@@ -709,7 +709,7 @@ async def test_1k_t07_hot_switch_inflight_isolation_slot_unload_and_breaker_rese
     cfg = Settings(
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
         LLM_GPU_BUDGET_GIB=96.0,
@@ -799,7 +799,7 @@ async def test_1k_t07_hot_switch_inflight_isolation_slot_unload_and_breaker_rese
         )
     )
     try:
-        # Wait until Job 1 is mid-flight on mistral-small:24b @ 8192 (thinking_mode=none)
+        # Wait until Job 1 is mid-flight on llama3.2:3b @ 8192 (thinking_mode=none)
         await asyncio.wait_for(job1_started.wait(), timeout=5.0)
 
         # Switch mid-flight via config service to gemma4:26b @ 32768 (thinking_mode=think_false)
@@ -832,10 +832,10 @@ async def test_1k_t07_hot_switch_inflight_isolation_slot_unload_and_breaker_rese
                 break
             await asyncio.sleep(0.05)
 
-        # Verify ordering: chat(mistral @ 8192, no think) -> unload(mistral) ->
+        # Verify ordering: chat(llama3.2:3b @ 8192, no think) -> unload(llama3.2:3b) ->
         # chat(gemma4 @ 32768, think=False).
-        assert events_log[0] == ("chat", "mistral-small:24b", (8192, "__omitted__"))
-        assert events_log[1] == ("unload", "mistral-small:24b", 0)
+        assert events_log[0] == ("chat", "llama3.2:3b", (8192, "__omitted__"))
+        assert events_log[1] == ("unload", "llama3.2:3b", 0)
         assert events_log[2] == ("chat", "gemma4:26b", (32768, False))
 
         async with session_factory() as s:
@@ -853,7 +853,7 @@ async def test_1k_t07_hot_switch_inflight_isolation_slot_unload_and_breaker_rese
                     )
                 )
             ).scalar_one()
-            assert (e1.model_name, e1.num_ctx) == ("mistral-small:24b", 8192)
+            assert (e1.model_name, e1.num_ctx) == ("llama3.2:3b", 8192)
             assert (e2.model_name, e2.num_ctx) == ("gemma4:26b", 32768)
 
         # Verify open breaker's probe backoff resets immediately on config change (1k-D08)

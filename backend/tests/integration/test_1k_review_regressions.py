@@ -157,7 +157,7 @@ async def test_mi01_eval_runner_and_cli_use_level2_num_ctx_and_thinking_mode(
         DATABASE_URL=str(db_engine.url.render_as_string(hide_password=False)),
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
     )
@@ -385,7 +385,7 @@ async def test_mi03_slot_unloads_previous_model_when_config_changes_before_claim
     cfg = Settings(
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
         LLM_GPU_BUDGET_GIB=96.0,
@@ -460,7 +460,7 @@ async def test_mi03_slot_unloads_previous_model_when_config_changes_before_claim
     async def _before_claim() -> None:
         nonlocal hook_calls
         hook_calls += 1
-        # On iteration 2 (after top-of-loop read already saw mistral-small:24b!),
+        # On iteration 2 (after top-of-loop read already saw llama3.2:3b!),
         # commit the config switch right before claim_next_job!
         if hook_calls == 2:
             async with session_factory() as patch_s:
@@ -494,8 +494,8 @@ async def test_mi03_slot_unloads_previous_model_when_config_changes_before_claim
             await asyncio.sleep(0.05)
         assert job_count == 2
         assert events_log == [
-            ("chat", "mistral-small:24b", 8192),
-            ("unload", "mistral-small:24b", 0),
+            ("chat", "llama3.2:3b", 8192),
+            ("unload", "llama3.2:3b", 0),
             ("chat", "gemma4:26b", 32768),
         ]
     finally:
@@ -715,7 +715,7 @@ async def test_mi06_and_mi13_staleness_respects_llamacpp_server_clamp_and_batche
                         item_id=iid,
                         is_current=True,
                         status="completed",
-                        model_name="mistral-small:24b",
+                        model_name="llama3.2:3b",
                         num_ctx=8192,
                     )
                 )
@@ -873,7 +873,7 @@ async def test_mi09_revert_concurrent_with_set_fencing(
     cfg = Settings(
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
         LLM_GPU_BUDGET_GIB=96.0,
@@ -1042,7 +1042,7 @@ async def test_mi03_f1_cancel_and_error_during_post_claim_sync_release_job(
     cfg = Settings(
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
         LLM_GPU_BUDGET_GIB=96.0,
@@ -1252,7 +1252,7 @@ async def test_mi03_f2_run_llm_once_slot_unloads_previous_model_on_mid_claim_con
     cfg = Settings(
         LLM_RUNTIME="ollama",
         LLM_BASE_URL="http://127.0.0.1:11434",
-        LLM_CHAT_MODEL="mistral-small:24b",
+        LLM_CHAT_MODEL="llama3.2:3b",
         LLM_NUM_CTX=8192,
         LLM_MAX_NUM_CTX=65536,
         LLM_GPU_BUDGET_GIB=96.0,
@@ -1356,8 +1356,8 @@ async def test_mi03_f2_run_llm_once_slot_unloads_previous_model_on_mid_claim_con
         )
         assert job_count == 2
         assert events_log == [
-            ("chat", "mistral-small:24b", 8192),
-            ("unload", "mistral-small:24b", 0),
+            ("chat", "llama3.2:3b", 8192),
+            ("unload", "llama3.2:3b", 0),
             ("chat", "gemma4:26b", 32768),
         ]
     finally:

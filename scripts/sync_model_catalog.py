@@ -5,7 +5,7 @@ Usage:
   uv run --directory backend python ../scripts/sync_model_catalog.py \
       [--source-dir ~/source/2604] \
       [--catalog backend/src/smartrss/llm/catalog.yaml] \
-      [--add <model_name>] [--check]
+      [--add <model_name>] [--remove <model_name>] [--check]
 
 Behavior (Milestone 1k, FR-MOD-01):
   - Reads <source-dir>/model_meta.json and <source-dir>/model_tiers.tsv.
@@ -102,6 +102,16 @@ def _infer_family(model_name: str, arch: str) -> str:
         return "phi4"
     if prefix.startswith("gpt-oss"):
         return "gpt-oss"
+    if prefix.startswith("flint"):
+        return "flint"
+    if prefix.startswith("ornith"):
+        return "ornith"
+    if prefix.startswith("nemotron"):
+        return "nemotron"
+    if prefix.startswith("laguna"):
+        return "laguna"
+    if prefix.startswith("minimax"):
+        return "minimax"
     return arch.strip().lower() or prefix
 
 
@@ -110,6 +120,7 @@ def sync_catalog_data(
     source_dir: Path,
     catalog_path: Path,
     add_models: list[str] | None = None,
+    remove_models: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Compute merged catalog dict from 2604 source files and existing catalog.
 
@@ -146,6 +157,35 @@ def sync_catalog_data(
         return {}, [f"Existing catalog {catalog_path} is not a YAML mapping"]
 
     existing_models = list(raw_catalog.get("models") or [])
+    if remove_models:
+        preset_models = {
+            normalize_ollama_model_tag(str(p.get("recommended_model", "")))
+            for p in (raw_catalog.get("presets") or [])
+            if isinstance(p, dict) and p.get("recommended_model")
+        }
+        remove_norm = {normalize_ollama_model_tag(n) for n in remove_models if n.strip()}
+        existing_norm_before = {
+            normalize_ollama_model_tag(str(m.get("name", "")))
+            for m in existing_models
+            if isinstance(m, dict)
+        }
+        for rem_name in remove_models:
+            norm_rem = normalize_ollama_model_tag(rem_name)
+            if norm_rem in preset_models:
+                errors.append(
+                    f"{rem_name.strip()}: cannot remove model referenced by a tier preset"
+                )
+            elif norm_rem not in existing_norm_before:
+                errors.append(f"{rem_name.strip()}: cannot remove model not present in catalog")
+        existing_models = [
+            m
+            for m in existing_models
+            if not (
+                isinstance(m, dict)
+                and normalize_ollama_model_tag(str(m.get("name", ""))) in remove_norm
+            )
+        ]
+
     existing_norm_names = {
         normalize_ollama_model_tag(str(m.get("name", "")))
         for m in existing_models
@@ -271,8 +311,21 @@ def _normalize_for_compare(doc: dict[str, Any]) -> dict[str, Any]:
     return dumped
 
 
+class _IndentedSafeDumper(yaml.SafeDumper):
+    """SafeDumper that indents sequence items so stdlib preset reader (_render_env.py) parses it."""
+
+    def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
+        return super().increase_indent(flow, False)
+
+
 def _write_atomic_yaml(path: Path, doc: dict[str, Any]) -> None:
-    rendered = yaml.safe_dump(doc, sort_keys=False, allow_unicode=False, width=120)
+    rendered = yaml.dump(
+        doc,
+        Dumper=_IndentedSafeDumper,
+        sort_keys=False,
+        allow_unicode=False,
+        width=120,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".catalog-", suffix=".yaml.tmp", dir=str(path.parent))
     try:
@@ -310,6 +363,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Add a model name from 2604 to the catalog with status=experimental",
     )
     parser.add_argument(
+        "--remove",
+        action="append",
+        default=[],
+        help="Remove a model name from the catalog (fails if absent or referenced by a preset)",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Verify catalog is valid and in sync without writing",
@@ -323,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         source_dir=source_dir,
         catalog_path=catalog_path,
         add_models=args.add,
+        remove_models=args.remove,
     )
     if errors:
         print("Catalog sync failed:", file=sys.stderr)
