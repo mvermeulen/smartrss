@@ -3,7 +3,8 @@
 - **Date**: 2026-12-06
 - **Scope**: Branch `milestone/1k` at `7e7c649` (implementation commit) against base `main` at `8290e6c`: 72 files, +14,849 / −326. Covers `backend/` (catalog, fit engine, config service, `/api/v1/llm/*` routes, adapter, worker slot and stages, migration `0011`, CLI), `scripts/` (`_render_env.py`, `setup-server.sh`, `sync_model_catalog.py`), `frontend/` (Model card, Health card) and the docs. Checked against the approved design [`1k-model-catalog-and-settings.md`](../design/1k-model-catalog-and-settings.md), `requirements.md` §4.10, ADRs `0001`–`0006`, and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-06) — awaiting verification (pass-2 follow-up `MI-03-F3` addressed)
+- **Status**: Verified (2026-12-06, pass 3)
+- **Owner decision:** The project owner approved the `1k` implementation on 2026-12-06 (**Implementation Approved**). No residual risks needed acceptance.
 
 ## Review outcome
 
@@ -370,3 +371,26 @@ Addressed `MI-03-F3` on branch `milestone/1k`:
   - Backend: **535 passed**, 10 `live_llm` deselected; total coverage **89.96%** (gate 80%); **47/47** critical modules `>= 90%` (`llm_slot.py` **90.41%**, `config_service.py` **94.25%**).
   - Client runner: **32 passed**, **94.87%** (gate 90%).
   - Frontend: **111 passed** across 14 files (`89.42%` statements/lines); all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed; `eslint`, `prettier`, and `tsc --noEmit` clean.
+
+## Verification pass 3 (2026-12-06)
+
+Verifier: Claude Code (Opus 5.5), on `milestone/1k` at `4f94fcb`. Scope: `MI-03-F3`, plus a re-check that the `MI-03-F1` behaviour still holds.
+
+**`make check`**: exit 0. Backend 535 passed, 10 deselected, 89.96%. Scripts 32 passed, 94.87%. Frontend 111 passed in 14 files, all coverage gates passed. `llm_slot` 90.41%, `config_service` 94.25%. These match the resolution's numbers (534 + 1 test). `make test-e2e` was not re-run: nothing in `frontend/` or the API changed since pass 1, where it passed.
+
+Revert checks were done one edit at a time; `git status` was clean afterwards and the four `mi03` tests pass on the restored tree.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `MI-03-F3` | ✅ resolved | The dispatch is again covered by `except asyncio.CancelledError` only; the sync step has its own `except Exception` release. Widening the daemon handler back to `BaseException` fails `test_mi03_f3_…` (`assert 8 == 1`, the hot loop); widening the once-slot handler fails it (`('queued', 0) == ('running', 1)`). |
+| `MI-03-F1` (re-check) | ✅ still resolved | Disabling the inner release in the daemon loop, and separately in the once slot, fails `test_mi03_f1_…` (`('running', 1) == ('queued', 0)`). An extra sync call outside the `try` fails it in each loop. |
+
+The pass-2 reproduction (an executor that always raises) now gives one call and `('running', attempts=1)`, the state before `7dc99cc`, so the lease reaper counts the attempt.
+
+### Outcome
+
+All 14 findings (`MI-01`–`MI-14`) and all five follow-ups (`MI-03-F1`, `MI-03-F2`, `MI-03-F3`, `MI-04-F1`, `MI-05-F1`) are resolved. No finding is deferred and no residual risk needs owner acceptance. The two notes from pass 1 (llama.cpp single-model name acceptance; `eval run --no-lock` with every override) describe intended behaviour.
+
+Not verified by this review: behaviour on a discrete GPU and against a live `llama-server` (the 16 and 32 GiB presets stay provisional, as the design says).
+
+The review is `Verified`. The project owner approved the `1k` implementation on 2026-12-06 (**Implementation Approved**).
