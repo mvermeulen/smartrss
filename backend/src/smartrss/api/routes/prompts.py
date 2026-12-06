@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.api.deps import get_current_device, get_db_session, get_llm_adapter
+from smartrss.api.deps import get_current_device, get_db_session
 from smartrss.api.schemas import (
     PromptConfigResponse,
     PromptConfigUpdateRequest,
@@ -18,8 +18,6 @@ from smartrss.api.schemas import (
 )
 from smartrss.db.models import Device, PromptConfig
 from smartrss.jobs.locks import LOCK_PROMPT_SEED, advisory_xact_lock
-from smartrss.llm.adapter import LLMAdapter
-from smartrss.llm.profiles import normalize_ollama_model_tag
 from smartrss.llm.prompts import (
     SYSTEM_PROMPT_MAX_TOKENS,
     USER_TEMPLATE_GUIDANCE_TOKENS,
@@ -126,7 +124,6 @@ async def update_prompt(
     body: PromptConfigUpdateRequest,
     _device: Device = Depends(get_current_device),
     session: AsyncSession = Depends(get_db_session),
-    llm_adapter: LLMAdapter = Depends(get_llm_adapter),
 ) -> PromptConfigUpdateResponse:
     if name not in VALID_PROMPT_NAMES:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prompt not found")
@@ -176,6 +173,14 @@ async def update_prompt(
     cleaned_override = (
         body.model_override.strip() if body.model_override and body.model_override.strip() else None
     )
+    if cleaned_override is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "model_override on prompt templates has been retired; use "
+                "PATCH /api/v1/llm/config (Settings -> Model) to change the active chat model."
+            ),
+        )
     active.is_active = False
     await session.flush()
 
@@ -186,7 +191,7 @@ async def update_prompt(
         origin="user",
         default_revision=None,
         template_text=body.template_text,
-        model_override=cleaned_override,
+        model_override=None,
         is_active=True,
         notes=body.notes,
     )
@@ -195,24 +200,7 @@ async def update_prompt(
     await session.refresh(new_row)
 
     resp_base = await _build_prompt_response(session, new_row)
-
-    # W-18: Non-blocking post-commit warning if model_override is not in cached runtime models
-    warnings: list[str] = []
-    if cleaned_override is not None and llm_adapter.configured:
-        health = await llm_adapter.check_llm_health(force=False)
-        if health.available_models:
-            if llm_adapter.runtime == "ollama":
-                avail = {normalize_ollama_model_tag(m) for m in health.available_models}
-                found = normalize_ollama_model_tag(cleaned_override) in avail
-            else:
-                found = cleaned_override in health.available_models
-            if not found:
-                warnings.append(
-                    f"model_override '{cleaned_override}' was not found in the runtime's "
-                    f"available model list ({len(health.available_models)} models)"
-                )
-
-    return PromptConfigUpdateResponse(**resp_base.model_dump(), warnings=warnings)
+    return PromptConfigUpdateResponse(**resp_base.model_dump(), warnings=[])
 
 
 @router.post("/{name}/reset-default", response_model=PromptConfigResponse)

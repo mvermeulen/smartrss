@@ -416,7 +416,8 @@ async def test_1d_t13_management_rest_apis_and_pause_unload(
     )
     assert r_bad_usr.status_code == 422
 
-    r_upd_sys = await client.put(
+    # Non-null model_override on PUT /prompts/{name} is rejected with 422 (1k-D02)
+    r_ov_422 = await client.put(
         "/api/v1/prompts/enrichment_system",
         json={
             "template_text": "Concise technical curator.",
@@ -424,10 +425,20 @@ async def test_1d_t13_management_rest_apis_and_pause_unload(
             "expected_version": 1,
         },
     )
+    assert r_ov_422.status_code == 422
+
+    r_upd_sys = await client.put(
+        "/api/v1/prompts/enrichment_system",
+        json={
+            "template_text": "Concise technical curator.",
+            "model_override": None,
+            "expected_version": 1,
+        },
+    )
     assert r_upd_sys.status_code == 200
     assert r_upd_sys.json()["version"] == 2
     assert r_upd_sys.json()["origin"] == "user"
-    assert r_upd_sys.json()["warnings"]
+    assert r_upd_sys.json()["warnings"] == []
 
     r_pr_409 = await client.put(
         "/api/v1/prompts/enrichment_system",

@@ -89,7 +89,8 @@ async def _clean_db_for_integration(
         async with engine.begin() as conn:
             await conn.execute(
                 sa.text(
-                    "TRUNCATE TABLE stage_metrics, jobs, pipeline_runs, sync_mutations, "
+                    "TRUNCATE TABLE llm_config_audit, stage_metrics, jobs, pipeline_runs, "
+                    "sync_mutations, "
                     "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
                     "item_enrichments, item_tags, tags, item_transcripts, audio_assets, "
                     "items, clusters, feeds, categories, "
@@ -134,6 +135,7 @@ async def _clean_db_for_integration(
                     "UPDATE app_settings SET default_expiration_days = 30, backfill_cap = 10, "
                     "default_poll_interval_minutes = 60, last_retention_cleanup_at = NULL, "
                     "llm_paused = FALSE, llm_quiet_hours_enabled = FALSE, "
+                    "llm_chat_model = NULL, llm_num_ctx = NULL, "
                     "llm_quiet_hours_start = 9, llm_quiet_hours_end = 17, "
                     "enrichment_schedule_mode = 'continuous', "
                     "enrichment_cron_expression = '0 */2 * * *', "

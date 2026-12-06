@@ -253,6 +253,8 @@ export interface SyncAppSettingsDTO {
   audio_transcript_max_segments?: number;
   audio_transcript_max_chars?: number;
   digest_transcript_tiers?: boolean;
+  llm_chat_model?: string | null;
+  llm_num_ctx?: number | null;
   updated_at: string;
 }
 

@@ -327,6 +327,27 @@ class DeadLetterListResponse(BaseModel):
     offset: int
 
 
+class EffectiveLLMConfigEntryDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    value: Any
+    default: Any
+    min: int | float | None = None
+    max: int | float | None = None
+    ceiling: int | None = None
+    ceiling_env: str | None = None
+    level: Literal[1, 2]
+    source: Literal[
+        "default",
+        "env",
+        "env_ceiling",
+        "app_setting",
+        "model_limit",
+        "server_limit",
+    ]
+
+
 class LLMHealthResponse(BaseModel):
     configured: bool
     runtime: Literal["ollama", "llamacpp"]
@@ -334,6 +355,28 @@ class LLMHealthResponse(BaseModel):
     status: Literal["ok", "unconfigured", "model_missing", "unreachable"]
     available_models_count: int
     server_n_ctx: int | None = None
+    effective_num_ctx: int = 8192
+    chat_model_source: Literal[
+        "default",
+        "env",
+        "env_ceiling",
+        "app_setting",
+        "model_limit",
+        "server_limit",
+    ] = "default"
+    num_ctx_source: Literal[
+        "default",
+        "env",
+        "env_ceiling",
+        "app_setting",
+        "model_limit",
+        "server_limit",
+    ] = "default"
+    gpu_budget_gib: float | None = None
+    gpu_budget_source: Literal["env", "detected", "unconfigured"] = "unconfigured"
+    fit_status: Literal["fits", "tight", "does_not_fit", "unknown"] = "unknown"
+    estimated_memory_gib: float | None = None
+    effective_llm_config: list[EffectiveLLMConfigEntryDTO] = Field(default_factory=list)
     unavailable_since: datetime | None = None
     breaker_open: bool = False
     checked_at: datetime
@@ -495,6 +538,8 @@ class AppSettingsResponse(BaseModel):
     audio_transcript_max_segments: int = 5000
     audio_transcript_max_chars: int = 400000
     digest_transcript_tiers: bool = False
+    llm_chat_model: str | None = None
+    llm_num_ctx: int | None = None
     effective_audio_config: list[EffectiveAudioConfigEntryDTO] = Field(default_factory=list)
     updated_at: datetime
     llm_unload: LLMUnloadResponse | None = None
@@ -548,6 +593,18 @@ class AppSettingsUpdateRequest(BaseModel):
     audio_transcript_max_segments: int | None = None
     audio_transcript_max_chars: int | None = None
     digest_transcript_tiers: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_llm_model_settings(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            forbidden = [k for k in ("llm_chat_model", "llm_num_ctx") if k in data]
+            if forbidden:
+                raise ValueError(
+                    f"Fields {', '.join(forbidden)} cannot be updated via PATCH /api/v1/settings; "
+                    "use PATCH /api/v1/llm/config instead"
+                )
+        return data
 
     @field_validator("enrichment_cron_expression")
     @classmethod
@@ -916,3 +973,226 @@ class ResearchRecentFeedResponse(BaseModel):
     enqueued_count: int
     already_active_count: int
     skipped_existing_count: int
+
+
+# ---------------------------------------------------------------------------
+# Milestone 1k: Model Catalog, GPU Fit & Runtime Model Settings (FR-MOD-01..06)
+# ---------------------------------------------------------------------------
+
+
+class PublicReferenceDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source: str
+    url: str
+    note: str = ""
+
+
+class FitBreakdownDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    weights_gib: float
+    kv_gib: float
+    compute_overhead_gib: float
+    embed_gib: float
+    transcriber_gib: float
+    headroom_gib: float
+    kv_ctx_used: int
+
+
+class ModelFitEstimateDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    estimated_memory_gib: float | None
+    gpu_budget_gib: float | None
+    margin_gib: float | None
+    fit_status: Literal["fits", "tight", "does_not_fit", "unknown"]
+    max_fitting_num_ctx: int | None
+    effective_max_num_ctx: int
+    limiting_factor: Literal["env_ceiling", "trained_ctx", "server_n_ctx", "gpu_fit"]
+    breakdown: FitBreakdownDTO | None
+
+
+class TierPresetDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    tier_gib: Literal[16, 32, 96]
+    min_budget_gib: float
+    label: str
+    recommended_model: str
+    recommended_num_ctx: int
+    provisional: bool = False
+    notes: str = ""
+
+
+class DiscoveredModelDTO(BaseModel):
+    name: str
+    installed: bool
+    is_active: bool
+    is_variant_alias: bool
+    catalog_name: str | None = None
+    family: str | None = None
+    status: Literal["vetted", "experimental", "retired", "unvetted"]
+    thinking_mode: Literal["think_false", "think_low", "chat_template_kwargs", "none", "always_on"]
+    size_gib: float | None = None
+    kv_mib_per_1k: float
+    kv_estimated: bool = False
+    trained_ctx: int | None = None
+    recommended_for_tiers: list[int] = Field(default_factory=list)
+    eval_report: str | None = None
+    public_links: list[PublicReferenceDTO] = Field(default_factory=list)
+    notes: str = ""
+    fit: ModelFitEstimateDTO
+
+
+class EffectiveLLMConfigSummaryDTO(BaseModel):
+    chat_model: str
+    chat_model_source: Literal[
+        "default",
+        "env",
+        "env_ceiling",
+        "app_setting",
+        "model_limit",
+        "server_limit",
+    ]
+    num_ctx: int
+    num_ctx_source: Literal[
+        "default",
+        "env",
+        "env_ceiling",
+        "app_setting",
+        "model_limit",
+        "server_limit",
+    ]
+    requested_num_ctx: int
+    max_num_ctx_ceiling: int
+    trained_ctx: int | None = None
+    server_n_ctx: int | None = None
+    thinking_mode: Literal["think_false", "think_low", "chat_template_kwargs", "none", "always_on"]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PromptTokenBudgetsDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    effective_num_ctx: int
+    max_article_content_tokens: int
+    max_research_tokens: int
+    calibration_budget_tokens: int
+    digest_batch_size: int
+    digest_transcript_batch_size: int
+    digest_max_output_tokens: int
+
+
+class LLMModelsResponse(BaseModel):
+    runtime: Literal["ollama", "llamacpp"]
+    runtime_status: Literal["ok", "unconfigured", "unreachable"]
+    runtime_error: str | None = None
+    checked_at: datetime
+    server_n_ctx: int | None = None
+    eval_num_ctx: int
+    gpu_budget_gib: float | None = None
+    gpu_budget_source: Literal["env", "detected", "unconfigured"]
+    gpu_tier_gib: int | None = None
+    kv_cache_type: Literal["q8_0", "f16"]
+    embed_gib: float
+    transcriber_gib: float
+    recommended_preset: TierPresetDTO | None = None
+    recommended_preset_installed: bool = False
+    effective_config: EffectiveLLMConfigSummaryDTO
+    collapsed_variants_count: int = 0
+    models: list[DiscoveredModelDTO] = Field(default_factory=list)
+
+
+class RevertTargetDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    audit_id: uuid.UUID
+    chat_model: str | None = None
+    num_ctx: int | None = None
+    effective_chat_model: str
+    effective_num_ctx: int
+    recorded_at: datetime
+
+
+class LlmConfigAuditEntryDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    created_at: datetime
+    actor_type: Literal["api", "cli", "migration"]
+    device_id: uuid.UUID | None = None
+    action: Literal["set", "revert", "migrated_prompt_override"]
+    prev_chat_model: str | None = None
+    new_chat_model: str | None = None
+    prev_num_ctx: int | None = None
+    new_num_ctx: int | None = None
+    prev_effective_chat_model: str
+    new_effective_chat_model: str
+    prev_effective_num_ctx: int
+    new_effective_num_ctx: int
+    fit_status: Literal["fits", "tight", "does_not_fit", "unknown"] | None = None
+    estimated_memory_gib: float | None = None
+    gpu_budget_gib: float | None = None
+    reverted_from_audit_id: uuid.UUID | None = None
+    notes: str = ""
+
+
+class LLMConfigResponse(BaseModel):
+    runtime: Literal["ollama", "llamacpp"]
+    effective_config: EffectiveLLMConfigSummaryDTO
+    raw_chat_model: str | None = None
+    raw_num_ctx: int | None = None
+    entries: list[EffectiveLLMConfigEntryDTO] = Field(default_factory=list)
+    prompt_budgets: PromptTokenBudgetsDTO
+    gpu_budget_gib: float | None = None
+    gpu_budget_source: Literal["env", "detected", "unconfigured"]
+    gpu_tier_gib: int | None = None
+    fit: ModelFitEstimateDTO | None = None
+    can_revert: bool = False
+    revert_target: RevertTargetDTO | None = None
+    recent_audit: list[LlmConfigAuditEntryDTO] = Field(default_factory=list)
+
+
+class LLMConfigPatchRequest(BaseModel):
+    chat_model: str | None = None
+    num_ctx: int | None = None
+    confirm_fit: bool = False
+    notes: str = Field(default="", max_length=500)
+
+
+class LLMConfigRevertRequest(BaseModel):
+    confirm_fit: bool = False
+
+
+class LLMConfigUpdateResponse(BaseModel):
+    changed: bool
+    effective_config: EffectiveLLMConfigSummaryDTO
+    raw_chat_model: str | None = None
+    raw_num_ctx: int | None = None
+    fit: ModelFitEstimateDTO
+    gpu_budget_source: Literal["env", "detected", "unconfigured"]
+    prompt_budgets: PromptTokenBudgetsDTO
+    audit_entry: LlmConfigAuditEntryDTO | None = None
+
+
+class ReEnrichEstimateResponse(BaseModel):
+    eligible_count: int
+    capped_count: int
+    per_item_seconds: float
+    estimated_seconds: int
+    effective_chat_model: str
+    effective_num_ctx: int
+
+
+class ReEnrichUnreadRequest(BaseModel):
+    feed_id: uuid.UUID | None = None
+    limit: int = Field(default=200, ge=1, le=500)
+    only_stale_model: bool = True
+
+
+class ReEnrichBulkResponse(BaseModel):
+    eligible_count: int
+    enqueued_count: int
+    already_active_count: int
+    estimated_seconds: int

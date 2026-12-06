@@ -149,6 +149,8 @@ APP_SETTINGS_SYNCED_COLUMNS: frozenset[str] = frozenset(
         "audio_transcript_max_segments",
         "audio_transcript_max_chars",
         "digest_transcript_tiers",
+        "llm_chat_model",
+        "llm_num_ctx",
     }
 )
 

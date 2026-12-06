@@ -17,15 +17,247 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 PLACEHOLDER_PASSWORD = "change-me-to-a-strong-password"  # noqa: S105
 PRESERVED_EXIT_CODE = 10
 
 _VALID_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+GPU_TIER_MIN_GIB: dict[int, float] = {16: 15.0, 32: 30.0, 96: 90.0}
+DEFAULT_CATALOG_PATH = (
+    Path(__file__).resolve().parent.parent / "backend" / "src" / "smartrss" / "llm" / "catalog.yaml"
+)
+
+
+def validate_gpu_budget_gib(raw: str | float | None) -> float | None:
+    """Validate optional --gpu-budget-gib in [4.0, 512.0] (1k §9.4)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        try:
+            val = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --gpu-budget-gib {raw!r}: expected a number") from exc
+    else:
+        val = float(raw)
+    if not (4.0 <= val <= 512.0):
+        raise ValueError(f"--gpu-budget-gib must be between 4.0 and 512.0, got {val}")
+    return round(val, 2)
+
+
+def select_gpu_tier_stdlib(gpu_budget_gib: float | None) -> int | None:
+    """Map GPU memory budget in GiB to catalog tier {16, 32, 96} or None (< 15.0 GiB, MC-02)."""
+    if gpu_budget_gib is None or gpu_budget_gib < GPU_TIER_MIN_GIB[16]:
+        return None
+    if gpu_budget_gib >= GPU_TIER_MIN_GIB[96]:
+        return 96
+    if gpu_budget_gib >= GPU_TIER_MIN_GIB[32]:
+        return 32
+    return 16
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+def load_catalog_presets_stdlib(
+    catalog_path: Path = DEFAULT_CATALOG_PATH,
+) -> dict[int, dict[str, Any]]:
+    """Stdlib-only parser for the `presets:` section of backend/src/smartrss/llm/catalog.yaml."""
+    text = catalog_path.read_text(encoding="utf-8")
+    in_presets = False
+    presets: dict[int, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+
+    def _flush(item: dict[str, Any] | None) -> None:
+        if item and "tier_gib" in item:
+            presets[int(item["tier_gib"])] = item
+
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0:
+            if stripped == "presets:":
+                in_presets = True
+                continue
+            if in_presets:
+                _flush(current)
+                current = None
+                break
+            continue
+        if not in_presets:
+            continue
+        if stripped.startswith("- "):
+            _flush(current)
+            current = {}
+            stripped = stripped[2:].strip()
+        if current is None or ":" not in stripped:
+            continue
+        key, raw_val = stripped.split(":", 1)
+        key = key.strip()
+        val_s = _unquote_yaml_scalar(raw_val)
+        if key in ("tier_gib", "recommended_num_ctx"):
+            current[key] = int(val_s)
+        elif key == "min_budget_gib":
+            current[key] = float(val_s)
+        elif key == "provisional":
+            current[key] = val_s.lower() == "true"
+        else:
+            current[key] = val_s
+
+    _flush(current)
+    return presets
+
+
+def _parse_vram_value_to_gib(val: Any, unit: str = "") -> float | None:
+    if isinstance(val, dict):
+        return _parse_vram_value_to_gib(val.get("value"), str(val.get("unit") or unit))
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    u = unit.strip().lower()
+    if u in ("b", "byte", "bytes"):
+        return num / float(2**30)
+    if u in ("kb", "kib"):
+        return num / float(2**20)
+    if u in ("mb", "mib"):
+        return num / 1024.0
+    if u in ("gb", "gib"):
+        return num
+    # Heuristic fallback: raw bytes vs MiB
+    if num > 1_000_000:
+        return num / float(2**30)
+    return num / 1024.0
+
+
+def detect_host_gpu_gib(
+    *,
+    sysfs_root: Path = Path("/sys/class/drm"),
+    run_cmd: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> tuple[float | None, str]:
+    """Detect largest single GPU VRAM in GiB (zero sudo; parity with 2604/query_gpu.sh)."""
+    # 1. nvidia-smi (MiB per GPU -> max single card)
+    if which_fn("nvidia-smi"):
+        try:
+            proc = run_cmd(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                max_mib = 0.0
+                for line in proc.stdout.splitlines():
+                    with contextlib.suppress(ValueError):
+                        val = float(line.strip())
+                        if val > max_mib:
+                            max_mib = val
+                gib = round(max_mib / 1024.0, 2)
+                if gib >= 4.0:
+                    return gib, "nvidia-smi"
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # 2. amd-smi (JSON static --vram -> max single card)
+    if which_fn("amd-smi"):
+        try:
+            proc = run_cmd(
+                ["amd-smi", "static", "--vram", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = json.loads(proc.stdout)
+                items = (
+                    parsed.get("gpu_data", [])
+                    if isinstance(parsed, dict)
+                    else (parsed if isinstance(parsed, list) else [])
+                )
+                max_gib = 0.0
+                for gpu in items:
+                    if not isinstance(gpu, dict):
+                        continue
+                    vram = gpu.get("vram") if isinstance(gpu.get("vram"), dict) else {}
+                    g = _parse_vram_value_to_gib(vram.get("size"))
+                    if g is not None and g > max_gib:
+                        max_gib = g
+                gib = round(max_gib, 2)
+                if gib >= 4.0:
+                    return gib, "amd-smi"
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # 3. rocm-smi (--showmeminfo vram --json -> max single card)
+    if which_fn("rocm-smi"):
+        try:
+            proc = run_cmd(
+                ["rocm-smi", "--showmeminfo", "vram", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict):
+                    max_gib = 0.0
+                    for card_info in parsed.values():
+                        if not isinstance(card_info, dict):
+                            continue
+                        raw_b = card_info.get("VRAM Total Memory (B)")
+                        g = _parse_vram_value_to_gib(raw_b, "B")
+                        if g is not None and g > max_gib:
+                            max_gib = g
+                    gib = round(max_gib, 2)
+                    if gib >= 4.0:
+                        return gib, "rocm-smi"
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # 4. Linux DRM sysfs fallback (largest single card, MC-03-F1)
+    max_bytes = 0
+    try:
+        if sysfs_root.is_dir():
+            for path in sorted(sysfs_root.glob("card*/device/mem_info_vram_total")):
+                try:
+                    val = int(path.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    continue
+                if val > max_bytes:
+                    max_bytes = val
+    except OSError:
+        max_bytes = 0
+    if max_bytes > 0:
+        gib = round(max_bytes / float(2**30), 2)
+        if gib >= 4.0:
+            return gib, "sysfs"
+
+    return None, "none"
 
 
 def validate_host_token(raw: str) -> str:
@@ -128,6 +360,9 @@ def render_env_content(
     cors_allow_origins: list[str],
     ssrf_blocked_cidrs: str,
     worker_mode: str,
+    llm_gpu_budget_gib: float | None = None,
+    llm_chat_model: str | None = None,
+    llm_num_ctx: int | None = None,
 ) -> str:
     """Substitute target keys in .env.example while preserving comments and defaults."""
     postgres_user = "smartrss"
@@ -151,6 +386,12 @@ def render_env_content(
         "WORKER_MODE": worker_mode,
         "COMPOSE_PROFILES": "daemon" if worker_mode == "daemon" else "",
     }
+    if llm_gpu_budget_gib is not None:
+        updates["LLM_GPU_BUDGET_GIB"] = f"{llm_gpu_budget_gib:g}"
+    if llm_chat_model is not None and llm_chat_model.strip():
+        updates["LLM_CHAT_MODEL"] = llm_chat_model.strip()
+    if llm_num_ctx is not None:
+        updates["LLM_NUM_CTX"] = str(int(llm_num_ctx))
 
     seen_keys: set[str] = set()
     out_lines: list[str] = []
@@ -256,12 +497,19 @@ def inspect_env_file(env_path: Path) -> dict[str, object]:
     except ValueError:
         normalized_cidrs = raw_cidrs
 
+    raw_gpu_budget = data.get("LLM_GPU_BUDGET_GIB", "").strip()
+    parsed_gpu_budget: float | None = None
+    if raw_gpu_budget:
+        with contextlib.suppress(ValueError):
+            parsed_gpu_budget = validate_gpu_budget_gib(raw_gpu_budget)
+
     return {
         "lan_port": lan_port,
         "worker_mode": worker_mode,
         "primary_lan_host": primary_lan_host,
         "allowed_hosts": allowed_hosts_list,
         "ssrf_blocked_cidrs": normalized_cidrs,
+        "llm_gpu_budget_gib": parsed_gpu_budget,
         "insecure_permissions": insecure_permissions,
         "mode_octal": f"{mode:04o}",
         "placeholder_password": placeholder_password,
@@ -292,6 +540,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         for host in _flatten_hosts(args.lan_host):
             validate_host_token(host)
         validate_cidrs(args.ssrf_blocked_cidrs or "")
+        validate_gpu_budget_gib(getattr(args, "gpu_budget_gib", None))
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -344,6 +593,14 @@ def cmd_check_conflicts(args: argparse.Namespace) -> int:
                 f"--ssrf-blocked-cidrs {want_cidrs!r} ignored: preserved .env has "
                 f"SSRF_BLOCKED_CIDRS={existing_cidrs!r} (edit .env to change)"
             )
+    if getattr(args, "gpu_budget_gib", None) is not None:
+        want_gpu = validate_gpu_budget_gib(args.gpu_budget_gib)
+        existing_gpu = meta.get("llm_gpu_budget_gib")
+        if want_gpu != existing_gpu:
+            conflicts.append(
+                f"--gpu-budget-gib {want_gpu} ignored: preserved .env has "
+                f"LLM_GPU_BUDGET_GIB={existing_gpu!r} (edit .env to change)"
+            )
 
     print(json.dumps({"conflicts": conflicts}))
     return 3 if conflicts else 0
@@ -374,6 +631,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             lan_port=args.lan_port,
         )
         cidrs = validate_cidrs(args.ssrf_blocked_cidrs or "")
+        gpu_budget = validate_gpu_budget_gib(getattr(args, "gpu_budget_gib", None))
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -392,6 +650,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         cors_allow_origins=cors_origins,
         ssrf_blocked_cidrs=cidrs,
         worker_mode=args.worker_mode,
+        llm_gpu_budget_gib=gpu_budget,
+        llm_chat_model=getattr(args, "llm_chat_model", None) or None,
+        llm_num_ctx=getattr(args, "llm_num_ctx", None),
     )
     created = write_env_atomically_no_overwrite(output_path, content)
     if not created:
@@ -421,6 +682,35 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_detect_gpu(args: argparse.Namespace) -> int:
+    """Detect host GPU memory and map to catalog tier preset (1k §9.4)."""
+    try:
+        explicit = validate_gpu_budget_gib(args.gpu_budget_gib)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if explicit is not None:
+        gib: float | None = explicit
+        source = "explicit"
+    else:
+        gib, source = detect_host_gpu_gib()
+
+    tier = select_gpu_tier_stdlib(gib)
+    presets = load_catalog_presets_stdlib(Path(args.catalog))
+    preset = presets.get(tier) if tier is not None else None
+    print(
+        json.dumps(
+            {
+                "gpu_budget_gib": gib,
+                "source": source,
+                "tier_gib": tier,
+                "preset": preset,
+            }
+        )
+    )
+    return 0
+
+
 def cmd_render_unit(args: argparse.Namespace) -> int:
     repo_root: str = args.repo_root
     if "\n" in repo_root or "\r" in repo_root:
@@ -447,6 +737,9 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--detected-ipv4", default="")
     p_gen.add_argument("--mdns-host", default="")
     p_gen.add_argument("--ssrf-blocked-cidrs", default="")
+    p_gen.add_argument("--gpu-budget-gib", default=None)
+    p_gen.add_argument("--llm-chat-model", default="")
+    p_gen.add_argument("--llm-num-ctx", type=int, default=None)
     p_gen.set_defaults(func=cmd_generate)
 
     p_val = sub.add_parser("validate")
@@ -454,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--worker-mode", default="")
     p_val.add_argument("--lan-host", action="append", default=[])
     p_val.add_argument("--ssrf-blocked-cidrs", default="")
+    p_val.add_argument("--gpu-budget-gib", default=None)
     p_val.set_defaults(func=cmd_validate)
 
     p_conf = sub.add_parser("check-conflicts")
@@ -462,8 +756,14 @@ def main(argv: list[str] | None = None) -> int:
     p_conf.add_argument("--worker-mode", default="")
     p_conf.add_argument("--lan-host", action="append", default=[])
     p_conf.add_argument("--ssrf-blocked-cidrs", default=None)
+    p_conf.add_argument("--gpu-budget-gib", default=None)
     p_conf.add_argument("--install-worker-timer", action="store_true")
     p_conf.set_defaults(func=cmd_check_conflicts)
+
+    p_gpu = sub.add_parser("detect-gpu")
+    p_gpu.add_argument("--gpu-budget-gib", default=None)
+    p_gpu.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
+    p_gpu.set_defaults(func=cmd_detect_gpu)
 
     p_insp = sub.add_parser("inspect")
     p_insp.add_argument("--env-file", required=True)

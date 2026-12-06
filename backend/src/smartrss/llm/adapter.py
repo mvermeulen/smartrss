@@ -7,6 +7,7 @@ import json
 import logging
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,6 +18,14 @@ from pydantic import ValidationError
 
 from smartrss.config import Settings, redact_secret
 from smartrss.domain.clustering import compute_embed_max_bytes, normalize_embedding_vectors
+from smartrss.domain.llm_catalog import (
+    DEFAULT_UNKNOWN_KV_MIB_PER_1K,
+    ThinkingMode,
+    compute_kv_mib_per_1k_from_gguf,
+    is_embedding_runtime_model,
+    load_catalog,
+    match_catalog_entry,
+)
 from smartrss.llm.profiles import (
     LLMRuntimeName,
     get_runtime_profile,
@@ -52,6 +61,10 @@ BORDERLINE_MAX_OUTPUT_TOKENS = 128
 HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
 UNLOAD_TIMEOUT_SECONDS = 5.0
 MAX_CORRECTIVE_TURN_CHARS = 900  # Strictly <= ~300 tokens inside RETRY_BUDGET_TOKENS (W-07)
+MAX_UNVETTED_SHOW_PROBES = 8
+MAX_SHOW_META_CACHE_ENTRIES = 128
+MAX_THINK_UNSUPPORTED_MODELS = 64
+REFRESH_COOLDOWN_SECONDS = 5.0
 
 
 class LLMAdapterError(RuntimeError):
@@ -237,6 +250,34 @@ class BorderlineConfirmResult:
 
 
 @dataclass(frozen=True, slots=True)
+class InstalledRuntimeModel:
+    """Single model reported by the active Ollama or llama.cpp runtime (1k §5.3)."""
+
+    name: str
+    size_bytes: int | None
+    digest: str | None
+    parent_model: str | None
+    family: str | None
+    parameter_size: str | None
+    quantization_level: str | None
+    context_length: int | None
+    capabilities: tuple[str, ...]
+    aliases: tuple[str, ...] = ()
+    kv_mib_per_1k: float | None = None
+    kv_estimated: bool = False
+    is_embedding: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledModelsResult:
+    """Snapshot of installed models + llama.cpp server_n_ctx from runtime discovery."""
+
+    models: list[InstalledRuntimeModel]
+    server_n_ctx: int | None
+    checked_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class EmbedHealthStatus:
     """Cached non-blocking embedding health probe result (1e §4.4)."""
 
@@ -273,10 +314,16 @@ class LLMAdapter:
         self._settings = settings
         self._profile = get_runtime_profile(settings.llm_runtime)
         self._embed_profile = get_runtime_profile(settings.effective_embed_runtime)
-        self._supports_think_param = settings.llm_disable_thinking
+        self._think_unsupported_models: OrderedDict[str, bool] = OrderedDict()
         self._server_n_ctx: int | None = None
         self._health_lock = asyncio.Lock()
-        self._cached_health: tuple[float, str, LLMHealthStatus] | None = None
+        self._cached_health: tuple[float, tuple[str, int], LLMHealthStatus] | None = None
+        self._models_lock = asyncio.Lock()
+        self._cached_models: tuple[float, InstalledModelsResult] | None = None
+        self._last_refresh_mono: float = 0.0
+        self._show_meta_cache: OrderedDict[
+            tuple[str, str], tuple[float | None, int | None, bool, tuple[str, ...]]
+        ] = OrderedDict()
         self._embed_health_lock = asyncio.Lock()
         self._cached_embed_health: tuple[float, str, EmbedHealthStatus] | None = None
 
@@ -347,10 +394,85 @@ class LLMAdapter:
         return self._settings.effective_embed_runtime
 
     @property
+    def _supports_think_param(self) -> bool:
+        """Backwards-compatible check for whether default model supports think suppression."""
+        if not self._settings.llm_disable_thinking:
+            return False
+        norm = normalize_ollama_model_tag(self._settings.llm_chat_model)
+        return norm not in self._think_unsupported_models
+
+    @_supports_think_param.setter
+    def _supports_think_param(self, value: bool) -> None:
+        norm = normalize_ollama_model_tag(self._settings.llm_chat_model)
+        if value:
+            self._think_unsupported_models.pop(norm, None)
+        else:
+            self._mark_think_unsupported(self._settings.llm_chat_model)
+
+    @property
     def effective_num_ctx(self) -> int:
         if self._server_n_ctx is not None and self._server_n_ctx > 0:
             return min(self._settings.llm_num_ctx, self._server_n_ctx)
         return self._settings.llm_num_ctx
+
+    @property
+    def server_n_ctx(self) -> int | None:
+        return self._server_n_ctx
+
+    def resolve_call_num_ctx(self, num_ctx: int | None = None) -> int:
+        """Compute effective num_ctx for a single LLM call respecting llama.cpp server_n_ctx."""
+        requested = num_ctx if (num_ctx is not None and num_ctx > 0) else self._settings.llm_num_ctx
+        if self._server_n_ctx is not None and self._server_n_ctx > 0:
+            return min(requested, self._server_n_ctx)
+        return requested
+
+    def invalidate_health_cache(self) -> None:
+        """Clear cached health, discovery, and embed health immediately after config change."""
+        self._cached_health = None
+        self._cached_models = None
+        self._cached_embed_health = None
+
+    def _mark_think_unsupported(self, model: str) -> None:
+        key = normalize_ollama_model_tag(model)
+        if key in self._think_unsupported_models:
+            self._think_unsupported_models.move_to_end(key)
+        else:
+            self._think_unsupported_models[key] = True
+            while len(self._think_unsupported_models) > MAX_THINK_UNSUPPORTED_MODELS:
+                self._think_unsupported_models.popitem(last=False)
+
+    def _resolve_think_payload(
+        self,
+        *,
+        model: str,
+        thinking_mode: ThinkingMode | None,
+        include_think_param: bool = True,
+    ) -> tuple[str | None, Any]:
+        """Determine per-runtime thinking payload field for (model, thinking_mode) (1k §8.1)."""
+        if not include_think_param or not self._settings.llm_disable_thinking:
+            return None, None
+        key = normalize_ollama_model_tag(model)
+        if key in self._think_unsupported_models:
+            self._think_unsupported_models.move_to_end(key)
+            return None, None
+
+        mode: ThinkingMode = (
+            thinking_mode
+            if thinking_mode is not None
+            else ("think_false" if self._profile.name == "ollama" else "chat_template_kwargs")
+        )
+        if mode in ("none", "always_on"):
+            return None, None
+        if self._profile.name == "ollama":
+            if mode == "think_false":
+                return "think", False
+            if mode == "think_low":
+                return "think", "low"
+            return None, None
+        # llamacpp
+        if mode in ("think_false", "chat_template_kwargs"):
+            return "chat_template_kwargs", {"enable_thinking": False}
+        return None, None
 
     async def aclose(self) -> None:
         if self._embed_client is not self._client:
@@ -440,7 +562,9 @@ class LLMAdapter:
         messages: list[dict[str, str]],
         *,
         model: str,
-        include_think_param: bool,
+        include_think_param: bool = True,
+        thinking_mode: ThinkingMode | None = None,
+        num_ctx: int | None = None,
         schema: dict[str, Any] | None = None,
         schema_name: str = "item_enrichment",
         temperature: float | None = None,
@@ -451,6 +575,12 @@ class LLMAdapter:
         eff_max_tokens = (
             self._settings.llm_max_output_tokens if max_output_tokens is None else max_output_tokens
         )
+        eff_num_ctx = self.resolve_call_num_ctx(num_ctx)
+        think_key, think_val = self._resolve_think_payload(
+            model=model,
+            thinking_mode=thinking_mode,
+            include_think_param=include_think_param,
+        )
         if self._profile.name == "ollama":
             payload: dict[str, Any] = {
                 "model": model,
@@ -460,12 +590,12 @@ class LLMAdapter:
                 "keep_alive": self._settings.llm_keep_alive,
                 "options": {
                     "temperature": eff_temp,
-                    "num_ctx": self._settings.llm_num_ctx,
+                    "num_ctx": eff_num_ctx,
                     "num_predict": eff_max_tokens,
                 },
             }
-            if include_think_param:
-                payload["think"] = False
+            if think_key is not None:
+                payload[think_key] = think_val
             return payload
 
         payload = {
@@ -483,8 +613,8 @@ class LLMAdapter:
                 },
             },
         }
-        if include_think_param:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if think_key is not None:
+            payload[think_key] = think_val
         return payload
 
     def _parse_runtime_response(
@@ -596,17 +726,26 @@ class LLMAdapter:
         messages: list[dict[str, str]],
         *,
         model: str,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         schema: dict[str, Any] | None = None,
         schema_name: str = "item_enrichment",
         temperature: float | None = None,
         max_output_tokens: int | None = None,
         estimated_prompt_tokens: int | None = None,
     ) -> tuple[str, int | None, int | None, int | None, int | None, int | None, float | None]:
-        include_think = self._supports_think_param
+        think_key, _ = self._resolve_think_payload(
+            model=model,
+            thinking_mode=thinking_mode,
+            include_think_param=True,
+        )
+        sent_think = think_key is not None
         payload = self._build_chat_payload(
             messages,
             model=model,
-            include_think_param=include_think,
+            include_think_param=sent_think,
+            thinking_mode=thinking_mode,
+            num_ctx=num_ctx,
             schema=schema,
             schema_name=schema_name,
             temperature=temperature,
@@ -618,19 +757,21 @@ class LLMAdapter:
             json_body=payload,
         )
 
-        # Body-matched HTTP 400 fallback for unsupported thinking parameter (W-18)
-        if status_code == 400 and include_think:
+        # Body-matched HTTP 400 fallback for unsupported thinking parameter (W-18, 1k-D07 per-model)
+        if status_code == 400 and sent_think:
             body_text = body.decode("utf-8", errors="replace")
             if is_thinking_unsupported_400(self._profile.name, body_text):
                 logger.info(
                     "llm_thinking_param_unsupported_fallback",
                     extra={"runtime": self._profile.name, "model": model},
                 )
-                self._supports_think_param = False
+                self._mark_think_unsupported(model)
                 payload = self._build_chat_payload(
                     messages,
                     model=model,
                     include_think_param=False,
+                    thinking_mode=thinking_mode,
+                    num_ctx=num_ctx,
                     schema=schema,
                     schema_name=schema_name,
                     temperature=temperature,
@@ -659,6 +800,8 @@ class LLMAdapter:
         total_prompt_tokens: int | None,
         estimated_prompt_tokens: int | None,
         estimated_system_tokens: int | None,
+        num_ctx: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         """Check runtime prompt_tokens for estimate drift and silent truncation (W-07, W-07-F1)."""
         if total_prompt_tokens is None:
@@ -693,13 +836,19 @@ class LLMAdapter:
                 },
             )
 
-        truncation_threshold = self.effective_num_ctx - self._settings.llm_max_output_tokens
+        eff_ctx = self.resolve_call_num_ctx(num_ctx)
+        eff_max_out = (
+            max_output_tokens
+            if max_output_tokens is not None
+            else self._settings.llm_max_output_tokens
+        )
+        truncation_threshold = eff_ctx - eff_max_out
         if truncation_threshold > 0 and total_prompt_tokens >= truncation_threshold:
             raise LLMContextTruncatedError(
                 f"Prompt tokens ({total_prompt_tokens}) reached truncation threshold "
-                f"({truncation_threshold} for num_ctx={self.effective_num_ctx})",
+                f"({truncation_threshold} for num_ctx={eff_ctx})",
                 actual_prompt_tokens=total_prompt_tokens,
-                context_limit_tokens=self.effective_num_ctx,
+                context_limit_tokens=eff_ctx,
             )
 
     async def enrich(
@@ -707,12 +856,15 @@ class LLMAdapter:
         messages: list[dict[str, str]],
         *,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
         include_research_context: bool = False,
     ) -> EnrichmentCallResult:
         """Call the local LLM with bounded parse-retry recovery and strict schema validation."""
         eff_model = (model or self._settings.llm_chat_model).strip()
+        eff_ctx = self.resolve_call_num_ctx(num_ctx)
         metrics = LLMCallMetrics(model_name=eff_model)
         started = time.monotonic()
         last_fallback_tps: float | None = None
@@ -720,7 +872,7 @@ class LLMAdapter:
         req_schema = enrichment_json_schema(include_research_context=include_research_context)
         eff_max_output: int | None = (
             max(self._settings.llm_max_output_tokens, 1280)
-            if include_research_context and self.effective_num_ctx >= 4096
+            if include_research_context and eff_ctx >= 4096
             else None
         )
 
@@ -750,6 +902,8 @@ class LLMAdapter:
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
+                num_ctx=eff_ctx,
+                thinking_mode=thinking_mode,
                 schema=req_schema,
                 max_output_tokens=eff_max_output,
                 estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
@@ -776,6 +930,8 @@ class LLMAdapter:
                     total_prompt_tokens=total_prompt_tokens,
                     estimated_prompt_tokens=estimated_prompt_tokens,
                     estimated_system_tokens=est_sys,
+                    num_ctx=eff_ctx,
+                    max_output_tokens=eff_max_output,
                 )
 
             try:
@@ -807,22 +963,30 @@ class LLMAdapter:
         *,
         expected_ids: Sequence[str],
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
+        max_output_tokens: int | None = None,
         max_parse_retries: int = MAX_PARSE_RETRIES,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
     ) -> DigestBatchCallResult:
         """Score digest entries with strict 1-to-1 ID bijection & parse retries (1h §5.1)."""
         eff_model = (model or self._settings.llm_chat_model).strip()
+        eff_ctx = self.resolve_call_num_ctx(num_ctx)
         metrics = LLMCallMetrics(model_name=eff_model)
         started = time.monotonic()
         last_fallback_tps: float | None = None
         last_error_summary = ""
         req_schema = digest_entries_json_schema()
         expected_tuple = tuple(expected_ids)
-        # Ensure sufficient output headroom for up to 12 entries while respecting effective_num_ctx
-        eff_max_output = min(
-            max(self._settings.llm_max_output_tokens, 2048),
-            max(256, self.effective_num_ctx // 2),
+        # Ensure sufficient output headroom for the batch while respecting eff_ctx
+        eff_max_output = (
+            min(max_output_tokens, max(256, eff_ctx // 2))
+            if max_output_tokens is not None
+            else min(
+                max(self._settings.llm_max_output_tokens, 2048),
+                max(256, eff_ctx // 2),
+            )
         )
 
         for attempt in range(max_parse_retries + 1):
@@ -848,6 +1012,8 @@ class LLMAdapter:
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
+                num_ctx=eff_ctx,
+                thinking_mode=thinking_mode,
                 schema=req_schema,
                 schema_name="digest_entry_batch",
                 max_output_tokens=eff_max_output,
@@ -875,6 +1041,8 @@ class LLMAdapter:
                     total_prompt_tokens=total_prompt_tokens,
                     estimated_prompt_tokens=estimated_prompt_tokens,
                     estimated_system_tokens=est_sys,
+                    num_ctx=eff_ctx,
+                    max_output_tokens=eff_max_output,
                 )
 
             try:
@@ -902,11 +1070,14 @@ class LLMAdapter:
         *,
         require_grounded_gist: bool = False,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
     ) -> DigestEntryResearchCallResult:
         """Synthesize per-entry Dig Deeper research_context & optional grounded_gist (1h §6.3)."""
         eff_model = (model or self._settings.llm_chat_model).strip()
+        eff_ctx = self.resolve_call_num_ctx(num_ctx)
         metrics = LLMCallMetrics(model_name=eff_model)
         started = time.monotonic()
         last_fallback_tps: float | None = None
@@ -940,6 +1111,8 @@ class LLMAdapter:
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
+                num_ctx=eff_ctx,
+                thinking_mode=thinking_mode,
                 schema=req_schema,
                 schema_name="digest_entry_research",
                 estimated_prompt_tokens=estimated_prompt_tokens if attempt == 0 else None,
@@ -966,6 +1139,7 @@ class LLMAdapter:
                     total_prompt_tokens=total_prompt_tokens,
                     estimated_prompt_tokens=estimated_prompt_tokens,
                     estimated_system_tokens=est_sys,
+                    num_ctx=eff_ctx,
                 )
 
             try:
@@ -995,13 +1169,18 @@ class LLMAdapter:
         *,
         force: bool = False,
         model: str | None = None,
+        num_ctx: int | None = None,
     ) -> LLMHealthStatus:
-        """Non-blocking, TTL-cached health probe for the effective model (§4.3, H-01-F1)."""
+        """Non-blocking, TTL-cached health probe for effective (model, num_ctx) (§4.3, 1k)."""
         effective_model = (model or "").strip() or self._settings.llm_chat_model
+        requested_ctx = (
+            num_ctx if (num_ctx is not None and num_ctx > 0) else self._settings.llm_num_ctx
+        )
+        cache_key = (effective_model, requested_ctx)
         now_mono = time.monotonic()
         if not force and self._cached_health is not None:
-            cached_at, cached_model, cached_status = self._cached_health
-            if cached_model == effective_model and (now_mono - cached_at) < float(
+            cached_at, cached_key, cached_status = self._cached_health
+            if cached_key == cache_key and (now_mono - cached_at) < float(
                 self._settings.llm_health_cache_seconds
             ):
                 return cached_status
@@ -1009,23 +1188,29 @@ class LLMAdapter:
         async with self._health_lock:
             now_mono = time.monotonic()
             if not force and self._cached_health is not None:
-                cached_at, cached_model, cached_status = self._cached_health
-                if cached_model == effective_model and (now_mono - cached_at) < float(
+                cached_at, cached_key, cached_status = self._cached_health
+                if cached_key == cache_key and (now_mono - cached_at) < float(
                     self._settings.llm_health_cache_seconds
                 ):
                     return cached_status
 
-            status_obj = await self._probe_health_uncached(model=effective_model)
-            self._cached_health = (time.monotonic(), effective_model, status_obj)
+            status_obj = await self._probe_health_uncached(
+                model=effective_model, num_ctx=requested_ctx
+            )
+            self._cached_health = (time.monotonic(), cache_key, status_obj)
             return status_obj
 
     async def _probe_health_uncached(
         self,
         *,
         model: str | None = None,
+        num_ctx: int | None = None,
     ) -> LLMHealthStatus:
         checked_at = datetime.now(UTC)
         model_name = (model or "").strip() or self._settings.llm_chat_model
+        requested_ctx = (
+            num_ctx if (num_ctx is not None and num_ctx > 0) else self._settings.llm_num_ctx
+        )
         if not self._settings.llm_base_url:
             return LLMHealthStatus(
                 configured=False,
@@ -1169,11 +1354,11 @@ class LLMAdapter:
                 self._server_n_ctx = server_n_ctx
 
             warnings: list[str] = []
-            if server_n_ctx is not None and server_n_ctx < self._settings.llm_num_ctx:
+            if server_n_ctx is not None and server_n_ctx < requested_ctx:
                 warnings.append(
-                    f"Server per-slot context ({server_n_ctx}) is smaller than LLM_NUM_CTX "
-                    f"({self._settings.llm_num_ctx}); effective context is clamped to "
-                    f"{server_n_ctx}. Start llama-server with -c {self._settings.llm_num_ctx} "
+                    f"Server per-slot context ({server_n_ctx}) is smaller than llm_num_ctx "
+                    f"({requested_ctx}); effective context is clamped to "
+                    f"{server_n_ctx}. Start llama-server with -c {requested_ctx} "
                     "-np 1."
                 )
 
@@ -1223,6 +1408,369 @@ class LLMAdapter:
                 checked_at=checked_at,
                 error=self._redact(str(exc))[:300],
             )
+
+    async def list_installed_models(
+        self,
+        *,
+        force: bool = False,
+        allow_show_probes: bool = True,
+        respect_refresh_cooldown: bool = False,
+    ) -> InstalledModelsResult:
+        """Discover installed models from Ollama (/api/tags + /api/show) or llama.cpp (1k)."""
+        self._require_base_url()
+        now_mono = time.monotonic()
+        if self._cached_models is not None:
+            cached_at, cached_result = self._cached_models
+            if not force and (now_mono - cached_at) < float(
+                self._settings.llm_health_cache_seconds
+            ):
+                return cached_result
+            if (
+                force
+                and respect_refresh_cooldown
+                and (now_mono - self._last_refresh_mono) < REFRESH_COOLDOWN_SECONDS
+            ):
+                return cached_result
+
+        async with self._models_lock:
+            now_mono = time.monotonic()
+            if self._cached_models is not None:
+                cached_at, cached_result = self._cached_models
+                if not force and (now_mono - cached_at) < float(
+                    self._settings.llm_health_cache_seconds
+                ):
+                    return cached_result
+                if (
+                    force
+                    and respect_refresh_cooldown
+                    and (now_mono - self._last_refresh_mono) < REFRESH_COOLDOWN_SECONDS
+                ):
+                    return cached_result
+
+            result = await self._probe_installed_models_uncached(
+                allow_show_probes=allow_show_probes
+            )
+            now_done = time.monotonic()
+            self._cached_models = (now_done, result)
+            if force:
+                self._last_refresh_mono = now_done
+            return result
+
+    async def _probe_ollama_show_metadata(
+        self,
+        name: str,
+        digest: str | None,
+    ) -> tuple[float | None, int | None, bool, tuple[str, ...]]:
+        """Query Ollama POST /api/show for unvetted model KV & context metadata (LRU cached, L4)."""
+        cache_key = (name, digest or "")
+        cached = self._show_meta_cache.get(cache_key)
+        if cached is not None:
+            self._show_meta_cache.move_to_end(cache_key)
+            return cached
+
+        kv_mib: float | None = DEFAULT_UNKNOWN_KV_MIB_PER_1K
+        trained_ctx: int | None = None
+        kv_estimated = True
+        extra_caps: tuple[str, ...] = ()
+        try:
+            code, body = await self._request_json(
+                "POST",
+                "/api/show",
+                json_body={"model": name},
+                timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+            if code == 200:
+                data = json.loads(body.decode("utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    raw_caps = data.get("capabilities")
+                    if isinstance(raw_caps, list):
+                        extra_caps = tuple(
+                            str(c).strip().lower() for c in raw_caps if str(c).strip()
+                        )
+                    model_info = data.get("model_info")
+                    if isinstance(model_info, dict):
+                        arch = str(model_info.get("general.architecture") or "").strip()
+                        if arch:
+                            computed = compute_kv_mib_per_1k_from_gguf(arch, model_info)
+                            if computed is not None and computed > 0:
+                                kv_mib = computed
+                                kv_estimated = False
+                            raw_ctx = model_info.get(f"{arch}.context_length")
+                            if (
+                                isinstance(raw_ctx, int)
+                                and not isinstance(raw_ctx, bool)
+                                and raw_ctx >= 2048
+                            ):
+                                trained_ctx = raw_ctx
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ollama_show_probe_failed model=%s err=%s", name, exc)
+
+        entry = (kv_mib, trained_ctx, kv_estimated, extra_caps)
+        self._show_meta_cache[cache_key] = entry
+        while len(self._show_meta_cache) > MAX_SHOW_META_CACHE_ENTRIES:
+            self._show_meta_cache.popitem(last=False)
+        return entry
+
+    async def _probe_installed_models_uncached(
+        self,
+        *,
+        allow_show_probes: bool = True,
+    ) -> InstalledModelsResult:
+        checked_at = datetime.now(UTC)
+        catalog = load_catalog()
+
+        if self._profile.name == "ollama":
+            code, body = await self._request_json(
+                "GET",
+                self._profile.models_path,
+                timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+            if code in (401, 403):
+                raise LLMAuthError(f"Ollama /api/tags authentication failed (HTTP {code})")
+            if code != 200:
+                raise LLMUnavailableError(f"Ollama /api/tags returned HTTP {code}")
+            try:
+                data = json.loads(body.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError as exc:
+                raise LLMUnavailableError(f"Ollama /api/tags returned invalid JSON: {exc}") from exc
+            raw_models = data.get("models") if isinstance(data, dict) else []
+            if not isinstance(raw_models, list):
+                raw_models = []
+
+            discovered: list[InstalledRuntimeModel] = []
+            show_probes_done = 0
+            for raw in raw_models:
+                if not isinstance(raw, dict):
+                    continue
+                name = str(raw.get("name") or "").strip()
+                if not name:
+                    continue
+                size_raw = raw.get("size")
+                size_bytes = (
+                    int(size_raw)
+                    if isinstance(size_raw, int) and not isinstance(size_raw, bool) and size_raw > 0
+                    else None
+                )
+                digest_raw = raw.get("digest")
+                digest = (
+                    str(digest_raw).strip() if isinstance(digest_raw, str) and digest_raw else None
+                )
+                raw_details = raw.get("details")
+                details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+                parent_model = str(details.get("parent_model") or "").strip() or None
+                family = str(details.get("family") or "").strip() or None
+                parameter_size = str(details.get("parameter_size") or "").strip() or None
+                quantization_level = str(details.get("quantization_level") or "").strip() or None
+                ctx_raw = details.get("context_length")
+                context_length = (
+                    int(ctx_raw)
+                    if isinstance(ctx_raw, int) and not isinstance(ctx_raw, bool) and ctx_raw > 0
+                    else None
+                )
+                raw_caps = raw.get("capabilities")
+                capabilities = (
+                    tuple(str(c).strip().lower() for c in raw_caps if str(c).strip())
+                    if isinstance(raw_caps, list)
+                    else ()
+                )
+
+                is_embed = is_embedding_runtime_model(
+                    name=name,
+                    capabilities=capabilities,
+                    family=family,
+                    configured_embed_model=self._settings.llm_embed_model,
+                )
+                cat_entry, _is_alias = match_catalog_entry(
+                    name,
+                    parent_model=parent_model,
+                    catalog=catalog,
+                )
+
+                kv_mib: float | None = None
+                kv_estimated = False
+                if not is_embed and cat_entry is None:
+                    cache_key = (name, digest or "")
+                    cached_show = self._show_meta_cache.get(cache_key)
+                    if cached_show is not None:
+                        self._show_meta_cache.move_to_end(cache_key)
+                        kv_mib, show_ctx, kv_estimated, show_caps = cached_show
+                        if context_length is None and show_ctx is not None:
+                            context_length = show_ctx
+                        if not capabilities and show_caps:
+                            capabilities = show_caps
+                            is_embed = is_embedding_runtime_model(
+                                name=name,
+                                capabilities=capabilities,
+                                family=family,
+                                configured_embed_model=self._settings.llm_embed_model,
+                            )
+                    elif allow_show_probes and show_probes_done < MAX_UNVETTED_SHOW_PROBES:
+                        show_probes_done += 1
+                        (
+                            kv_mib,
+                            show_ctx,
+                            kv_estimated,
+                            show_caps,
+                        ) = await self._probe_ollama_show_metadata(name, digest)
+                        if context_length is None and show_ctx is not None:
+                            context_length = show_ctx
+                        if not capabilities and show_caps:
+                            capabilities = show_caps
+                            is_embed = is_embedding_runtime_model(
+                                name=name,
+                                capabilities=capabilities,
+                                family=family,
+                                configured_embed_model=self._settings.llm_embed_model,
+                            )
+                    else:
+                        kv_mib = DEFAULT_UNKNOWN_KV_MIB_PER_1K
+                        kv_estimated = True
+
+                discovered.append(
+                    InstalledRuntimeModel(
+                        name=name,
+                        size_bytes=size_bytes,
+                        digest=digest,
+                        parent_model=parent_model,
+                        family=family,
+                        parameter_size=parameter_size,
+                        quantization_level=quantization_level,
+                        context_length=context_length,
+                        capabilities=capabilities,
+                        aliases=(),
+                        kv_mib_per_1k=kv_mib,
+                        kv_estimated=kv_estimated,
+                        is_embedding=is_embed,
+                    )
+                )
+            return InstalledModelsResult(
+                models=discovered,
+                server_n_ctx=None,
+                checked_at=checked_at,
+            )
+
+        # llama.cpp discovery: /health + /v1/models + best-effort /props (MC-09)
+        h_code, _ = await self._request_json(
+            "GET",
+            self._profile.health_path,
+            timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+        )
+        if h_code in (401, 403):
+            raise LLMAuthError(f"llama.cpp /health authentication failed (HTTP {h_code})")
+        if h_code != 200:
+            raise LLMUnavailableError(f"llama.cpp /health returned HTTP {h_code}")
+
+        m_code, m_body = await self._request_json(
+            "GET",
+            self._profile.models_path,
+            timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+        )
+        if m_code in (401, 403):
+            raise LLMAuthError(f"llama.cpp /v1/models authentication failed (HTTP {m_code})")
+        if m_code != 200:
+            raise LLMUnavailableError(f"llama.cpp /v1/models returned HTTP {m_code}")
+        try:
+            m_data = json.loads(m_body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise LLMUnavailableError(f"llama.cpp /v1/models returned invalid JSON: {exc}") from exc
+
+        server_n_ctx: int | None = None
+        if self._profile.props_path:
+            try:
+                p_code, p_body = await self._request_json(
+                    "GET",
+                    self._profile.props_path,
+                    timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+                )
+                if p_code == 200:
+                    p_data = json.loads(p_body.decode("utf-8", errors="replace"))
+                    if isinstance(p_data, dict):
+                        gen_settings = p_data.get("default_generation_settings")
+                        if isinstance(gen_settings, dict):
+                            raw_ctx = gen_settings.get("n_ctx")
+                            if (
+                                isinstance(raw_ctx, int)
+                                and not isinstance(raw_ctx, bool)
+                                and raw_ctx > 0
+                            ):
+                                server_n_ctx = raw_ctx
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("llama.cpp /props discovery failed: %s", exc)
+
+        entries = m_data.get("data") if isinstance(m_data, dict) else []
+        if not isinstance(entries, list):
+            entries = []
+
+        discovered = []
+        meta_n_ctx: int | None = None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry_id = str(entry.get("id") or "").strip()
+            if not entry_id:
+                continue
+            raw_aliases = entry.get("aliases")
+            aliases = (
+                tuple(str(a).strip() for a in raw_aliases if str(a).strip())
+                if isinstance(raw_aliases, list)
+                else ()
+            )
+            raw_meta = entry.get("meta")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            raw_meta_ctx = meta.get("n_ctx")
+            if (
+                meta_n_ctx is None
+                and isinstance(raw_meta_ctx, int)
+                and not isinstance(raw_meta_ctx, bool)
+                and raw_meta_ctx > 0
+            ):
+                meta_n_ctx = raw_meta_ctx
+            raw_train_ctx = meta.get("n_ctx_train")
+            train_ctx = (
+                int(raw_train_ctx)
+                if isinstance(raw_train_ctx, int)
+                and not isinstance(raw_train_ctx, bool)
+                and raw_train_ctx >= 2048
+                else None
+            )
+            is_embed = is_embedding_runtime_model(
+                name=entry_id,
+                capabilities=("completion",),
+                family=None,
+                configured_embed_model=(
+                    self._settings.llm_embed_model
+                    if self._settings.effective_embed_base_url == self._settings.llm_base_url
+                    else ""
+                ),
+            )
+            discovered.append(
+                InstalledRuntimeModel(
+                    name=entry_id,
+                    size_bytes=None,
+                    digest=None,
+                    parent_model=None,
+                    family=None,
+                    parameter_size=None,
+                    quantization_level=None,
+                    context_length=train_ctx,
+                    capabilities=("completion",),
+                    aliases=aliases,
+                    kv_mib_per_1k=None,
+                    kv_estimated=False,
+                    is_embedding=is_embed,
+                )
+            )
+
+        if server_n_ctx is None and meta_n_ctx is not None:
+            server_n_ctx = meta_n_ctx
+        if server_n_ctx is not None:
+            self._server_n_ctx = server_n_ctx
+
+        return InstalledModelsResult(
+            models=discovered,
+            server_n_ctx=server_n_ctx,
+            checked_at=checked_at,
+        )
 
     async def unload_models(self, models: Sequence[str | None]) -> LLMUnloadResult:
         """Best-effort Ollama keep_alive=0 unload on pause (Q-7; no-op on llamacpp)."""
@@ -1388,6 +1936,8 @@ class LLMAdapter:
         title_b: str,
         excerpt_b: str,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         nonce: str | None = None,
     ) -> BorderlineConfirmResult:
         """Confirm whether two borderline articles cover the same underlying story (1e §4.3)."""
@@ -1446,6 +1996,8 @@ class LLMAdapter:
                 content, *_ = await self._single_chat_turn(
                     turn_messages,
                     model=eff_model,
+                    num_ctx=num_ctx,
+                    thinking_mode=thinking_mode,
                     schema=schema,
                     schema_name="borderline_cluster_decision",
                     temperature=0.0,
@@ -1530,7 +2082,7 @@ class LLMAdapter:
         ):
             chat_health: LLMHealthStatus | None = None
             if not force and self._cached_health is not None:
-                cached_at, _cached_model, cached_chat_status = self._cached_health
+                cached_at, _cached_key, cached_chat_status = self._cached_health
                 if (time.monotonic() - cached_at) < float(self._settings.llm_health_cache_seconds):
                     chat_health = cached_chat_status
             if chat_health is None:

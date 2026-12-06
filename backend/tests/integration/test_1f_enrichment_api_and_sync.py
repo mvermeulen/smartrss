@@ -210,6 +210,7 @@ async def test_1f_t07c_manual_re_enrich_reuses_existing_research_sources_without
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             seen_research_flags.append(include_research_context)
             seen_user_msgs.append(messages[1]["content"])
@@ -288,6 +289,7 @@ async def test_1f_t08c_concurrent_research_commit_triggers_enrich_fingerprint_re
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             # Simulate mini_research committing a new ok source while LLM inference is running
             async with session_factory() as s_mid:
@@ -460,6 +462,7 @@ async def test_1f_t10e_y10_f07_context_overflow_exact_recovery_sequence(
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             user_msg = messages[1]["content"]
             recorded_calls.append(
@@ -529,6 +532,7 @@ async def test_1f_t10e_y10_f07_context_overflow_exact_recovery_sequence(
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             nonlocal step1b_calls
             step1b_calls += 1
@@ -1028,6 +1032,7 @@ async def test_1f_t11d_opted_in_duplicate_skips_unresearched_primary_inheritance
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             nonlocal llm_calls
             llm_calls += 1
@@ -1173,6 +1178,7 @@ async def test_1f_t11e_duplicate_defers_while_primary_mini_research_running_then
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             nonlocal llm_calls
             llm_calls += 1

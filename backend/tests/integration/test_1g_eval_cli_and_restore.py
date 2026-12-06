@@ -11,6 +11,7 @@ import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +33,12 @@ from smartrss.db.models import (
     ResearchSource,
     SyncChange,
 )
-from smartrss.db.sync_log import INTEREST_PROFILE_ENTITY_ID, SyncEvent, sync_log
+from smartrss.db.sync_log import (
+    APP_SETTINGS_ENTITY_ID,
+    INTEREST_PROFILE_ENTITY_ID,
+    SyncEvent,
+    sync_log,
+)
 from smartrss.domain.evaluation import (
     EvalCase,
     EvalDataset,
@@ -74,6 +80,8 @@ class _DeterministicEvalAdapter:
         messages: list[dict[str, str]],
         *,
         model: str,
+        num_ctx: int | None = None,
+        thinking_mode: Any = None,
         estimated_prompt_tokens: int = 0,
         estimated_system_tokens: int = 0,
         include_research_context: bool = False,
@@ -477,6 +485,7 @@ async def test_l03_eval_runner_overflow_ladder_and_error_prediction() -> None:
             estimated_prompt_tokens: int = 0,
             estimated_system_tokens: int = 0,
             include_research_context: bool = False,
+            **_kwargs: Any,
         ) -> EnrichmentCallResult:
             self.attempts += 1
             self.seen_include_research.append(include_research_context)
@@ -783,6 +792,7 @@ async def test_l04_eval_run_sigterm_writes_partial_report_and_exits_130(
         f"""
 import asyncio, sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 from smartrss.cli import app
 from smartrss.llm.adapter import EnrichmentCallResult, LLMCallMetrics
@@ -923,7 +933,7 @@ async def test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fail
                     version=max_sys + 1,
                     origin="user",
                     template_text=custom_sys,
-                    model_override="custom-override-model",
+                    model_override=None,
                     is_active=True,
                 ),
                 PromptConfig(
@@ -936,6 +946,10 @@ async def test_l06_eval_run_no_lock_loads_db_active_prompts_and_profile_and_fail
                 ),
             ]
         )
+        app_row = await s.get(AppSettings, 1)
+        assert app_row is not None
+        app_row.llm_chat_model = "custom-override-model"
+        await sync_log.record(s, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")])
         await s.commit()
 
     dataset = EvalDataset.model_validate_json(FIXTURE_PATH.read_text(encoding="utf-8"))

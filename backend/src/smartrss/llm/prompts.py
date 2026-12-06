@@ -12,35 +12,16 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smartrss.config import Settings
+from smartrss.domain.digest import DIGEST_LLM_BATCH_SIZE
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.jobs.locks import LOCK_PROMPT_SEED
 
 logger = logging.getLogger(__name__)
-
-
-class _HasModelOverride(Protocol):
-    model_override: str | None
-
-
-def resolve_effective_model(
-    sys_prompt: _HasModelOverride | None,
-    usr_prompt: _HasModelOverride | None,
-    cfg: Settings,
-) -> str:
-    """Resolve the single effective enrichment model (§6.4 step 3, H-01-F1).
-
-    Precedence: active enrichment_system.model_override -> active enrichment_user.model_override
-    -> cfg.llm_chat_model.
-    """
-    sys_ov = (sys_prompt.model_override or "").strip() if sys_prompt is not None else ""
-    usr_ov = (usr_prompt.model_override or "").strip() if usr_prompt is not None else ""
-    return sys_ov or usr_ov or cfg.llm_chat_model
 
 
 DEFAULT_SYSTEM_REVISION = "1g-v1"
@@ -59,6 +40,12 @@ MIN_ARTICLE_CONTENT_TOKENS = 512
 MAX_RESEARCH_TOKENS = 2400
 MIN_RESEARCH_TOKENS = 512
 MIN_RESEARCH_FALLBACK_TOKENS = 256
+MAX_ARTICLE_CONTENT_TOKENS_CAP = 32000
+MAX_RESEARCH_TOKENS_CAP = 16000
+MAX_CALIBRATION_BUDGET_TOKENS_CAP = 2100
+MAX_DIGEST_BATCH_SIZE_CAP = 36
+MAX_DIGEST_TRANSCRIPT_BATCH_SIZE_CAP = 16
+MAX_DIGEST_OUTPUT_TOKENS_CAP = 6144
 OVERFLOW_RETRY_HEADROOM = 0.90  # 10% headroom below scaled estimate on context overflow (Y-10)
 SUMMARY_FALLBACK_MAX_TOKENS = MIN_ARTICLE_CONTENT_TOKENS
 DENSE_RATIO_LOW = 0.15
@@ -688,6 +675,10 @@ def build_enrichment_prompt(
     )
 
     has_calibration_placeholder = "{{calibration_examples}}" in user_template
+    budgets = compute_context_scaled_budgets(
+        effective_num_ctx,
+        base_max_output_tokens=max_output_tokens,
+    )
     kept_calibration: list[CalibrationExamplePromptInput] = []
     calib_text = ""
     if has_calibration_placeholder:
@@ -695,11 +686,11 @@ def build_enrichment_prompt(
             calib_text, kept_calibration = format_calibration_examples_block(
                 calibration_example_items,
                 calib_tag=calib_tag,
-                budget_tokens=CALIBRATION_BUDGET_TOKENS,
+                budget_tokens=budgets.calibration_budget_tokens,
             )
         elif calibration_examples.strip():
             calib_text, _ = truncate_head_to_tokens(
-                calibration_examples.strip(), CALIBRATION_BUDGET_TOKENS
+                calibration_examples.strip(), budgets.calibration_budget_tokens
             )
 
     include_calibration_tag = bool(kept_calibration)
@@ -786,20 +777,20 @@ def build_enrichment_prompt(
             f"max_output_tokens={max_output_tokens})"
         )
 
-    # Dynamic split between article and research excerpts (1f §7.3)
+    # Dynamic split between article and research excerpts (1f §7.3, 1k §7)
     research_budget = 0
     if want_research:
         if remaining_content_tokens >= MIN_ARTICLE_CONTENT_TOKENS + MIN_RESEARCH_TOKENS:
             research_budget = min(
-                MAX_RESEARCH_TOKENS,
+                budgets.max_research_tokens,
                 max(MIN_RESEARCH_TOKENS, int(remaining_content_tokens * 0.45)),
             )
             article_budget = min(
-                MAX_ARTICLE_CONTENT_TOKENS,
+                budgets.max_article_content_tokens,
                 max(MIN_ARTICLE_CONTENT_TOKENS, remaining_content_tokens - research_budget),
             )
         else:
-            article_budget = min(MAX_ARTICLE_CONTENT_TOKENS, MIN_ARTICLE_CONTENT_TOKENS)
+            article_budget = min(budgets.max_article_content_tokens, MIN_ARTICLE_CONTENT_TOKENS)
             leftover = remaining_content_tokens - article_budget
             if leftover >= MIN_RESEARCH_FALLBACK_TOKENS:
                 research_budget = leftover
@@ -809,7 +800,7 @@ def build_enrichment_prompt(
         if research_budget_override is not None:
             research_budget = min(research_budget, max(0, research_budget_override))
     else:
-        article_budget = min(MAX_ARTICLE_CONTENT_TOKENS, remaining_content_tokens)
+        article_budget = min(budgets.max_article_content_tokens, remaining_content_tokens)
 
     if summary_only:
         article_budget = min(article_budget, SUMMARY_FALLBACK_MAX_TOKENS)
@@ -983,9 +974,7 @@ async def ensure_default_prompts(
                 origin="default",
                 default_revision=revision,
                 template_text=template_text,
-                model_override=(
-                    active_row.model_override if (activate_new and active_row is not None) else None
-                ),
+                model_override=None,
                 is_active=activate_new,
                 notes=f"Shipped default revision {revision}",
             )
@@ -1036,6 +1025,57 @@ DIGEST_ENTRY_RESEARCH_SYSTEM_TEMPLATE = (
 
 DIGEST_ENTRIES_TRANSCRIPT_PROMPT_VERSION = "1i-v1"
 DIGEST_TRANSCRIPT_LLM_BATCH_SIZE = 4
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTokenBudgets:
+    """Context-scaled prompt & digest batch budgets (FR-MOD-04, MC-06)."""
+
+    effective_num_ctx: int
+    max_article_content_tokens: int
+    max_research_tokens: int
+    calibration_budget_tokens: int
+    digest_batch_size: int
+    digest_transcript_batch_size: int
+    digest_max_output_tokens: int
+
+
+def compute_context_scaled_budgets(
+    effective_num_ctx: int,
+    *,
+    base_max_output_tokens: int = 1024,
+) -> PromptTokenBudgets:
+    """Scale prompt token & digest batch budgets monotonically from 8,192 floor (1k §7, MC-06).
+
+    Note: calibration_max_examples is intentionally NOT scaled here; the user's
+    app_settings.calibration_max_examples (0..12) remains authoritative.
+    """
+    scale = max(1.0, effective_num_ctx / 8192.0)
+    gentle = 1.0 + 0.5 * (scale - 1.0)
+
+    max_article = min(MAX_ARTICLE_CONTENT_TOKENS_CAP, int(MAX_ARTICLE_CONTENT_TOKENS * scale))
+    max_research = min(MAX_RESEARCH_TOKENS_CAP, int(MAX_RESEARCH_TOKENS * scale))
+    calib_budget = min(MAX_CALIBRATION_BUDGET_TOKENS_CAP, int(CALIBRATION_BUDGET_TOKENS * gentle))
+    digest_batch = min(MAX_DIGEST_BATCH_SIZE_CAP, int(DIGEST_LLM_BATCH_SIZE * gentle))
+    digest_tr_batch = min(
+        MAX_DIGEST_TRANSCRIPT_BATCH_SIZE_CAP,
+        int(DIGEST_TRANSCRIPT_LLM_BATCH_SIZE * gentle),
+    )
+    raw_digest_out = max(base_max_output_tokens, int(2048 * (digest_batch / 12.0)), 2048)
+    digest_max_out = min(
+        MAX_DIGEST_OUTPUT_TOKENS_CAP,
+        raw_digest_out,
+        max(256, effective_num_ctx // 2),
+    )
+    return PromptTokenBudgets(
+        effective_num_ctx=effective_num_ctx,
+        max_article_content_tokens=max_article,
+        max_research_tokens=max_research,
+        calibration_budget_tokens=calib_budget,
+        digest_batch_size=digest_batch,
+        digest_transcript_batch_size=digest_tr_batch,
+        digest_max_output_tokens=digest_max_out,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1279,7 +1319,11 @@ def build_digest_entry_research_prompt(
             f"context budget ({prompt_budget} tokens)"
         )
 
-    research_budget = min(MAX_RESEARCH_TOKENS, remaining)
+    budgets = compute_context_scaled_budgets(
+        effective_num_ctx,
+        base_max_output_tokens=max_output_tokens,
+    )
+    research_budget = min(budgets.max_research_tokens, remaining)
     if research_budget_override is not None:
         research_budget = min(research_budget, max(64, research_budget_override))
 

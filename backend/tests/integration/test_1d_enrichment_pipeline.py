@@ -47,6 +47,8 @@ from smartrss.llm.adapter import (
     EmbedHealthStatus,
     EnrichmentCallResult,
     EnrichmentParseError,
+    InstalledModelsResult,
+    InstalledRuntimeModel,
     LLMAdapter,
     LLMAuthError,
     LLMCallMetrics,
@@ -173,8 +175,11 @@ class FakeLLMAdapter(LLMAdapter):
         messages: list[dict[str, str]],
         *,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: Any = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        include_research_context: bool = False,
     ) -> EnrichmentCallResult:
         self.calls.append((messages, model))
         if self._handler is None:
@@ -187,9 +192,46 @@ class FakeLLMAdapter(LLMAdapter):
         return res
 
     async def check_llm_health(
-        self, *, force: bool = False, model: str | None = None
+        self,
+        *,
+        force: bool = False,
+        model: str | None = None,
+        num_ctx: int | None = None,
     ) -> LLMHealthStatus:
         return self._health
+
+    async def list_installed_models(
+        self,
+        *,
+        force: bool = False,
+        allow_show_probes: bool = True,
+        respect_refresh_cooldown: bool = False,
+    ) -> InstalledModelsResult:
+        if not self._health.configured:
+            return InstalledModelsResult(
+                models=[],
+                server_n_ctx=self._health.server_n_ctx,
+                checked_at=self._health.checked_at,
+            )
+        models = [
+            InstalledRuntimeModel(
+                name=m,
+                size_bytes=None,
+                digest=None,
+                parent_model=None,
+                family=None,
+                parameter_size=None,
+                quantization_level=None,
+                context_length=None,
+                capabilities=(),
+            )
+            for m in self._health.available_models
+        ]
+        return InstalledModelsResult(
+            models=models,
+            server_n_ctx=self._health.server_n_ctx,
+            checked_at=self._health.checked_at,
+        )
 
     async def check_embed_health(
         self, *, force: bool = False, model: str | None = None
@@ -223,6 +265,8 @@ class FakeLLMAdapter(LLMAdapter):
         title_b: str,
         excerpt_b: str,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: Any = None,
         nonce: str | None = None,
     ) -> BorderlineConfirmResult:
         return BorderlineConfirmResult(
@@ -1658,7 +1702,11 @@ async def test_1d_llm_slot_daemon_recovery_unexpected_errors_and_fingerprint_rer
 
     class _RecoveringAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            **_kwargs: Any,
         ) -> LLMHealthStatus:
             nonlocal probe_count
             probe_count += 1

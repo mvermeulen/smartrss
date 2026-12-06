@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from smartrss.domain.fts_text import validate_fts_language
@@ -74,7 +74,15 @@ class Settings(BaseSettings):
         alias="LLM_CHAT_MODEL",
     )
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
-    llm_num_ctx: int = Field(default=8192, alias="LLM_NUM_CTX", ge=2048, le=65536)
+    llm_max_num_ctx: int = Field(default=65536, alias="LLM_MAX_NUM_CTX", ge=2048, le=1048576)
+    llm_num_ctx: int = Field(default=8192, alias="LLM_NUM_CTX", ge=2048, le=1048576)
+    llm_gpu_budget_gib: float | None = Field(
+        default=None, alias="LLM_GPU_BUDGET_GIB", ge=4.0, le=512.0
+    )
+    llm_kv_cache_type: Literal["q8_0", "f16"] = Field(default="q8_0", alias="LLM_KV_CACHE_TYPE")
+    llm_transcriber_vram_gib: float = Field(
+        default=1.5, alias="LLM_TRANSCRIBER_VRAM_GIB", ge=0.0, le=32.0
+    )
     llm_temperature: float = Field(default=0.1, alias="LLM_TEMPERATURE", ge=0.0, le=2.0)
     llm_max_output_tokens: int = Field(default=1024, alias="LLM_MAX_OUTPUT_TOKENS", ge=256, le=8192)
     llm_timeout_seconds: int = Field(default=180, alias="LLM_TIMEOUT_SECONDS", ge=10, le=600)
@@ -219,6 +227,22 @@ class Settings(BaseSettings):
         if len(cleaned) > 200:
             raise ValueError("LLM_EMBED_MODEL must be <= 200 characters")
         return cleaned
+
+    @field_validator("llm_gpu_budget_gib", mode="before")
+    @classmethod
+    def _empty_gpu_budget_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_llm_num_ctx_ceiling(self) -> Settings:
+        if self.llm_num_ctx > self.llm_max_num_ctx:
+            raise ValueError(
+                f"LLM_NUM_CTX ({self.llm_num_ctx}) cannot exceed "
+                f"LLM_MAX_NUM_CTX ({self.llm_max_num_ctx})"
+            )
+        return self
 
     @field_validator("llm_keep_alive")
     @classmethod

@@ -51,6 +51,8 @@ from smartrss.domain.digest import (
 )
 from smartrss.domain.feedback import select_calibration_examples
 from smartrss.domain.fts_text import strip_html_to_plain_text
+from smartrss.domain.llm_catalog import ThinkingMode
+from smartrss.domain.llm_config import EffectiveLLMConfig, resolve_effective_llm_config
 from smartrss.domain.research import (
     compute_research_sources_fingerprint,
     should_auto_research_async,
@@ -76,7 +78,6 @@ from smartrss.llm.adapter import (
     LLMContextTruncatedError,
 )
 from smartrss.llm.prompts import (
-    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_ARTICLE_CONTENT_TOKENS,
     MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
@@ -87,10 +88,10 @@ from smartrss.llm.prompts import (
     ResearchSourcePromptInput,
     build_digest_entries_prompt,
     build_enrichment_prompt,
+    compute_context_scaled_budgets,
     compute_feed_instructions_hash,
     compute_overflow_retry_article_budget,
     compute_overflow_retry_research_budget,
-    resolve_effective_model,
 )
 from smartrss.llm.schema import DigestEntryScoreItem, NormalizedTag
 from smartrss.search.fts import load_research_source_titles_batch, rebuild_item_search_vector
@@ -153,6 +154,8 @@ async def _score_digest_batch_recursive(
     profile_md: str,
     content_kind: Literal["digest", "podcast"],
     effective_model: str,
+    effective_num_ctx: int,
+    thinking_mode: ThinkingMode | None = None,
     max_output_tokens: int,
     telemetry: _DigestBatchTelemetry,
     source_excerpt_max_chars: int = 320,
@@ -179,7 +182,7 @@ async def _score_digest_batch_recursive(
             )
         )
 
-    eff_max_out = min(max(max_output_tokens, 2048), max(256, llm_adapter.effective_num_ctx // 2))
+    eff_max_out = min(max(max_output_tokens, 2048), max(256, effective_num_ctx // 2))
     try:
         built = build_digest_entries_prompt(
             entries=prompt_inputs,
@@ -190,7 +193,7 @@ async def _score_digest_batch_recursive(
             active_feed_notes=active_feed_notes,
             content_kind=content_kind,
             source_excerpt_max_chars=source_excerpt_max_chars,
-            effective_num_ctx=llm_adapter.effective_num_ctx,
+            effective_num_ctx=effective_num_ctx,
             max_output_tokens=eff_max_out,
         )
     except PromptConfigOverflowError as exc:
@@ -201,6 +204,9 @@ async def _score_digest_batch_recursive(
             built.messages,
             expected_ids=built.expected_ids,
             model=effective_model,
+            num_ctx=effective_num_ctx,
+            thinking_mode=thinking_mode,
+            max_output_tokens=eff_max_out,
             max_parse_retries=max_parse_retries,
             estimated_prompt_tokens=built.estimated_prompt_tokens,
             estimated_system_tokens=built.estimated_system_tokens,
@@ -220,6 +226,8 @@ async def _score_digest_batch_recursive(
                 profile_md=profile_md,
                 content_kind=content_kind,
                 effective_model=effective_model,
+                effective_num_ctx=effective_num_ctx,
+                thinking_mode=thinking_mode,
                 max_output_tokens=max_output_tokens,
                 telemetry=telemetry,
                 source_excerpt_max_chars=source_excerpt_max_chars,
@@ -236,6 +244,8 @@ async def _score_digest_batch_recursive(
                 profile_md=profile_md,
                 content_kind=content_kind,
                 effective_model=effective_model,
+                effective_num_ctx=effective_num_ctx,
+                thinking_mode=thinking_mode,
                 max_output_tokens=max_output_tokens,
                 telemetry=telemetry,
                 source_excerpt_max_chars=source_excerpt_max_chars,
@@ -267,6 +277,8 @@ async def _score_digest_batch_recursive(
                 profile_md=profile_md,
                 content_kind=content_kind,
                 effective_model=effective_model,
+                effective_num_ctx=effective_num_ctx,
+                thinking_mode=thinking_mode,
                 max_output_tokens=max_output_tokens,
                 telemetry=telemetry,
                 source_excerpt_max_chars=source_excerpt_max_chars,
@@ -283,6 +295,8 @@ async def _score_digest_batch_recursive(
                 profile_md=profile_md,
                 content_kind=content_kind,
                 effective_model=effective_model,
+                effective_num_ctx=effective_num_ctx,
+                thinking_mode=thinking_mode,
                 max_output_tokens=max_output_tokens,
                 telemetry=telemetry,
                 source_excerpt_max_chars=source_excerpt_max_chars,
@@ -308,6 +322,8 @@ async def _score_digest_batch_recursive(
             profile_md=profile_md,
             content_kind=content_kind,
             effective_model=effective_model,
+            effective_num_ctx=effective_num_ctx,
+            thinking_mode=thinking_mode,
             max_output_tokens=max_output_tokens,
             telemetry=telemetry,
             source_excerpt_max_chars=next_excerpt,
@@ -338,6 +354,7 @@ class EnrichContextMetadata:
     """Provenance metadata resolved during Step 2 read so error paths can log accurate metrics."""
 
     model_name: str | None = None
+    num_ctx: int | None = None
     prompt_config_id: uuid.UUID | None = None
     user_prompt_config_id: uuid.UUID | None = None
     interest_profile_version: int | None = None
@@ -695,6 +712,7 @@ async def _try_lazy_inherit_enrichment(
                 user_prompt_config_id=primary_enr.user_prompt_config_id,
                 interest_profile_version=primary_enr.interest_profile_version,
                 model_name=primary_enr.model_name,
+                num_ctx=primary_enr.num_ctx,
                 tldr=primary_enr.tldr,
                 takeaways=list(primary_enr.takeaways) if primary_enr.takeaways else [],
                 depth_type=primary_enr.depth_type,
@@ -799,6 +817,7 @@ async def run_enrich_item(
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
     embed_breaker_open: bool = False,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> EnrichItemOutcome:
     """Execute one enrich_item job with lazy inheritance, lock-free LLM I/O, and atomic write tx.
 
@@ -988,6 +1007,15 @@ async def run_enrich_item(
                 if app_settings_row is not None
                 else {}
             )
+            eff_llm_cfg = (
+                effective_llm_config
+                if effective_llm_config is not None
+                else resolve_effective_llm_config(
+                    app_settings_row,
+                    cfg,
+                    server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+                )
+            )
 
     if item_feed is None:
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
@@ -1157,8 +1185,14 @@ async def run_enrich_item(
         page_paywall_detected=bool(item_row.page_paywall_detected),
     )
 
-    # Step 3: Prompt assembly & lock-free LLM I/O with overflow recovery (Y-10, 1f F-07)
-    effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
+    # Step 3: Prompt assembly & lock-free LLM I/O with overflow recovery (Y-10, 1f F-07, 1k §8.2)
+    effective_model = eff_llm_cfg.chat_model
+    effective_num_ctx = eff_llm_cfg.num_ctx
+    effective_thinking_mode = eff_llm_cfg.thinking_mode
+    ctx_budgets = compute_context_scaled_budgets(
+        effective_num_ctx,
+        base_max_output_tokens=cfg.llm_max_output_tokens,
+    )
 
     def _build_prompt(
         *,
@@ -1172,7 +1206,7 @@ async def run_enrich_item(
             want_rc = include_research_sources and not summary_only and bool(research_prompt_inputs)
             eff_max_out = (
                 max(cfg.llm_max_output_tokens, 1280)
-                if want_rc and llm_adapter.effective_num_ctx >= 4096
+                if want_rc and effective_num_ctx >= 4096
                 else cfg.llm_max_output_tokens
             )
             return build_enrichment_prompt(
@@ -1190,7 +1224,7 @@ async def run_enrich_item(
                 item_extraction_status=item_row.extraction_status,
                 item_extracted_text=item_row.extracted_text,
                 item_raw_summary=item_row.raw_summary,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=effective_num_ctx,
                 max_output_tokens=eff_max_out,
                 article_budget_override=article_budget_override,
                 research_sources=research_prompt_inputs,
@@ -1205,6 +1239,7 @@ async def run_enrich_item(
     def _update_ctx(prompt_obj: BuiltEnrichmentPrompt) -> EnrichContextMetadata:
         meta = EnrichContextMetadata(
             model_name=effective_model,
+            num_ctx=effective_num_ctx,
             prompt_config_id=sys_prompt.id,
             user_prompt_config_id=usr_prompt.id,
             interest_profile_version=profile_version,
@@ -1220,6 +1255,8 @@ async def run_enrich_item(
             return await llm_adapter.enrich(
                 prompt_obj.messages,
                 model=effective_model,
+                num_ctx=effective_num_ctx,
+                thinking_mode=effective_thinking_mode,
                 estimated_prompt_tokens=prompt_obj.estimated_prompt_tokens,
                 estimated_system_tokens=prompt_obj.estimated_system_tokens,
                 include_research_context=True,
@@ -1227,6 +1264,8 @@ async def run_enrich_item(
         return await llm_adapter.enrich(
             prompt_obj.messages,
             model=effective_model,
+            num_ctx=effective_num_ctx,
+            thinking_mode=effective_thinking_mode,
             estimated_prompt_tokens=prompt_obj.estimated_prompt_tokens,
             estimated_system_tokens=prompt_obj.estimated_system_tokens,
         )
@@ -1245,7 +1284,7 @@ async def run_enrich_item(
             previous_article_estimated_tokens=built.article_estimated_tokens,
             estimated_prompt_tokens=built.estimated_prompt_tokens,
             actual_prompt_tokens=last_overflow.actual_prompt_tokens,
-            effective_num_ctx=llm_adapter.effective_num_ctx,
+            effective_num_ctx=effective_num_ctx,
             max_output_tokens=cfg.llm_max_output_tokens,
             context_limit_tokens=last_overflow.context_limit_tokens,
         )
@@ -1255,7 +1294,7 @@ async def run_enrich_item(
                 previous_research_estimated_tokens=built.research_estimated_tokens,
                 estimated_prompt_tokens=built.estimated_prompt_tokens,
                 actual_prompt_tokens=last_overflow.actual_prompt_tokens,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=effective_num_ctx,
                 max_output_tokens=cfg.llm_max_output_tokens,
                 context_limit_tokens=last_overflow.context_limit_tokens,
             )
@@ -1429,6 +1468,9 @@ async def run_enrich_item(
 
             if editorial_drafts:
                 digest_telemetry = _DigestBatchTelemetry(model_name=effective_model)
+                batch_sz = ctx_budgets.digest_batch_size
+                tr_batch_sz = ctx_budgets.digest_transcript_batch_size
+                digest_max_out = ctx_budgets.digest_max_output_tokens
                 if transcript_drafts_by_id and digest_tr_tiers:
                     plain_ed = [
                         d for d in editorial_drafts if d.entry_id not in transcript_drafts_by_id
@@ -1438,11 +1480,11 @@ async def run_enrich_item(
                         for d in editorial_drafts
                         if d.entry_id in transcript_drafts_by_id
                     ]
-                    for batch_start in range(0, len(plain_ed), DIGEST_LLM_BATCH_SIZE):
+                    for batch_start in range(0, len(plain_ed), batch_sz):
                         scores_by_entry_id.update(
                             await _score_digest_batch_recursive(
                                 llm_adapter,
-                                plain_ed[batch_start : batch_start + DIGEST_LLM_BATCH_SIZE],
+                                plain_ed[batch_start : batch_start + batch_sz],
                                 digest_title=item_row.title,
                                 feed_title=feed_row.title,
                                 feed_instructions=feed_row.curation_instructions or "",
@@ -1450,15 +1492,17 @@ async def run_enrich_item(
                                 profile_md=profile_md,
                                 content_kind=digest_kind,
                                 effective_model=effective_model,
-                                max_output_tokens=cfg.llm_max_output_tokens,
+                                effective_num_ctx=effective_num_ctx,
+                                thinking_mode=effective_thinking_mode,
+                                max_output_tokens=digest_max_out,
                                 telemetry=digest_telemetry,
                             )
                         )
-                    for batch_start in range(0, len(tr_ed), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+                    for batch_start in range(0, len(tr_ed), tr_batch_sz):
                         tr_scores_by_entry_id.update(
                             await _score_digest_batch_recursive(
                                 llm_adapter,
-                                tr_ed[batch_start : batch_start + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE],
+                                tr_ed[batch_start : batch_start + tr_batch_sz],
                                 digest_title=item_row.title,
                                 feed_title=feed_row.title,
                                 feed_instructions=feed_row.curation_instructions or "",
@@ -1466,15 +1510,15 @@ async def run_enrich_item(
                                 profile_md=profile_md,
                                 content_kind=digest_kind,
                                 effective_model=effective_model,
-                                max_output_tokens=cfg.llm_max_output_tokens,
+                                effective_num_ctx=effective_num_ctx,
+                                thinking_mode=effective_thinking_mode,
+                                max_output_tokens=digest_max_out,
                                 telemetry=digest_telemetry,
                             )
                         )
                 else:
-                    for batch_start in range(0, len(editorial_drafts), DIGEST_LLM_BATCH_SIZE):
-                        batch_slice = editorial_drafts[
-                            batch_start : batch_start + DIGEST_LLM_BATCH_SIZE
-                        ]
+                    for batch_start in range(0, len(editorial_drafts), batch_sz):
+                        batch_slice = editorial_drafts[batch_start : batch_start + batch_sz]
                         batch_scores = await _score_digest_batch_recursive(
                             llm_adapter,
                             batch_slice,
@@ -1485,7 +1529,9 @@ async def run_enrich_item(
                             profile_md=profile_md,
                             content_kind=digest_kind,
                             effective_model=effective_model,
-                            max_output_tokens=cfg.llm_max_output_tokens,
+                            effective_num_ctx=effective_num_ctx,
+                            thinking_mode=effective_thinking_mode,
+                            max_output_tokens=digest_max_out,
                             telemetry=digest_telemetry,
                         )
                         scores_by_entry_id.update(batch_scores)
@@ -1495,13 +1541,11 @@ async def run_enrich_item(
                             for d in editorial_drafts
                             if d.entry_id in transcript_drafts_by_id
                         ]
-                        for batch_start in range(0, len(tr_ed), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
+                        for batch_start in range(0, len(tr_ed), tr_batch_sz):
                             tr_scores_by_entry_id.update(
                                 await _score_digest_batch_recursive(
                                     llm_adapter,
-                                    tr_ed[
-                                        batch_start : batch_start + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE
-                                    ],
+                                    tr_ed[batch_start : batch_start + tr_batch_sz],
                                     digest_title=item_row.title,
                                     feed_title=feed_row.title,
                                     feed_instructions=feed_row.curation_instructions or "",
@@ -1509,7 +1553,9 @@ async def run_enrich_item(
                                     profile_md=profile_md,
                                     content_kind=digest_kind,
                                     effective_model=effective_model,
-                                    max_output_tokens=cfg.llm_max_output_tokens,
+                                    effective_num_ctx=effective_num_ctx,
+                                    thinking_mode=effective_thinking_mode,
+                                    max_output_tokens=digest_max_out,
                                     telemetry=digest_telemetry,
                                 )
                             )
@@ -1787,6 +1833,7 @@ async def run_enrich_item(
                 user_prompt_config_id=usr_prompt.id,
                 interest_profile_version=profile_version,
                 model_name=metrics.model_name,
+                num_ctx=effective_num_ctx,
                 tldr=output.tldr,
                 takeaways=list(output.takeaways),
                 depth_type=output.depth_type,
@@ -1925,6 +1972,7 @@ async def run_enrich_item(
                         user_prompt_config_id=usr_prompt.id,
                         interest_profile_version=profile_version,
                         model_name=metrics.model_name,
+                        num_ctx=effective_num_ctx,
                         tldr=output.tldr,
                         takeaways=list(output.takeaways),
                         depth_type=output.depth_type,
@@ -2154,6 +2202,7 @@ async def mark_enrich_item_failed(
                 user_prompt_config_id=ctx.user_prompt_config_id,
                 interest_profile_version=ctx.interest_profile_version,
                 model_name=(metrics.model_name if metrics is not None else ctx.model_name),
+                num_ctx=ctx.num_ctx,
                 tldr=None,
                 takeaways=[],
                 depth_type=None,

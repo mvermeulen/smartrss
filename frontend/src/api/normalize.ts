@@ -182,6 +182,8 @@ export const DEFAULT_APP_SETTINGS: Omit<Required<SyncAppSettingsDTO>, "updated_a
   audio_transcript_max_segments: 5000,
   audio_transcript_max_chars: 400000,
   digest_transcript_tiers: false,
+  llm_chat_model: null,
+  llm_num_ctx: null,
 };
 
 function normalizeAudioPolicy(policy: AudioPolicy | null | undefined): AudioPolicy {
@@ -496,6 +498,8 @@ export function normalizeSyncAppSettings(dto: SyncAppSettingsDTO): SyncAppSettin
       dto.audio_transcript_max_chars ?? DEFAULT_APP_SETTINGS.audio_transcript_max_chars,
     digest_transcript_tiers:
       dto.digest_transcript_tiers ?? DEFAULT_APP_SETTINGS.digest_transcript_tiers,
+    llm_chat_model: dto.llm_chat_model ?? DEFAULT_APP_SETTINGS.llm_chat_model,
+    llm_num_ctx: dto.llm_num_ctx ?? DEFAULT_APP_SETTINGS.llm_num_ctx,
     updated_at: toCanonicalIso(dto.updated_at),
   };
 }

@@ -1,0 +1,337 @@
+schema_version: 1
+generated_from:
+  source_repo: ~/source/2604
+  kv_cache_type: q8_0
+  generated_at: '2026-12-05'
+presets:
+  - tier_gib: 96
+    min_budget_gib: 90.0
+    label: 96 GiB (128 GB APU / workstation)
+    recommended_model: qwen3.5:35b-a3b-q8_0
+    recommended_num_ctx: 8192
+    provisional: false
+    notes: Production-vetted MoE (X-L0 7.9s p50, 0 retries; kept until 1l blind A/B decides vs qwen4:35b-a3b).
+  - tier_gib: 32
+    min_budget_gib: 30.0
+    label: 32 GiB (64 GB APU / 32 GB dGPU)
+    recommended_model: qwen3.6:35b
+    recommended_num_ctx: 8192
+    provisional: true
+    notes: Provisional (APU-calibrated) primary 32 GiB Q4 MoE candidate pending 1l bake-off and discrete-GPU check.
+  - tier_gib: 16
+    min_budget_gib: 15.0
+    label: 16 GiB (16 GB dGPU)
+    recommended_model: qwen3.5:9b
+    recommended_num_ctx: 8192
+    provisional: true
+    notes: Provisional (APU-calibrated) primary 16 GiB candidate pending 1l bake-off and discrete-GPU check.
+models:
+  - name: qwen3.5:35b-a3b-q8_0
+    family: qwen3.5
+    size_gib: 35.21
+    kv_mib_per_1k: 10.62
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: vetted
+    status_date: '2026-12-05'
+    recommended_for_tiers:
+      - 96
+    eval_report: docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b
+    public_links:
+      - source: Vectara Hallucination Leaderboard
+        url: https://github.com/vectara/hallucination-leaderboard
+        note: Informational only; evaluates API/full-precision Qwen3.5 variants, not local Q8_0 GGUF with think=false.
+    notes: Production-vetted Q8_0 MoE (3B active params). Baseline model on 96+ GiB hosts.
+  - name: qwen4:35b-a3b
+    family: qwen4
+    size_gib: 34.44
+    kv_mib_per_1k: 11.95
+    trained_ctx: 1048576
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b
+    public_links:
+      - source: Artificial Analysis (CometAPI coverage)
+        url: https://www.cometapi.com/qwen4-35b-a3b-released/
+        note: Informational only; flags higher verbosity on general benchmarks (monitor completion tokens in 1l bake-off).
+    notes: 35B-A3B MoE with 1M trained context. Slightly slower prefill than qwen3.5 Q8_0 in X-L0; candidate for 1l blind A/B.
+  - name: qwen3.5:122b
+    family: qwen3.5
+    size_gib: 75.78
+    kv_mib_per_1k: 12.75
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: High-capacity MoE suited for overnight offline evaluation / judge runs on 96+ GiB hosts.
+  - name: qwen3-coder-next:q4_K_M
+    family: qwen3
+    size_gib: 48.19
+    kv_mib_per_1k: 12.75
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: none
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Hybrid-attention MoE; low KV footprint for long technical articles on 64-96 GiB hosts.
+  - name: glm-4.5-air:106b
+    family: glm4
+    size_gib: 67.96
+    kv_mib_per_1k: 99.88
+    trained_ctx: 131072
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Large MoE with higher KV growth (~100 MiB/1K tokens); requires 96+ GiB host.
+  - name: qwen3.6:35b
+    family: qwen3.6
+    size_gib: 21.07
+    kv_mib_per_1k: 10.62
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers:
+      - 32
+    eval_report: null
+    public_links: []
+    notes: Primary provisional 32 GiB Q4 MoE candidate with compact 11 MiB/1K KV cache.
+  - name: gemma4:26b
+    family: gemma4
+    size_gib: 17.44
+    kv_mib_per_1k: 13.12
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Gemma 4 26B with sliding-window attention (13 MiB/1K KV). Empirically validated up to 32K prefill on loveland.
+  - name: qwen3.8:27b-mtp-q4_K_M
+    family: qwen3.8
+    size_gib: 16.52
+    kv_mib_per_1k: 34.0
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Dense 27B candidate for 32 GiB hosts.
+  - name: flint:40b
+    family: flint
+    size_gib: 21.29
+    kv_mib_per_1k: 15.46
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: 40B candidate fitting 32 GiB hosts with low KV footprint.
+  - name: inkling-2-mini:latest
+    family: inkling
+    size_gib: 17.02
+    kv_mib_per_1k: 9.5
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Compact KV (~9.5 MiB/1K) candidate for 32 GiB hosts.
+  - name: mistral-small:24b
+    family: mistral
+    size_gib: 13.35
+    kv_mib_per_1k: 85.0
+    trained_ctx: 32768
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: none
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Dense 24B non-thinking model (32K trained context; 85 MiB/1K KV).
+  - name: glm-4.7-flash:latest
+    family: glm4
+    size_gib: 17.71
+    kv_mib_per_1k: 28.09
+    trained_ctx: 202752
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: MLA-attention MoE candidate for 32 GiB hosts.
+  - name: qwen3.5:9b
+    family: qwen3.5
+    size_gib: 6.1
+    kv_mib_per_1k: 17.0
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers:
+      - 16
+    eval_report: null
+    public_links: []
+    notes: Primary provisional 16 GiB candidate with hybrid attention (17 MiB/1K KV).
+  - name: gemma4:12b
+    family: gemma4
+    size_gib: 7.47
+    kv_mib_per_1k: 12.48
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Gemma 4 12B candidate for 16 GiB hosts with 12.5 MiB/1K sliding-window KV.
+  - name: mimo-v2.6:9b
+    family: mimo
+    size_gib: 6.1
+    kv_mib_per_1k: 17.0
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: 9B hybrid-attention candidate for 16 GiB hosts.
+  - name: ornith-1.5:9b
+    family: ornith
+    size_gib: 6.24
+    kv_mib_per_1k: 17.0
+    trained_ctx: 262144
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_false
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: 9B candidate for 16 GiB hosts.
+  - name: gpt-oss:20b
+    family: gpt-oss
+    size_gib: 12.85
+    kv_mib_per_1k: 12.87
+    trained_ctx: 131072
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: think_low
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Requires think="low" on Ollama (rejects think=false). Compact 13 MiB/1K sliding-window KV.
+  - name: mistral-nemo:12b
+    family: mistral
+    size_gib: 6.59
+    kv_mib_per_1k: 85.0
+    trained_ctx: 131072
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: none
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Dense 12B non-thinking model (85 MiB/1K KV).
+  - name: phi4-mini:latest
+    family: phi4
+    size_gib: 2.32
+    kv_mib_per_1k: 68.0
+    trained_ctx: 131072
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: none
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Lightweight 3.8B fallback for constrained GPUs (< 15 GiB).
+  - name: llama3.2:3b
+    family: llama3
+    size_gib: 1.88
+    kv_mib_per_1k: 59.5
+    trained_ctx: 131072
+    runtimes:
+      - ollama
+      - llamacpp
+    thinking_mode: none
+    status: experimental
+    status_date: '2026-12-05'
+    recommended_for_tiers: []
+    eval_report: null
+    public_links: []
+    notes: Lightweight 3B fallback for constrained GPUs (< 15 GiB).

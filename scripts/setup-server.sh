@@ -13,6 +13,8 @@ LAN_PORT="8080"
 EXPLICIT_LAN_PORT=0
 SSRF_BLOCKED_CIDRS=""
 EXPLICIT_SSRF_CIDRS=0
+GPU_BUDGET_GIB=""
+EXPLICIT_GPU_BUDGET=0
 OPML_FILE=""
 DEVICE_NAME="Primary Laptop"
 DEVICE_PLATFORM="ubuntu"
@@ -34,6 +36,7 @@ Options:
   --lan-host <host-or-ip>        LAN hostname or IPv4 (repeatable or comma-separated)
   --lan-port <1..65535>          LAN web entry port (default: 8080)
   --ssrf-blocked-cidrs <cidrs>   Optional comma-separated extra blocked CIDRs (e.g. WAN /32)
+  --gpu-budget-gib <float>       Optional host GPU memory budget in GiB (4..512) for model preset
   --opml <path>                  Optional host OPML file to import after migration
   --device-name <name>           Device name for initial pairing code (default: "Primary Laptop")
   --device-platform <p>          ubuntu | android | web (default: ubuntu)
@@ -73,6 +76,12 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "ERROR: --ssrf-blocked-cidrs requires a value" >&2; exit 2; }
       SSRF_BLOCKED_CIDRS="$2"
       EXPLICIT_SSRF_CIDRS=1
+      shift 2
+      ;;
+    --gpu-budget-gib)
+      [[ $# -ge 2 ]] || { echo "ERROR: --gpu-budget-gib requires a number in GiB (4..512)" >&2; exit 2; }
+      GPU_BUDGET_GIB="$2"
+      EXPLICIT_GPU_BUDGET=1
       shift 2
       ;;
     --opml)
@@ -156,6 +165,9 @@ if command -v python3 >/dev/null 2>&1; then
     --worker-mode "$WORKER_MODE"
     --ssrf-blocked-cidrs "$SSRF_BLOCKED_CIDRS"
   )
+  if [[ "$EXPLICIT_GPU_BUDGET" -eq 1 ]]; then
+    val_args+=(--gpu-budget-gib "$GPU_BUDGET_GIB")
+  fi
   for h in "${LAN_HOSTS[@]}"; do
     val_args+=(--lan-host "$h")
   done
@@ -231,6 +243,9 @@ inspect_existing_env() {
   if [[ "$EXPLICIT_SSRF_CIDRS" -eq 1 ]]; then
     conflict_args+=(--ssrf-blocked-cidrs "$SSRF_BLOCKED_CIDRS")
   fi
+  if [[ "$EXPLICIT_GPU_BUDGET" -eq 1 ]]; then
+    conflict_args+=(--gpu-budget-gib "$GPU_BUDGET_GIB")
+  fi
   if [[ "$INSTALL_WORKER_TIMER" == "yes" ]]; then
     conflict_args+=(--install-worker-timer)
   fi
@@ -253,6 +268,31 @@ PY
     fi
   elif [[ "$conf_rc" -ne 0 ]]; then
     exit "$conf_rc"
+  fi
+
+  # Informational GPU preset hint on preserved .env (never modifies .env, NFR-OPS-02)
+  local gpu_hint_json=""
+  gpu_hint_json="$(python3 "$RENDER_HELPER" detect-gpu 2>/dev/null || true)"
+  if [[ -n "$gpu_hint_json" ]]; then
+    python3 - "$meta_json" "$gpu_hint_json" <<'PY'
+import json, sys
+meta = json.loads(sys.argv[1])
+gpu = json.loads(sys.argv[2])
+gib = gpu.get("gpu_budget_gib")
+preset = gpu.get("preset")
+if gib is not None and isinstance(preset, dict):
+    prov = " [provisional]" if preset.get("provisional") else ""
+    print(
+        f"[setup] Info: Detected ~{gib} GiB GPU -> suggested preset: "
+        f"{preset['recommended_model']} @ {preset['recommended_num_ctx']} ctx "
+        f"(tier {preset['tier_gib']} GiB{prov})."
+    )
+if meta.get("llm_gpu_budget_gib") is None:
+    print(
+        "[setup] Info: LLM_GPU_BUDGET_GIB is blank in preserved .env "
+        "(AMD containers auto-detect sysfs VRAM; set LLM_GPU_BUDGET_GIB in .env on NVIDIA/non-sysfs hosts)."
+    )
+PY
   fi
 }
 
@@ -314,6 +354,61 @@ else
   fi
 
   EFFECTIVE_WORKER_MODE="${WORKER_MODE:-daemon}"
+
+  # Detect host GPU & select catalog tier preset for fresh .env (1k §9.4, FR-MOD-06, MI-08, MI-14)
+  # MI-14 invariant: LLM_GPU_BUDGET_GIB reaches .env ONLY via an explicit operator act
+  # (--gpu-budget-gib or affirmative interactive confirmation naming value & source).
+  # Otherwise it stays blank so the container detects it at runtime and 1k-Q4 applies.
+  PRESET_GPU_BUDGET=""
+  if [[ "$EXPLICIT_GPU_BUDGET" -eq 1 ]]; then
+    PRESET_GPU_BUDGET="$GPU_BUDGET_GIB"
+  fi
+  PRESET_MODEL=""
+  PRESET_NUM_CTX=""
+  detect_args=("$RENDER_HELPER" detect-gpu)
+  if [[ "$EXPLICIT_GPU_BUDGET" -eq 1 ]]; then
+    detect_args+=(--gpu-budget-gib "$GPU_BUDGET_GIB")
+  fi
+  gpu_json="$(python3 "${detect_args[@]}" 2>/dev/null || true)"
+  if [[ -n "$gpu_json" ]]; then
+    detected_gib="$(python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get("gpu_budget_gib"); print("" if v is None else v)' "$gpu_json")"
+    detected_source="$(python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get("source"); print("" if v is None else v)' "$gpu_json")"
+    detected_tier="$(python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get("tier_gib"); print("" if v is None else v)' "$gpu_json")"
+    detected_model="$(python3 -c 'import json,sys; p=json.loads(sys.argv[1]).get("preset") or {}; print(p.get("recommended_model",""))' "$gpu_json")"
+    detected_ctx="$(python3 -c 'import json,sys; p=json.loads(sys.argv[1]).get("preset") or {}; print(p.get("recommended_num_ctx",""))' "$gpu_json")"
+    if [[ -n "$detected_gib" ]]; then
+      if [[ "$EXPLICIT_GPU_BUDGET" -eq 0 ]]; then
+        if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 ]]; then
+          read -r -p "Detected ~${detected_gib} GiB GPU (${detected_source}). Save LLM_GPU_BUDGET_GIB=${detected_gib} as a hard limit in .env? [y/N]: " user_save_budget
+          if [[ "${user_save_budget,,}" == "y" || "${user_save_budget,,}" == "yes" ]]; then
+            PRESET_GPU_BUDGET="$detected_gib"
+          fi
+        else
+          echo "[setup] Detected ~${detected_gib} GiB GPU (${detected_source}); leaving LLM_GPU_BUDGET_GIB blank so runtime detection applies (pass --gpu-budget-gib to set a hard limit)."
+        fi
+      fi
+      if [[ -n "$detected_model" && -n "$detected_ctx" ]]; then
+        use_preset="y"
+        if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 ]]; then
+          read -r -p "Detected ~${detected_gib} GiB GPU -> recommended preset: ${detected_model} @ ${detected_ctx} ctx (tier ${detected_tier} GiB). Use preset? [Y/n]: " user_preset
+          if [[ "${user_preset,,}" == "n" || "${user_preset,,}" == "no" ]]; then
+            use_preset="n"
+          fi
+        else
+          echo "[setup] Detected ~${detected_gib} GiB GPU -> applying tier ${detected_tier} GiB preset: ${detected_model} @ ${detected_ctx} ctx."
+        fi
+        if [[ "$use_preset" == "y" ]]; then
+          PRESET_MODEL="$detected_model"
+          PRESET_NUM_CTX="$detected_ctx"
+        fi
+      else
+        echo "[setup] Detected ~${detected_gib} GiB GPU (< 15.0 GiB; no tier preset); leaving LLM_CHAT_MODEL unchanged."
+      fi
+    else
+      echo "[setup] Info: No host GPU memory detected; leaving LLM_GPU_BUDGET_GIB blank."
+    fi
+  fi
+
   gen_args=(
     "$RENDER_HELPER" generate
     --template "$REPO_ROOT/.env.example"
@@ -324,6 +419,15 @@ else
     --mdns-host "$MDNS_HOST"
     --ssrf-blocked-cidrs "$SSRF_BLOCKED_CIDRS"
   )
+  if [[ -n "$PRESET_GPU_BUDGET" ]]; then
+    gen_args+=(--gpu-budget-gib "$PRESET_GPU_BUDGET")
+  fi
+  if [[ -n "$PRESET_MODEL" ]]; then
+    gen_args+=(--llm-chat-model "$PRESET_MODEL")
+  fi
+  if [[ -n "$PRESET_NUM_CTX" ]]; then
+    gen_args+=(--llm-num-ctx "$PRESET_NUM_CTX")
+  fi
   for h in "${LAN_HOSTS[@]}"; do
     gen_args+=(--lan-host "$h")
   done
@@ -340,6 +444,9 @@ else
     EFFECTIVE_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["lan_port"])' "$gen_out")"
     EFFECTIVE_WORKER_MODE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["worker_mode"])' "$gen_out")"
     echo "[setup] Created mode-0600 ${ENV_FILE} (worker_mode=${EFFECTIVE_WORKER_MODE}, primary_lan_host=${PRIMARY_LAN_HOST})."
+    if [[ -n "$PRESET_MODEL" ]]; then
+      echo "[setup] Note: Ensure the preset model is installed on your Ollama host before enrichment runs: ollama pull ${PRESET_MODEL}"
+    fi
   fi
 fi
 

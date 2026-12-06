@@ -21,7 +21,7 @@ from tests.integration.test_1d_enrichment_pipeline import (
 
 from smartrss.config import Settings
 from smartrss.db.models import AppSettings, Feed, ItemEnrichment, ItemTag, Job, PromptConfig, Tag
-from smartrss.db.sync_log import SyncEvent, sync_log
+from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.jobs.queue import claim_next_job, enqueue_job
 from smartrss.llm.adapter import (
     EnrichmentCallResult,
@@ -94,7 +94,11 @@ async def test_h01_daemon_config_400_half_open_does_not_dead_letter_backlog(
 
     class _Config400HealthyTagsAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            num_ctx: int | None = None,
         ) -> LLMHealthStatus:
             nonlocal probes
             probes += 1
@@ -179,14 +183,17 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
             item_id=item.id,
             feed_id=feed_id,
         )
-        # Set active enrichment_system prompt model_override to a missing model
-        await s.execute(
-            sa.update(PromptConfig)
-            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
-            .values(model_override="missing-override:7b")
-        )
+        # Set app_settings.llm_chat_model to a missing model (1k-D02 folded model_override)
+        app_row = await s.get(AppSettings, 1)
+        assert app_row is not None
+        app_row.llm_chat_model = "missing-override:7b"
         await sync_log.record(
-            s, [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item.id, "upsert")]
+            s,
+            [
+                SyncEvent("feed", feed_id, "upsert"),
+                SyncEvent("item", item.id, "upsert"),
+                SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert"),
+            ],
         )
         await s.commit()
 
@@ -194,7 +201,11 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
 
     class _OverrideCheckingAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            num_ctx: int | None = None,
         ) -> LLMHealthStatus:
             seen_probed_models.append(model)
             if model == "missing-override:7b":
@@ -239,14 +250,13 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
     assert len(adapter_ov.calls) == 1
     assert breaker_ov.consecutive_failures >= 3
 
-    # Now clear model_override and test chat-only 500 -> escalates without resetting
+    # Now clear app_settings.llm_chat_model and test chat-only 500 -> escalates without resetting
     # llm_unavailable_since, then clears llm_unavailable_since only after real enrichment succeeds!
     async with session_factory() as s:
-        await s.execute(
-            sa.update(PromptConfig)
-            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
-            .values(model_override=None)
-        )
+        app_row = await s.get(AppSettings, 1)
+        assert app_row is not None
+        app_row.llm_chat_model = None
+        await sync_log.record(s, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")])
         await s.commit()
 
     chat_attempts = 0
@@ -254,7 +264,11 @@ async def test_h01_daemon_probes_model_override_and_chat_only_500_recovers_only_
 
     class _Chat500ThenOkAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            num_ctx: int | None = None,
         ) -> LLMHealthStatus:
             async with session_factory() as chk:
                 cfg = await chk.get(AppSettings, 1)
@@ -477,7 +491,11 @@ async def test_h05_system_health_closes_db_tx_before_llm_probe(
 
     class _TxCheckingAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            num_ctx: int | None = None,
         ) -> LLMHealthStatus:
             async with session_factory() as check_s:
                 cnt = (
@@ -727,20 +745,18 @@ async def test_h01_f1_effective_override_model_recovers_breaker_when_default_abs
             item_id=item.id,
             feed_id=feed_id,
         )
-        # System override is the effective model; user override is stale & shadowed;
-        # default LLM_CHAT_MODEL is NOT installed on Ollama!
-        await s.execute(
-            sa.update(PromptConfig)
-            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
-            .values(model_override="gemma4:26b")
-        )
-        await s.execute(
-            sa.update(PromptConfig)
-            .where(PromptConfig.name == "enrichment_user", PromptConfig.is_active.is_(True))
-            .values(model_override="stale-shadowed:1b")
-        )
+        # app_settings.llm_chat_model is the effective model; default LLM_CHAT_MODEL
+        # is NOT installed.
+        app_row = await s.get(AppSettings, 1)
+        assert app_row is not None
+        app_row.llm_chat_model = "gemma4:26b"
         await sync_log.record(
-            s, [SyncEvent("feed", feed_id, "upsert"), SyncEvent("item", item.id, "upsert")]
+            s,
+            [
+                SyncEvent("feed", feed_id, "upsert"),
+                SyncEvent("item", item.id, "upsert"),
+                SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert"),
+            ],
         )
         await s.commit()
 
@@ -1058,11 +1074,10 @@ async def test_h01_f2_cli_health_and_worker_startup_probe_effective_override_mod
     from smartrss.worker.runner import run_worker_daemon
 
     async with session_factory() as s:
-        await s.execute(
-            sa.update(PromptConfig)
-            .where(PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True))
-            .values(model_override="gemma4:26b")
-        )
+        app_row = await s.get(AppSettings, 1)
+        assert app_row is not None
+        app_row.llm_chat_model = "gemma4:26b"
+        await sync_log.record(s, [SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")])
         await s.commit()
 
     def _ollama_only_override(req: httpx.Request) -> httpx.Response:
@@ -1104,7 +1119,11 @@ async def test_h01_f2_cli_health_and_worker_startup_probe_effective_override_mod
 
     class _RecordingAdapter(LLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            num_ctx: int | None = None,
         ) -> LLMHealthStatus:
             st = await super().check_llm_health(force=force, model=model)
             seen_startup_probes.append((model, st.status))

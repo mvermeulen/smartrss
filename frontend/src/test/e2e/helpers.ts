@@ -191,6 +191,7 @@ export async function startApiServer(opts: {
   host?: string;
   allowedHosts: string;
   corsAllowOrigins: string;
+  extraEnv?: Record<string, string>;
 }): Promise<ManagedProcess> {
   const bindHost = opts.host ?? "127.0.0.1";
   const child: ChildProcess = spawn(
@@ -216,6 +217,7 @@ export async function startApiServer(opts: {
         DATABASE_URL: DEFAULT_TEST_DB_URL,
         ALLOWED_HOSTS: opts.allowedHosts,
         CORS_ALLOW_ORIGINS: opts.corsAllowOrigins,
+        ...(opts.extraEnv ?? {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     },

@@ -76,6 +76,7 @@ class _RecordingFakeLLMAdapter:
         estimated_prompt_tokens: int = 0,
         estimated_system_tokens: int = 0,
         include_research_context: bool = False,
+        **_kwargs: Any,
     ) -> EnrichmentCallResult:
         self.calls.append(messages)
         if self._on_call is not None:

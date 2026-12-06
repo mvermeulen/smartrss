@@ -20,6 +20,7 @@ dependencies = [
     "pydantic>=2.10.0,<3.0",
     "pydantic-settings>=2.7.0,<3.0",
     "pymupdf>=1.28.2,<1.29",
+    "pyyaml>=6.0.2,<7.0",
     "sqlalchemy[asyncio]>=2.0.36,<3.0",
     "trafilatura>=2.0.0,<3.0",
     "typer>=0.15.0,<1.0",
@@ -37,6 +38,7 @@ dev = [
     "pytest-asyncio>=0.25.0,<1.0",
     "pytest-cov>=6.0.0,<7.0",
     "ruff>=0.8.6,<1.0",
+    "types-PyYAML>=6.0.12,<7.0",
     "types-defusedxml>=0.7.0.20240218",
 ]
 

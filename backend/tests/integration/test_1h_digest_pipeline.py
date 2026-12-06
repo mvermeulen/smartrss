@@ -1832,7 +1832,7 @@ async def test_1h_llm_slot_dispatch_and_breaker_for_digest_jobs(
     class _HealthySlotLLM(_StubDigestLLMAdapter):
         configured = True
 
-        async def check_llm_health(self, *, force: bool = False) -> LLMHealthStatus:
+        async def check_llm_health(self, *, force: bool = False, **_kwargs: Any) -> LLMHealthStatus:
             return LLMHealthStatus(
                 configured=True,
                 runtime="ollama",

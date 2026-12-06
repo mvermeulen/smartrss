@@ -41,6 +41,7 @@ from smartrss.domain.clustering import (
     select_cluster_representative,
 )
 from smartrss.domain.fts_text import strip_html_to_plain_text
+from smartrss.domain.llm_config import EffectiveLLMConfig
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.jobs.queue import (
     complete_job_with_payload,
@@ -569,11 +570,12 @@ async def run_cluster_item(
     probe_verified_healthy: bool = False,
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> ClusterItemOutcome:
     """Execute one cluster_item job: read -> lock-free embed/confirm -> atomic write (1e §6.3)."""
     from smartrss.worker.llm_slot import (
         LLMCircuitBreaker,
-        load_effective_model,
+        load_effective_llm_config,
         record_worker_llm_outage,
     )
 
@@ -853,7 +855,15 @@ async def run_cluster_item(
                                 if rep_item_id is not None
                                 else None
                             )
-                            chat_model = await load_effective_model(rep_session, cfg)
+                            eff_llm_cfg = (
+                                effective_llm_config
+                                if effective_llm_config is not None
+                                else await load_effective_llm_config(
+                                    rep_session,
+                                    cfg,
+                                    server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+                                )
+                            )
                         if rep_item is not None:
                             try:
                                 confirm_res = await llm_adapter.confirm_same_story(
@@ -869,7 +879,9 @@ async def run_cluster_item(
                                         rep_item.raw_summary,
                                         extraction_status=rep_item.extraction_status,
                                     ),
-                                    model=chat_model,
+                                    model=eff_llm_cfg.chat_model,
+                                    num_ctx=eff_llm_cfg.num_ctx,
+                                    thinking_mode=eff_llm_cfg.thinking_mode,
                                 )
                             except (
                                 LLMUnconfiguredError,

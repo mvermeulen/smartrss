@@ -40,6 +40,11 @@ import type {
   ItemResearchSourcesResponse,
   ItemResponse,
   ItemTranscriptResponse,
+  LLMConfigPatchRequest,
+  LLMConfigResponse,
+  LLMConfigRevertRequest,
+  LLMConfigUpdateResponse,
+  LLMModelsResponse,
   MetricsWindow,
   OpmlImportRequest,
   OpmlImportResponse,
@@ -51,8 +56,11 @@ import type {
   PromptConfigUpdateRequest,
   PromptConfigUpdateResponse,
   PromptVersionResponse,
+  ReEnrichBulkResponse,
+  ReEnrichEstimateResponse,
   ReEnrichFeedResponse,
   ReEnrichItemResponse,
+  ReEnrichUnreadRequest,
   ReprocessDigestFeedResponse,
   ResearchRecentFeedRequest,
   ResearchRecentFeedResponse,
@@ -769,6 +777,61 @@ export class SmartRSSApiClient {
       `/api/v1/prompts/${encodeURIComponent(name)}/reset-default`,
     );
     return normalizePromptConfig(res);
+  }
+
+  // --- LLM Model Catalog & Runtime Settings (1k) ---
+  async getLLMModels(params?: {
+    include_catalog?: boolean;
+    num_ctx?: number;
+    refresh?: boolean;
+  }): Promise<LLMModelsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.include_catalog) qs.set("include_catalog", "true");
+    if (params?.num_ctx !== undefined) qs.set("num_ctx", String(params.num_ctx));
+    if (params?.refresh) qs.set("refresh", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.requestJson<LLMModelsResponse>("GET", `/api/v1/llm/models${suffix}`);
+  }
+
+  async getLLMConfig(auditLimit = 20): Promise<LLMConfigResponse> {
+    return this.requestJson<LLMConfigResponse>(
+      "GET",
+      `/api/v1/llm/config?audit_limit=${encodeURIComponent(String(auditLimit))}`,
+    );
+  }
+
+  async patchLLMConfig(body: LLMConfigPatchRequest): Promise<LLMConfigUpdateResponse> {
+    return this.requestJson<LLMConfigUpdateResponse>("PATCH", "/api/v1/llm/config", { body });
+  }
+
+  async revertLLMConfig(body?: LLMConfigRevertRequest): Promise<LLMConfigUpdateResponse> {
+    return this.requestJson<LLMConfigUpdateResponse>("POST", "/api/v1/llm/config/revert", {
+      body: body ?? {},
+    });
+  }
+
+  async getReEnrichEstimate(params?: {
+    feed_id?: string | null;
+    limit?: number;
+    only_stale_model?: boolean;
+  }): Promise<ReEnrichEstimateResponse> {
+    const qs = new URLSearchParams();
+    if (params?.feed_id) qs.set("feed_id", params.feed_id);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.only_stale_model !== undefined) {
+      qs.set("only_stale_model", params.only_stale_model ? "true" : "false");
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.requestJson<ReEnrichEstimateResponse>(
+      "GET",
+      `/api/v1/llm/re-enrich-estimate${suffix}`,
+    );
+  }
+
+  async postReEnrichUnread(body: ReEnrichUnreadRequest): Promise<ReEnrichBulkResponse> {
+    return this.requestJson<ReEnrichBulkResponse>("POST", "/api/v1/llm/re-enrich-unread", {
+      body,
+    });
   }
 
   // --- System Health & Metrics ---

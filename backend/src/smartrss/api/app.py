@@ -19,6 +19,7 @@ from smartrss.api.routes import (
     health,
     interest_profile,
     items,
+    llm,
     prompts,
     search,
     sync,
@@ -140,6 +141,7 @@ def create_app(
     app.include_router(feeds.router)
     app.include_router(items.router)
     app.include_router(settings_routes.router)
+    app.include_router(llm.router)
     app.include_router(interest_profile.router)
     app.include_router(prompts.router)
     app.include_router(sync.router)
