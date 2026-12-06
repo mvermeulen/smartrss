@@ -109,6 +109,8 @@ Formula: `chat_est = size_gib + kv_gib + (0.50 + 0.02 * size_gib)`. Shipped tota
 | **Held-out** | **`gpt-oss:20b`** | 16/32 GiB | `12.85` | `13` | `8,192` (`think="low"`) | `11.96` | `12.53` | `13.71` | **+9.4%** | `17.06` |
 | **Held-out** | **`gpt-oss:20b`** | 16/32 GiB | `12.85` | `13` | `32,768` (`think="low"`) | `12.01` | `12.88` | `14.01` | **+8.8%** | `17.36` |
 
+*(Note, 2026-12-06: `mistral-small:24b` was removed from `catalog.yaml` in the 2026-12-06 `~/source/2604` refresh; its measured `X-L3` calibration rows above are preserved verbatim as historical fit-formula evidence.)*
+
 **Findings**:
 1. `/api/ps` `size_vram` under-reports actual Vulkan GPU allocation by `0.3–1.5 GiB` on Qwen models and misreports `gemma4:26b` as `1.07 GiB` (vs `18.83 GiB` real `amd-smi`), validating `amd-smi` peak measurement over `/api/ps`.
 2. Without re-fitting any constant, **all 5 held-out points** (including a **32,020-token full-context prefill** on `gemma4:26b` whose peak transient spike was only `+0.38 GiB` above load-time allocation, well inside the `1.50 GiB` reserve + `2.0 GiB` tight margin) fall between **`-5.5%` and `+9.4%`**, meeting the `<= 10%` exit criterion out of sample.
@@ -198,7 +200,7 @@ class CatalogFile(BaseModel):
 3. Every `models[].name` is unique (after Ollama `:latest` normalization).
 4. Every `public_links[].url` passes `http(s)` URL validation (`S4`).
 
-### 4.2 Initial Curated Catalog Contents (from `~/source/2604`, 2026-12-05)
+### 4.2 Curated Catalog Contents (from `~/source/2604`, refreshed 2026-12-06)
 Excludes embedding models (`nomic-embed-text`, `qwen3-embedding`), OCR-only models (`deepseek-ocr`, `glm-ocr`), translation-only models (`translategemma`), and base non-instruct models (`qwen2.5-coder:1.5b-base`).
 
 #### Tier Presets (`FR-MOD-06`, `MC-02`, `MC-04`)
@@ -210,36 +212,39 @@ Excludes embedding models (`nomic-embed-text`, `qwen3-embedding`), OCR-only mode
 
 *(Budgets `< 15.0 GiB` map to `preset = None`: `smartrss llm models --suggest` prints `"No tier preset for <budget> GiB (< 15.0 GiB); showing models that fit"` and lists fitting models; `make setup` logs an info message and leaves `.env`'s `LLM_CHAT_MODEL` unchanged while still recording `LLM_GPU_BUDGET_GIB`.)*
 
-#### Initial Curated Chat Models (20 Entries)
+#### Curated Chat Models (23 Entries)
 | Model | Family | `size_gib` | `kv_mib_per_1k` (q8_0) | `trained_ctx` | `runtimes` | `thinking_mode` | `status` | `recommended_for_tiers` | `eval_report` |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :---: | :--- |
-| `qwen3.5:35b-a3b-q8_0` | `qwen3.5` | `35.21` | `11` | `262144` | `ollama, llamacpp` | `think_false` | `vetted` | `[96]` | `docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b` |
-| `qwen4:35b-a3b` | `qwen4` | `34.44` | `12` | `1048576` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b` |
-| `qwen3.5:122b` | `qwen3.5` | `75.78` | `13` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `qwen3-coder-next:q4_K_M` | `qwen3` | `48.19` | `13` | `262144` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
-| `glm-4.5-air:106b` | `glm4` | `67.96` | `100` | `131072` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `qwen3.6:35b` | `qwen3.6` | `21.07` | `11` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[32]` | `null` |
-| `gemma4:26b` | `gemma4` | `17.44` | `13` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `qwen3.8:27b-mtp-q4_K_M` | `qwen3.8` | `16.52` | `34` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `flint:40b` | `flint` | `21.29` | `15` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `inkling-2-mini:latest` | `inkling` | `17.02` | `9` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `mistral-small:24b` | `mistral` | `13.35` | `85` | `32768` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
-| `glm-4.7-flash:latest` | `glm4` | `17.71` | `28` | `202752` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `qwen3.5:9b` | `qwen3.5` | `6.10` | `17` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[16]` | `null` |
-| `gemma4:12b` | `gemma4` | `7.47` | `12` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `mimo-v2.6:9b` | `mimo` | `6.10` | `17` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `ornith-1.5:9b` | `ornith` | `6.24` | `17` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
-| `gpt-oss:20b` | `gpt-oss` | `12.85` | `13` | `131072` | `ollama, llamacpp` | `think_low` | `experimental` | `[]` | `null` |
-| `mistral-nemo:12b` | `mistral` | `6.59` | `85` | `131072` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
-| `phi4-mini:latest` | `phi4` | `2.32` | `68` | `131072` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
-| `llama3.2:3b` | `llama3` | `1.88` | `60` | `131072` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
+| `qwen3.5:35b-a3b-q8_0` | `qwen3.5` | `35.21` | `10.62` | `262144` | `ollama, llamacpp` | `think_false` | `vetted` | `[96]` | `docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b` |
+| `qwen4:35b-a3b` | `qwen4` | `34.44` | `11.95` | `1048576` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b` |
+| `qwen3.5:122b` | `qwen3.5` | `75.78` | `12.75` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `qwen3-coder-next:q4_K_M` | `qwen3` | `48.19` | `12.75` | `262144` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
+| `qwen3.6:35b` | `qwen3.6` | `21.07` | `10.62` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[32]` | `null` |
+| `gemma4:26b` | `gemma4` | `17.44` | `13.12` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `qwen3.8:27b-mtp-q4_K_M` | `qwen3.8` | `16.52` | `34.0` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `inkling-2-mini:latest` | `inkling` | `17.02` | `9.5` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `glm-4.7-flash:latest` | `glm4` | `17.71` | `28.09` | `202752` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `qwen3.5:9b` | `qwen3.5` | `6.10` | `17.0` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[16]` | `null` |
+| `gemma4:12b` | `gemma4` | `7.47` | `12.48` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `mimo-v2.6:9b` | `mimo` | `6.10` | `17.0` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `ornith-1.5:9b` | `ornith` | `6.24` | `17.0` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `gpt-oss:20b` | `gpt-oss` | `12.85` | `12.87` | `131072` | `ollama, llamacpp` | `think_low` | `experimental` | `[]` | `null` |
+| `phi4-mini:latest` | `phi4` | `2.32` | `68.0` | `131072` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
+| `llama3.2:3b` | `llama3` | `1.88` | `59.5` | `131072` | `ollama, llamacpp` | `none` | `experimental` | `[]` | `null` |
+| `flint-1.1:40b-a2b` | `flint` | `22.51` | `15.46` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `ornith-1.5:35b` | `ornith` | `21.06` | `10.62` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `ornith-1.5:122b` | `ornith` | `71.48` | `12.75` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
+| `nemotron-3.5-super:120b` | `nemotron` | `83.96` | `4.78` | `262144` | `ollama, llamacpp` | `think_false` *(unconfirmed)* | `experimental` | `[]` | `null` |
+| `laguna-s-2.1:latest` | `laguna` | `89.44` | `102.0` | `262144` | `ollama, llamacpp` | `think_false` *(unconfirmed)* | `experimental` | `[]` | `null` |
+| `minimax-m2.7:230b` | `minimax` | `94.94` | `131.75` | `196608` | `ollama, llamacpp` | `always_on` *(unconfirmed)* | `experimental` | `[]` | `null` |
+| `qwen3.5:4b` | `qwen3.5` | `3.10` | `17.0` | `262144` | `ollama, llamacpp` | `think_false` | `experimental` | `[]` | `null` |
 
-*(Public informational links on `qwen3.5:35b-a3b-q8_0` and `qwen4:35b-a3b` link to Vectara Hallucination Leaderboard and Artificial Analysis coverage per investigation §5.1, strictly marked informational.)*
+*(Public informational links on `qwen3.5:35b-a3b-q8_0` and `qwen4:35b-a3b` link to Vectara Hallucination Leaderboard and Artificial Analysis coverage per investigation §5.1, strictly marked informational. Catalog refreshed 2026-12-06 from `~/source/2604`: removed `glm-4.5-air:106b`, `flint:40b`, `mistral-small:24b`, `mistral-nemo:12b`; added 7 entries above.)*
 
 ### 4.3 Generator Script (`scripts/sync_model_catalog.py`)
-- **CLI**: `uv run --directory backend python ../scripts/sync_model_catalog.py [--source-dir ~/source/2604] [--catalog backend/src/smartrss/llm/catalog.yaml] [--check]`
+- **CLI**: `uv run --directory backend python ../scripts/sync_model_catalog.py [--source-dir ~/source/2604] [--catalog backend/src/smartrss/llm/catalog.yaml] [--add <model>] [--remove <model>] [--check]`
 - **Behavior**:
-  1. Reads `<source-dir>/model_meta.json` and `<source-dir>/model_tiers.tsv` plus the existing `catalog.yaml` (for hand-curated fields and curated model list; `--add <model>` appends a new `2604` model with `status: experimental`).
+  1. Reads `<source-dir>/model_meta.json` and `<source-dir>/model_tiers.tsv` plus the existing `catalog.yaml` (for hand-curated fields and curated model list; `--add <model>` appends a new `2604` model with `status: experimental`; `--remove <model>` removes an entry unless absent or referenced by a tier preset).
   2. Recomputes `size_gib = round(meta["bytes"] / 2**30, 2)` and `kv_mib_per_1k` via the ported pure `compute_kv_mib_per_1k_from_gguf(arch, kv_dict, elem_bytes=34/32)` function in `smartrss/domain/llm_catalog.py` (which also handles unvetted `/api/show` `model_info` at runtime).
   3. **Loud failure rules (`FR-MOD-01`)**: exits non-zero with an itemized error list if ANY catalog entry:
      - is missing from `model_meta.json` or `model_tiers.tsv`;

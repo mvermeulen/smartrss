@@ -78,7 +78,7 @@ def test_1k_t01_catalog_schema_presets_and_invariants(tmp_path: Path) -> None:
     load_catalog.cache_clear()
     catalog = load_catalog()
     assert catalog.schema_version == 1
-    assert len(catalog.models) == 20
+    assert len(catalog.models) == 23
     assert {p.tier_gib for p in catalog.presets} == {16, 32, 96}
 
     # Verify every tier preset fits its range floor (15.0 / 30.0 / 90.0 GiB, MC-02)
@@ -308,6 +308,37 @@ def test_1k_t02_sync_model_catalog_happy_and_loud_failures(tmp_path: Path) -> No
     # --check passes after sync
     assert sync_mod.main(["--source-dir", str(src_dir), "--catalog", str(cat_path), "--check"]) == 0
 
+    # Output written by sync_model_catalog.py remains parseable by stdlib preset reader (1k-T13)
+    render_mod = _load_script_module(
+        "render_env_sync_check", REPO_ROOT / "scripts" / "_render_env.py"
+    )
+    assert set(render_mod.load_catalog_presets_stdlib(cat_path).keys()) == {16, 32, 96}
+
+    # --remove refuses preset models and absent models, and cleanly removes experimental models
+    _, rem_preset_errs = sync_mod.sync_catalog_data(
+        source_dir=src_dir, catalog_path=cat_path, remove_models=["qwen3.5:9b"]
+    )
+    assert any("tier preset" in e for e in rem_preset_errs)
+    _, rem_absent_errs = sync_mod.sync_catalog_data(
+        source_dir=src_dir, catalog_path=cat_path, remove_models=["not-in-catalog:1b"]
+    )
+    assert any("not present in catalog" in e for e in rem_absent_errs)
+    assert (
+        sync_mod.main(
+            [
+                "--source-dir",
+                str(src_dir),
+                "--catalog",
+                str(cat_path),
+                "--remove",
+                "llama3.2:3b",
+            ]
+        )
+        == 0
+    )
+    assert "llama3.2:3b" not in {m.name for m in load_catalog_from_path(cat_path).models}
+    assert sync_mod.main(["--source-dir", str(src_dir), "--catalog", str(cat_path), "--check"]) == 0
+
     # Loud failure 1: missing bytes (0)
     bad_meta_dir = tmp_path / "bad_bytes"
     shutil.copytree(src_dir, bad_meta_dir)
@@ -362,6 +393,11 @@ def test_1k_t03_fit_formula_xl3_accuracy_and_sysfs_detection(tmp_path: Path) -> 
     # Isolated measurements from design §3.3 (embed=0, transcriber=0).
     # Compare estimate_model_fit(..., embed_gib=0, transcriber_gib=0) vs measured
     # Ollama GPU VRAM + 1.5 GiB headroom.
+    # mistral-small:24b was removed from catalog.yaml in the 2026-12-06 refresh, so its
+    # historical X-L3 calibration parameters are kept inline rather than looked up in catalog.
+    historical_removed_specs: dict[str, tuple[float, float, int]] = {
+        "mistral-small:24b": (13.35, 85.0, 32768),
+    }
     xl3_points: list[tuple[str, int, float]] = [
         # 8 calibration points
         ("qwen3.5:35b-a3b-q8_0", 8192, 36.6),
@@ -380,11 +416,19 @@ def test_1k_t03_fit_formula_xl3_accuracy_and_sysfs_detection(tmp_path: Path) -> 
         ("gpt-oss:20b", 8192, 14.2),
     ]
     for model_name, num_ctx, measured_gpu_gib in xl3_points:
-        entry = by_name[model_name]
+        if model_name in by_name:
+            entry = by_name[model_name]
+            size_gib, kv_mib, trained_ctx = (
+                entry.size_gib,
+                entry.kv_mib_per_1k,
+                entry.trained_ctx,
+            )
+        else:
+            size_gib, kv_mib, trained_ctx = historical_removed_specs[model_name]
         fit = estimate_model_fit(
-            size_gib=entry.size_gib,
-            kv_mib_per_1k=entry.kv_mib_per_1k,
-            trained_ctx=entry.trained_ctx,
+            size_gib=size_gib,
+            kv_mib_per_1k=kv_mib,
+            trained_ctx=trained_ctx,
             num_ctx=num_ctx,
             gpu_budget_gib=160.0,
             kv_cache_type="q8_0",

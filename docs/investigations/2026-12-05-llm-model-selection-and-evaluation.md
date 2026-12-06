@@ -90,6 +90,8 @@ The UI shows three states: fits, tight, or doesn't fit. "Doesn't fit" can't be s
 | 32 GiB (64 GB APU) | `qwen3.6:35b` (21.1 GiB, Q4) | `qwen3.8:27b-mtp-q4_K_M` (16.5), `gemma4:26b` (17.4), `flint:40b` (21.3), `inkling-2-mini` (17.0) |
 | 16 GiB | `qwen3.5:9b` (6.1) | `gemma4:12b` (7.5), `mimo-v2.6:9b` (6.1), `ornith-1.5:9b` (6.2), `gpt-oss:20b` (12.8, tight) |
 
+> **Amendment (2026-12-06):** Following the 2026-12-06 `~/source/2604` model list refresh, the 32 GiB candidate `flint:40b` is replaced by `flint-1.1:40b-a2b` (Flint 1.1, released 2026-12-02; 22.5 GiB), and `ornith-1.5:35b` (21.1 GiB) is added as a 32 GiB candidate. (`ornith-1.5:122b`, `nemotron-3.5-super:120b`, `laguna-s-2.1:latest`, `minimax-m2.7:230b`, and `qwen3.5:4b` were also added to `catalog.yaml`; `glm-4.5-air:106b`, `flint:40b`, `mistral-small:24b`, and `mistral-nemo:12b` were removed. Tier presets are unchanged pending `1l`.)
+
 ### 4.2 Context length (R4)
 
 - **What it buys:**
