@@ -1,6 +1,6 @@
 # 0008: Opt-In CPU Evaluation Classifier Container Profile (`eval-hhem`)
 
-- **Status**: Proposed *(Milestone `1l`, drafted 2026-12-06)*
+- **Status**: Accepted (2026-12-06, by project owner, with the `1l` design approval)
 - **Date**: 2026-12-06
 
 ## Context

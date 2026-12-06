@@ -1,10 +1,10 @@
 # Component Design — Milestone `1l`: Model Evaluation
 
-> **Status:** In Design Review *(drafted 2026-12-06 on `milestone/1l`; updated 2026-12-06 addressing design review findings `ME-01`–`ME-19` & owner decisions)*
+> **Status:** **Approved** *(2026-12-06, by project owner; design review [Verified](../reviews/2026-12-06-1l-design-review.md) — `ME-01`–`ME-19` and follow-ups `ME-01-F1`, `ME-02-F1`, `ME-02-F2`, `ME-06-F1` resolved over 2 passes; owner decisions recorded in §11)* *(drafted 2026-12-06 on `milestone/1l`)*
 > **Requirements Covered:** `FR-EVAL-01`–`FR-EVAL-06`, `NFR-OPS-04`, `NFR-SEC-06` ([docs/requirements.md](../requirements.md) §4.10, §5, §6)
 > **Background & Approved Decisions:** [docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md](../investigations/2026-12-05-llm-model-selection-and-evaluation.md) (§5.2, §6, §8.1 `X-L0`, §10.2–§10.4)
 > **Dependencies:** Builds on Milestone `1g` ([`1g-feedback-and-evaluation.md`](1g-feedback-and-evaluation.md)), Milestone `1h` ([`1h-digests-newsletters-and-podcasts.md`](1h-digests-newsletters-and-podcasts.md)), Milestone `1i` ([`1i-podcast-audio-and-transcripts.md`](1i-podcast-audio-and-transcripts.md)), and Milestone `1k` ([`1k-model-catalog-and-settings.md`](1k-model-catalog-and-settings.md))
-> **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](../decisions/0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), [ADR 0008](../decisions/0008-opt-in-eval-classifier-profile.md) *(Proposed)*
+> **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](../decisions/0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), [ADR 0008](../decisions/0008-opt-in-eval-classifier-profile.md) *(Accepted)*
 
 ---
 

@@ -3,7 +3,7 @@
 - **Date**: 2026-12-06
 - **Scope**: [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md), status `In Design Review`, on `milestone/1l` at `16042d8`. Checked against `requirements.md` §4.10 (`FR-EVAL-01`–`06`), `NFR-OPS-04`, `NFR-SEC-06`, the [model selection investigation](../investigations/2026-12-05-llm-model-selection-and-evaluation.md) §6, the `1g` and `1k` designs, ADRs `0001`–`0006`, and [`review-checklist.md`](../review-checklist.md). Code claims were checked against `main` at `2835277`.
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-06) — awaiting verification (pass-1 follow-ups addressed)
+- **Status**: Verified (2026-12-06) — 19 of 19 resolved plus follow-ups `ME-01-F1`, `ME-02-F1`, `ME-02-F2`, `ME-06-F1` (2 passes); owner decisions recorded; `1l` design **Approved** by project owner 2026-12-06
 
 ## Review outcome
 
@@ -311,3 +311,23 @@ Addressed all 4 pass-1 verification follow-ups (`ME-01-F1`, `ME-02-F1`, `ME-02-F
 - **`ME-02-F2`** — Fixed. Updated `1l-model-evaluation.md` §6.5 (`GET .../next` and `POST .../votes`) and `1l-T10` to require `baseline.is_current = TRUE` on the pinned `shadow.baseline_enrichment_id` row in both endpoints — excluding replaced baselines into `stale_pairs_count` on `GET .../next`, and rejecting an item re-enriched between `GET` and `POST` with `409 pair_changed` (keeping §6.4, §6.5, `1l-T10`, and `ME-03`'s feedback snapshot consistent).
 - **`ME-06-F1`** — Fixed. Updated `1l-model-evaluation.md` §6.3 item 4 and `1l-T09` to use the real `LLMAdapter` exception classes (`LLMUnavailableError`, `LLMModelNotFoundError`, `LLMClientError`, `LLMConfigOverflowError`, `LLMContextLengthError`, `LLMContextTruncatedError`, `EnrichmentParseError`) and enforce bounded retries: on `LLMUnavailableError`, probe `check_llm_health(force=True, model=active_prod_model)`; if the runtime is reachable (candidate timed out/hung while runtime stayed alive), immediately count it as a candidate failure (`consecutive_failures += 1`, auto-pausing at `5` without tripping production `chat_breaker`); if the runtime itself is unreachable, release with `run_after = now() + 60s` without incrementing `consecutive_failures`, capped durably at `MAX_SHADOW_OUTAGE_RELEASES = 3` (`job.payload["outage_releases"]`) before failing the attempt.
 - **Note (`1l-T03`)** — Aligned `1l-T03` with §5.2: `HhemClient` batches `<= 32` pairs per HTTP request and `eval-hhem` `/score` rejects `> 64` pairs.
+
+## Verification pass 2 (2026-12-06)
+
+Verifier: Claude Code (Opus 5.5), on `milestone/1l` at `c0086ef`. The change since pass 1 is documentation only (design, this review, `docs/README.md`).
+
+**`make check`**: exit 0. Backend 535 passed, 10 deselected, 89.96%; all critical modules at or above 90%. Scripts 32 passed, 94.87%. Frontend 111 passed in 14 files, all coverage gates passed. Same counts as pass 1.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `ME-01-F1` | ✅ | §4.2 item 6: in cooperative mode the runner re-reads the effective configuration after each slot acquisition and stops with `abort_reason = "active_config_changed"` (exit 75) before calling the old model. `load_effective_llm_config` exists (`worker/llm_slot.py:230`). Case added to `1l-T07`. |
+| `ME-02-F1` | ✅ | NULL-safe equality is stated in all three places: enqueue eligibility (§6.3 item 2), the pre-LLM check (§6.3 item 4) and both endpoints (§6.5). `1l-T09` and `1l-T10` add a feed with `feed_instructions_hash IS NULL` and a row with `prompt_config_id IS NULL`. |
+| `ME-02-F2` | ✅ | `GET …/next` and `POST …/votes` both require the pinned baseline to be `is_current = TRUE`; a replaced baseline is counted in `stale_pairs_count` or returns `409 pair_changed`. §6.4, §6.5 and `1l-T10` now agree. |
+| `ME-06-F1` | ✅ | §6.3 item 4: on `LLMUnavailableError` the stage probes the runtime. Reachable means a candidate failure (attempt consumed, counter incremented, pause at 5). Unreachable means a release, capped at 3 per job by a counter in the job payload, then the attempt fails. Every shadow job is therefore bounded. The class names match `llm/adapter.py`, and `check_llm_health(force=, model=)` and the `"unreachable"` status exist (`llm/adapter.py:1167`, `:210`). Cases added to `1l-T09`. |
+| Note (`1l-T03`) | ✅ | Test row now says the client batches at most 32 pairs and the server rejects more than 64. |
+
+All 19 findings and all 4 follow-ups are resolved. No new follow-ups. No residual risks need owner acceptance beyond the limits the design already states (blindness on already-read items, `ME-11`).
+
+**Result:** **Verified.**
+
+**Owner decision (2026-12-06):** the project owner approved the `1l` component design. ADR 0008, which the design depends on, is recorded as `Accepted` with it. Implementation may begin on `milestone/1l`.
