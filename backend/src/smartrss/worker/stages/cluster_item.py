@@ -573,7 +573,7 @@ async def run_cluster_item(
     """Execute one cluster_item job: read -> lock-free embed/confirm -> atomic write (1e §6.3)."""
     from smartrss.worker.llm_slot import (
         LLMCircuitBreaker,
-        load_effective_model,
+        load_effective_llm_config,
         record_worker_llm_outage,
     )
 
@@ -853,7 +853,11 @@ async def run_cluster_item(
                                 if rep_item_id is not None
                                 else None
                             )
-                            chat_model = await load_effective_model(rep_session, cfg)
+                            eff_llm_cfg = await load_effective_llm_config(
+                                rep_session,
+                                cfg,
+                                server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+                            )
                         if rep_item is not None:
                             try:
                                 confirm_res = await llm_adapter.confirm_same_story(
@@ -869,7 +873,9 @@ async def run_cluster_item(
                                         rep_item.raw_summary,
                                         extraction_status=rep_item.extraction_status,
                                     ),
-                                    model=chat_model,
+                                    model=eff_llm_cfg.chat_model,
+                                    num_ctx=eff_llm_cfg.num_ctx,
+                                    thinking_mode=eff_llm_cfg.thinking_mode,
                                 )
                             except (
                                 LLMUnconfiguredError,

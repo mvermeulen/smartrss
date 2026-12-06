@@ -45,7 +45,7 @@ from smartrss.worker.llm_slot import (
     LLM_JOB_TYPES,
     LLMCircuitBreaker,
     LLMSlotOnceResult,
-    load_effective_model,
+    load_effective_llm_config,
     run_llm_daemon_loop,
     run_llm_once_slot,
 )
@@ -917,13 +917,18 @@ async def run_worker_daemon(
     owns_adapter = llm_adapter is None
     active_adapter = llm_adapter or LLMAdapter(cfg)
     effective_model = cfg.llm_chat_model
+    effective_num_ctx = cfg.llm_num_ctx
     if not startup_schema.is_behind:
         try:
             async with session_factory() as session:
-                effective_model = await load_effective_model(session, cfg)
+                eff_llm_cfg = await load_effective_llm_config(session, cfg)
+                effective_model = eff_llm_cfg.chat_model
+                effective_num_ctx = eff_llm_cfg.num_ctx
         except Exception as exc:
             logger.debug("Using default LLM_CHAT_MODEL for startup health check: %s", exc)
-    startup_health = await active_adapter.check_llm_health(force=True, model=effective_model)
+    startup_health = await active_adapter.check_llm_health(
+        force=True, model=effective_model, num_ctx=effective_num_ctx
+    )
     logger.info(
         "llm_startup_health",
         extra={

@@ -146,6 +146,7 @@ class ScriptedClusterAdapter(FakeLLMAdapter):
         excerpt_b: str,
         model: str | None = None,
         nonce: str | None = None,
+        **_kwargs: Any,
     ) -> BorderlineConfirmResult:
         self.confirm_calls.append((title_a, title_b))
         if self._confirm_fn is not None:
@@ -172,7 +173,9 @@ class ScriptedClusterAdapter(FakeLLMAdapter):
             return res
         return await super().check_embed_health(force=force, model=model)
 
-    async def check_llm_health(self, *, force: bool = False, model: str | None = None) -> Any:
+    async def check_llm_health(
+        self, *, force: bool = False, model: str | None = None, **_kwargs: Any
+    ) -> Any:
         if self._chat_health_fn is not None:
             res = self._chat_health_fn(force, model)
             if asyncio.iscoroutine(res):

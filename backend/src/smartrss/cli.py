@@ -57,6 +57,18 @@ from smartrss.domain.evaluation import (
     EvalReport,
     format_digest_eval_summary_table,
 )
+from smartrss.domain.llm_catalog import (
+    DEFAULT_UNKNOWN_KV_MIB_PER_1K,
+    GPU_TIER_MIN_GIB,
+    compute_coresident_vram_gib,
+    estimate_model_fit,
+    load_catalog,
+    match_catalog_entry,
+)
+from smartrss.domain.llm_config import (
+    detect_gpu_budget_gib,
+    resolve_effective_llm_config,
+)
 from smartrss.domain.sync_merge import compute_online_lww_timestamp, parse_field_timestamp
 from smartrss.feedback.service import record_audio_policy_audit
 from smartrss.feeds.discovery import FeedDiscoveryUnreachableError, discover_feeds
@@ -75,13 +87,20 @@ from smartrss.feeds.service import (
 )
 from smartrss.jobs.queue import DEFAULT_ENRICH_MAX_ATTEMPTS, enqueue_or_mark_rerun
 from smartrss.llm.adapter import LLMAdapter
+from smartrss.llm.config_service import (
+    LLMConfigError,
+    apply_llm_config_change,
+    discover_models,
+    get_llm_config_state,
+    revert_llm_config_change,
+)
 from smartrss.llm.prompts import ensure_default_prompts
 from smartrss.llm.scheduling import validate_cron_expression, validate_timezone_name
 from smartrss.logging import configure_logging
 from smartrss.search.fts import reindex_all_items
 from smartrss.security.auth import create_pairing_code, revoke_device
 from smartrss.security.safe_http import SafeHttpClient, SSRFPolicy
-from smartrss.worker.llm_slot import load_effective_model
+from smartrss.worker.llm_slot import load_effective_llm_config
 from smartrss.worker.runner import run_worker_daemon, run_worker_once
 from smartrss.worker.stages.cluster_item import backfill_unclustered_items, re_embed_items
 from smartrss.worker.stages.enrich_item import backfill_unenriched_items
@@ -96,7 +115,11 @@ settings_app = typer.Typer(help="Database app_settings commands", no_args_is_hel
 db_app = typer.Typer(help="Database migration and operational commands", no_args_is_help=True)
 search_app = typer.Typer(help="Full-text search index commands", no_args_is_help=True)
 feeds_app = typer.Typer(help="Headless feed management commands", no_args_is_help=True)
-llm_app = typer.Typer(help="Local LLM health and backfill commands", no_args_is_help=True)
+llm_app = typer.Typer(
+    help="Local LLM catalog, config, health and backfill commands", no_args_is_help=True
+)
+llm_config_app = typer.Typer(help="Effective LLM model and context commands", no_args_is_help=True)
+llm_app.add_typer(llm_config_app, name="config")
 cluster_app = typer.Typer(help="Story clustering and embedding commands", no_args_is_help=True)
 research_app = typer.Typer(help="Mini-research and PDF commands", no_args_is_help=True)
 eval_app = typer.Typer(help="Offline relevance evaluation commands", no_args_is_help=True)
@@ -493,20 +516,10 @@ def settings_set(
                 row_after = await update_app_setting(session, key=key, value=parsed_val)
                 paused_now = (not was_paused) and bool(row_after.llm_paused)
                 if paused_now:
-                    models_to_unload.append(cfg.llm_chat_model)
-                    overrides = (
-                        (
-                            await session.execute(
-                                sa.select(PromptConfig.model_override).where(
-                                    PromptConfig.is_active.is_(True),
-                                    PromptConfig.model_override.is_not(None),
-                                )
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
-                    models_to_unload.extend(overrides)
+                    eff_llm = resolve_effective_llm_config(row_after, cfg)
+                    models_to_unload.append(eff_llm.chat_model)
+                    if cfg.llm_chat_model.strip() != eff_llm.chat_model:
+                        models_to_unload.append(cfg.llm_chat_model)
                 await session.commit()
             typer.echo(f"Updated {key}={parsed_val}")
             if paused_now:
@@ -1459,23 +1472,50 @@ def llm_health_cmd(
     cfg = get_settings()
 
     async def _run() -> dict[str, object]:
-        # H-01-F2: resolve the effective model (including active prompt model_override) best-effort
-        # so CLI matches /system/health & worker probes while still working before db migrate.
-        effective_model = cfg.llm_chat_model
+        app_settings_row: AppSettings | None = None
         try:
             engine = build_engine(cfg.database_url)
             factory = build_sessionmaker(engine)
             try:
                 async with factory() as session:
-                    effective_model = await load_effective_model(session, cfg)
+                    app_settings_row = await session.get(AppSettings, 1)
             finally:
                 await engine.dispose()
         except Exception:
-            effective_model = cfg.llm_chat_model
+            app_settings_row = None
 
+        eff_cfg = resolve_effective_llm_config(app_settings_row, cfg)
         async with LLMAdapter(cfg) as adapter:
-            st = await adapter.check_llm_health(force=True, model=effective_model)
+            st = await adapter.check_llm_health(
+                force=True,
+                model=eff_cfg.chat_model,
+                num_ctx=eff_cfg.num_ctx,
+            )
             emb = await adapter.check_embed_health(force=True)
+
+        catalog = load_catalog()
+        eff_cfg = resolve_effective_llm_config(
+            app_settings_row, cfg, catalog=catalog, server_n_ctx=st.server_n_ctx
+        )
+        gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(cfg)
+        embed_gib, transcriber_gib = compute_coresident_vram_gib(cfg, app_settings_row)
+        cat_entry, _ = match_catalog_entry(eff_cfg.chat_model, catalog=catalog)
+        fit = estimate_model_fit(
+            size_gib=cat_entry.size_gib if cat_entry is not None else None,
+            kv_mib_per_1k=(
+                cat_entry.kv_mib_per_1k if cat_entry is not None else DEFAULT_UNKNOWN_KV_MIB_PER_1K
+            ),
+            trained_ctx=(cat_entry.trained_ctx if cat_entry is not None else cfg.llm_max_num_ctx),
+            num_ctx=eff_cfg.num_ctx,
+            gpu_budget_gib=gpu_budget_gib,
+            kv_cache_type=cfg.llm_kv_cache_type,
+            embed_gib=embed_gib,
+            transcriber_gib=transcriber_gib,
+            max_num_ctx_ceiling=cfg.llm_max_num_ctx,
+            server_n_ctx=st.server_n_ctx if cfg.llm_runtime == "llamacpp" else None,
+            runtime=cfg.llm_runtime,
+        )
+        combined_warnings = list(dict.fromkeys([*st.warnings, *eff_cfg.warnings]))
         return {
             "configured": st.configured,
             "runtime": st.runtime,
@@ -1483,9 +1523,16 @@ def llm_health_cmd(
             "status": st.status,
             "available_models_count": st.available_models_count,
             "server_n_ctx": st.server_n_ctx,
+            "effective_num_ctx": eff_cfg.num_ctx,
+            "chat_model_source": eff_cfg.chat_model_source,
+            "num_ctx_source": eff_cfg.num_ctx_source,
+            "gpu_budget_gib": gpu_budget_gib,
+            "gpu_budget_source": gpu_budget_source,
+            "fit_status": fit.fit_status,
+            "estimated_memory_gib": fit.estimated_memory_gib,
             "checked_at": st.checked_at.isoformat(),
             "error": st.error,
-            "warnings": st.warnings,
+            "warnings": combined_warnings,
             "embedding": {
                 "configured": emb.configured,
                 "enabled": emb.enabled,
@@ -1504,9 +1551,17 @@ def llm_health_cmd(
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
+        budget_str = (
+            f"{payload['gpu_budget_gib']} GiB ({payload['gpu_budget_source']})"
+            if payload["gpu_budget_gib"] is not None
+            else f"unconfigured ({payload['gpu_budget_source']})"
+        )
         typer.echo(
             f"status={payload['status']} runtime={payload['runtime']} "
-            f"model={payload['model_name']} available_models={payload['available_models_count']}"
+            f"model={payload['model_name']} ({payload['chat_model_source']}) "
+            f"num_ctx={payload['effective_num_ctx']} ({payload['num_ctx_source']}) "
+            f"gpu_budget={budget_str} fit={payload['fit_status']} "
+            f"available_models={payload['available_models_count']}"
             + (f" server_n_ctx={payload['server_n_ctx']}" if payload["server_n_ctx"] else "")
             + (f" error={payload['error']}" if payload["error"] else "")
         )
@@ -1535,6 +1590,376 @@ def llm_health_cmd(
     )
     if payload["status"] != "ok" or embed_unhealthy:
         raise typer.Exit(code=1)
+
+
+@llm_app.command("models")
+def llm_models_cmd(
+    suggest: bool = typer.Option(
+        False, "--suggest", help="Print GPU tier recommendation and pull hint if missing"
+    ),
+    num_ctx: int | None = typer.Option(
+        None, "--num-ctx", help="Evaluate GPU fit at this context length"
+    ),
+    gpu_budget: float | None = typer.Option(
+        None, "--gpu-budget", min=4.0, max=512.0, help="Override GPU memory budget in GiB"
+    ),
+    all_catalog: bool = typer.Option(
+        False, "--all-catalog", help="Include non-installed catalog models"
+    ),
+    all_variants: bool = typer.Option(
+        False, "--all-variants", help="Show all -ctx*k variants without collapsing siblings"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON to stdout"),
+) -> None:
+    """List installed chat models with GPU fit estimates and optional tier suggestion (1k §9.3)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with LLMAdapter(cfg) as adapter, factory() as session:
+                payload = await discover_models(
+                    session,
+                    adapter,
+                    cfg,
+                    include_catalog=all_catalog or suggest,
+                    num_ctx=num_ctx,
+                    refresh=True,
+                    collapse_ctx_variants=not all_variants,
+                    gpu_budget_override=gpu_budget,
+                )
+        finally:
+            await engine.dispose()
+
+        preset = payload.recommended_preset
+        return {
+            "runtime": payload.runtime,
+            "runtime_status": payload.runtime_status,
+            "runtime_error": payload.runtime_error,
+            "server_n_ctx": payload.server_n_ctx,
+            "eval_num_ctx": payload.eval_num_ctx,
+            "gpu_budget_gib": payload.gpu_budget_gib,
+            "gpu_budget_source": payload.gpu_budget_source,
+            "gpu_tier_gib": payload.gpu_tier_gib,
+            "collapsed_variants_count": payload.collapsed_variants_count,
+            "effective_config": {
+                "chat_model": payload.effective_config.chat_model,
+                "chat_model_source": payload.effective_config.chat_model_source,
+                "num_ctx": payload.effective_config.num_ctx,
+                "num_ctx_source": payload.effective_config.num_ctx_source,
+            },
+            "recommended_preset": (
+                {
+                    "tier_gib": preset.tier_gib,
+                    "min_budget_gib": preset.min_budget_gib,
+                    "label": preset.label,
+                    "recommended_model": preset.recommended_model,
+                    "recommended_num_ctx": preset.recommended_num_ctx,
+                    "provisional": preset.provisional,
+                    "installed": payload.recommended_preset_installed,
+                    "notes": preset.notes,
+                }
+                if preset is not None
+                else None
+            ),
+            "models": [
+                {
+                    "name": m.name,
+                    "installed": m.installed,
+                    "is_active": m.is_active,
+                    "status": m.status,
+                    "size_gib": m.size_gib,
+                    "kv_mib_per_1k": m.kv_mib_per_1k,
+                    "kv_estimated": m.kv_estimated,
+                    "trained_ctx": m.trained_ctx,
+                    "fit_status": m.fit.fit_status,
+                    "estimated_memory_gib": m.fit.estimated_memory_gib,
+                    "margin_gib": m.fit.margin_gib,
+                    "max_fitting_num_ctx": m.fit.max_fitting_num_ctx,
+                    "effective_max_num_ctx": m.fit.effective_max_num_ctx,
+                }
+                for m in payload.models
+            ],
+        }
+
+    try:
+        data = asyncio.run(_run())
+    except LLMConfigError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+        return
+
+    budget_val = data["gpu_budget_gib"]
+    budget_src = data["gpu_budget_source"]
+    typer.echo(
+        f"Runtime: {data['runtime']} ({data['runtime_status']}) | "
+        f"Eval ctx: {data['eval_num_ctx']} | "
+        f"GPU budget: {budget_val if budget_val is not None else 'unconfigured'} "
+        f"({budget_src})"
+    )
+    if suggest:
+        preset_dict = data["recommended_preset"]
+        if isinstance(preset_dict, dict):
+            prov = " [PROVISIONAL: APU-calibrated]" if preset_dict["provisional"] else ""
+            inst = "installed" if preset_dict["installed"] else "not installed"
+            typer.echo(
+                f"Suggested preset (tier {preset_dict['tier_gib']} GiB){prov}: "
+                f"{preset_dict['recommended_model']} @ "
+                f"{preset_dict['recommended_num_ctx']} ctx ({inst})"
+            )
+            if not preset_dict["installed"] and data["runtime"] == "ollama":
+                typer.echo(f"  Install on host: ollama pull {preset_dict['recommended_model']}")
+        elif isinstance(budget_val, (int, float)) and budget_val < GPU_TIER_MIN_GIB[16]:
+            typer.echo(
+                f"No tier preset for {budget_val} GiB (< {GPU_TIER_MIN_GIB[16]} GiB); "
+                "showing models that fit"
+            )
+        else:
+            typer.echo("GPU budget unconfigured; pass --gpu-budget <GiB> or set LLM_GPU_BUDGET_GIB")
+
+    models_list = data["models"]
+    assert isinstance(models_list, list)
+    if not models_list:
+        typer.echo("No models found.")
+        return
+
+    typer.echo(
+        f"{'':2s} {'Model':34s} {'Status':12s} {'Weights':8s} {'KV/1K':7s} "
+        f"{'Est.Mem':8s} {'Fit':12s} {'MaxCtx':8s}"
+    )
+    for row in models_list:
+        if not isinstance(row, dict):
+            continue
+        if suggest and not all_catalog and not row["installed"] and row["fit_status"] != "fits":
+            continue
+        mark = "*" if row["is_active"] else (" " if row["installed"] else "-")
+        wt = f"{row['size_gib']:.2f}G" if row["size_gib"] is not None else "n/a"
+        kv_s = f"{row['kv_mib_per_1k']:.1f}M" + ("~" if row["kv_estimated"] else "")
+        est = (
+            f"{row['estimated_memory_gib']:.2f}G"
+            if row["estimated_memory_gib"] is not None
+            else "unknown"
+        )
+        max_ctx_val = row["effective_max_num_ctx"]
+        typer.echo(
+            f"{mark:2s} {str(row['name'])[:34]:34s} {str(row['status']):12s} "
+            f"{wt:8s} {kv_s:7s} {est:8s} {str(row['fit_status']):12s} {max_ctx_val!s:8s}"
+        )
+
+
+@llm_config_app.command("get")
+def llm_config_get_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON to stdout"),
+) -> None:
+    """Show effective Level-1 + Level-2 LLM settings, scaled prompt budgets, and revert target."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with LLMAdapter(cfg) as adapter, factory() as session:
+                state = await get_llm_config_state(session, adapter, cfg, audit_limit=10)
+        finally:
+            await engine.dispose()
+        return {
+            "runtime": state.runtime,
+            "chat_model": state.effective_config.chat_model,
+            "chat_model_source": state.effective_config.chat_model_source,
+            "num_ctx": state.effective_config.num_ctx,
+            "num_ctx_source": state.effective_config.num_ctx_source,
+            "raw_chat_model": state.raw_chat_model,
+            "raw_num_ctx": state.raw_num_ctx,
+            "gpu_budget_gib": state.gpu_budget_gib,
+            "gpu_budget_source": state.gpu_budget_source,
+            "fit_status": state.fit.fit_status if state.fit is not None else "unknown",
+            "estimated_memory_gib": (
+                state.fit.estimated_memory_gib if state.fit is not None else None
+            ),
+            "prompt_budgets": {
+                "effective_num_ctx": state.prompt_budgets.effective_num_ctx,
+                "max_article_content_tokens": state.prompt_budgets.max_article_content_tokens,
+                "max_research_tokens": state.prompt_budgets.max_research_tokens,
+                "calibration_budget_tokens": state.prompt_budgets.calibration_budget_tokens,
+                "digest_batch_size": state.prompt_budgets.digest_batch_size,
+                "digest_transcript_batch_size": state.prompt_budgets.digest_transcript_batch_size,
+                "digest_max_output_tokens": state.prompt_budgets.digest_max_output_tokens,
+            },
+            "can_revert": state.can_revert,
+            "revert_target": (
+                {
+                    "audit_id": str(state.revert_target.audit_id),
+                    "effective_chat_model": state.revert_target.effective_chat_model,
+                    "effective_num_ctx": state.revert_target.effective_num_ctx,
+                }
+                if state.revert_target is not None
+                else None
+            ),
+            "entries": [e.to_dict() for e in state.entries],
+            "warnings": list(state.effective_config.warnings),
+        }
+
+    data = asyncio.run(_run())
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+        return
+    typer.echo(
+        f"chat_model={data['chat_model']} ({data['chat_model_source']}) | "
+        f"num_ctx={data['num_ctx']} ({data['num_ctx_source']}) | "
+        f"fit={data['fit_status']} ({data['gpu_budget_source']})"
+    )
+    budgets = data["prompt_budgets"]
+    assert isinstance(budgets, dict)
+    typer.echo(
+        f"budgets: article={budgets['max_article_content_tokens']} "
+        f"research={budgets['max_research_tokens']} "
+        f"calibration={budgets['calibration_budget_tokens']} "
+        f"digest_batch={budgets['digest_batch_size']}/{budgets['digest_transcript_batch_size']}"
+    )
+    rt = data["revert_target"]
+    if isinstance(rt, dict):
+        typer.echo(f"revert_target: {rt['effective_chat_model']} @ {rt['effective_num_ctx']}")
+
+
+@llm_config_app.command("set")
+def llm_config_set_cmd(
+    model: str | None = typer.Option(None, "--model", help="Set Level-2 chat model"),
+    num_ctx: int | None = typer.Option(None, "--num-ctx", help="Set Level-2 context length"),
+    reset_model: bool = typer.Option(
+        False, "--reset-model", help="Reset chat_model override to Level-1 .env default"
+    ),
+    reset_num_ctx: bool = typer.Option(
+        False, "--reset-num-ctx", help="Reset num_ctx override to Level-1 .env default"
+    ),
+    confirm_fit: bool = typer.Option(
+        False,
+        "--confirm-fit",
+        help="Confirm tight, unknown, or detected-budget fit warning",
+    ),
+    notes: str = typer.Option("", "--notes", help="Optional audit note (<= 500 chars)"),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON to stdout"),
+) -> None:
+    """Validate and update Level-2 chat_model / num_ctx (FR-MOD-03, NFR-SEC-06)."""
+    if model is not None and reset_model:
+        typer.echo("ERROR: Cannot pass both --model and --reset-model", err=True)
+        raise typer.Exit(code=2)
+    if num_ctx is not None and reset_num_ctx:
+        typer.echo("ERROR: Cannot pass both --num-ctx and --reset-num-ctx", err=True)
+        raise typer.Exit(code=2)
+    set_chat_model = model is not None or reset_model
+    set_num_ctx = num_ctx is not None or reset_num_ctx
+    if not set_chat_model and not set_num_ctx:
+        typer.echo(
+            "ERROR: Specify at least one of --model, --reset-model, --num-ctx, or --reset-num-ctx",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with LLMAdapter(cfg) as adapter, factory() as session:
+                res = await apply_llm_config_change(
+                    session,
+                    adapter,
+                    cfg,
+                    chat_model=None if reset_model else model,
+                    set_chat_model=set_chat_model,
+                    num_ctx=None if reset_num_ctx else num_ctx,
+                    set_num_ctx=set_num_ctx,
+                    confirm_fit=confirm_fit,
+                    actor_type="cli",
+                    notes=notes,
+                )
+        finally:
+            await engine.dispose()
+        return {
+            "changed": res.changed,
+            "chat_model": res.effective_config.chat_model,
+            "chat_model_source": res.effective_config.chat_model_source,
+            "num_ctx": res.effective_config.num_ctx,
+            "num_ctx_source": res.effective_config.num_ctx_source,
+            "fit_status": res.fit.fit_status,
+            "estimated_memory_gib": res.fit.estimated_memory_gib,
+            "gpu_budget_gib": res.fit.gpu_budget_gib,
+            "gpu_budget_source": res.gpu_budget_source,
+            "audit_id": str(res.audit_entry.id) if res.audit_entry is not None else None,
+        }
+
+    try:
+        data = asyncio.run(_run())
+    except LLMConfigError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+    else:
+        typer.echo(
+            f"changed={data['changed']} chat_model={data['chat_model']} "
+            f"num_ctx={data['num_ctx']} fit={data['fit_status']} ({data['gpu_budget_source']})"
+        )
+
+
+@llm_config_app.command("revert")
+def llm_config_revert_cmd(
+    confirm_fit: bool = typer.Option(
+        False,
+        "--confirm-fit",
+        help="Confirm tight, unknown, or detected-budget fit warning",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON to stdout"),
+) -> None:
+    """Revert Level-2 LLM model/context to the previous set/revert audit entry (MC-10)."""
+    cfg = get_settings()
+
+    async def _run() -> dict[str, object]:
+        engine = build_engine(cfg.database_url, strict_sync_guard=cfg.synclog_strict_guard)
+        factory = build_sessionmaker(engine, strict_sync_guard=cfg.synclog_strict_guard)
+        try:
+            async with LLMAdapter(cfg) as adapter, factory() as session:
+                res = await revert_llm_config_change(
+                    session,
+                    adapter,
+                    cfg,
+                    confirm_fit=confirm_fit,
+                    actor_type="cli",
+                )
+        finally:
+            await engine.dispose()
+        return {
+            "changed": res.changed,
+            "chat_model": res.effective_config.chat_model,
+            "chat_model_source": res.effective_config.chat_model_source,
+            "num_ctx": res.effective_config.num_ctx,
+            "num_ctx_source": res.effective_config.num_ctx_source,
+            "fit_status": res.fit.fit_status,
+            "estimated_memory_gib": res.fit.estimated_memory_gib,
+            "gpu_budget_gib": res.fit.gpu_budget_gib,
+            "gpu_budget_source": res.gpu_budget_source,
+            "audit_id": str(res.audit_entry.id) if res.audit_entry is not None else None,
+        }
+
+    try:
+        data = asyncio.run(_run())
+    except LLMConfigError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+    else:
+        typer.echo(
+            f"reverted chat_model={data['chat_model']} "
+            f"num_ctx={data['num_ctx']} fit={data['fit_status']} ({data['gpu_budget_source']})"
+        )
 
 
 @llm_app.command("backfill")
@@ -2013,7 +2438,6 @@ def eval_run_cmd(
     from smartrss.domain.evaluation import EvalDataset, format_eval_summary_table
     from smartrss.feedback.service import export_eval_dataset
     from smartrss.llm.eval_runner import EvalRunner
-    from smartrss.llm.prompts import resolve_effective_model
 
     if (dataset is None) == (not from_db):
         typer.echo("ERROR: Pass exactly one of --dataset <path> or --from-db", err=True)
@@ -2122,7 +2546,8 @@ def eval_run_cmd(
                             usr_tmpl = usr_row.template_text
                             usr_id = usr_row.id
                         if eff_model is None:
-                            eff_model = resolve_effective_model(sys_row, usr_row, cfg)
+                            eff_llm_cfg = await load_effective_llm_config(session, cfg)
+                            eff_model = eff_llm_cfg.chat_model
                         if prof_override is None:
                             ip_row = (
                                 await session.execute(

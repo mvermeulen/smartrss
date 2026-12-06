@@ -224,8 +224,50 @@ export function SystemHealthView({
                 <div className="mt-1 font-mono text-sm font-semibold">
                   {health.llm.runtime} • {health.llm.model_name}
                 </div>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {health.llm.chat_model_source && (
+                    <span
+                      data-testid="health-llm-model-source"
+                      className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      model: {health.llm.chat_model_source}
+                    </span>
+                  )}
+                  {health.llm.effective_num_ctx != null && (
+                    <span
+                      data-testid="health-llm-ctx-source"
+                      className="rounded bg-slate-100 px-1.5 py-0.5 font-mono font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      ctx: {health.llm.effective_num_ctx.toLocaleString()} (
+                      {health.llm.num_ctx_source ?? "default"})
+                    </span>
+                  )}
+                  {health.llm.fit_status && (
+                    <span
+                      data-testid="health-llm-fit-badge"
+                      className={`rounded px-1.5 py-0.5 font-semibold ${
+                        health.llm.fit_status === "fits"
+                          ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/50 dark:text-emerald-200"
+                          : health.llm.fit_status === "tight"
+                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200"
+                            : health.llm.fit_status === "does_not_fit"
+                              ? "bg-rose-100 text-rose-900 dark:bg-rose-900/50 dark:text-rose-200"
+                              : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      }`}
+                    >
+                      {health.llm.fit_status.replace(/_/g, " ")} (
+                      {health.llm.gpu_budget_source ?? "unconfigured"})
+                    </span>
+                  )}
+                </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   Models listed: {health.llm.available_models_count}
+                  {health.llm.gpu_budget_gib != null
+                    ? ` • GPU: ${health.llm.gpu_budget_gib} GiB`
+                    : ""}
+                  {health.llm.estimated_memory_gib != null
+                    ? ` (est. ${health.llm.estimated_memory_gib.toFixed(2)} GiB)`
+                    : ""}
                   {health.llm.server_n_ctx ? ` • server n_ctx: ${health.llm.server_n_ctx}` : ""}
                 </div>
                 {health.llm.unavailable_since && (

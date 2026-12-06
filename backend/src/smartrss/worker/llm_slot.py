@@ -31,6 +31,7 @@ from smartrss.config import Settings, get_settings
 from smartrss.db.models import AppSettings, Item, Job, PromptConfig
 from smartrss.db.schema_version import SchemaVersionChecker
 from smartrss.db.sync_log import execute_synced
+from smartrss.domain.llm_config import EffectiveLLMConfig, resolve_effective_llm_config
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.jobs.queue import (
     DEFAULT_CLUSTER_MAX_ATTEMPTS,
@@ -57,7 +58,6 @@ from smartrss.llm.adapter import (
     LLMUnavailableError,
     LLMUnconfiguredError,
 )
-from smartrss.llm.prompts import resolve_effective_model
 from smartrss.llm.scheduling import (
     EnrichmentGateDecision,
     evaluate_cluster_gate,
@@ -144,6 +144,12 @@ class LLMCircuitBreaker:
         self.last_client_error_item_id = None
         self.last_server_error_item_id = None
 
+    def reset_for_config_change(self) -> None:
+        """Reset probe backoff and 4xx signature when effective LLM config changes (1k-D08)."""
+        self.next_probe_mono = 0.0
+        self.last_client_error_sig = None
+        self.last_client_error_item_id = None
+
     def record_outage(self, *, reason: str, error: str, now_mono: float | None = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
         self.is_open = True
@@ -221,29 +227,19 @@ async def clear_worker_llm_outage(
         await session.commit()
 
 
-async def load_effective_model(
+async def load_effective_llm_config(
     session: AsyncSession,
     settings: Settings | None = None,
-) -> str:
-    """Load active prompts and resolve the single effective enrichment model (H-01-F1)."""
+    *,
+    server_n_ctx: int | None = None,
+) -> EffectiveLLMConfig:
+    """Load AppSettings (id=1) and resolve effective Level-1 + Level-2 LLM config (1k §6.2)."""
     cfg = settings or get_settings()
-    rows = (
-        (
-            await session.execute(
-                sa.select(PromptConfig).where(
-                    PromptConfig.is_active.is_(True),
-                    PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    by_name = {row.name: row for row in rows}
-    return resolve_effective_model(
-        by_name.get("enrichment_system"),
-        by_name.get("enrichment_user"),
+    app_settings = await session.get(AppSettings, 1)
+    return resolve_effective_llm_config(
+        app_settings,
         cfg,
+        server_n_ctx=server_n_ctx,
     )
 
 
@@ -1353,6 +1349,8 @@ async def run_llm_daemon_loop(
     checker = schema_checker or SchemaVersionChecker()
     embed_outage_cleared = cfg.embed_configured
     transcriber_outage_cleared = cfg.transcriber_configured
+    last_seen_llm_config: tuple[str, int] | None = None
+    pending_unload_model: str | None = None
 
     try:
         while not stop.is_set():
@@ -1372,6 +1370,31 @@ async def run_llm_daemon_loop(
                     await clear_worker_transcriber_outage(session_factory)
                     transcriber_outage_cleared = True
 
+                # 0. Detect Level-2 LLM config changes for breaker reset & slot-held unload
+                async with session_factory() as session:
+                    current_eff_cfg = await load_effective_llm_config(
+                        session, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+                    )
+                cur_pair = (current_eff_cfg.chat_model, current_eff_cfg.num_ctx)
+                if last_seen_llm_config is None:
+                    last_seen_llm_config = cur_pair
+                elif last_seen_llm_config != cur_pair:
+                    prev_model, prev_ctx = last_seen_llm_config
+                    logger.info(
+                        "llm_config_changed_detected",
+                        extra={
+                            "prev_model": prev_model,
+                            "new_model": cur_pair[0],
+                            "prev_num_ctx": prev_ctx,
+                            "new_num_ctx": cur_pair[1],
+                        },
+                    )
+                    chat_breaker.reset_for_config_change()
+                    llm_adapter.invalidate_health_cache()
+                    if prev_model != cur_pair[0]:
+                        pending_unload_model = prev_model
+                    last_seen_llm_config = cur_pair
+
                 now_mono = time.monotonic()
 
                 # 1. Independent breaker probes (embed, chat & transcriber never block each other)
@@ -1385,9 +1408,11 @@ async def run_llm_daemon_loop(
                         await record_worker_embed_outage(session_factory, error=err_msg)
 
                 if chat_breaker.is_open and now_mono >= chat_breaker.next_probe_mono:
-                    async with session_factory() as session:
-                        effective_model = await load_effective_model(session, cfg)
-                    c_health = await llm_adapter.check_llm_health(force=True, model=effective_model)
+                    c_health = await llm_adapter.check_llm_health(
+                        force=True,
+                        model=current_eff_cfg.chat_model,
+                        num_ctx=current_eff_cfg.num_ctx,
+                    )
                     if c_health.status == "ok":
                         chat_breaker.enter_half_open()
                     else:
@@ -1466,6 +1491,12 @@ async def run_llm_daemon_loop(
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
                         continue
+
+                    if pending_unload_model is not None:
+                        # Safe slot-held unload BEFORE claiming/running on the new model (MC-05)
+                        to_unload = pending_unload_model
+                        pending_unload_model = None
+                        await llm_adapter.unload_models([to_unload])
 
                     async with session_factory() as session:
                         job = await claim_next_job(
@@ -1773,8 +1804,12 @@ async def run_llm_once_slot(
 
         if "chat_outage" in present and not chat_health_verified:
             async with session_factory() as session:
-                eff_chat_model = await load_effective_model(session, cfg)
-            c_health = await llm_adapter.check_llm_health(force=True, model=eff_chat_model)
+                eff_cfg = await load_effective_llm_config(
+                    session, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+                )
+            c_health = await llm_adapter.check_llm_health(
+                force=True, model=eff_cfg.chat_model, num_ctx=eff_cfg.num_ctx
+            )
             if c_health.status == "ok":
                 chat_health_verified = True
             else:
@@ -1821,6 +1856,7 @@ async def run_llm_once_slot(
                     gated_job_types=tuple(sorted(allowed_set)),
                 )
 
+            last_seen_llm_config: tuple[str, int] | None = None
             while True:
                 if time.monotonic() >= deadline:
                     return LLMSlotOnceResult(
@@ -1828,6 +1864,30 @@ async def run_llm_once_slot(
                         timed_out=True,
                         gated_job_types=tuple(sorted(gated_types)),
                     )
+
+                async with session_factory() as session:
+                    cur_eff_cfg = await load_effective_llm_config(
+                        session, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+                    )
+                cur_pair = (cur_eff_cfg.chat_model, cur_eff_cfg.num_ctx)
+                if last_seen_llm_config is None:
+                    last_seen_llm_config = cur_pair
+                elif last_seen_llm_config != cur_pair:
+                    prev_model, prev_ctx = last_seen_llm_config
+                    logger.info(
+                        "llm_config_changed_detected",
+                        extra={
+                            "prev_model": prev_model,
+                            "new_model": cur_pair[0],
+                            "prev_num_ctx": prev_ctx,
+                            "new_num_ctx": cur_pair[1],
+                        },
+                    )
+                    chat_breaker.reset_for_config_change()
+                    llm_adapter.invalidate_health_cache()
+                    if prev_model != cur_pair[0]:
+                        await llm_adapter.unload_models([prev_model])
+                    last_seen_llm_config = cur_pair
 
                 filters, c_gate, e_gate = await _evaluate_active_filters()
                 if not filters:

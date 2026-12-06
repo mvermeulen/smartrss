@@ -173,8 +173,11 @@ class FakeLLMAdapter(LLMAdapter):
         messages: list[dict[str, str]],
         *,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: Any = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        include_research_context: bool = False,
     ) -> EnrichmentCallResult:
         self.calls.append((messages, model))
         if self._handler is None:
@@ -187,7 +190,11 @@ class FakeLLMAdapter(LLMAdapter):
         return res
 
     async def check_llm_health(
-        self, *, force: bool = False, model: str | None = None
+        self,
+        *,
+        force: bool = False,
+        model: str | None = None,
+        num_ctx: int | None = None,
     ) -> LLMHealthStatus:
         return self._health
 
@@ -223,6 +230,8 @@ class FakeLLMAdapter(LLMAdapter):
         title_b: str,
         excerpt_b: str,
         model: str | None = None,
+        num_ctx: int | None = None,
+        thinking_mode: Any = None,
         nonce: str | None = None,
     ) -> BorderlineConfirmResult:
         return BorderlineConfirmResult(
@@ -1658,7 +1667,11 @@ async def test_1d_llm_slot_daemon_recovery_unexpected_errors_and_fingerprint_rer
 
     class _RecoveringAdapter(FakeLLMAdapter):
         async def check_llm_health(
-            self, *, force: bool = False, model: str | None = None
+            self,
+            *,
+            force: bool = False,
+            model: str | None = None,
+            **_kwargs: Any,
         ) -> LLMHealthStatus:
             nonlocal probe_count
             probe_count += 1

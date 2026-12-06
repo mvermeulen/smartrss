@@ -21,7 +21,6 @@ from smartrss.domain.audio import (
     compute_next_timestamp_map,
     slice_transcript_window,
 )
-from smartrss.domain.digest import DIGEST_LLM_BATCH_SIZE
 from smartrss.domain.evaluation import (
     DigestEvalCase,
     DigestEvalCaseComparison,
@@ -55,7 +54,6 @@ from smartrss.llm.prompts import (
     DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
     DEFAULT_ENRICHMENT_USER_TEMPLATE,
     DIGEST_ENTRIES_SYSTEM_TEMPLATE,
-    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_ARTICLE_CONTENT_TOKENS,
     MIN_RESEARCH_FALLBACK_TOKENS,
     SUMMARY_FALLBACK_MAX_TOKENS,
@@ -65,6 +63,7 @@ from smartrss.llm.prompts import (
     ResearchSourcePromptInput,
     build_digest_entries_prompt,
     build_enrichment_prompt,
+    compute_context_scaled_budgets,
     compute_overflow_retry_article_budget,
     compute_overflow_retry_research_budget,
 )
@@ -131,8 +130,15 @@ async def _call_adapter_with_overflow_recovery(
     active_feed_notes: Sequence[str],
     calibration_items: Sequence[CalibrationExamplePromptInput],
     max_output_tokens: int,
+    effective_num_ctx: int | None = None,
 ) -> tuple[BuiltEnrichmentPrompt, EnrichmentCallResult]:
     """Run build_enrichment_prompt + LLMAdapter.enrich with full Y-10 / 1f overflow recovery."""
+    resolver = getattr(llm_adapter, "resolve_call_num_ctx", None)
+    eff_ctx = (
+        resolver(effective_num_ctx)
+        if callable(resolver)
+        else (effective_num_ctx or llm_adapter.effective_num_ctx)
+    )
     research_inputs = [
         ResearchSourcePromptInput(
             source_url=rs.source_url,
@@ -155,9 +161,7 @@ async def _call_adapter_with_overflow_recovery(
     ) -> BuiltEnrichmentPrompt:
         want_rc = include_research_sources and not summary_only and bool(research_inputs)
         eff_max_out = (
-            max(max_output_tokens, 1280)
-            if want_rc and llm_adapter.effective_num_ctx >= 4096
-            else max_output_tokens
+            max(max_output_tokens, 1280) if want_rc and eff_ctx >= 4096 else max_output_tokens
         )
         return build_enrichment_prompt(
             system_template=system_template,
@@ -174,7 +178,7 @@ async def _call_adapter_with_overflow_recovery(
             item_extraction_status=case.extraction_status,
             item_extracted_text=case.extracted_text,
             item_raw_summary=case.raw_summary,
-            effective_num_ctx=llm_adapter.effective_num_ctx,
+            effective_num_ctx=eff_ctx,
             max_output_tokens=eff_max_out,
             article_budget_override=article_budget_override,
             research_sources=research_inputs,
@@ -189,6 +193,7 @@ async def _call_adapter_with_overflow_recovery(
             return await llm_adapter.enrich(
                 built_prompt.messages,
                 model=model_name,
+                num_ctx=eff_ctx,
                 estimated_prompt_tokens=built_prompt.estimated_prompt_tokens,
                 estimated_system_tokens=built_prompt.estimated_system_tokens,
                 include_research_context=True,
@@ -196,6 +201,7 @@ async def _call_adapter_with_overflow_recovery(
         return await llm_adapter.enrich(
             built_prompt.messages,
             model=model_name,
+            num_ctx=eff_ctx,
             estimated_prompt_tokens=built_prompt.estimated_prompt_tokens,
             estimated_system_tokens=built_prompt.estimated_system_tokens,
         )
@@ -212,7 +218,7 @@ async def _call_adapter_with_overflow_recovery(
             previous_article_estimated_tokens=built.article_estimated_tokens,
             estimated_prompt_tokens=built.estimated_prompt_tokens,
             actual_prompt_tokens=last_exc.actual_prompt_tokens,
-            effective_num_ctx=llm_adapter.effective_num_ctx,
+            effective_num_ctx=eff_ctx,
             max_output_tokens=max_output_tokens,
             context_limit_tokens=last_exc.context_limit_tokens,
         )
@@ -222,7 +228,7 @@ async def _call_adapter_with_overflow_recovery(
                 previous_research_estimated_tokens=built.research_estimated_tokens,
                 estimated_prompt_tokens=built.estimated_prompt_tokens,
                 actual_prompt_tokens=last_exc.actual_prompt_tokens,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=eff_ctx,
                 max_output_tokens=max_output_tokens,
                 context_limit_tokens=last_exc.context_limit_tokens,
             )
@@ -634,13 +640,19 @@ class EvalRunner:
                     for c in batch
                 ]
 
-        # Build ordered batch worklist: (use_transcript, batch_cases)
+        # Build ordered batch worklist using context-scaled batch sizes (1k §7, Q-G)
+        eval_ctx_budgets = compute_context_scaled_budgets(
+            self.llm_adapter.effective_num_ctx,
+            base_max_output_tokens=self.settings.llm_max_output_tokens,
+        )
         worklist: list[tuple[bool, list[DigestEvalCase]]] = []
         for item_cases in grouped.values():
-            for i in range(0, len(item_cases), DIGEST_LLM_BATCH_SIZE):
-                worklist.append((False, item_cases[i : i + DIGEST_LLM_BATCH_SIZE]))
-            for i in range(0, len(item_cases), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
-                worklist.append((True, item_cases[i : i + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE]))
+            for i in range(0, len(item_cases), eval_ctx_budgets.digest_batch_size):
+                worklist.append((False, item_cases[i : i + eval_ctx_budgets.digest_batch_size]))
+            for i in range(0, len(item_cases), eval_ctx_budgets.digest_transcript_batch_size):
+                worklist.append(
+                    (True, item_cases[i : i + eval_ctx_budgets.digest_transcript_batch_size])
+                )
 
         try:
             if exclusive_lock and self.engine is not None:

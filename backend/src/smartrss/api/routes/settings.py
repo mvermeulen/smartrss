@@ -15,7 +15,7 @@ from smartrss.api.schemas import (
     EffectiveAudioConfigEntryDTO,
     LLMUnloadResponse,
 )
-from smartrss.db.models import AppSettings, Device, PromptConfig
+from smartrss.db.models import AppSettings, Device
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
 from smartrss.domain.audio_config import (
     LEVEL2_SPECS_BY_KEY,
@@ -23,6 +23,7 @@ from smartrss.domain.audio_config import (
     build_effective_audio_config,
     validate_level2_audio_setting,
 )
+from smartrss.domain.llm_config import resolve_effective_llm_config
 from smartrss.llm.adapter import LLMAdapter
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
@@ -125,20 +126,10 @@ async def update_app_settings(
     paused_now = (not was_paused) and row.llm_paused
     models_to_unload: list[str | None] = []
     if paused_now:
-        models_to_unload.append(cfg.llm_chat_model)
-        prompt_overrides = (
-            (
-                await session.execute(
-                    sa.select(PromptConfig.model_override).where(
-                        PromptConfig.is_active.is_(True),
-                        PromptConfig.model_override.is_not(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        models_to_unload.extend(prompt_overrides)
+        eff_llm_cfg = resolve_effective_llm_config(row, cfg)
+        models_to_unload.append(eff_llm_cfg.chat_model)
+        if cfg.llm_chat_model.strip() != eff_llm_cfg.chat_model:
+            models_to_unload.append(cfg.llm_chat_model)
 
     if changed:
         db_now: datetime = (await session.execute(sa.select(sa.func.now()))).scalar_one()

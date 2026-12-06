@@ -118,6 +118,7 @@ class _StubDigestLLM(LLMAdapter):
         include_research_context: bool = False,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        **_kwargs: Any,
     ) -> EnrichmentCallResult:
         if self.fail_exc is not None:
             raise self.fail_exc
@@ -146,6 +147,7 @@ class _StubDigestLLM(LLMAdapter):
         max_parse_retries: int = 2,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        **_kwargs: Any,
     ) -> DigestBatchCallResult:
         self.digest_calls += 1
         if self.fail_exc is not None:
@@ -186,6 +188,7 @@ class _StubDigestLLM(LLMAdapter):
         model: str | None = None,
         estimated_prompt_tokens: int | None = None,
         estimated_system_tokens: int | None = None,
+        **_kwargs: Any,
     ) -> DigestEntryResearchCallResult:
         if self.fail_exc is not None:
             raise self.fail_exc

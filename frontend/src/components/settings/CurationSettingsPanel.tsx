@@ -147,7 +147,6 @@ export function CurationSettingsPanel({
     "enrichment_system",
   );
   const [promptDraft, setPromptDraft] = useState("");
-  const [promptModelOverride, setPromptModelOverride] = useState("");
   const [promptNotes, setPromptNotes] = useState("");
   const [promptVersions, setPromptVersions] = useState<PromptVersionResponse[]>([]);
   const [promptMsg, setPromptMsg] = useState<string | null>(null);
@@ -259,7 +258,6 @@ export function CurationSettingsPanel({
       const selected = promptList.find((p) => p.name === activePromptName) ?? promptList[0] ?? null;
       if (selected) {
         setPromptDraft(selected.template_text);
-        setPromptModelOverride(selected.model_override ?? "");
         setPromptNotes(selected.notes);
       }
     } catch (err) {
@@ -275,7 +273,6 @@ export function CurationSettingsPanel({
     const selected = prompts.find((p) => p.name === activePromptName);
     if (selected) {
       setPromptDraft(selected.template_text);
-      setPromptModelOverride(selected.model_override ?? "");
       setPromptNotes(selected.notes);
       setPromptConflict(null);
       setShowDefaultDiff(false);
@@ -357,7 +354,7 @@ export function CurationSettingsPanel({
       const updated = await apiClient.updatePrompt(activePrompt.name, {
         expected_version: expectedVersion,
         template_text: templateText,
-        model_override: promptModelOverride.trim() || null,
+        model_override: null,
         notes: promptNotes,
       });
       setPrompts((prev) => prev.map((p) => (p.name === updated.name ? updated : p)));
@@ -389,7 +386,6 @@ export function CurationSettingsPanel({
       const reset = await apiClient.resetPromptDefault(activePrompt.name);
       setPrompts((prev) => prev.map((p) => (p.name === reset.name ? reset : p)));
       setPromptDraft(reset.template_text);
-      setPromptModelOverride(reset.model_override ?? "");
       setPromptNotes(reset.notes);
       setPromptConflict(null);
       setShowDefaultDiff(false);
@@ -1506,7 +1502,6 @@ export function CurationSettingsPanel({
                       const ver = promptVersions.find((v) => String(v.version) === e.target.value);
                       if (ver) {
                         setPromptDraft(ver.template_text);
-                        setPromptModelOverride(ver.model_override ?? "");
                         setPromptNotes(ver.notes);
                       }
                     }}
@@ -1570,16 +1565,14 @@ export function CurationSettingsPanel({
             />
 
             <div className="grid gap-2 sm:grid-cols-2">
-              <div>
-                <label className="block font-medium">Optional Model Override</label>
-                <input
-                  type="text"
-                  data-testid="prompt-model-override-input"
-                  value={promptModelOverride}
-                  onChange={(e) => setPromptModelOverride(e.target.value)}
-                  placeholder="Leave blank to use LLM_CHAT_MODEL"
-                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
+              <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+                <div className="font-medium text-slate-700 dark:text-slate-300">
+                  Active Chat Model
+                </div>
+                <p className="mt-0.5">
+                  Model selection has moved to the <strong>Local LLM Model &amp; Context</strong>{" "}
+                  card above.
+                </p>
               </div>
               <div>
                 <label className="block font-medium">Notes</label>

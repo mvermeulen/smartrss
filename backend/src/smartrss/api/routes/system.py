@@ -23,6 +23,7 @@ from smartrss.api.schemas import (
     DeadLetterJobResponse,
     DeadLetterListResponse,
     EffectiveAudioConfigEntryDTO,
+    EffectiveLLMConfigEntryDTO,
     EmbeddingHealthResponse,
     LLMHealthResponse,
     PipelineRunResponse,
@@ -41,6 +42,18 @@ from smartrss.db.models import (
     SyncState,
 )
 from smartrss.domain.audio_config import build_effective_audio_config
+from smartrss.domain.llm_catalog import (
+    DEFAULT_UNKNOWN_KV_MIB_PER_1K,
+    compute_coresident_vram_gib,
+    estimate_model_fit,
+    load_catalog,
+    match_catalog_entry,
+)
+from smartrss.domain.llm_config import (
+    build_effective_llm_config_entries,
+    detect_gpu_budget_gib,
+    resolve_effective_llm_config,
+)
 from smartrss.jobs.metrics import query_metrics_summary
 from smartrss.jobs.queue import (
     ActiveJobCollisionError,
@@ -48,7 +61,6 @@ from smartrss.jobs.queue import (
     retry_dead_letter_job,
 )
 from smartrss.llm.adapter import LLMAdapter
-from smartrss.worker.llm_slot import load_effective_model
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
@@ -89,8 +101,13 @@ async def system_health(
         .scalars()
         .all()
     )
-    adapter_settings = getattr(llm_adapter, "settings", None)
-    effective_model = await load_effective_model(session, adapter_settings)
+    adapter_settings = getattr(llm_adapter, "settings", None) or request.app.state.settings
+    eff_llm_cfg = resolve_effective_llm_config(
+        settings_row,
+        adapter_settings,
+        server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+    )
+    effective_model = eff_llm_cfg.chat_model
     embed_model_name = (
         adapter_settings.llm_embed_model.strip() if adapter_settings is not None else ""
     )
@@ -173,10 +190,63 @@ async def system_health(
         transcribe_running=int(transcribe_q.get("running", 0)),
     )
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
+    llm_chat_model_raw = settings_row.llm_chat_model if settings_row is not None else None
+    llm_num_ctx_raw = settings_row.llm_num_ctx if settings_row is not None else None
+    embed_gib, transcriber_gib = compute_coresident_vram_gib(adapter_settings, settings_row)
     await session.rollback()
 
-    llm_probe = await llm_adapter.check_llm_health(force=False, model=effective_model)
+    llm_probe = await llm_adapter.check_llm_health(
+        force=False,
+        model=effective_model,
+        num_ctx=eff_llm_cfg.num_ctx,
+    )
     embed_probe = await llm_adapter.check_embed_health(force=False)
+
+    # Re-resolve with discovered server_n_ctx from llm_probe so warnings & clamping are exact
+    class _AppLLMSettingsSnap:
+        llm_chat_model = llm_chat_model_raw
+        llm_num_ctx = llm_num_ctx_raw
+
+    catalog = load_catalog()
+    eff_llm_cfg = resolve_effective_llm_config(
+        _AppLLMSettingsSnap(),
+        adapter_settings,
+        catalog=catalog,
+        server_n_ctx=llm_probe.server_n_ctx,
+    )
+    gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(adapter_settings)
+    cat_entry, _ = match_catalog_entry(eff_llm_cfg.chat_model, catalog=catalog)
+    llm_fit = estimate_model_fit(
+        size_gib=cat_entry.size_gib if cat_entry is not None else None,
+        kv_mib_per_1k=(
+            cat_entry.kv_mib_per_1k if cat_entry is not None else DEFAULT_UNKNOWN_KV_MIB_PER_1K
+        ),
+        trained_ctx=(
+            cat_entry.trained_ctx if cat_entry is not None else adapter_settings.llm_max_num_ctx
+        ),
+        num_ctx=eff_llm_cfg.num_ctx,
+        gpu_budget_gib=gpu_budget_gib,
+        kv_cache_type=adapter_settings.llm_kv_cache_type,
+        embed_gib=embed_gib,
+        transcriber_gib=transcriber_gib,
+        max_num_ctx_ceiling=adapter_settings.llm_max_num_ctx,
+        server_n_ctx=llm_probe.server_n_ctx if adapter_settings.llm_runtime == "llamacpp" else None,
+        runtime=adapter_settings.llm_runtime,
+    )
+    effective_llm_entries = [
+        EffectiveLLMConfigEntryDTO.model_validate(e.to_dict())
+        for e in build_effective_llm_config_entries(
+            eff_llm_cfg,
+            adapter_settings,
+            gpu_budget_gib=gpu_budget_gib,
+        )
+    ]
+    llm_warnings = list(dict.fromkeys([*llm_probe.warnings, *eff_llm_cfg.warnings]))
+    if gpu_budget_source == "unconfigured":
+        llm_warnings.append(
+            "GPU memory budget is unconfigured (no LLM_GPU_BUDGET_GIB and no sysfs VRAM detected); "
+            "fit checks report unknown until configured in .env."
+        )
     breaker_open = unavailable_since is not None
     combined_error = llm_probe.error or worker_err
     embed_breaker_open = embed_active and embed_unavailable_since is not None
@@ -230,11 +300,19 @@ async def system_health(
             status=llm_probe.status,
             available_models_count=llm_probe.available_models_count,
             server_n_ctx=llm_probe.server_n_ctx,
+            effective_num_ctx=eff_llm_cfg.num_ctx,
+            chat_model_source=eff_llm_cfg.chat_model_source,
+            num_ctx_source=eff_llm_cfg.num_ctx_source,
+            gpu_budget_gib=gpu_budget_gib,
+            gpu_budget_source=gpu_budget_source,
+            fit_status=llm_fit.fit_status,
+            estimated_memory_gib=llm_fit.estimated_memory_gib,
+            effective_llm_config=effective_llm_entries,
             unavailable_since=unavailable_since,
             breaker_open=breaker_open,
             checked_at=llm_probe.checked_at,
             error=combined_error,
-            warnings=llm_probe.warnings,
+            warnings=llm_warnings,
         ),
         embedding=EmbeddingHealthResponse(
             configured=embed_probe.configured,

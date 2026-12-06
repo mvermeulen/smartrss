@@ -281,6 +281,8 @@ class SyncAppSettingsDTO(BaseModel):
     audio_transcript_max_segments: int = 5000
     audio_transcript_max_chars: int = 400000
     digest_transcript_tiers: bool = False
+    llm_chat_model: str | None = None
+    llm_num_ctx: int | None = None
     updated_at: datetime
 
 

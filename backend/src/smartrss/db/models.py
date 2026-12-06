@@ -618,6 +618,9 @@ class AppSettings(Base):
     digest_transcript_tiers: Mapped[bool] = mapped_column(
         sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
     )
+    # Milestone 1k synced Level-2 LLM model & context settings (FR-MOD-03)
+    llm_chat_model: Mapped[str | None] = mapped_column(sa.Text(), nullable=True, default=None)
+    llm_num_ctx: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True, default=None)
     # Milestone 1i worker-owned internal transcriber outage columns (never client-synced)
     transcriber_unavailable_since: Mapped[datetime | None] = mapped_column(
         sa.DateTime(timezone=True), nullable=True
@@ -691,6 +694,7 @@ class ItemEnrichment(Base):
     )
     interest_profile_version: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     model_name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    num_ctx: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True, default=None)
     tldr: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     takeaways: Mapped[list[str]] = mapped_column(
         postgresql.JSONB(astext_type=sa.Text()), nullable=False, default=list
@@ -978,4 +982,43 @@ class ItemTranscript(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class LlmConfigAudit(Base):
+    """Append-only durable audit trail for Level-2 chat model & num_ctx changes (1k, NFR-SEC-06)."""
+
+    __tablename__ = "llm_config_audit"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    actor_type: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    device_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("devices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    action: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    prev_chat_model: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    new_chat_model: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    prev_num_ctx: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    new_num_ctx: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
+    prev_effective_chat_model: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    new_effective_chat_model: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    prev_effective_num_ctx: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    new_effective_num_ctx: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    fit_status: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    estimated_memory_gib: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    gpu_budget_gib: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    reverted_from_audit_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("llm_config_audit.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    notes: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="", server_default=sa.text("''")
     )

@@ -2,7 +2,7 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g`, `1h` & `1i` (`Implemented & Approved`; Milestone `1k` Model Catalog & Settings [design `Approved`](docs/design/1k-model-catalog-and-settings.md) 2026-12-05, implementation next) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)), Explicit Feedback Loop, Feed Instructions & Offline Relevance Evaluation ([`1g`](docs/design/1g-feedback-and-evaluation.md)), Digests, Newsletters & Podcast Show Notes ([`1h`](docs/design/1h-digests-newsletters-and-podcasts.md)), and Podcast Audio & Transcripts on Request ([`1i`](docs/design/1i-podcast-audio-and-transcripts.md)).
+> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g`, `1h` & `1i` (`Implemented & Approved`; Milestone `1k` Model Catalog, GPU Fit & Runtime Model Settings [`In Implementation Review`](docs/design/1k-model-catalog-and-settings.md) 2026-12-06) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)), Explicit Feedback Loop, Feed Instructions & Offline Relevance Evaluation ([`1g`](docs/design/1g-feedback-and-evaluation.md)), Digests, Newsletters & Podcast Show Notes ([`1h`](docs/design/1h-digests-newsletters-and-podcasts.md)), Podcast Audio & Transcripts on Request ([`1i`](docs/design/1i-podcast-audio-and-transcripts.md)), and Model Catalog, GPU Fit & Runtime Model Settings ([`1k`](docs/design/1k-model-catalog-and-settings.md)).
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -140,7 +140,7 @@ docker compose exec api smartrss eval run --dataset /tmp/eval-dataset.json --cal
 docker compose exec api smartrss eval compare /tmp/baseline.json /tmp/calibrated.json
 ```
 
-## Local LLM Enrichment Setup (`1d`)
+## Local LLM Enrichment & Runtime Model Settings (`1d` / `1k`)
 
 LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and reading work immediately without an LLM running). SmartRSS communicates with a host-native **Ollama** or **llama.cpp** server via the internal `LLMAdapter` over the Docker bridge (`host.docker.internal`) with global LLM concurrency = `1`.
 
@@ -171,10 +171,26 @@ LLM enrichment is **opt-in** (`LLM_BASE_URL` defaults to empty so ingestion and 
    ```
 
 3. **Pause, quiet hours & cron-mode scheduling**:
-   - Setting `llm_paused=true` (via Settings UI or `smartrss settings set llm_paused true`) stops **both** daemon and `run-once` enrichment and triggers a best-effort post-commit Ollama `keep_alive: 0` unload across the configured model and any active prompt `model_override`.
+   - Setting `llm_paused=true` (via Settings UI or `smartrss settings set llm_paused true`) stops **both** daemon and `run-once` enrichment and triggers a best-effort post-commit Ollama `keep_alive: 0` unload of the active chat model.
    - **Quiet hours and `cron_window` apply only to `worker run` (daemon mode)**; `worker run-once` intentionally bypasses both so explicit/scheduled batch runs drain immediately. In `WORKER_MODE=cron`, configure quiet hours directly in your systemd timer `OnCalendar=` or crontab schedule.
 
-4. **Opt-in live LLM & embedding benchmarks (`1d-T16`, `1e-T16`)**:
+4. **Runtime Model Catalog, GPU Fit & Hot-Switch CLI (`1k`)**:
+   - Level-1 ceilings live in `.env` (`LLM_GPU_BUDGET_GIB`, `LLM_MAX_NUM_CTX`, `LLM_KV_CACHE_TYPE`, `LLM_TRANSCRIBER_VRAM_GIB`); Level-2 active model and `num_ctx` live in `app_settings` and can be switched without restarting containers via Settings → **Model** or the CLI (`make setup SETUP_ARGS="--gpu-budget-gib 32"` auto-selects a `96`/`32`/`16` GiB tier preset on fresh `.env` creation):
+   ```bash
+   # Discover installed chat models with GPU-fit estimates and tier preset suggestion
+   docker compose exec api smartrss llm models --suggest
+
+   # Inspect effective model, num_ctx, provenance, scaled prompt budgets, and revert target
+   docker compose exec api smartrss llm config get
+
+   # Switch active chat model / num_ctx live (validated against installed models, ceilings & fit)
+   docker compose exec api smartrss llm config set --model gemma4:26b --num-ctx 32768
+
+   # One-command live-validated rollback to previous audited model/context
+   docker compose exec api smartrss llm config revert
+   ```
+
+5. **Opt-in live LLM & embedding benchmarks (`1d-T16`, `1e-T16`, `1k-T18`)**:
    ```bash
    LLM_BASE_URL=http://127.0.0.1:11434 uv run --directory backend pytest -m live_llm -s
    ```

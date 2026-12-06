@@ -1,6 +1,6 @@
 # Component Design 1k: Model Catalog, GPU Fit & Runtime Model Settings
 
-> **Status:** **Approved** *(2026-12-05, by project owner; design review [Verified](../reviews/2026-12-05-1k-design-review.md) — `MC-01`–`MC-11` and follow-up `MC-03-F1` resolved over 2 passes; owner decisions `1k-Q1`–`1k-Q4` recorded in §12)* *(drafted 2026-12-05 on branch `milestone/1k`; empirical experiments `X-L1` and `X-L3` incl. held-out models, 32K full-context prefill, and `whisper-server` VRAM completed on `loveland`; 16 and 32 GiB presets provisional until verified on a discrete GPU)*
+> **Status:** **In Implementation Review** *(implemented 2026-12-06 on branch `milestone/1k`; design **Approved** 2026-12-05 by project owner after [Verified](../reviews/2026-12-05-1k-design-review.md) design review `MC-01`–`MC-11` + `MC-03-F1` and owner decisions `1k-Q1`–`1k-Q4`; empirical experiments `X-L1` and `X-L3` + live `1k-T18` Ollama `0.40.21` test passed on `loveland` 2026-12-06; 16 and 32 GiB presets provisional until verified on a discrete GPU)*
 > **Milestone:** `1k` — Model Catalog & Settings ([Requirements §4.10, §5 & §6](../requirements.md#410-model-selection--evaluation-approved-2026-12-05-by-project-owner-milestones-1k-and-1l))
 > **Requirements Covered:** `FR-MOD-01`, `FR-MOD-02`, `FR-MOD-03`, `FR-MOD-04`, `FR-MOD-05`, `FR-MOD-06`, `NFR-SEC-06` *(plus cross-cutting `FR-LLM-01`–`05`, `FR-FB-02`, `FR-DIG-03`, `FR-SYNC-01`–`04`, `NFR-SEC-01`, `NFR-SEC-04`, `NFR-LLM-01`, `NFR-OPS-01`, `NFR-OPS-02`)*
 > **Related ADRs:** [ADR 0001](../decisions/0001-tech-stack-and-container-topology.md), [ADR 0002](../decisions/0002-native-sync-api-and-detached-client-model.md), [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md), [ADR 0004](../decisions/0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](../decisions/0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](../decisions/0006-lan-security-ssrf-and-content-isolation.md), [ADR 0007](../decisions/0007-host-native-transcriber-and-audio-cache-boundary.md)
@@ -695,7 +695,7 @@ Extending the existing `smartrss llm` command group (`health`, `backfill`):
 Record verbatim fixtures from `loveland` in `backend/tests/fixtures/llm/` with provenance documented in `backend/tests/fixtures/llm/README.md`:
 - `ollama_tags_live.json` — real Ollama `0.40.21` `GET /api/tags` payload (containing catalog chat models, `-ctx*k` Modelfile variants with `parent_model`, `nomic-embed-text:latest` and `qwen3-embedding:8b-q8_0` with `capabilities: ["embedding"]`, plus unvetted custom variant `gemma4:asst`).
 - `ollama_show_unvetted.json` — real Ollama `0.40.21` `POST /api/show` payload for an unvetted model with `model_info` attention headers.
-- `llamacpp_models_and_props.json` — real `llama-server` `GET /v1/models` and `GET /props` responses (`server_n_ctx`, GGUF path `id`, aliases).
+- `llamacpp_models.json` and `llamacpp_props.json` — real `llama-server` `GET /v1/models` and `GET /props` responses (`server_n_ctx`, GGUF path `id`, aliases; recorded verbatim in `1d` and reused by `1k-T04`).
 - `2604_sample/` — minimal synthetic & real-slice `model_meta.json` + `model_tiers.tsv` fixtures (valid + missing-size + missing-KV + mismatched-KV failure fixtures for `sync_model_catalog.py`).
 
 ### 11.3 Mandatory Test Matrix (`1k-T01`–`1k-T18`)

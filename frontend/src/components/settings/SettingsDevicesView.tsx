@@ -5,6 +5,7 @@ import type { CreatePairingCodeResponse, DevicePlatform, DeviceResponse } from "
 import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../../types/sync";
 import { AudioSettingsPanel } from "./AudioSettingsPanel";
 import { CurationSettingsPanel } from "./CurationSettingsPanel";
+import { ModelSettingsPanel } from "./ModelSettingsPanel";
 
 export function SettingsDevicesView({
   isOnline,
@@ -246,6 +247,14 @@ export function SettingsDevicesView({
             )}
           </div>
         </div>
+
+        {/* 1k Local LLM Model Catalog, GPU Fit & Runtime Settings */}
+        <ModelSettingsPanel
+          isOnline={isOnline}
+          apiClient={apiClient}
+          appSettings={appSettings}
+          onSettingsUpdated={onSettingsUpdated}
+        />
 
         {/* 1d Curation, LLM Scheduling, Interest Profile & Prompt Templates */}
         <CurationSettingsPanel

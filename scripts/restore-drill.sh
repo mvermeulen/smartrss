@@ -46,6 +46,7 @@ DRILL_TABLES=(
   tags
   interest_profiles
   prompt_configs
+  llm_config_audit
   sync_changes
 )
 

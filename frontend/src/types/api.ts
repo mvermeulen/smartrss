@@ -261,6 +261,27 @@ export interface DeadLetterListResponse {
   offset: number;
 }
 
+export type LLMConfigSource =
+  "default" | "env" | "env_ceiling" | "app_setting" | "model_limit" | "server_limit";
+
+export type GpuBudgetSource = "env" | "detected" | "unconfigured";
+export type FitStatus = "fits" | "tight" | "does_not_fit" | "unknown";
+export type ModelDiscoveryStatus = "vetted" | "experimental" | "retired" | "unvetted";
+export type ThinkingMode =
+  "think_false" | "think_low" | "chat_template_kwargs" | "none" | "always_on";
+
+export interface EffectiveLLMConfigEntryDTO {
+  key: string;
+  value: unknown;
+  default: unknown;
+  min: number | null;
+  max: number | null;
+  ceiling: number | null;
+  ceiling_env: string | null;
+  level: 1 | 2;
+  source: LLMConfigSource;
+}
+
 export interface LLMHealthResponse {
   configured: boolean;
   runtime: "ollama" | "llamacpp";
@@ -268,6 +289,14 @@ export interface LLMHealthResponse {
   status: "ok" | "unconfigured" | "model_missing" | "unreachable";
   available_models_count: number;
   server_n_ctx?: number | null;
+  effective_num_ctx?: number;
+  chat_model_source?: LLMConfigSource;
+  num_ctx_source?: LLMConfigSource;
+  gpu_budget_gib?: number | null;
+  gpu_budget_source?: GpuBudgetSource;
+  fit_status?: FitStatus;
+  estimated_memory_gib?: number | null;
+  effective_llm_config?: EffectiveLLMConfigEntryDTO[];
   unavailable_since?: string | null;
   breaker_open?: boolean;
   checked_at: string;
@@ -839,4 +868,194 @@ export interface ResearchRecentFeedResponse {
   enqueued_count: number;
   already_active_count: number;
   skipped_existing_count: number;
+}
+
+export interface PublicReferenceDTO {
+  source: string;
+  url: string;
+  note: string;
+}
+
+export interface FitBreakdownDTO {
+  weights_gib: number;
+  kv_gib: number;
+  compute_overhead_gib: number;
+  embed_gib: number;
+  transcriber_gib: number;
+  headroom_gib: number;
+  kv_ctx_used: number;
+}
+
+export interface ModelFitEstimateDTO {
+  estimated_memory_gib: number | null;
+  gpu_budget_gib: number | null;
+  margin_gib: number | null;
+  fit_status: FitStatus;
+  max_fitting_num_ctx: number | null;
+  effective_max_num_ctx: number;
+  limiting_factor: "env_ceiling" | "trained_ctx" | "server_n_ctx" | "gpu_fit";
+  breakdown: FitBreakdownDTO | null;
+}
+
+export interface TierPresetDTO {
+  tier_gib: 16 | 32 | 96;
+  min_budget_gib: number;
+  label: string;
+  recommended_model: string;
+  recommended_num_ctx: number;
+  provisional: boolean;
+  notes: string;
+}
+
+export interface DiscoveredModelDTO {
+  name: string;
+  installed: boolean;
+  is_active: boolean;
+  is_variant_alias: boolean;
+  catalog_name: string | null;
+  family: string | null;
+  status: ModelDiscoveryStatus;
+  thinking_mode: ThinkingMode;
+  size_gib: number | null;
+  kv_mib_per_1k: number;
+  kv_estimated: boolean;
+  trained_ctx: number | null;
+  recommended_for_tiers: number[];
+  eval_report: string | null;
+  public_links: PublicReferenceDTO[];
+  notes: string;
+  fit: ModelFitEstimateDTO;
+}
+
+export interface EffectiveLLMConfigSummaryDTO {
+  chat_model: string;
+  chat_model_source: LLMConfigSource;
+  num_ctx: number;
+  num_ctx_source: LLMConfigSource;
+  requested_num_ctx: number;
+  max_num_ctx_ceiling: number;
+  trained_ctx: number | null;
+  server_n_ctx: number | null;
+  thinking_mode: ThinkingMode;
+  warnings: string[];
+}
+
+export interface PromptTokenBudgetsDTO {
+  effective_num_ctx: number;
+  max_article_content_tokens: number;
+  max_research_tokens: number;
+  calibration_budget_tokens: number;
+  digest_batch_size: number;
+  digest_transcript_batch_size: number;
+  digest_max_output_tokens: number;
+}
+
+export interface LLMModelsResponse {
+  runtime: "ollama" | "llamacpp";
+  runtime_status: "ok" | "unconfigured" | "unreachable";
+  runtime_error: string | null;
+  checked_at: string;
+  server_n_ctx: number | null;
+  eval_num_ctx: number;
+  gpu_budget_gib: number | null;
+  gpu_budget_source: GpuBudgetSource;
+  gpu_tier_gib: number | null;
+  kv_cache_type: "q8_0" | "f16";
+  embed_gib: number;
+  transcriber_gib: number;
+  recommended_preset: TierPresetDTO | null;
+  recommended_preset_installed: boolean;
+  effective_config: EffectiveLLMConfigSummaryDTO;
+  collapsed_variants_count: number;
+  models: DiscoveredModelDTO[];
+}
+
+export interface RevertTargetDTO {
+  audit_id: string;
+  chat_model: string | null;
+  num_ctx: number | null;
+  effective_chat_model: string;
+  effective_num_ctx: number;
+  recorded_at: string;
+}
+
+export interface LlmConfigAuditEntryDTO {
+  id: string;
+  created_at: string;
+  actor_type: "api" | "cli" | "migration";
+  device_id: string | null;
+  action: "set" | "revert" | "migrated_prompt_override";
+  prev_chat_model: string | null;
+  new_chat_model: string | null;
+  prev_num_ctx: number | null;
+  new_num_ctx: number | null;
+  prev_effective_chat_model: string;
+  new_effective_chat_model: string;
+  prev_effective_num_ctx: number;
+  new_effective_num_ctx: number;
+  fit_status: FitStatus | null;
+  estimated_memory_gib: number | null;
+  gpu_budget_gib: number | null;
+  reverted_from_audit_id: string | null;
+  notes: string;
+}
+
+export interface LLMConfigResponse {
+  runtime: "ollama" | "llamacpp";
+  effective_config: EffectiveLLMConfigSummaryDTO;
+  raw_chat_model: string | null;
+  raw_num_ctx: number | null;
+  entries: EffectiveLLMConfigEntryDTO[];
+  prompt_budgets: PromptTokenBudgetsDTO;
+  gpu_budget_gib: number | null;
+  gpu_budget_source: GpuBudgetSource;
+  gpu_tier_gib: number | null;
+  fit: ModelFitEstimateDTO | null;
+  can_revert: boolean;
+  revert_target: RevertTargetDTO | null;
+  recent_audit: LlmConfigAuditEntryDTO[];
+}
+
+export interface LLMConfigPatchRequest {
+  chat_model?: string | null;
+  num_ctx?: number | null;
+  confirm_fit?: boolean;
+  notes?: string;
+}
+
+export interface LLMConfigRevertRequest {
+  confirm_fit?: boolean;
+}
+
+export interface LLMConfigUpdateResponse {
+  changed: boolean;
+  effective_config: EffectiveLLMConfigSummaryDTO;
+  raw_chat_model: string | null;
+  raw_num_ctx: number | null;
+  fit: ModelFitEstimateDTO;
+  gpu_budget_source: GpuBudgetSource;
+  prompt_budgets: PromptTokenBudgetsDTO;
+  audit_entry: LlmConfigAuditEntryDTO | null;
+}
+
+export interface ReEnrichEstimateResponse {
+  eligible_count: number;
+  capped_count: number;
+  per_item_seconds: number;
+  estimated_seconds: number;
+  effective_chat_model: string;
+  effective_num_ctx: number;
+}
+
+export interface ReEnrichUnreadRequest {
+  feed_id?: string | null;
+  limit?: number;
+  only_stale_model?: boolean;
+}
+
+export interface ReEnrichBulkResponse {
+  eligible_count: number;
+  enqueued_count: number;
+  already_active_count: number;
+  estimated_seconds: number;
 }

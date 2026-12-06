@@ -32,3 +32,11 @@
     ```
   - `llamacpp_embeddings_batch.json` — `POST /v1/embeddings` (2-item batch, OpenAI-compatible `data[].index` + `usage.prompt_tokens`, 768-dim)
   - `llamacpp_embeddings_input_too_large_500.json` — `POST /v1/embeddings` HTTP `500` returned by default-batch (`512`) `llama-server` on an oversized Japanese input (`"input (1815 tokens) is too large to process. increase the physical batch size (current batch size: 512)"`, `X-01`)
+
+## Model Catalog & Discovery Fixtures (`1k-T02`, `1k-T04`, `T8`)
+
+- **Ollama (`0.40.21`, recorded verbatim on `loveland` — AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S, 2026-12-06)**:
+  - `ollama_tags_live.json` — `GET /api/tags` (82 tags including catalog chat models, `-ctx*k` Modelfile variants with `details.parent_model`, `nomic-embed-text:latest` & `qwen3-embedding:8b-q8_0` with `capabilities: ["embedding"]`, and unvetted local variant `gemma4:asst`).
+  - `ollama_show_unvetted.json` — `POST /api/show` for unvetted `gemma4:asst` (55 `model_info` GGUF metadata keys retained; huge tokenizer vocab arrays omitted for repo size while preserving all attention & context fields).
+- **llama.cpp discovery**: reuses recorded verbatim `llamacpp_models.json` (`GET /v1/models`, GGUF path `id`, `aliases`, `meta.n_ctx=8192`) and `llamacpp_props.json` (`GET /props`, `default_generation_settings.n_ctx=8192`).
+- **`2604_sample/`** — real 4-model slice from `~/source/2604/{model_meta.json,model_tiers.tsv}` (`qwen3.5:35b-a3b-q8_0`, `qwen3.6:35b`, `qwen3.5:9b`, `llama3.2:3b`) used by `1k-T02` to test `scripts/sync_model_catalog.py` (happy path + mutated error cases).

@@ -33,7 +33,6 @@ from smartrss.db.models import (
     ItemTag,
     ItemTranscript,
     Job,
-    PromptConfig,
     ResearchSource,
     Tag,
 )
@@ -55,6 +54,7 @@ from smartrss.domain.digest import (
     rank_coverage_matches,
     resolve_digest_coverage_threshold,
 )
+from smartrss.domain.llm_config import resolve_effective_llm_config
 from smartrss.domain.research import compute_research_sources_fingerprint
 from smartrss.feedback.service import load_active_feed_instruction_texts
 from smartrss.jobs.queue import (
@@ -78,15 +78,14 @@ from smartrss.llm.adapter import (
     LLMUnconfiguredError,
 )
 from smartrss.llm.prompts import (
-    DIGEST_TRANSCRIPT_LLM_BATCH_SIZE,
     MIN_RESEARCH_FALLBACK_TOKENS,
     DigestEntryPromptInput,
     PromptConfigOverflowError,
     ResearchSourcePromptInput,
     build_digest_entries_prompt,
     build_digest_entry_research_prompt,
+    compute_context_scaled_budgets,
     compute_overflow_retry_research_budget,
-    resolve_effective_model,
 )
 from smartrss.search.fts import load_research_source_titles_batch, rebuild_item_search_vector
 
@@ -485,21 +484,13 @@ async def run_enrich_digest_entry(
         ).scalar_one_or_none()
         profile_md = profile.profile_markdown if profile is not None else ""
 
-        sys_prompt = (
-            await session.execute(
-                sa.select(PromptConfig).where(
-                    PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True)
-                )
-            )
-        ).scalar_one_or_none()
-        usr_prompt = (
-            await session.execute(
-                sa.select(PromptConfig).where(
-                    PromptConfig.name == "enrichment_user", PromptConfig.is_active.is_(True)
-                )
-            )
-        ).scalar_one_or_none()
-        effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
+        app_settings_row = await session.get(AppSettings, 1)
+        eff_llm_cfg = resolve_effective_llm_config(
+            app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+        )
+        effective_model = eff_llm_cfg.chat_model
+        effective_num_ctx = eff_llm_cfg.num_ctx
+        effective_thinking_mode = eff_llm_cfg.thinking_mode
 
         source_inputs = [
             ResearchSourcePromptInput(
@@ -555,7 +546,7 @@ async def run_enrich_digest_entry(
                 entry_timestamp=matched_entry.get("timestamp"),
                 research_sources=source_inputs,
                 transcript_window=entry_transcript_window,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=effective_num_ctx,
                 max_output_tokens=cfg.llm_max_output_tokens,
                 research_budget_override=research_budget_override,
             )
@@ -567,6 +558,8 @@ async def run_enrich_digest_entry(
                 built.messages,
                 require_grounded_gist=(content_kind == "podcast"),
                 model=effective_model,
+                num_ctx=effective_num_ctx,
+                thinking_mode=effective_thinking_mode,
                 estimated_prompt_tokens=built.estimated_prompt_tokens,
                 estimated_system_tokens=built.estimated_system_tokens,
             )
@@ -589,7 +582,7 @@ async def run_enrich_digest_entry(
                 previous_research_estimated_tokens=built.research_estimated_tokens,
                 estimated_prompt_tokens=built.estimated_prompt_tokens,
                 actual_prompt_tokens=exc.actual_prompt_tokens,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=effective_num_ctx,
                 max_output_tokens=cfg.llm_max_output_tokens,
                 context_limit_tokens=exc.context_limit_tokens,
             )
@@ -1212,21 +1205,16 @@ async def run_ground_digest_transcript(
             )
         ).scalar_one_or_none()
         profile_md = profile.profile_markdown if profile is not None else ""
-        sys_prompt = (
-            await session.execute(
-                sa.select(PromptConfig).where(
-                    PromptConfig.name == "enrichment_system", PromptConfig.is_active.is_(True)
-                )
-            )
-        ).scalar_one_or_none()
-        usr_prompt = (
-            await session.execute(
-                sa.select(PromptConfig).where(
-                    PromptConfig.name == "enrichment_user", PromptConfig.is_active.is_(True)
-                )
-            )
-        ).scalar_one_or_none()
-        effective_model = resolve_effective_model(sys_prompt, usr_prompt, cfg)
+        app_settings_row = await session.get(AppSettings, 1)
+        eff_llm_cfg = resolve_effective_llm_config(
+            app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+        )
+        effective_model = eff_llm_cfg.chat_model
+        effective_num_ctx = eff_llm_cfg.num_ctx
+        effective_thinking_mode = eff_llm_cfg.thinking_mode
+        ctx_budgets = compute_context_scaled_budgets(
+            effective_num_ctx, base_max_output_tokens=cfg.llm_max_output_tokens
+        )
 
     if not candidate_entries:
         async with session_factory() as session:
@@ -1257,9 +1245,7 @@ async def run_ground_digest_transcript(
     total_gen_ms = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
-    eff_max_out = min(
-        max(cfg.llm_max_output_tokens, 2048), max(256, llm_adapter.effective_num_ctx // 2)
-    )
+    eff_max_out = ctx_budgets.digest_max_output_tokens
 
     async def _run_batch(batch_items: list[tuple[str, dict[str, Any], str]]) -> None:
         nonlocal total_prompt_ms, total_gen_ms, total_prompt_tokens, total_completion_tokens
@@ -1292,7 +1278,7 @@ async def run_ground_digest_transcript(
                 interest_profile_markdown=profile_md,
                 active_feed_notes=active_notes,
                 content_kind=content_kind,
-                effective_num_ctx=llm_adapter.effective_num_ctx,
+                effective_num_ctx=effective_num_ctx,
                 max_output_tokens=eff_max_out,
             )
         except PromptConfigOverflowError as exc:
@@ -1303,6 +1289,9 @@ async def run_ground_digest_transcript(
                 built.messages,
                 expected_ids=built.expected_ids,
                 model=effective_model,
+                num_ctx=effective_num_ctx,
+                thinking_mode=effective_thinking_mode,
+                max_output_tokens=eff_max_out,
                 estimated_prompt_tokens=built.estimated_prompt_tokens,
                 estimated_system_tokens=built.estimated_system_tokens,
             )
@@ -1324,10 +1313,9 @@ async def run_ground_digest_transcript(
                 rewritten_by_id[eid_resolved] = (out_item.gist, out_item.tier, out_item.why)
 
     try:
-        for start_idx in range(0, len(candidate_entries), DIGEST_TRANSCRIPT_LLM_BATCH_SIZE):
-            await _run_batch(
-                candidate_entries[start_idx : start_idx + DIGEST_TRANSCRIPT_LLM_BATCH_SIZE]
-            )
+        tr_batch_sz = ctx_budgets.digest_transcript_batch_size
+        for start_idx in range(0, len(candidate_entries), tr_batch_sz):
+            await _run_batch(candidate_entries[start_idx : start_idx + tr_batch_sz])
     except (
         LLMUnavailableError,
         LLMModelNotFoundError,
