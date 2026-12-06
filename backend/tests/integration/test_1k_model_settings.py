@@ -459,6 +459,15 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
         await asyncio.wait_for(both_entered.wait(), timeout=5.0)
 
     try:
+        async with session_factory() as s_pre:
+            pre_row = await s_pre.get(AppSettings, 1)
+            assert pre_row is not None
+            pre_pair = (pre_row.llm_chat_model, pre_row.llm_num_ctx)
+            pre_audit_count = int(
+                (
+                    await s_pre.execute(sa.select(sa.func.count()).select_from(LlmConfigAudit))
+                ).scalar_one()
+            )
 
         async def _task_model() -> str:
             async with session_factory() as s1:
@@ -471,7 +480,7 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
                         set_chat_model=True,
                         before_phase2_hook=_barrier,
                     )
-                    return "ok"
+                    return "model_ok"
                 except LLMConfigConcurrentChangeError:
                     return "conflict"
 
@@ -486,12 +495,38 @@ async def test_1k_t05_patch_llm_config_validation_fit_audit_sync_and_concurrency
                         set_num_ctx=True,
                         before_phase2_hook=_barrier,
                     )
-                    return "ok"
+                    return "ctx_ok"
                 except LLMConfigConcurrentChangeError:
                     return "conflict"
 
-        outcomes = sorted(await asyncio.gather(_task_model(), _task_ctx()))
-        assert outcomes == ["conflict", "ok"]
+        res_m, res_c = await asyncio.gather(_task_model(), _task_ctx())
+        assert sorted([res_m, res_c]) in (["conflict", "ctx_ok"], ["conflict", "model_ok"])
+
+        # MI-11: Verify stored pair equals the exact validated winning pair (never half-merged)
+        # and the single inserted audit row's prev_* matches the locked pre-race row!
+        async with session_factory() as s_post:
+            post_row = await s_post.get(AppSettings, 1)
+            assert post_row is not None
+            post_pair = (post_row.llm_chat_model, post_row.llm_num_ctx)
+            if res_m == "model_ok":
+                assert post_pair == ("mistral-small:24b", pre_pair[1])
+            else:
+                assert post_pair == (pre_pair[0], 16384)
+            post_audit_count = int(
+                (
+                    await s_post.execute(sa.select(sa.func.count()).select_from(LlmConfigAudit))
+                ).scalar_one()
+            )
+            assert post_audit_count == pre_audit_count + 1
+            latest_audit = (
+                await s_post.execute(
+                    sa.select(LlmConfigAudit)
+                    .order_by(LlmConfigAudit.created_at.desc(), LlmConfigAudit.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one()
+            assert (latest_audit.prev_chat_model, latest_audit.prev_num_ctx) == pre_pair
+            assert (latest_audit.new_chat_model, latest_audit.new_num_ctx) == post_pair
     finally:
         await conc_adapter.aclose()
 

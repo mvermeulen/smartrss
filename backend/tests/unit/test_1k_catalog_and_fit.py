@@ -1561,3 +1561,235 @@ async def test_1k_adapter_discovery_errors_and_cache_paths() -> None:
         assert lres.models[0].context_length == 131072
     finally:
         await ladapter_ok.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-12: llama.cpp max_fitting_num_ctx reflects fixed server_n_ctx KV
+# ---------------------------------------------------------------------------
+
+
+def test_mi12_llamacpp_max_fitting_num_ctx_respects_fixed_server_kv() -> None:
+    """MI-12: On llama.cpp with server_n_ctx, max_fitting_num_ctx is fixed (never KV-inverted)."""
+    # Model fits at server_n_ctx=16384 -> max_fitting_num_ctx == 16384 (not inverted to e.g. 64K)
+    fit_ok = estimate_model_fit(
+        size_gib=17.44,
+        kv_mib_per_1k=96.0,
+        trained_ctx=262144,
+        num_ctx=8192,
+        gpu_budget_gib=96.0,
+        kv_cache_type="q8_0",
+        embed_gib=0.3,
+        transcriber_gib=1.2,
+        max_num_ctx_ceiling=65536,
+        server_n_ctx=16384,
+        runtime="llamacpp",
+    )
+    assert fit_ok.fit_status == "fits"
+    assert fit_ok.max_fitting_num_ctx == 16384
+    assert fit_ok.effective_max_num_ctx == 16384
+    assert fit_ok.limiting_factor == "server_n_ctx"
+
+    # Model does_not_fit at server_n_ctx=65536 -> max_fitting_num_ctx is None (lowering num_ctx
+    # in SmartRSS cannot make llama.cpp fit without restarting llama-server with smaller -c)
+    fit_no = estimate_model_fit(
+        size_gib=17.44,
+        kv_mib_per_1k=96.0,
+        trained_ctx=262144,
+        num_ctx=4096,
+        gpu_budget_gib=16.0,
+        kv_cache_type="q8_0",
+        embed_gib=0.3,
+        transcriber_gib=1.2,
+        max_num_ctx_ceiling=65536,
+        server_n_ctx=65536,
+        runtime="llamacpp",
+    )
+    assert fit_no.fit_status == "does_not_fit"
+    assert fit_no.max_fitting_num_ctx is None
+    assert fit_no.effective_max_num_ctx == 0
+    assert fit_no.limiting_factor == "gpu_fit"
+
+
+# ---------------------------------------------------------------------------
+# MI-08 & MI-14: setup-server.sh explicit-only LLM_GPU_BUDGET_GIB & pull hint
+# ---------------------------------------------------------------------------
+
+
+def test_mi08_mi14_setup_server_gpu_budget_and_pull_hint(tmp_path: Path) -> None:
+    """MI-08 & MI-14: setup writes LLM_GPU_BUDGET_GIB only via explicit act & prints pull hint."""
+    import os
+    import pty
+    import select
+    import shutil
+
+    def _prepare_fake_repo(sub: str) -> tuple[Path, Path]:
+        repo = tmp_path / sub
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "backend" / "src" / "smartrss" / "llm").mkdir(parents=True)
+        shutil.copy(REPO_ROOT / ".env.example", repo / ".env.example")
+        shutil.copy(REPO_ROOT / "scripts" / "setup-server.sh", repo / "scripts" / "setup-server.sh")
+        shutil.copy(REPO_ROOT / "scripts" / "_render_env.py", repo / "scripts" / "_render_env.py")
+        shutil.copy(
+            REPO_ROOT / "backend" / "src" / "smartrss" / "llm" / "catalog.yaml",
+            repo / "backend" / "src" / "smartrss" / "llm" / "catalog.yaml",
+        )
+        # Stub check-prereqs.sh so setup proceeds directly to .env generation
+        prereqs = repo / "scripts" / "check-prereqs.sh"
+        prereqs.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        prereqs.chmod(0o755)
+
+        fake_bin = repo / "fake_bin"
+        fake_bin.mkdir()
+        # Fake docker: passes prereqs, stops cleanly right after .env creation at `compose build`
+        docker_bin = fake_bin / "docker"
+        docker_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "volume" && "${2:-}" == "inspect" ]]; then exit 1; fi\n'
+            'if [[ "${1:-}" == "compose" && "${2:-}" == "build" ]]; then exit 99; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        docker_bin.chmod(0o755)
+        # Fake amd-smi returning 32 GiB (32768 MB) VRAM; shadow nvidia-smi/rocm-smi to fail
+        for tool in ("nvidia-smi", "rocm-smi"):
+            p = fake_bin / tool
+            p.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            p.chmod(0o755)
+        amd_bin = fake_bin / "amd-smi"
+        amd_bin.write_text(
+            '#!/usr/bin/env bash\necho \'[{"vram": {"size": {"value": 32768, "unit": "MB"}}}]\'\n',
+            encoding="utf-8",
+        )
+        amd_bin.chmod(0o755)
+        return repo, fake_bin
+
+    def _parse_env(path: Path) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+        return out
+
+    tier32 = select_preset_for_budget(32.0)
+    assert tier32 is not None
+    expected_model = tier32.recommended_model
+    expected_ctx = str(tier32.recommended_num_ctx)
+
+    # 1. Fresh --non-interactive with mocked 32 GiB GPU:
+    #    LLM_GPU_BUDGET_GIB stays BLANK (MI-14), tier 32 preset IS applied, and pull hint printed!
+    repo_ni, bin_ni = _prepare_fake_repo("non_interactive")
+    env_ni = dict(os.environ)
+    env_ni["PATH"] = f"{bin_ni}:{env_ni.get('PATH', '')}"
+    res_ni = subprocess.run(
+        [
+            "bash",
+            str(repo_ni / "scripts" / "setup-server.sh"),
+            "--non-interactive",
+            "--lan-host",
+            "192.168.1.50",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_ni,
+        check=False,
+    )
+    assert res_ni.returncode == 99, res_ni.stdout + res_ni.stderr
+    parsed_ni = _parse_env(repo_ni / ".env")
+    assert parsed_ni["LLM_GPU_BUDGET_GIB"] == ""
+    assert parsed_ni["LLM_CHAT_MODEL"] == expected_model
+    assert parsed_ni["LLM_NUM_CTX"] == expected_ctx
+    assert f"ollama pull {expected_model}" in res_ni.stdout
+
+    # 2. Fresh --non-interactive --gpu-budget-gib 32: explicit flag DOES write LLM_GPU_BUDGET_GIB!
+    repo_exp, bin_exp = _prepare_fake_repo("explicit_flag")
+    env_exp = dict(os.environ)
+    env_exp["PATH"] = f"{bin_exp}:{env_exp.get('PATH', '')}"
+    res_exp = subprocess.run(
+        [
+            "bash",
+            str(repo_exp / "scripts" / "setup-server.sh"),
+            "--non-interactive",
+            "--lan-host",
+            "192.168.1.50",
+            "--gpu-budget-gib",
+            "32",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_exp,
+        check=False,
+    )
+    assert res_exp.returncode == 99, res_exp.stdout + res_exp.stderr
+    parsed_exp = _parse_env(repo_exp / ".env")
+    assert parsed_exp["LLM_GPU_BUDGET_GIB"] == "32"
+    assert parsed_exp["LLM_CHAT_MODEL"] == expected_model
+    assert f"ollama pull {expected_model}" in res_exp.stdout
+
+    # Helper to drive interactive setup-server.sh over a real PTY
+    def _run_interactive_pty(repo: Path, fake_bin: Path, responses: list[str]) -> tuple[int, str]:
+        master_fd, slave_fd = pty.openpty()
+        env_p = dict(os.environ)
+        env_p["PATH"] = f"{fake_bin}:{env_p.get('PATH', '')}"
+        proc = subprocess.Popen(
+            [
+                "bash",
+                str(repo / "scripts" / "setup-server.sh"),
+                "--lan-host",
+                "192.168.1.50",
+                "--worker-mode",
+                "daemon",
+            ],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env_p,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        captured = bytearray()
+        resp_idx = 0
+        try:
+            while True:
+                rlist, _, _ = select.select([master_fd], [], [], 0.2)
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    text_so_far = captured.decode("utf-8", errors="replace")
+                    if resp_idx == 0 and "Save LLM_GPU_BUDGET_GIB=" in text_so_far:
+                        os.write(master_fd, (responses[0] + "\n").encode("utf-8"))
+                        resp_idx = 1
+                    elif resp_idx == 1 and "Use preset?" in text_so_far:
+                        os.write(master_fd, (responses[1] + "\n").encode("utf-8"))
+                        resp_idx = 2
+                if proc.poll() is not None and not rlist:
+                    break
+        finally:
+            os.close(master_fd)
+            proc.wait(timeout=10)
+        return proc.returncode, captured.decode("utf-8", errors="replace")
+
+    # 3. Interactive "y" to GPU budget prompt (naming value & source) writes LLM_GPU_BUDGET_GIB
+    repo_yes, bin_yes = _prepare_fake_repo("interactive_yes")
+    rc_yes, out_yes = _run_interactive_pty(repo_yes, bin_yes, ["y", "y"])
+    assert rc_yes == 99, out_yes
+    assert "32.0 GiB GPU (amd-smi)" in out_yes
+    parsed_yes = _parse_env(repo_yes / ".env")
+    assert parsed_yes["LLM_GPU_BUDGET_GIB"] == "32"
+    assert parsed_yes["LLM_CHAT_MODEL"] == expected_model
+    assert f"ollama pull {expected_model}" in out_yes
+
+    # 4. Interactive "n" to GPU budget prompt leaves LLM_GPU_BUDGET_GIB blank while preset applies
+    repo_no, bin_no = _prepare_fake_repo("interactive_no")
+    rc_no, out_no = _run_interactive_pty(repo_no, bin_no, ["n", "y"])
+    assert rc_no == 99, out_no
+    parsed_no = _parse_env(repo_no / ".env")
+    assert parsed_no["LLM_GPU_BUDGET_GIB"] == ""
+    assert parsed_no["LLM_CHAT_MODEL"] == expected_model
+    assert f"ollama pull {expected_model}" in out_no

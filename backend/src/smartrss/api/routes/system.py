@@ -42,16 +42,8 @@ from smartrss.db.models import (
     SyncState,
 )
 from smartrss.domain.audio_config import build_effective_audio_config
-from smartrss.domain.llm_catalog import (
-    DEFAULT_UNKNOWN_KV_MIB_PER_1K,
-    compute_coresident_vram_gib,
-    estimate_model_fit,
-    load_catalog,
-    match_catalog_entry,
-)
 from smartrss.domain.llm_config import (
     build_effective_llm_config_entries,
-    detect_gpu_budget_gib,
     resolve_effective_llm_config,
 )
 from smartrss.jobs.metrics import query_metrics_summary
@@ -61,6 +53,7 @@ from smartrss.jobs.queue import (
     retry_dead_letter_job,
 )
 from smartrss.llm.adapter import LLMAdapter
+from smartrss.llm.config_service import compute_active_llm_fit
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
@@ -192,7 +185,9 @@ async def system_health(
     recent_run_dtos = [PipelineRunResponse.model_validate(r) for r in recent_runs]
     llm_chat_model_raw = settings_row.llm_chat_model if settings_row is not None else None
     llm_num_ctx_raw = settings_row.llm_num_ctx if settings_row is not None else None
-    embed_gib, transcriber_gib = compute_coresident_vram_gib(adapter_settings, settings_row)
+    clustering_enabled_snap = (
+        bool(settings_row.clustering_enabled) if settings_row is not None else True
+    )
     await session.rollback()
 
     llm_probe = await llm_adapter.check_llm_health(
@@ -202,36 +197,20 @@ async def system_health(
     )
     embed_probe = await llm_adapter.check_embed_health(force=False)
 
-    # Re-resolve with discovered server_n_ctx from llm_probe so warnings & clamping are exact
+    # Single source of truth for active LLM config & fit parity across all surfaces (MI-07)
+    audio_enabled_snap = audio_enabled
+
     class _AppLLMSettingsSnap:
         llm_chat_model = llm_chat_model_raw
         llm_num_ctx = llm_num_ctx_raw
+        clustering_enabled = clustering_enabled_snap
+        audio_enabled = audio_enabled_snap
 
-    catalog = load_catalog()
-    eff_llm_cfg = resolve_effective_llm_config(
+    eff_llm_cfg, llm_fit, gpu_budget_gib, gpu_budget_source = await compute_active_llm_fit(
         _AppLLMSettingsSnap(),
+        llm_adapter,
         adapter_settings,
-        catalog=catalog,
         server_n_ctx=llm_probe.server_n_ctx,
-    )
-    gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(adapter_settings)
-    cat_entry, _ = match_catalog_entry(eff_llm_cfg.chat_model, catalog=catalog)
-    llm_fit = estimate_model_fit(
-        size_gib=cat_entry.size_gib if cat_entry is not None else None,
-        kv_mib_per_1k=(
-            cat_entry.kv_mib_per_1k if cat_entry is not None else DEFAULT_UNKNOWN_KV_MIB_PER_1K
-        ),
-        trained_ctx=(
-            cat_entry.trained_ctx if cat_entry is not None else adapter_settings.llm_max_num_ctx
-        ),
-        num_ctx=eff_llm_cfg.num_ctx,
-        gpu_budget_gib=gpu_budget_gib,
-        kv_cache_type=adapter_settings.llm_kv_cache_type,
-        embed_gib=embed_gib,
-        transcriber_gib=transcriber_gib,
-        max_num_ctx_ceiling=adapter_settings.llm_max_num_ctx,
-        server_n_ctx=llm_probe.server_n_ctx if adapter_settings.llm_runtime == "llamacpp" else None,
-        runtime=adapter_settings.llm_runtime,
     )
     effective_llm_entries = [
         EffectiveLLMConfigEntryDTO.model_validate(e.to_dict())

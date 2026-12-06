@@ -20,9 +20,12 @@ from smartrss.config import Settings
 from smartrss.db.models import (
     AppSettings,
     Feed,
+    InterestProfile,
     Item,
     ItemEnrichment,
+    Job,
     LlmConfigAudit,
+    PromptConfig,
     StageMetric,
 )
 from smartrss.db.sync_log import APP_SETTINGS_ENTITY_ID, SyncEvent, sync_log
@@ -65,7 +68,14 @@ from smartrss.llm.adapter import (
     LLMUnconfiguredError,
 )
 from smartrss.llm.profiles import normalize_ollama_model_tag
-from smartrss.llm.prompts import PromptTokenBudgets, compute_context_scaled_budgets
+from smartrss.llm.prompts import (
+    DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+    DEFAULT_ENRICHMENT_USER_TEMPLATE,
+    PromptConfigOverflowError,
+    PromptTokenBudgets,
+    build_enrichment_prompt,
+    compute_context_scaled_budgets,
+)
 
 ActorType = Literal["api", "cli", "migration"]
 DEFAULT_RE_ENRICH_SECONDS_PER_ITEM = 12.0
@@ -275,13 +285,13 @@ def _match_runtime_model_for_write(
                 if alias == cleaned or normalize_ollama_model_tag(alias) == norm_req:
                     return m
 
-    # Single-model llama-server accepts any catalog-alias matching its loaded GGUF basename
+    # Single-model llama-server parity with H-01-F2 health probe (MI-02):
+    # A single-model llama-server ignores the chat request's model field and serves its sole
+    # loaded model (often reported by GGUF/blob path in /v1/models). Treat any non-embedding
+    # effective model name as served by that sole model; keep strict matching for multi-model
+    # servers and for Ollama.
     if runtime == "llamacpp" and len(chat_models) == 1:
-        sole = chat_models[0]
-        sole_entry, _ = match_catalog_entry(sole.name, aliases=sole.aliases)
-        req_entry, _ = match_catalog_entry(cleaned)
-        if sole_entry is not None and req_entry is not None and sole_entry.name == req_entry.name:
-            return sole
+        return chat_models[0]
 
     return None
 
@@ -600,6 +610,215 @@ async def discover_models(
     )
 
 
+async def _snapshot_active_prompt_inputs(
+    session: AsyncSession,
+) -> tuple[str, str, str]:
+    """Read active enrichment_system, enrichment_user, and interest_profile for MI-05 floor."""
+    prompt_rows = list(
+        (
+            await session.execute(
+                sa.select(PromptConfig).where(
+                    PromptConfig.is_active.is_(True),
+                    PromptConfig.name.in_(("enrichment_system", "enrichment_user")),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_name = {r.name: r.template_text for r in prompt_rows}
+    sys_tmpl = by_name.get("enrichment_system") or DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE
+    usr_tmpl = by_name.get("enrichment_user") or DEFAULT_ENRICHMENT_USER_TEMPLATE
+    ip_row = (
+        await session.execute(sa.select(InterestProfile).where(InterestProfile.is_active.is_(True)))
+    ).scalar_one_or_none()
+    profile_md = ip_row.profile_markdown if ip_row is not None else ""
+    return sys_tmpl, usr_tmpl, profile_md
+
+
+def _validate_prompt_floor_for_num_ctx(
+    *,
+    num_ctx: int,
+    max_output_tokens: int,
+    system_template: str,
+    user_template: str,
+    interest_profile_markdown: str,
+) -> None:
+    """Reject num_ctx values too small to assemble the active enrichment prompt (MI-05)."""
+
+    def _can_build(candidate_ctx: int) -> bool:
+        try:
+            build_enrichment_prompt(
+                system_template=system_template,
+                user_template=user_template,
+                feed_title="Sample Feed",
+                feed_curation_instructions="",
+                active_feed_notes=(),
+                calibration_example_items=(),
+                interest_profile_markdown=interest_profile_markdown,
+                item_title="Sample Title",
+                item_author=None,
+                item_raw_url="https://example.com/post",
+                item_published_at=None,
+                item_extraction_status="fallback_rss",
+                item_extracted_text=None,
+                item_raw_summary="",
+                effective_num_ctx=candidate_ctx,
+                max_output_tokens=max_output_tokens,
+            )
+            return True
+        except PromptConfigOverflowError:
+            return False
+
+    if _can_build(num_ctx):
+        return
+
+    # Binary-search the exact smallest workable num_ctx for the active prompt templates.
+    lo = num_ctx + 1
+    hi = max(lo, num_ctx * 2)
+    while hi < 262_144 and not _can_build(hi):
+        lo = hi + 1
+        hi *= 2
+    if not _can_build(hi):
+        raise LLMConfigValidationError(
+            f"num_ctx ({num_ctx}) is too small to assemble the active enrichment prompts "
+            "and interest profile"
+        )
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _can_build(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    raise LLMConfigValidationError(
+        f"num_ctx ({num_ctx}) is too small to assemble the active enrichment prompts "
+        f"and interest profile; minimum workable num_ctx is {lo}"
+    )
+
+
+def _match_active_runtime_model(
+    effective_model: str,
+    runtime_models: list[InstalledRuntimeModel],
+    *,
+    runtime: Literal["ollama", "llamacpp"],
+) -> InstalledRuntimeModel | None:
+    """Best-effort lookup of the active chat model in a runtime discovery snapshot (MI-07)."""
+    cleaned = effective_model.strip()
+    if not cleaned:
+        return None
+    norm = normalize_ollama_model_tag(cleaned)
+    chat_models = [m for m in runtime_models if not m.is_embedding]
+    for m in chat_models:
+        if m.name == cleaned or normalize_ollama_model_tag(m.name) == norm:
+            return m
+        if runtime == "llamacpp":
+            for alias in m.aliases:
+                if alias == cleaned or normalize_ollama_model_tag(alias) == norm:
+                    return m
+    if runtime == "llamacpp" and len(chat_models) == 1:
+        return chat_models[0]
+    return None
+
+
+async def compute_active_llm_fit(
+    app_settings: Any | None,
+    llm_adapter: LLMAdapter | None,
+    env_settings: Settings,
+    *,
+    server_n_ctx: int | None = None,
+    sysfs_root: Path | None = None,
+    runtime_snapshot: InstalledModelsResult | None = None,
+) -> tuple[EffectiveLLMConfig, ModelFitEstimate, float | None, GpuBudgetSource]:
+    """Single source of truth for active LLM config fit across health, config, & models (MI-07)."""
+    snapshot = runtime_snapshot
+    if (
+        snapshot is None
+        and llm_adapter is not None
+        and getattr(llm_adapter, "configured", False)
+        and callable(getattr(llm_adapter, "list_installed_models", None))
+    ):
+        try:
+            snapshot = await llm_adapter.list_installed_models(
+                force=False,
+                allow_show_probes=True,
+                respect_refresh_cooldown=False,
+            )
+        except Exception:  # noqa: BLE001
+            snapshot = None
+
+    eff_server_n_ctx = server_n_ctx
+    if eff_server_n_ctx is None and snapshot is not None:
+        eff_server_n_ctx = snapshot.server_n_ctx
+    if eff_server_n_ctx is None and llm_adapter is not None:
+        raw_ctx = getattr(llm_adapter, "server_n_ctx", None)
+        if isinstance(raw_ctx, int):
+            eff_server_n_ctx = raw_ctx
+
+    catalog = load_catalog()
+    prelim_cfg = resolve_effective_llm_config(
+        app_settings,
+        env_settings,
+        catalog=catalog,
+        server_n_ctx=eff_server_n_ctx,
+    )
+    runtime_model = (
+        _match_active_runtime_model(
+            prelim_cfg.chat_model,
+            snapshot.models,
+            runtime=env_settings.llm_runtime,
+        )
+        if snapshot is not None
+        else None
+    )
+
+    cat_entry: CatalogModelEntry | None = None
+    if runtime_model is not None:
+        cat_entry, _ = match_catalog_entry(
+            runtime_model.name,
+            parent_model=runtime_model.parent_model,
+            aliases=runtime_model.aliases,
+            catalog=catalog,
+        )
+    if cat_entry is None:
+        cat_entry, _ = match_catalog_entry(prelim_cfg.chat_model, catalog=catalog)
+
+    trained_ctx = (
+        cat_entry.trained_ctx
+        if cat_entry is not None
+        else (runtime_model.context_length if runtime_model is not None else None)
+    )
+    eff_cfg = resolve_effective_llm_config(
+        app_settings,
+        env_settings,
+        catalog=catalog,
+        server_n_ctx=eff_server_n_ctx,
+        model_trained_ctx=trained_ctx,
+    )
+
+    gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(env_settings, sysfs_root=sysfs_root)
+    installed_embed_size = (
+        _find_installed_embed_size_gib(snapshot.models, env_settings.llm_embed_model)
+        if snapshot is not None
+        else None
+    )
+    embed_gib, transcriber_gib = compute_coresident_vram_gib(
+        env_settings,
+        app_settings,
+        installed_embed_size_gib=installed_embed_size,
+    )
+    fit, *_ = _compute_model_fit_for_env(
+        runtime_model=runtime_model,
+        catalog_entry=cat_entry,
+        num_ctx=eff_cfg.num_ctx,
+        gpu_budget_gib=gpu_budget_gib,
+        env_settings=env_settings,
+        embed_gib=embed_gib,
+        transcriber_gib=transcriber_gib,
+        server_n_ctx=eff_server_n_ctx,
+    )
+    return eff_cfg, fit, gpu_budget_gib, gpu_budget_source
+
+
 async def get_llm_config_state(
     session: AsyncSession,
     llm_adapter: LLMAdapter,
@@ -633,29 +852,37 @@ async def get_llm_config_state(
         .all()
     )
 
-    catalog = load_catalog()
-    server_n_ctx = llm_adapter.server_n_ctx
-    eff_cfg = resolve_effective_llm_config(
-        app_settings,
-        env_settings,
-        catalog=catalog,
-        server_n_ctx=server_n_ctx,
-    )
-    gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(env_settings, sysfs_root=sysfs_root)
-    gpu_tier = select_gpu_tier(gpu_budget_gib)
-    embed_gib, transcriber_gib = compute_coresident_vram_gib(env_settings, app_settings)
+    raw_chat_model = app_settings.llm_chat_model if app_settings is not None else None
+    raw_num_ctx = app_settings.llm_num_ctx if app_settings is not None else None
+    snap_clustering = app_settings.clustering_enabled if app_settings is not None else True
+    snap_audio = app_settings.audio_enabled if app_settings is not None else True
+    revert_target: RevertTargetInfo | None = None
+    if latest_revertable is not None:
+        revert_target = RevertTargetInfo(
+            audit_id=latest_revertable.id,
+            chat_model=latest_revertable.prev_chat_model,
+            num_ctx=latest_revertable.prev_num_ctx,
+            effective_chat_model=latest_revertable.prev_effective_chat_model,
+            effective_num_ctx=latest_revertable.prev_effective_num_ctx,
+            recorded_at=latest_revertable.created_at,
+        )
+    for row in recent_audit:
+        session.expunge(row)
+    await session.rollback()
 
-    cat_entry, _ = match_catalog_entry(eff_cfg.chat_model, catalog=catalog)
-    fit, *_ = _compute_model_fit_for_env(
-        runtime_model=None,
-        catalog_entry=cat_entry,
-        num_ctx=eff_cfg.num_ctx,
-        gpu_budget_gib=gpu_budget_gib,
-        env_settings=env_settings,
-        embed_gib=embed_gib,
-        transcriber_gib=transcriber_gib,
-        server_n_ctx=server_n_ctx,
+    class _AppSnap:
+        llm_chat_model = raw_chat_model
+        llm_num_ctx = raw_num_ctx
+        clustering_enabled = snap_clustering
+        audio_enabled = snap_audio
+
+    eff_cfg, fit, gpu_budget_gib, gpu_budget_source = await compute_active_llm_fit(
+        _AppSnap(),
+        llm_adapter,
+        env_settings,
+        sysfs_root=sysfs_root,
     )
+    gpu_tier = select_gpu_tier(gpu_budget_gib)
 
     entries = build_effective_llm_config_entries(
         eff_cfg,
@@ -667,22 +894,11 @@ async def get_llm_config_state(
         base_max_output_tokens=env_settings.llm_max_output_tokens,
     )
 
-    revert_target: RevertTargetInfo | None = None
-    if latest_revertable is not None:
-        revert_target = RevertTargetInfo(
-            audit_id=latest_revertable.id,
-            chat_model=latest_revertable.prev_chat_model,
-            num_ctx=latest_revertable.prev_num_ctx,
-            effective_chat_model=latest_revertable.prev_effective_chat_model,
-            effective_num_ctx=latest_revertable.prev_effective_num_ctx,
-            recorded_at=latest_revertable.created_at,
-        )
-
     return LLMConfigStatePayload(
         runtime=env_settings.llm_runtime,
         effective_config=eff_cfg,
-        raw_chat_model=app_settings.llm_chat_model if app_settings is not None else None,
-        raw_num_ctx=app_settings.llm_num_ctx if app_settings is not None else None,
+        raw_chat_model=raw_chat_model,
+        raw_num_ctx=raw_num_ctx,
         entries=entries,
         prompt_budgets=budgets,
         gpu_budget_gib=gpu_budget_gib,
@@ -704,6 +920,7 @@ async def _validate_candidate_against_runtime(
     env_settings: Settings,
     confirm_fit: bool,
     sysfs_root: Path | None,
+    prompt_inputs: tuple[str, str, str] | None = None,
 ) -> tuple[EffectiveLLMConfig, ModelFitEstimate, GpuBudgetSource, CatalogFile]:
     """Phase-1 live validation shared by apply_llm_config_change and revert_llm_config_change."""
     eff_model = (
@@ -721,6 +938,15 @@ async def _validate_candidate_against_runtime(
         raise LLMConfigValidationError(
             f"num_ctx ({eff_num_ctx}) exceeds hard ceiling LLM_MAX_NUM_CTX "
             f"({env_settings.llm_max_num_ctx})"
+        )
+    if prompt_inputs is not None:
+        sys_tmpl, usr_tmpl, profile_md = prompt_inputs
+        _validate_prompt_floor_for_num_ctx(
+            num_ctx=eff_num_ctx,
+            max_output_tokens=env_settings.llm_max_output_tokens,
+            system_template=sys_tmpl,
+            user_template=usr_tmpl,
+            interest_profile_markdown=profile_md,
         )
 
     if not llm_adapter.configured:
@@ -756,6 +982,8 @@ async def _validate_candidate_against_runtime(
         aliases=runtime_model.aliases,
         catalog=catalog,
     )
+    if cat_entry is None and env_settings.llm_runtime == "llamacpp":
+        cat_entry, _ = match_catalog_entry(eff_model, catalog=catalog)
     trained_ctx = cat_entry.trained_ctx if cat_entry is not None else runtime_model.context_length
     if trained_ctx is not None and eff_num_ctx > trained_ctx:
         raise LLMConfigValidationError(
@@ -902,6 +1130,7 @@ async def apply_llm_config_change(
     snap_num_ctx = snap_row.llm_num_ctx if snap_row is not None else None
     snap_clustering = snap_row.clustering_enabled if snap_row is not None else True
     snap_audio = snap_row.audio_enabled if snap_row is not None else True
+    prompt_inputs = await _snapshot_active_prompt_inputs(session)
     await session.rollback()
 
     class _SnapCoRes:
@@ -910,6 +1139,7 @@ async def apply_llm_config_change(
 
     target_chat_model = chat_model if set_chat_model else snap_chat_model
     target_num_ctx = num_ctx if set_num_ctx else snap_num_ctx
+    is_noop = (target_chat_model, target_num_ctx) == (snap_chat_model, snap_num_ctx)
 
     eff_cfg, fit, gpu_budget_source, catalog = await _validate_candidate_against_runtime(
         target_chat_model=target_chat_model,
@@ -917,8 +1147,9 @@ async def apply_llm_config_change(
         app_settings_snapshot=_SnapCoRes(),
         llm_adapter=llm_adapter,
         env_settings=env_settings,
-        confirm_fit=confirm_fit,
+        confirm_fit=(confirm_fit or is_noop),
         sysfs_root=sysfs_root,
+        prompt_inputs=prompt_inputs,
     )
 
     if before_phase2_hook is not None:
@@ -1042,6 +1273,7 @@ async def revert_llm_config_change(
     snap_num_ctx = snap_row.llm_num_ctx if snap_row is not None else None
     snap_clustering = snap_row.clustering_enabled if snap_row is not None else True
     snap_audio = snap_row.audio_enabled if snap_row is not None else True
+    prompt_inputs = await _snapshot_active_prompt_inputs(session)
     await session.rollback()
 
     class _SnapCoRes:
@@ -1056,6 +1288,7 @@ async def revert_llm_config_change(
         env_settings=env_settings,
         confirm_fit=confirm_fit,
         sysfs_root=sysfs_root,
+        prompt_inputs=prompt_inputs,
     )
 
     if before_phase2_hook is not None:
@@ -1158,34 +1391,103 @@ async def _compute_p50_enrich_seconds(session: AsyncSession) -> float:
     return round(max(0.5, float(p50_ms) / 1000.0), 2)
 
 
-async def _collect_eligible_unread_items(
+async def _resolve_re_enrich_effective_config(
+    session: AsyncSession,
+    env_settings: Settings,
+    *,
+    llm_adapter: LLMAdapter | None,
+    server_n_ctx: int | None,
+) -> tuple[EffectiveLLMConfig, CatalogFile]:
+    """Resolve effective config for staleness checks including llama.cpp server_n_ctx (MI-06)."""
+    app_settings = await session.get(AppSettings, 1)
+    raw_chat_model = app_settings.llm_chat_model if app_settings is not None else None
+    raw_num_ctx = app_settings.llm_num_ctx if app_settings is not None else None
+
+    eff_server_n_ctx = server_n_ctx
+    if eff_server_n_ctx is None and llm_adapter is not None:
+        raw_ctx = getattr(llm_adapter, "server_n_ctx", None)
+        if isinstance(raw_ctx, int):
+            eff_server_n_ctx = raw_ctx
+        elif (
+            env_settings.llm_runtime == "llamacpp"
+            and getattr(llm_adapter, "configured", False)
+            and callable(getattr(llm_adapter, "list_installed_models", None))
+        ):
+            await session.rollback()
+            try:
+                snap = await llm_adapter.list_installed_models(
+                    force=False,
+                    allow_show_probes=False,
+                    respect_refresh_cooldown=False,
+                )
+                eff_server_n_ctx = snap.server_n_ctx
+            except Exception:  # noqa: BLE001
+                eff_server_n_ctx = None
+
+    class _AppSnap:
+        llm_chat_model = raw_chat_model
+        llm_num_ctx = raw_num_ctx
+
+    catalog = load_catalog()
+    eff_cfg = resolve_effective_llm_config(
+        _AppSnap(),
+        env_settings,
+        catalog=catalog,
+        server_n_ctx=eff_server_n_ctx,
+    )
+    return eff_cfg, catalog
+
+
+async def _count_eligible_unread_items_sql(
     session: AsyncSession,
     env_settings: Settings,
     *,
     feed_id: uuid.UUID | None,
     only_stale_model: bool,
-) -> tuple[list[tuple[uuid.UUID, uuid.UUID]], EffectiveLLMConfig]:
-    """Return ordered list of (item_id, feed_id) unread items eligible for re-enrichment (MC-07)."""
+    llm_adapter: LLMAdapter | None = None,
+    server_n_ctx: int | None = None,
+) -> tuple[int, int, set[str], EffectiveLLMConfig, CatalogFile]:
+    """Count eligible unread items via SQL GROUP BY without loading item rows (MI-04, MI-06, MI-13).
+
+    Returns (queueable_eligible_count, already_active_stale_count, fresh_raw_models, eff_cfg,
+    catalog). Items that already have an active (queued/running) enrich_item job are separated
+    from queueable_eligible_count so repeated 200-item batch clicks advance through the backlog
+    and converge to 0 (MI-04).
+    """
     if feed_id is not None:
         feed = await session.get(Feed, feed_id)
         if feed is None:
             raise LLMFeedNotFoundError(f"Feed {feed_id} not found")
 
-    app_settings = await session.get(AppSettings, 1)
-    catalog = load_catalog()
-    eff_cfg = resolve_effective_llm_config(app_settings, env_settings, catalog=catalog)
+    eff_cfg, catalog = await _resolve_re_enrich_effective_config(
+        session,
+        env_settings,
+        llm_adapter=llm_adapter,
+        server_n_ctx=server_n_ctx,
+    )
     cur_canonical = canonical_model_name(eff_cfg.chat_model, catalog=catalog)
     cur_ctx = eff_cfg.num_ctx
     legacy_ctx_default = env_settings.llm_num_ctx
 
+    has_active_job_expr = sa.exists(
+        sa.select(sa.literal(1))
+        .select_from(Job)
+        .where(
+            Job.job_type == "enrich_item",
+            Job.dedupe_key == sa.literal("item:") + sa.cast(Item.id, sa.String),
+            Job.status.in_(("queued", "running")),
+        )
+    )
+
     stmt = (
         sa.select(
-            Item.id,
-            Item.feed_id,
             ItemEnrichment.status,
             ItemEnrichment.model_name,
             ItemEnrichment.num_ctx,
+            has_active_job_expr.label("has_active_job"),
+            sa.func.count(),
         )
+        .select_from(Item)
         .join(Feed, Feed.id == Item.feed_id)
         .outerjoin(
             ItemEnrichment,
@@ -1195,23 +1497,36 @@ async def _collect_eligible_unread_items(
             ),
         )
         .where(Item.state == "unread")
-        .order_by(Item.fetched_at.desc(), Item.id.desc())
+        .group_by(
+            ItemEnrichment.status,
+            ItemEnrichment.model_name,
+            ItemEnrichment.num_ctx,
+            has_active_job_expr,
+        )
     )
     if feed_id is not None:
         stmt = stmt.where(Item.feed_id == feed_id)
     else:
         stmt = stmt.where(Feed.status == "active")
 
-    rows = (await session.execute(stmt)).all()
-    eligible: list[tuple[uuid.UUID, uuid.UUID]] = []
-    for row_item_id, row_feed_id, enr_status, enr_model, enr_ctx in rows:
+    grouped_rows = (await session.execute(stmt)).all()
+    queueable_count = 0
+    already_active_stale = 0
+    fresh_raw_model_names: set[str] = set()
+    for enr_status, enr_model, enr_ctx, has_active_job, group_cnt in grouped_rows:
         if only_stale_model and enr_status in ("completed", "inherited"):
             row_canonical = canonical_model_name(enr_model, catalog=catalog)
             effective_row_ctx = enr_ctx if enr_ctx is not None else legacy_ctx_default
             if row_canonical == cur_canonical and effective_row_ctx == cur_ctx:
+                if isinstance(enr_model, str):
+                    fresh_raw_model_names.add(enr_model)
                 continue
-        eligible.append((row_item_id, row_feed_id))
-    return eligible, eff_cfg
+        if has_active_job:
+            already_active_stale += int(group_cnt)
+        else:
+            queueable_count += int(group_cnt)
+
+    return queueable_count, already_active_stale, fresh_raw_model_names, eff_cfg, catalog
 
 
 async def estimate_unread_re_enrich(
@@ -1221,20 +1536,30 @@ async def estimate_unread_re_enrich(
     feed_id: uuid.UUID | None = None,
     limit: int = 200,
     only_stale_model: bool = True,
+    llm_adapter: LLMAdapter | None = None,
+    server_n_ctx: int | None = None,
 ) -> ReEnrichEstimateResult:
     """Compute eligible unread re-enrichment count and estimated wall-clock seconds (FR-MOD-05)."""
     bounded_limit = max(1, min(500, int(limit)))
-    eligible, eff_cfg = await _collect_eligible_unread_items(
+    (
+        eligible_count,
+        _active_cnt,
+        _fresh_models,
+        eff_cfg,
+        _catalog,
+    ) = await _count_eligible_unread_items_sql(
         session,
         env_settings,
         feed_id=feed_id,
         only_stale_model=only_stale_model,
+        llm_adapter=llm_adapter,
+        server_n_ctx=server_n_ctx,
     )
     per_item_s = await _compute_p50_enrich_seconds(session)
-    capped = min(len(eligible), bounded_limit)
+    capped = min(eligible_count, bounded_limit)
     est_seconds = int(round(capped * per_item_s))
     return ReEnrichEstimateResult(
-        eligible_count=len(eligible),
+        eligible_count=eligible_count,
         capped_count=capped,
         per_item_seconds=per_item_s,
         estimated_seconds=est_seconds,
@@ -1250,20 +1575,68 @@ async def enqueue_unread_re_enrich(
     feed_id: uuid.UUID | None = None,
     limit: int = 200,
     only_stale_model: bool = True,
+    llm_adapter: LLMAdapter | None = None,
+    server_n_ctx: int | None = None,
 ) -> ReEnrichEnqueueResult:
     """Explicitly enqueue priority-90 unread re-enrichment jobs in bounded chunks (FR-MOD-05)."""
     bounded_limit = max(1, min(500, int(limit)))
-    eligible, _eff_cfg = await _collect_eligible_unread_items(
+    (
+        queueable_count,
+        pre_active_count,
+        fresh_raw_models,
+        eff_cfg,
+        _catalog,
+    ) = await _count_eligible_unread_items_sql(
         session,
         env_settings,
         feed_id=feed_id,
         only_stale_model=only_stale_model,
+        llm_adapter=llm_adapter,
+        server_n_ctx=server_n_ctx,
     )
     per_item_s = await _compute_p50_enrich_seconds(session)
-    selected = eligible[:bounded_limit]
+
+    # Fetch at most bounded_limit eligible items that do not yet have an active enrich_item job
+    # so repeated batch clicks advance cleanly through large backlogs (MI-04, MI-13, L3).
+    has_active_job_expr = sa.exists(
+        sa.select(sa.literal(1))
+        .select_from(Job)
+        .where(
+            Job.job_type == "enrich_item",
+            Job.dedupe_key == sa.literal("item:") + sa.cast(Item.id, sa.String),
+            Job.status.in_(("queued", "running")),
+        )
+    )
+    stmt = (
+        sa.select(Item.id, Item.feed_id)
+        .join(Feed, Feed.id == Item.feed_id)
+        .outerjoin(
+            ItemEnrichment,
+            sa.and_(
+                ItemEnrichment.item_id == Item.id,
+                ItemEnrichment.is_current.is_(True),
+            ),
+        )
+        .where(Item.state == "unread", sa.not_(has_active_job_expr))
+        .order_by(Item.fetched_at.desc(), Item.id.desc())
+        .limit(bounded_limit)
+    )
+    if feed_id is not None:
+        stmt = stmt.where(Item.feed_id == feed_id)
+    else:
+        stmt = stmt.where(Feed.status == "active")
+    if only_stale_model and fresh_raw_models:
+        is_fresh_expr = sa.and_(
+            ItemEnrichment.status.in_(("completed", "inherited")),
+            ItemEnrichment.model_name.in_(sorted(fresh_raw_models)),
+            sa.func.coalesce(ItemEnrichment.num_ctx, env_settings.llm_num_ctx) == eff_cfg.num_ctx,
+        )
+        stmt = stmt.where(sa.or_(ItemEnrichment.id.is_(None), sa.not_(is_fresh_expr)))
+
+    selected = [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
 
     enqueued = 0
-    already_active = 0
+    already_active = pre_active_count
     for start in range(0, len(selected), RE_ENRICH_CHUNK_SIZE):
         chunk = selected[start : start + RE_ENRICH_CHUNK_SIZE]
         for item_id, item_feed_id in chunk:
@@ -1286,7 +1659,7 @@ async def enqueue_unread_re_enrich(
 
     await session.commit()
     return ReEnrichEnqueueResult(
-        eligible_count=len(eligible),
+        eligible_count=queueable_count + pre_active_count,
         enqueued_count=enqueued,
         already_active_count=already_active,
         estimated_seconds=int(round(enqueued * per_item_s)),

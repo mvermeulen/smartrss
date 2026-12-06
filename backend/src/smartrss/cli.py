@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import sqlalchemy as sa
 import typer
@@ -58,15 +58,9 @@ from smartrss.domain.evaluation import (
     format_digest_eval_summary_table,
 )
 from smartrss.domain.llm_catalog import (
-    DEFAULT_UNKNOWN_KV_MIB_PER_1K,
     GPU_TIER_MIN_GIB,
-    compute_coresident_vram_gib,
-    estimate_model_fit,
-    load_catalog,
-    match_catalog_entry,
 )
 from smartrss.domain.llm_config import (
-    detect_gpu_budget_gib,
     resolve_effective_llm_config,
 )
 from smartrss.domain.sync_merge import compute_online_lww_timestamp, parse_field_timestamp
@@ -90,6 +84,7 @@ from smartrss.llm.adapter import LLMAdapter
 from smartrss.llm.config_service import (
     LLMConfigError,
     apply_llm_config_change,
+    compute_active_llm_fit,
     discover_models,
     get_llm_config_state,
     revert_llm_config_change,
@@ -1492,29 +1487,12 @@ def llm_health_cmd(
                 num_ctx=eff_cfg.num_ctx,
             )
             emb = await adapter.check_embed_health(force=True)
-
-        catalog = load_catalog()
-        eff_cfg = resolve_effective_llm_config(
-            app_settings_row, cfg, catalog=catalog, server_n_ctx=st.server_n_ctx
-        )
-        gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(cfg)
-        embed_gib, transcriber_gib = compute_coresident_vram_gib(cfg, app_settings_row)
-        cat_entry, _ = match_catalog_entry(eff_cfg.chat_model, catalog=catalog)
-        fit = estimate_model_fit(
-            size_gib=cat_entry.size_gib if cat_entry is not None else None,
-            kv_mib_per_1k=(
-                cat_entry.kv_mib_per_1k if cat_entry is not None else DEFAULT_UNKNOWN_KV_MIB_PER_1K
-            ),
-            trained_ctx=(cat_entry.trained_ctx if cat_entry is not None else cfg.llm_max_num_ctx),
-            num_ctx=eff_cfg.num_ctx,
-            gpu_budget_gib=gpu_budget_gib,
-            kv_cache_type=cfg.llm_kv_cache_type,
-            embed_gib=embed_gib,
-            transcriber_gib=transcriber_gib,
-            max_num_ctx_ceiling=cfg.llm_max_num_ctx,
-            server_n_ctx=st.server_n_ctx if cfg.llm_runtime == "llamacpp" else None,
-            runtime=cfg.llm_runtime,
-        )
+            eff_cfg, fit, gpu_budget_gib, gpu_budget_source = await compute_active_llm_fit(
+                app_settings_row,
+                adapter,
+                cfg,
+                server_n_ctx=st.server_n_ctx,
+            )
         combined_warnings = list(dict.fromkeys([*st.warnings, *eff_cfg.warnings]))
         return {
             "configured": st.configured,
@@ -2495,6 +2473,8 @@ def eval_run_cmd(
             usr_id: uuid.UUID | None = None
             prof_ver: int | None = None
             eff_model = model
+            eff_num_ctx: int | None = None
+            eff_thinking_mode: Any = None
 
             loaded_dataset: EvalDataset
             if from_db:
@@ -2516,38 +2496,38 @@ def eval_run_cmd(
                     cases = cases[:limit]
                 loaded_dataset = loaded_dataset.model_copy(update={"cases": cases})
 
-            need_config_from_db = (
-                sys_tmpl is None or usr_tmpl is None or prof_override is None or eff_model is None
-            )
-            if factory is not None and need_config_from_db:
+            if factory is not None:
                 try:
                     async with factory() as session:
-                        p_rows = list(
-                            (
-                                await session.execute(
-                                    sa.select(PromptConfig).where(
-                                        PromptConfig.is_active.is_(True),
-                                        PromptConfig.name.in_(
-                                            ("enrichment_system", "enrichment_user")
-                                        ),
+                        eff_llm_cfg = await load_effective_llm_config(session, cfg)
+                        eff_num_ctx = eff_llm_cfg.num_ctx
+                        if eff_model is None:
+                            eff_model = eff_llm_cfg.chat_model
+                            eff_thinking_mode = eff_llm_cfg.thinking_mode
+                        if sys_tmpl is None or usr_tmpl is None:
+                            p_rows = list(
+                                (
+                                    await session.execute(
+                                        sa.select(PromptConfig).where(
+                                            PromptConfig.is_active.is_(True),
+                                            PromptConfig.name.in_(
+                                                ("enrichment_system", "enrichment_user")
+                                            ),
+                                        )
                                     )
                                 )
+                                .scalars()
+                                .all()
                             )
-                            .scalars()
-                            .all()
-                        )
-                        by_name = {r.name: r for r in p_rows}
-                        sys_row = by_name.get("enrichment_system")
-                        usr_row = by_name.get("enrichment_user")
-                        if sys_tmpl is None and sys_row is not None:
-                            sys_tmpl = sys_row.template_text
-                            sys_id = sys_row.id
-                        if usr_tmpl is None and usr_row is not None:
-                            usr_tmpl = usr_row.template_text
-                            usr_id = usr_row.id
-                        if eff_model is None:
-                            eff_llm_cfg = await load_effective_llm_config(session, cfg)
-                            eff_model = eff_llm_cfg.chat_model
+                            by_name = {r.name: r for r in p_rows}
+                            sys_row = by_name.get("enrichment_system")
+                            usr_row = by_name.get("enrichment_user")
+                            if sys_tmpl is None and sys_row is not None:
+                                sys_tmpl = sys_row.template_text
+                                sys_id = sys_row.id
+                            if usr_tmpl is None and usr_row is not None:
+                                usr_tmpl = usr_row.template_text
+                                usr_id = usr_row.id
                         if prof_override is None:
                             ip_row = (
                                 await session.execute(
@@ -2572,6 +2552,8 @@ def eval_run_cmd(
                     runner.run(
                         loaded_dataset,
                         model_name=eff_model,
+                        effective_num_ctx=eff_num_ctx,
+                        thinking_mode=eff_thinking_mode,
                         system_template=sys_tmpl,
                         system_prompt_id=sys_id,
                         user_template=usr_tmpl,
@@ -2766,13 +2748,23 @@ def eval_digest_run_cmd(
         raise typer.Exit(code=2)
 
     async def _run() -> DigestEvalReport:
+        from smartrss.worker.llm_slot import load_effective_llm_config
+
         engine = build_engine(cfg.database_url) if not no_lock else None
         factory = build_sessionmaker(engine) if engine is not None else None
         prof_md = ""
         prof_ver: int | None = None
+        eff_model = model
+        eff_num_ctx: int | None = None
+        eff_thinking_mode: Any = None
         try:
             if factory is not None:
                 async with factory() as session:
+                    eff_llm_cfg = await load_effective_llm_config(session, cfg)
+                    eff_num_ctx = eff_llm_cfg.num_ctx
+                    if eff_model is None:
+                        eff_model = eff_llm_cfg.chat_model
+                        eff_thinking_mode = eff_llm_cfg.thinking_mode
                     ip_row = (
                         await session.execute(
                             sa.select(InterestProfile).where(InterestProfile.is_active.is_(True))
@@ -2786,7 +2778,9 @@ def eval_digest_run_cmd(
                 run_task = asyncio.create_task(
                     runner.run_digest_eval(
                         loaded,
-                        model_name=model,
+                        model_name=eff_model,
+                        effective_num_ctx=eff_num_ctx,
+                        thinking_mode=eff_thinking_mode,
                         interest_profile_markdown=prof_md,
                         interest_profile_version=prof_ver,
                         highlight_tier=highlight_tier,

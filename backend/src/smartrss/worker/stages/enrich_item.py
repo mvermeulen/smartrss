@@ -52,7 +52,7 @@ from smartrss.domain.digest import (
 from smartrss.domain.feedback import select_calibration_examples
 from smartrss.domain.fts_text import strip_html_to_plain_text
 from smartrss.domain.llm_catalog import ThinkingMode
-from smartrss.domain.llm_config import resolve_effective_llm_config
+from smartrss.domain.llm_config import EffectiveLLMConfig, resolve_effective_llm_config
 from smartrss.domain.research import (
     compute_research_sources_fingerprint,
     should_auto_research_async,
@@ -817,6 +817,7 @@ async def run_enrich_item(
     on_before_lock_clusters: Callable[[], Awaitable[None]] | None = None,
     on_before_lock_jobs: Callable[[], Awaitable[None]] | None = None,
     embed_breaker_open: bool = False,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> EnrichItemOutcome:
     """Execute one enrich_item job with lazy inheritance, lock-free LLM I/O, and atomic write tx.
 
@@ -1006,10 +1007,14 @@ async def run_enrich_item(
                 if app_settings_row is not None
                 else {}
             )
-            eff_llm_cfg = resolve_effective_llm_config(
-                app_settings_row,
-                cfg,
-                server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+            eff_llm_cfg = (
+                effective_llm_config
+                if effective_llm_config is not None
+                else resolve_effective_llm_config(
+                    app_settings_row,
+                    cfg,
+                    server_n_ctx=getattr(llm_adapter, "server_n_ctx", None),
+                )
             )
 
     if item_feed is None:

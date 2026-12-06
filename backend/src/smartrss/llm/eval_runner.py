@@ -43,6 +43,8 @@ from smartrss.domain.feedback import (
     select_calibration_examples,
 )
 from smartrss.domain.fts_text import strip_html_to_plain_text
+from smartrss.domain.llm_catalog import ThinkingMode
+from smartrss.domain.llm_config import resolve_effective_llm_config
 from smartrss.jobs.locks import LOCK_LLM_SLOT, advisory_session_lock
 from smartrss.llm.adapter import (
     EnrichmentCallResult,
@@ -131,6 +133,7 @@ async def _call_adapter_with_overflow_recovery(
     calibration_items: Sequence[CalibrationExamplePromptInput],
     max_output_tokens: int,
     effective_num_ctx: int | None = None,
+    thinking_mode: ThinkingMode | None = None,
 ) -> tuple[BuiltEnrichmentPrompt, EnrichmentCallResult]:
     """Run build_enrichment_prompt + LLMAdapter.enrich with full Y-10 / 1f overflow recovery."""
     resolver = getattr(llm_adapter, "resolve_call_num_ctx", None)
@@ -194,6 +197,7 @@ async def _call_adapter_with_overflow_recovery(
                 built_prompt.messages,
                 model=model_name,
                 num_ctx=eff_ctx,
+                thinking_mode=thinking_mode,
                 estimated_prompt_tokens=built_prompt.estimated_prompt_tokens,
                 estimated_system_tokens=built_prompt.estimated_system_tokens,
                 include_research_context=True,
@@ -202,6 +206,7 @@ async def _call_adapter_with_overflow_recovery(
             built_prompt.messages,
             model=model_name,
             num_ctx=eff_ctx,
+            thinking_mode=thinking_mode,
             estimated_prompt_tokens=built_prompt.estimated_prompt_tokens,
             estimated_system_tokens=built_prompt.estimated_system_tokens,
         )
@@ -306,11 +311,41 @@ class EvalRunner:
         self.engine = engine
         self.clock = clock
 
+    def _resolve_eval_llm_params(
+        self,
+        *,
+        model_name: str | None,
+        effective_num_ctx: int | None,
+        thinking_mode: ThinkingMode | None,
+    ) -> tuple[str, int, ThinkingMode]:
+        """Resolve (model, num_ctx, thinking_mode) matching production worker dispatch (MI-01)."""
+        eff_model = (model_name or "").strip() or self.settings.llm_chat_model
+
+        class _StubSettings:
+            llm_chat_model = eff_model
+            llm_num_ctx = effective_num_ctx
+
+        server_n_ctx = getattr(self.llm_adapter, "server_n_ctx", None)
+        resolved = resolve_effective_llm_config(
+            _StubSettings(),
+            self.settings,
+            server_n_ctx=server_n_ctx if isinstance(server_n_ctx, int) else None,
+        )
+        resolver = getattr(self.llm_adapter, "resolve_call_num_ctx", None)
+        if effective_num_ctx is not None:
+            eff_ctx = resolver(resolved.num_ctx) if callable(resolver) else resolved.num_ctx
+        else:
+            eff_ctx = self.llm_adapter.effective_num_ctx
+        eff_thinking = thinking_mode if thinking_mode is not None else resolved.thinking_mode
+        return eff_model, eff_ctx, eff_thinking
+
     async def run(
         self,
         dataset: EvalDataset,
         *,
         model_name: str | None = None,
+        effective_num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         system_template: str | None = None,
         system_prompt_id: uuid.UUID | None = None,
         user_template: str | None = None,
@@ -331,7 +366,11 @@ class EvalRunner:
         started_at = datetime.now(UTC)
         run_start_mono = self.clock()
 
-        eff_model = (model_name or "").strip() or self.settings.llm_chat_model
+        eff_model, eff_num_ctx, eff_thinking = self._resolve_eval_llm_params(
+            model_name=model_name,
+            effective_num_ctx=effective_num_ctx,
+            thinking_mode=thinking_mode,
+        )
         eff_system = (
             system_template if system_template is not None else DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE
         )
@@ -395,6 +434,8 @@ class EvalRunner:
                     active_feed_notes=active_notes,
                     calibration_items=cal_prompt_items,
                     max_output_tokens=self.settings.llm_max_output_tokens,
+                    effective_num_ctx=eff_num_ctx,
+                    thinking_mode=eff_thinking,
                 )
                 latency_ms = max(0, int((self.clock() - t0) * 1000))
                 tier = call_res.output.relevance_tier
@@ -532,6 +573,8 @@ class EvalRunner:
         dataset: DigestEvalDataset,
         *,
         model_name: str | None = None,
+        effective_num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
         interest_profile_markdown: str = "",
         interest_profile_version: int | None = None,
         highlight_tier: int = 4,
@@ -550,7 +593,15 @@ class EvalRunner:
 
         started_at = datetime.now(UTC)
         run_start_mono = self.clock()
-        eff_model = (model_name or "").strip() or self.settings.llm_chat_model
+        eff_model, eff_num_ctx, eff_thinking = self._resolve_eval_llm_params(
+            model_name=model_name,
+            effective_num_ctx=effective_num_ctx,
+            thinking_mode=thinking_mode,
+        )
+        eval_ctx_budgets = compute_context_scaled_budgets(
+            eff_num_ctx,
+            base_max_output_tokens=self.settings.llm_max_output_tokens,
+        )
 
         # Group cases by item_id preserving order so batches share item title & feed instructions
         grouped: dict[uuid.UUID, list[DigestEvalCase]] = {}
@@ -587,8 +638,8 @@ class EvalRunner:
                 feed_curation_instructions=feed_instr,
                 interest_profile_markdown=interest_profile_markdown,
                 content_kind="podcast",
-                effective_num_ctx=self.llm_adapter.effective_num_ctx,
-                max_output_tokens=self.settings.llm_max_output_tokens,
+                effective_num_ctx=eff_num_ctx,
+                max_output_tokens=eval_ctx_budgets.digest_max_output_tokens,
             )
             t0 = self.clock()
             try:
@@ -596,6 +647,8 @@ class EvalRunner:
                     built.messages,
                     expected_ids=built.expected_ids,
                     model=eff_model,
+                    num_ctx=eff_num_ctx,
+                    thinking_mode=eff_thinking,
                     estimated_prompt_tokens=built.estimated_prompt_tokens,
                     estimated_system_tokens=built.estimated_system_tokens,
                 )
@@ -640,11 +693,7 @@ class EvalRunner:
                     for c in batch
                 ]
 
-        # Build ordered batch worklist using context-scaled batch sizes (1k §7, Q-G)
-        eval_ctx_budgets = compute_context_scaled_budgets(
-            self.llm_adapter.effective_num_ctx,
-            base_max_output_tokens=self.settings.llm_max_output_tokens,
-        )
+        # Build ordered batch worklist using context-scaled batch sizes (1k §7, Q-G, MI-01)
         worklist: list[tuple[bool, list[DigestEvalCase]]] = []
         for item_cases in grouped.values():
             for i in range(0, len(item_cases), eval_ctx_budgets.digest_batch_size):

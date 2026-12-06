@@ -54,7 +54,7 @@ from smartrss.domain.digest import (
     rank_coverage_matches,
     resolve_digest_coverage_threshold,
 )
-from smartrss.domain.llm_config import resolve_effective_llm_config
+from smartrss.domain.llm_config import EffectiveLLMConfig, resolve_effective_llm_config
 from smartrss.domain.research import compute_research_sources_fingerprint
 from smartrss.feedback.service import load_active_feed_instruction_texts
 from smartrss.jobs.queue import (
@@ -342,6 +342,7 @@ async def run_enrich_digest_entry(
     run_id: uuid.UUID | None = None,
     on_before_commit_lock: Callable[[], Awaitable[None]] | None = None,
     on_after_item_lock: Callable[[], Awaitable[None]] | None = None,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> EnrichDigestEntryOutcome:
     """Synthesize per-entry Dig Deeper research_context & podcast grounded_gist (1h §6.3)."""
     started = time.monotonic()
@@ -485,8 +486,12 @@ async def run_enrich_digest_entry(
         profile_md = profile.profile_markdown if profile is not None else ""
 
         app_settings_row = await session.get(AppSettings, 1)
-        eff_llm_cfg = resolve_effective_llm_config(
-            app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+        eff_llm_cfg = (
+            effective_llm_config
+            if effective_llm_config is not None
+            else resolve_effective_llm_config(
+                app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+            )
         )
         effective_model = eff_llm_cfg.chat_model
         effective_num_ctx = eff_llm_cfg.num_ctx
@@ -1079,6 +1084,7 @@ async def run_ground_digest_transcript(
     queue_wait_ms: int,
     run_id: uuid.UUID | None = None,
     on_before_commit_lock: Callable[[], Awaitable[None]] | None = None,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> GroundDigestTranscriptOutcome:
     """Rewrite timestamped digest entries from current transcript with HD-02 commit fence (ID-09).
 
@@ -1206,8 +1212,12 @@ async def run_ground_digest_transcript(
         ).scalar_one_or_none()
         profile_md = profile.profile_markdown if profile is not None else ""
         app_settings_row = await session.get(AppSettings, 1)
-        eff_llm_cfg = resolve_effective_llm_config(
-            app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+        eff_llm_cfg = (
+            effective_llm_config
+            if effective_llm_config is not None
+            else resolve_effective_llm_config(
+                app_settings_row, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+            )
         )
         effective_model = eff_llm_cfg.chat_model
         effective_num_ctx = eff_llm_cfg.num_ctx

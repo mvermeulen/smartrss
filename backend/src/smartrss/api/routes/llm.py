@@ -346,6 +346,7 @@ async def get_re_enrich_estimate(
 ) -> ReEnrichEstimateResponse:
     """Estimate eligible unread item count & runtime for optional post-change re-enrichment."""
     cfg = request.app.state.settings
+    llm_adapter = request.app.state.llm_adapter
     try:
         res = await estimate_unread_re_enrich(
             session,
@@ -353,6 +354,7 @@ async def get_re_enrich_estimate(
             feed_id=feed_id,
             limit=limit,
             only_stale_model=only_stale_model,
+            llm_adapter=llm_adapter,
         )
     except Exception as exc:
         _raise_http_for_config_error(exc)
@@ -376,6 +378,7 @@ async def post_re_enrich_unread(
 ) -> ReEnrichBulkResponse:
     """Explicitly enqueue priority-90 unread re-enrichment (never automatic; FR-MOD-05)."""
     cfg = request.app.state.settings
+    llm_adapter = request.app.state.llm_adapter
     try:
         res = await enqueue_unread_re_enrich(
             session,
@@ -383,6 +386,7 @@ async def post_re_enrich_unread(
             feed_id=body.feed_id,
             limit=body.limit,
             only_stale_model=body.only_stale_model,
+            llm_adapter=llm_adapter,
         )
     except Exception as exc:
         _raise_http_for_config_error(exc)

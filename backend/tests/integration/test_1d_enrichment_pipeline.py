@@ -47,6 +47,8 @@ from smartrss.llm.adapter import (
     EmbedHealthStatus,
     EnrichmentCallResult,
     EnrichmentParseError,
+    InstalledModelsResult,
+    InstalledRuntimeModel,
     LLMAdapter,
     LLMAuthError,
     LLMCallMetrics,
@@ -197,6 +199,39 @@ class FakeLLMAdapter(LLMAdapter):
         num_ctx: int | None = None,
     ) -> LLMHealthStatus:
         return self._health
+
+    async def list_installed_models(
+        self,
+        *,
+        force: bool = False,
+        allow_show_probes: bool = True,
+        respect_refresh_cooldown: bool = False,
+    ) -> InstalledModelsResult:
+        if not self._health.configured:
+            return InstalledModelsResult(
+                models=[],
+                server_n_ctx=self._health.server_n_ctx,
+                checked_at=self._health.checked_at,
+            )
+        models = [
+            InstalledRuntimeModel(
+                name=m,
+                size_bytes=None,
+                digest=None,
+                parent_model=None,
+                family=None,
+                parameter_size=None,
+                quantization_level=None,
+                context_length=None,
+                capabilities=(),
+            )
+            for m in self._health.available_models
+        ]
+        return InstalledModelsResult(
+            models=models,
+            server_n_ctx=self._health.server_n_ctx,
+            checked_at=self._health.checked_at,
+        )
 
     async def check_embed_health(
         self, *, force: bool = False, model: str | None = None

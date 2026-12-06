@@ -537,4 +537,107 @@ describe("1k-T15: ModelSettingsPanel & SystemHealthView LLM Fit/Provenance UI", 
     );
     expect(screen.getByTestId("health-llm-fit-badge")).toHaveTextContent("fits (detected)");
   });
+
+  it("MI-04: re-enrich banner displays capped of total, stays open on batch click, and closes when 0 remain", async () => {
+    const modelsResp = makeModelsResponse();
+    const cfgResp = makeConfigResponse();
+    const getReEnrichEstimate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        eligible_count: 1500,
+        capped_count: 200,
+        per_item_seconds: 12.0,
+        estimated_seconds: 2400,
+        effective_chat_model: "gemma4:26b",
+        effective_num_ctx: 32768,
+      })
+      .mockResolvedValueOnce({
+        eligible_count: 1300,
+        capped_count: 200,
+        per_item_seconds: 12.0,
+        estimated_seconds: 2400,
+        effective_chat_model: "gemma4:26b",
+        effective_num_ctx: 32768,
+      })
+      .mockResolvedValueOnce({
+        eligible_count: 0,
+        capped_count: 0,
+        per_item_seconds: 12.0,
+        estimated_seconds: 0,
+        effective_chat_model: "gemma4:26b",
+        effective_num_ctx: 32768,
+      });
+    const postReEnrichUnread = vi
+      .fn()
+      .mockResolvedValueOnce({
+        eligible_count: 1500,
+        enqueued_count: 200,
+        already_active_count: 0,
+        estimated_seconds: 2400,
+      })
+      .mockResolvedValueOnce({
+        eligible_count: 1300,
+        enqueued_count: 200,
+        already_active_count: 200,
+        estimated_seconds: 2400,
+      });
+
+    const client = {
+      getLLMModels: vi.fn().mockResolvedValue(modelsResp),
+      getLLMConfig: vi.fn().mockResolvedValue(cfgResp),
+      listFeeds: vi.fn().mockResolvedValue([]),
+      patchLLMConfig: vi.fn().mockResolvedValue({
+        changed: true,
+        effective_config: { ...cfgResp.effective_config, chat_model: "gemma4:26b", num_ctx: 32768 },
+        raw_chat_model: "gemma4:26b",
+        raw_num_ctx: 32768,
+        fit: modelsResp.models[1]!.fit,
+        gpu_budget_source: "env",
+        prompt_budgets: cfgResp.prompt_budgets,
+        audit_entry: null,
+      }),
+      revertLLMConfig: vi.fn(),
+      getReEnrichEstimate,
+      postReEnrichUnread,
+    } as unknown as SmartRSSApiClient;
+
+    render(
+      <ModelSettingsPanel
+        isOnline={true}
+        apiClient={client}
+        appSettings={null}
+        onSettingsUpdated={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("llm-models-table")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("llm-model-radio-gemma4:26b"));
+    fireEvent.click(screen.getByTestId("llm-config-apply-btn"));
+
+    // Banner shows "200 of 1,500 unread items (~40 min)"
+    await waitFor(() => {
+      expect(screen.getByTestId("llm-post-change-reenrich")).toBeInTheDocument();
+      expect(screen.getByTestId("llm-reenrich-estimate")).toHaveTextContent(
+        /200 of 1,500 unread items \(~40 min\)/,
+      );
+    });
+
+    // Click 1 queues 200 -> banner STAYS OPEN with refreshed "200 of 1,300"
+    fireEvent.click(screen.getByTestId("llm-reenrich-confirm-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("llm-reenrich-estimate")).toHaveTextContent(
+        /200 of 1,300 unread items \(~40 min\)/,
+      );
+    });
+    expect(screen.getByTestId("llm-post-change-reenrich")).toBeInTheDocument();
+
+    // Click 2 -> refreshed estimate returns 0 -> banner closes automatically
+    fireEvent.click(screen.getByTestId("llm-reenrich-confirm-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("llm-post-change-reenrich")).not.toBeInTheDocument();
+    });
+  });
 });

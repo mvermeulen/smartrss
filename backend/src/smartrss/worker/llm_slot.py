@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -417,6 +417,7 @@ async def execute_cluster_job_with_breaker(
     probe_verified_healthy: bool = False,
     heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> None:
     """Execute a claimed cluster_item job under dual breakers (1e §6.2, §6.3)."""
     cfg = settings or get_settings()
@@ -450,6 +451,7 @@ async def execute_cluster_job_with_breaker(
             embed_breaker=embed_breaker,
             chat_breaker=chat_breaker,
             probe_verified_healthy=probe_verified_healthy,
+            effective_llm_config=effective_llm_config,
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost and counters is not None:
             counters.items_clustered += 1
@@ -551,6 +553,7 @@ async def execute_enrich_job_with_breaker(
     counters: LLMCountersLike | None = None,
     heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> str | None:
     """Execute a claimed enrich_item job with 3-class error taxonomy & breaker (W-01, W-09).
 
@@ -585,6 +588,7 @@ async def execute_enrich_job_with_breaker(
             settings=cfg,
             context_holder=ctx_holder,
             embed_breaker_open=embed_breaker_open,
+            effective_llm_config=effective_llm_config,
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost:
             if not outcome.inherited:
@@ -788,6 +792,7 @@ async def execute_enrich_digest_entry_with_breaker(
     counters: LLMCountersLike | None = None,
     heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> str | None:
     """Execute a claimed enrich_digest_entry job under the chat breaker (1h §6.3)."""
     claimed_attempt = job.attempts
@@ -813,6 +818,7 @@ async def execute_enrich_digest_entry_with_breaker(
             claimed_attempt=claimed_attempt,
             queue_wait_ms=queue_wait_ms,
             run_id=job.run_id,
+            effective_llm_config=effective_llm_config,
         )
         if outcome.metric_status == "ok" and not outcome.lease_lost:
             breaker.record_success()
@@ -961,6 +967,7 @@ async def execute_ground_digest_transcript_with_breaker(
     counters: LLMCountersLike | None = None,
     heartbeat_interval: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
+    effective_llm_config: EffectiveLLMConfig | None = None,
 ) -> str | None:
     """Execute claimed ground_digest_transcript job inside LOCK_LLM_SLOT (1i §6.2, ID-04/ID-09)."""
     claimed_attempt = job.attempts
@@ -986,6 +993,7 @@ async def execute_ground_digest_transcript_with_breaker(
             claimed_attempt=claimed_attempt,
             queue_wait_ms=queue_wait_ms,
             run_id=job.run_id,
+            effective_llm_config=effective_llm_config,
         )
         if outcome.metric_status == "ok":
             breaker.record_success()
@@ -1321,6 +1329,44 @@ async def execute_transcribe_audio_with_breaker(
             await hb_task
 
 
+async def _sync_slot_llm_config_for_dispatch(
+    session_factory: async_sessionmaker[AsyncSession],
+    llm_adapter: LLMAdapter,
+    cfg: Settings,
+    *,
+    chat_breaker: LLMCircuitBreaker,
+    last_seen_llm_config: tuple[str, int] | None,
+    pending_unload_model: str | None = None,
+) -> tuple[EffectiveLLMConfig, tuple[str, int]]:
+    """Re-read effective LLM config under LOCK_LLM_SLOT and unload previous model first (MI-03)."""
+    async with session_factory() as session:
+        dispatch_cfg = await load_effective_llm_config(
+            session, cfg, server_n_ctx=getattr(llm_adapter, "server_n_ctx", None)
+        )
+    cur_pair = (dispatch_cfg.chat_model, dispatch_cfg.num_ctx)
+    unload_targets: list[str] = []
+    if pending_unload_model is not None and pending_unload_model != cur_pair[0]:
+        unload_targets.append(pending_unload_model)
+    if last_seen_llm_config is not None and last_seen_llm_config != cur_pair:
+        prev_model, prev_ctx = last_seen_llm_config
+        logger.info(
+            "llm_config_changed_detected",
+            extra={
+                "prev_model": prev_model,
+                "new_model": cur_pair[0],
+                "prev_num_ctx": prev_ctx,
+                "new_num_ctx": cur_pair[1],
+            },
+        )
+        chat_breaker.reset_for_config_change()
+        llm_adapter.invalidate_health_cache()
+        if prev_model != cur_pair[0] and prev_model not in unload_targets:
+            unload_targets.append(prev_model)
+    if unload_targets:
+        await llm_adapter.unload_models(unload_targets)
+    return dispatch_cfg, cur_pair
+
+
 async def run_llm_daemon_loop(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1338,6 +1384,7 @@ async def run_llm_daemon_loop(
     heartbeat_interval_seconds: float = LLM_HEARTBEAT_INTERVAL_SECONDS,
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
     schema_checker: SchemaVersionChecker | None = None,
+    before_claim_hook: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Dedicated single-concurrency daemon loop for cluster/enrich/transcribe jobs (1i §5.5)."""
     cfg = settings or get_settings()
@@ -1485,6 +1532,9 @@ async def run_llm_daemon_loop(
                     enrich_gate=enrich_gate,
                 )
 
+                if before_claim_hook is not None:
+                    await before_claim_hook()
+
                 # 3. Acquire cross-process LOCK_LLM_SLOT per claim+execute cycle (L5, W-17)
                 async with advisory_session_lock(engine, LOCK_LLM_SLOT) as locked:
                     if not locked:
@@ -1531,6 +1581,21 @@ async def run_llm_daemon_loop(
                             await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
                         continue
 
+                    # Re-read under LOCK_LLM_SLOT right before dispatch so unload & stage use the
+                    # exact same EffectiveLLMConfig snapshot (MI-03, MC-05).
+                    (
+                        dispatch_eff_cfg,
+                        last_seen_llm_config,
+                    ) = await _sync_slot_llm_config_for_dispatch(
+                        session_factory,
+                        llm_adapter,
+                        cfg,
+                        chat_breaker=chat_breaker,
+                        last_seen_llm_config=last_seen_llm_config,
+                        pending_unload_model=pending_unload_model,
+                    )
+                    pending_unload_model = None
+
                     if in_flight is not None:
                         in_flight[worker_id] = (job.id, job.attempts)
                     try:
@@ -1545,6 +1610,7 @@ async def run_llm_daemon_loop(
                                 settings=cfg,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
+                                effective_llm_config=dispatch_eff_cfg,
                             )
                         elif job.job_type == "enrich_digest_entry":
                             await execute_enrich_digest_entry_with_breaker(
@@ -1555,6 +1621,7 @@ async def run_llm_daemon_loop(
                                 breaker=chat_breaker,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
+                                effective_llm_config=dispatch_eff_cfg,
                             )
                         elif job.job_type == "ground_digest_transcript":
                             await execute_ground_digest_transcript_with_breaker(
@@ -1565,6 +1632,7 @@ async def run_llm_daemon_loop(
                                 breaker=chat_breaker,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
+                                effective_llm_config=dispatch_eff_cfg,
                             )
                         elif job.job_type == "transcribe_audio":
                             await execute_transcribe_audio_with_breaker(
@@ -1598,6 +1666,7 @@ async def run_llm_daemon_loop(
                                 settings=cfg,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
+                                effective_llm_config=dispatch_eff_cfg,
                             )
                     except asyncio.CancelledError:
                         async with session_factory() as session:
@@ -1941,6 +2010,14 @@ async def run_llm_once_slot(
                             await asyncio.wait_for(work_changed.wait(), timeout=wait_budget)
                         continue
 
+                dispatch_eff_cfg, last_seen_llm_config = await _sync_slot_llm_config_for_dispatch(
+                    session_factory,
+                    llm_adapter,
+                    cfg,
+                    chat_breaker=chat_breaker,
+                    last_seen_llm_config=last_seen_llm_config,
+                )
+
                 try:
                     if job.job_type == "cluster_item":
                         await execute_cluster_job_with_breaker(
@@ -1955,6 +2032,7 @@ async def run_llm_once_slot(
                             probe_verified_healthy=embed_health_verified,
                             heartbeat_interval=heartbeat_interval_seconds,
                             lease_seconds=lease_seconds,
+                            effective_llm_config=dispatch_eff_cfg,
                         )
                         if not embed_breaker.is_open and cfg.embed_configured:
                             embed_health_verified = True
@@ -1977,6 +2055,7 @@ async def run_llm_once_slot(
                             counters=counters,
                             heartbeat_interval=heartbeat_interval_seconds,
                             lease_seconds=lease_seconds,
+                            effective_llm_config=dispatch_eff_cfg,
                         )
                         if outage_reason is not None:
                             digest_entry_enabled = False
@@ -1999,6 +2078,7 @@ async def run_llm_once_slot(
                             counters=counters,
                             heartbeat_interval=heartbeat_interval_seconds,
                             lease_seconds=lease_seconds,
+                            effective_llm_config=dispatch_eff_cfg,
                         )
                         if outage_reason is not None:
                             ground_transcript_enabled = False
@@ -2049,6 +2129,7 @@ async def run_llm_once_slot(
                             counters=counters,
                             heartbeat_interval=heartbeat_interval_seconds,
                             lease_seconds=lease_seconds,
+                            effective_llm_config=dispatch_eff_cfg,
                         )
                         if outage_reason is not None:
                             enrich_enabled = False

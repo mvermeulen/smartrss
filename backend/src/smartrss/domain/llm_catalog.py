@@ -255,16 +255,27 @@ def estimate_model_fit(
     else:
         fit_status = "does_not_fit"
 
-    avail_kv_gib = gpu_budget_gib - fixed_gib
-    if avail_kv_gib <= 0.0:
-        max_fitting_num_ctx = 0
+    if runtime == "llamacpp" and server_n_ctx is not None:
+        # On llama.cpp KV memory is fixed at server startup (-c server_n_ctx); changing num_ctx
+        # in SmartRSS adjusts prompt budgets only and does not alter VRAM (MI-12, MC-09).
+        if fit_status == "does_not_fit":
+            max_fitting_num_ctx: int | None = None
+            eff_max = 0
+            limiting = "gpu_fit"
+        else:
+            max_fitting_num_ctx = min(trained_ctx, server_n_ctx, max_num_ctx_ceiling)
+            eff_max, limiting = min(hard_candidates, key=lambda pair: pair[0])
     else:
-        raw_ctx = int((avail_kv_gib * 1024.0 / eff_kv_mib_per_1k) * 1024.0)
-        floored_ctx = (raw_ctx // 1024) * 1024
-        max_fitting_num_ctx = 0 if floored_ctx < MIN_NUM_CTX else min(trained_ctx, floored_ctx)
+        avail_kv_gib = gpu_budget_gib - fixed_gib
+        if avail_kv_gib <= 0.0:
+            max_fitting_num_ctx = 0
+        else:
+            raw_ctx = int((avail_kv_gib * 1024.0 / eff_kv_mib_per_1k) * 1024.0)
+            floored_ctx = (raw_ctx // 1024) * 1024
+            max_fitting_num_ctx = 0 if floored_ctx < MIN_NUM_CTX else min(trained_ctx, floored_ctx)
 
-    all_candidates = [*hard_candidates, (max_fitting_num_ctx, "gpu_fit")]
-    eff_max, limiting = min(all_candidates, key=lambda pair: pair[0])
+        all_candidates = [*hard_candidates, (max_fitting_num_ctx, "gpu_fit")]
+        eff_max, limiting = min(all_candidates, key=lambda pair: pair[0])
 
     return ModelFitEstimate(
         estimated_memory_gib=estimated_memory_gib,

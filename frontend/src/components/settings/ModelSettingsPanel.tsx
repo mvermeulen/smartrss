@@ -368,7 +368,20 @@ export function ModelSettingsPanel({
           (res.already_active_count > 0 ? ` (${res.already_active_count} already queued)` : "") +
           ".",
       );
-      setShowReEnrichBanner(false);
+      // MI-04: Refresh remaining eligible items and keep banner open until eligible_count === 0
+      try {
+        const nextEst = await apiClient.getReEnrichEstimate({
+          feed_id: reEnrichFeedId || null,
+          limit: 200,
+          only_stale_model: true,
+        });
+        setReEnrichEstimate(nextEst);
+        if (nextEst.eligible_count === 0) {
+          setShowReEnrichBanner(false);
+        }
+      } catch {
+        setShowReEnrichBanner(false);
+      }
     } catch (err) {
       setErrorMsg(extractApiErrorDetail(err).message);
     } finally {
@@ -909,8 +922,10 @@ export function ModelSettingsPanel({
                 data-testid="llm-reenrich-estimate"
                 className="font-mono text-[11px] text-sky-950 dark:text-sky-100"
               >
-                {reEnrichEstimate.eligible_count} unread items (
-                {formatDurationMinutes(reEnrichEstimate.estimated_seconds)})
+                {reEnrichEstimate.eligible_count > reEnrichEstimate.capped_count
+                  ? `${reEnrichEstimate.capped_count.toLocaleString()} of ${reEnrichEstimate.eligible_count.toLocaleString()} unread items`
+                  : `${reEnrichEstimate.eligible_count.toLocaleString()} unread items`}{" "}
+                ({formatDurationMinutes(reEnrichEstimate.estimated_seconds)})
               </span>
             )}
             <button
