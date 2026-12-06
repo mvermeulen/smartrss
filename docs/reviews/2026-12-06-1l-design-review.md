@@ -3,7 +3,7 @@
 - **Date**: 2026-12-06
 - **Scope**: [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md), status `In Design Review`, on `milestone/1l` at `16042d8`. Checked against `requirements.md` §4.10 (`FR-EVAL-01`–`06`), `NFR-OPS-04`, `NFR-SEC-06`, the [model selection investigation](../investigations/2026-12-05-llm-model-selection-and-evaluation.md) §6, the `1g` and `1k` designs, ADRs `0001`–`0006`, and [`review-checklist.md`](../review-checklist.md). Code claims were checked against `main` at `2835277`.
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-06) — awaiting verification
+- **Status**: Addressed (2026-12-06) — awaiting verification (pass-1 follow-ups addressed)
 
 ## Review outcome
 
@@ -240,3 +240,74 @@ Addressed all 19 design review findings (`ME-01`–`ME-19`) and recorded all 6 o
 
 ### Owner Decisions Recorded (§11 of `1l-model-evaluation.md`)
 All 6 owner decisions of 2026-12-06 (`1l-Q1`–`1l-Q3` Option A, first decision record may be `inconclusive`, auto-pause trial on Level-2 model/ctx change, absolute tier-pick feedback mapping preserving existing votes) are recorded in `1l-model-evaluation.md` §11. No open questions remain.
+
+## Verification pass (2026-12-06)
+
+Verifier: Claude Code (Opus 5.5), on `milestone/1l` at `5277d56`. This is a design review, so there are no code fixes to revert. Each finding was checked by reading the revised design text and, where the fix names code, by checking that name or behaviour in `backend/src/smartrss` on this branch.
+
+**`make check`**: exit 0. Backend 535 passed, 10 deselected, 89.95%; all critical modules at or above 90%. Scripts 32 passed, 94.87%. Frontend 111 passed in 14 files, all coverage gates passed. The test counts equal the `1k` pass-3 numbers, as expected for a docs-only change.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `ME-01` | ⚠️ | §4.2 item 6 pre-flight 3 refuses a cooperative run unless every model matches the active model and context; exclusive mode unloads before, between and after. The check runs once at start (`ME-01-F1`). |
+| `ME-02` | ⚠️ | `baseline_enrichment_id` with the extended `CHECK` (§6.1), parity check and research-source rule (§6.3 item 4), `pair_token` and `409 pair_changed` (§6.5), auto-pause and guarded resume (§6.3 item 5) are all present. The research rule matches what production reads (`enrich_item.py:861-867`). Two gaps: `ME-02-F1`, `ME-02-F2`. |
+| `ME-03` | ✅ | §6.5 mapping table: tier 3–5 → `thumbs_up`, 1–2 → `thumbs_down`, existing vote kept with `feedback_skip_reason`, `reason_text` prefix `ab_compare:`. Matches the owner decision and `domain/evaluation.py:194`. |
+| `ME-04` | ✅ | §6.2 lists the three raw-SQL sites and requires `AND trial_id IS NULL` in `retry_sql`; the guard covers string literals with a negative fixture; both FKs are `ON DELETE RESTRICT`; volume comes from `stage_metrics`. Checked: the job types `enrich_item` and `enrich_digest_entries` exist (`enrich_item.py:1863`), inherited rows write no `ok` metric, and the System Health throughput query already filters `job_type = 'enrich_item'` (`jobs/metrics.py:299`), so shadow metrics do not appear there. |
+| `ME-05` | ✅ | One helper `count_claimable_prod_llm_jobs` (§6.3 item 1), used by the enqueue tick and the claim gate. |
+| `ME-06` | ⚠️ | Breaker gating, outage release and dead-letter outcome are specified. Timeouts are classified as outages (`ME-06-F1`). |
+| `ME-07` | ✅ | `BakeoffPromptsSnapshot` in the dataset, used by default; SHA-256 check in `eval compare` and `eval judge`; `1l-D01` reworded. |
+| `ME-08` | ✅ | `--max-num-ctx`, `supported_max_num_ctx`, `max_extracted_chars`, and pre-flight 1 refusal. `max_article_content_tokens` exists (`llm/prompts.py`). |
+| `ME-09` | ✅ | §8.1 `G1` and `G3` are defined against both baseline passes and their spread; the record shows both passes. |
+| `ME-10` | ✅ | Overlap default 30; undefined κ fails the gate with a named reason; Path B uses `bakeoff_set_summary`; `wilson_ci_95(0, 0) = (0.0, 1.0)`. |
+| `ME-11` | ✅ | Limit stated in `1l-D07`; unread-first ordering; `item_was_read`; `unread_only_summary`. |
+| `ME-12` | ✅ | §8.3 runbook; `eval-artifacts/` git-ignored; `decide --apply-catalog` exits 2 outside a checkout (`1l-T12`). |
+| `ME-13` | ✅ | §10.4 list; ADR 0008 is `Proposed` and indexed in `docs/decisions/README.md` and `docs/README.md`. Accepting it is the owner's decision. |
+| `ME-14` | ✅ | Enqueue only from the scheduler tick. |
+| `ME-15` | ✅ | Canonical names compared and stored. |
+| `ME-16` | ✅ | Votes accepted on `active` and `paused`; `409 trial_closed` otherwise. |
+| `ME-17` | ✅ | Tick takes the trial row `FOR UPDATE` before the quota check. |
+| `ME-18` | ✅ | VRAM plus GTT delta. |
+| `ME-19` | ✅ | Moved out of `1l-T16` into a deliverable note; verdict may be `inconclusive`. |
+
+16 resolved, 3 partially resolved. All six owner decisions are recorded in design §11 as decided.
+
+### Follow-ups
+
+#### ME-02-F1 (Minor) — Baseline parity must compare NULLs as equal
+
+- **Location**: §6.3 item 2 (eligibility: "`(prompt_config_id, user_prompt_config_id, interest_profile_version, feed_instructions_hash)` equals the currently active configuration"), §6.3 item 4, §6.5 `GET …/next`.
+- **Problem**: all four columns are nullable. `feed_instructions_hash` is `NULL` for every feed without curation instructions or notes (`llm/prompts.py:355-363`), which is the common case. A SQL `=` on these columns is never true for `NULL`, so most items would never be eligible and the trial would produce few or no pairs. This is the class found in `1k` as `MI-04-F1`. The design already handles it for `num_ctx` with `coalesce`, but not for these columns.
+- **Expected fix**: state that parity is NULL-safe (`IS NOT DISTINCT FROM` in SQL, `==` on `None` in Python) in all three places, and add to `1l-T09`/`1l-T10` a feed with no instructions and a row with `prompt_config_id IS NULL` that must yield an eligible pair.
+
+#### ME-02-F2 (Minor) — Whether a replaced baseline makes a pair stale is stated two ways
+
+- **Location**: §6.4 (`stale_pairs_count`: "pinned baseline drifted or was replaced"), `1l-T10` ("rejects re-enriched item with `409 pair_changed`"), against §6.5 `GET …/next` and `POST …/votes`.
+- **Problem**: the §6.5 predicates check only model, context and prompt parity of the pinned row. They do not require the pinned baseline to be current. The `pair_token` covers the pinned ids, which never change for a shadow row, so the token cannot detect a re-enrichment. As written, `1l-T10`'s `409 pair_changed` case cannot be produced by the §6.5 rules. It also matters for `ME-03`: the feedback snapshot is taken from the item's current row, which would not be the row shown.
+- **Expected fix**: add "the pinned baseline row is still `is_current = TRUE`" to the eligibility predicate in `GET …/next` and to the check in `POST …/votes` (`409 pair_changed`), so the three sections agree.
+
+#### ME-06-F1 (Minor) — A candidate that times out retries forever
+
+- **Location**: §6.3 item 4, "Failure classification".
+- **Problem**: the adapter raises `LLMUnavailableError` for request timeouts (`llm/adapter.py:553-554`). The design releases that error without counting an attempt or a trial failure. A candidate that is too slow at its context, or that fails to load, times out on every call. Each shadow job is then retried every 60 seconds without limit, and every try holds the LLM slot for the full timeout. The trial never pauses. Shadow jobs are claimed only while the production breaker is closed, so the runtime is known to be serving the production model at that point. The design also names `LLMTimeoutError` and `LLMModelMissingError`, which do not exist; the real classes are `LLMUnavailableError` and `LLMModelNotFoundError`.
+- **Expected fix**: the invariant is that every shadow job runs a bounded number of times. Count a timeout as a candidate failure, or keep the release but cap non-counted releases per job (for example 3) and count the next one. Use the real class names. Add to `1l-T09`: a candidate that always times out pauses the trial after a bounded number of calls.
+
+#### ME-01-F1 (Minor) — The cooperative check runs only at start
+
+- **Location**: §4.2 item 6, pre-flight 3.
+- **Problem**: a cooperative bake-off of the active model runs for a long time and releases the slot between cases. If the model or context is changed in Settings during the run, the worker switches to the new model and the bake-off keeps calling the old one. Two chat models are then loaded, which is the state `ME-01` describes.
+- **Expected fix**: in cooperative mode, re-read the effective configuration after each slot acquisition; if it no longer matches, stop with a partial report (`abort_reason = "active_config_changed"`). Add the case to `1l-T07`.
+
+### Notes (no action required for verification)
+
+- `1l-T03` says `HhemClient` enforces a batch cap of 64; §5.2 says the client sends at most 32 pairs and the server accepts at most 64. Align the test row with §5.2.
+- I did not re-check the line numbers in the §6.2 table one by one.
+
+## Follow-up resolutions (2026-12-06)
+
+Addressed all 4 pass-1 verification follow-ups (`ME-01-F1`, `ME-02-F1`, `ME-02-F2`, `ME-06-F1`) and aligned the `1l-T03` note in [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md):
+
+- **`ME-01-F1`** — Fixed. Updated `1l-model-evaluation.md` §4.2 item 6 and `1l-T07`: in cooperative mode, after **each** per-case `LOCK_LLM_SLOT` acquisition (before calling the LLM), the runner re-reads effective `(active_model, active_num_ctx)` via `load_effective_llm_config`; if it no longer canonically matches the cooperative run's `(model, eff_num_ctx)`, it releases `LOCK_LLM_SLOT` immediately, writes a partial `BakeoffReport(completed=False, abort_reason="active_config_changed")`, and exits `EX_TEMPFAIL = 75`.
+- **`ME-02-F1`** — Fixed. Updated `1l-model-evaluation.md` §6.3 item 2, §6.3 item 4, §6.5 (`GET .../next` & `POST .../votes`), and `1l-T09`/`1l-T10`: all four nullable provenance columns `(prompt_config_id, user_prompt_config_id, interest_profile_version, feed_instructions_hash)` MUST be compared with NULL-safe equality (`IS NOT DISTINCT FROM` in SQL, `==` on `None` in Python — never bare SQL `=`). Added explicit `1l-T09`/`1l-T10` test cases covering `feed_instructions_hash IS NULL` and `prompt_config_id IS NULL`.
+- **`ME-02-F2`** — Fixed. Updated `1l-model-evaluation.md` §6.5 (`GET .../next` and `POST .../votes`) and `1l-T10` to require `baseline.is_current = TRUE` on the pinned `shadow.baseline_enrichment_id` row in both endpoints — excluding replaced baselines into `stale_pairs_count` on `GET .../next`, and rejecting an item re-enriched between `GET` and `POST` with `409 pair_changed` (keeping §6.4, §6.5, `1l-T10`, and `ME-03`'s feedback snapshot consistent).
+- **`ME-06-F1`** — Fixed. Updated `1l-model-evaluation.md` §6.3 item 4 and `1l-T09` to use the real `LLMAdapter` exception classes (`LLMUnavailableError`, `LLMModelNotFoundError`, `LLMClientError`, `LLMConfigOverflowError`, `LLMContextLengthError`, `LLMContextTruncatedError`, `EnrichmentParseError`) and enforce bounded retries: on `LLMUnavailableError`, probe `check_llm_health(force=True, model=active_prod_model)`; if the runtime is reachable (candidate timed out/hung while runtime stayed alive), immediately count it as a candidate failure (`consecutive_failures += 1`, auto-pausing at `5` without tripping production `chat_breaker`); if the runtime itself is unreachable, release with `run_after = now() + 60s` without incrementing `consecutive_failures`, capped durably at `MAX_SHADOW_OUTAGE_RELEASES = 3` (`job.payload["outage_releases"]`) before failing the attempt.
+- **Note (`1l-T03`)** — Aligned `1l-T03` with §5.2: `HhemClient` batches `<= 32` pairs per HTTP request and `eval-hhem` `/score` rejects `> 64` pairs.
