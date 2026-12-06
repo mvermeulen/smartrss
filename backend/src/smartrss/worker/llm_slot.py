@@ -1367,6 +1367,24 @@ async def _sync_slot_llm_config_for_dispatch(
     return dispatch_cfg, cur_pair
 
 
+async def _release_claimed_job(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    job_id: int,
+    worker_id: str,
+    claimed_attempt: int,
+) -> None:
+    """Release a claimed job back to ('queued', attempts-1) without consuming an attempt (H-08)."""
+    async with session_factory() as session:
+        await release_job_on_shutdown(
+            session,
+            job_id=job_id,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+        )
+        await session.commit()
+
+
 async def run_llm_daemon_loop(
     engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1584,20 +1602,30 @@ async def run_llm_daemon_loop(
                     if in_flight is not None:
                         in_flight[worker_id] = (job.id, job.attempts)
                     try:
-                        # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so any
-                        # cancellation or transient error releases the claimed job back to
-                        # ('queued', attempts-1) (MI-03, MI-03-F1, MC-05, H-08).
-                        (
-                            dispatch_eff_cfg,
-                            last_seen_llm_config,
-                        ) = await _sync_slot_llm_config_for_dispatch(
-                            session_factory,
-                            llm_adapter,
-                            cfg,
-                            chat_breaker=chat_breaker,
-                            last_seen_llm_config=last_seen_llm_config,
-                            pending_unload_model=pending_unload_model,
-                        )
+                        try:
+                            # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so
+                            # cancellation or shared-config sync errors release the claimed job
+                            # back to ('queued', attempts-1) without consuming an attempt
+                            # (MI-03, MI-03-F1, MI-03-F3, MC-05, H-08).
+                            (
+                                dispatch_eff_cfg,
+                                last_seen_llm_config,
+                            ) = await _sync_slot_llm_config_for_dispatch(
+                                session_factory,
+                                llm_adapter,
+                                cfg,
+                                chat_breaker=chat_breaker,
+                                last_seen_llm_config=last_seen_llm_config,
+                                pending_unload_model=pending_unload_model,
+                            )
+                        except Exception:
+                            await _release_claimed_job(
+                                session_factory,
+                                job_id=job.id,
+                                worker_id=worker_id,
+                                claimed_attempt=job.attempts,
+                            )
+                            raise
                         pending_unload_model = None
                         if job.job_type == "cluster_item":
                             await execute_cluster_job_with_breaker(
@@ -1668,17 +1696,16 @@ async def run_llm_daemon_loop(
                                 lease_seconds=lease_seconds,
                                 effective_llm_config=dispatch_eff_cfg,
                             )
-                    except BaseException:
-                        # Release claimed job on CancelledError or any unexpected error during
-                        # post-claim sync / dispatch (fenced on status='running', MI-03-F1, H-08).
-                        async with session_factory() as session:
-                            await release_job_on_shutdown(
-                                session,
-                                job_id=job.id,
-                                worker_id=worker_id,
-                                claimed_attempt=job.attempts,
-                            )
-                            await session.commit()
+                    except asyncio.CancelledError:
+                        # Only cancellation releases a dispatched job without consuming an
+                        # attempt; errors escaping a stage executor stay running so the lease
+                        # reaper counts the attempt (MI-03-F3, H-08).
+                        await _release_claimed_job(
+                            session_factory,
+                            job_id=job.id,
+                            worker_id=worker_id,
+                            claimed_attempt=job.attempts,
+                        )
                         raise
                     finally:
                         if in_flight is not None:
@@ -2017,19 +2044,28 @@ async def run_llm_once_slot(
                         continue
 
                 try:
-                    # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so any
-                    # cancellation or transient error releases the claimed job cleanly
-                    # (MI-03, MI-03-F1, H-08).
-                    (
-                        dispatch_eff_cfg,
-                        last_seen_llm_config,
-                    ) = await _sync_slot_llm_config_for_dispatch(
-                        session_factory,
-                        llm_adapter,
-                        cfg,
-                        chat_breaker=chat_breaker,
-                        last_seen_llm_config=last_seen_llm_config,
-                    )
+                    try:
+                        # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so
+                        # cancellation or shared-config sync errors release the claimed job
+                        # without consuming an attempt (MI-03, MI-03-F1, MI-03-F3, H-08).
+                        (
+                            dispatch_eff_cfg,
+                            last_seen_llm_config,
+                        ) = await _sync_slot_llm_config_for_dispatch(
+                            session_factory,
+                            llm_adapter,
+                            cfg,
+                            chat_breaker=chat_breaker,
+                            last_seen_llm_config=last_seen_llm_config,
+                        )
+                    except Exception:
+                        await _release_claimed_job(
+                            session_factory,
+                            job_id=job.id,
+                            worker_id=worker_id,
+                            claimed_attempt=job.attempts,
+                        )
+                        raise
                     if job.job_type == "cluster_item":
                         await execute_cluster_job_with_breaker(
                             session_factory,
@@ -2153,15 +2189,13 @@ async def run_llm_once_slot(
                                 _record_gate("ground_digest_transcript", outage_reason)
                         else:
                             chat_health_verified = True
-                except BaseException:
-                    async with session_factory() as session:
-                        await release_job_on_shutdown(
-                            session,
-                            job_id=job.id,
-                            worker_id=worker_id,
-                            claimed_attempt=job.attempts,
-                        )
-                        await session.commit()
+                except asyncio.CancelledError:
+                    await _release_claimed_job(
+                        session_factory,
+                        job_id=job.id,
+                        worker_id=worker_id,
+                        claimed_attempt=job.attempts,
+                    )
                     raise
     finally:
         if owns_transcriber:

@@ -3,7 +3,7 @@
 - **Date**: 2026-12-06
 - **Scope**: Branch `milestone/1k` at `7e7c649` (implementation commit) against base `main` at `8290e6c`: 72 files, +14,849 / −326. Covers `backend/` (catalog, fit engine, config service, `/api/v1/llm/*` routes, adapter, worker slot and stages, migration `0011`, CLI), `scripts/` (`_render_env.py`, `setup-server.sh`, `sync_model_catalog.py`), `frontend/` (Model card, Health card) and the docs. Checked against the approved design [`1k-model-catalog-and-settings.md`](../design/1k-model-catalog-and-settings.md), `requirements.md` §4.10, ADRs `0001`–`0006`, and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-06) — awaiting verification (pass-1 follow-ups addressed)
+- **Status**: Addressed (2026-12-06) — awaiting verification (pass-2 follow-up `MI-03-F3` addressed)
 
 ## Review outcome
 
@@ -316,5 +316,57 @@ Addressed all 4 pass-1 verification follow-ups (`MI-03-F1`, `MI-03-F2`, `MI-05-F
 ### Follow-up verification summary (`make check`)
 - **`make check`**: exit `0`
   - Backend: **534 passed**, 10 `live_llm` deselected; total coverage **89.95%** (gate 80%); **47/47** critical modules `>= 90%` (`llm_catalog.py` **99.81%**, `eval_runner.py` **95.49%**, `config_service.py` **94.25%**, `adapter.py` **92.11%**, `llm_config.py` **90.85%**, `llm_slot.py` **90.19%**; lowest overall: `extract_content.py` **90.14%**).
+  - Client runner: **32 passed**, **94.87%** (gate 90%).
+  - Frontend: **111 passed** across 14 files (`89.42%` statements/lines); all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed; `eslint`, `prettier`, and `tsc --noEmit` clean.
+
+## Verification pass 2 (2026-12-06)
+
+Verifier: Claude Code (Opus 5.5), on `milestone/1k` at `7dc99cc`. Scope: the four pass-1 follow-ups.
+
+**`make check`**: exit 0. Backend 534 passed, 10 deselected, 89.95%. Scripts 32 passed, 94.87%. Frontend 111 passed in 14 files, all coverage gates passed. `llm_slot` 90.35%, `config_service` 94.25%; the other critical modules are unchanged from pass 1. The test count matches the follow-up resolution (530 + 4).
+
+Revert checks were done one edit at a time; `git status` was clean afterwards.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `MI-03-F1` | ⚠️ partially resolved | An extra sync call placed outside the `try` fails `test_mi03_f1_…` in the daemon loop and, separately, in the once slot (`'running' != 'queued'`). Narrowing `except BaseException` back to `CancelledError` fails it in each loop. The cancellation leak is closed. The handler is now wider than the follow-up asked for (`MI-03-F3`). |
+| `MI-03-F2` | ✅ resolved | Bypassing the sync in `run_llm_once_slot` fails `test_mi03_f2_…` (the unload is missing before the chat on the new model). |
+| `MI-05-F1` | ✅ resolved | `prompt_inputs=None` in `revert_llm_config_change` fails `test_mi05_f1_…`. |
+| `MI-04-F1` | ✅ resolved | Removing the two `IS NULL` terms fails `test_mi04_f1_…` (`assert 0 == 1`). The pass-1 reproduction now gives estimate 1, enqueued 1, estimate 0. |
+
+### Follow-up
+
+**`MI-03-F3` (Minor) — an error that escapes a stage executor now retries forever without using an attempt.**
+
+- **Location**: `backend/src/smartrss/worker/llm_slot.py:1671-1681` (daemon loop) and `:2156-2165` (`run_llm_once_slot`). The `except BaseException` covers the whole dispatch, not only the post-claim sync, and calls `release_job_on_shutdown`, which requeues with `attempts - 1` and no delay.
+- **Found by**: reproduction. A temporary test made `execute_enrich_job_with_breaker` raise `RuntimeError` and ran the daemon loop for 1.5 s with a 0.02 s idle poll. The executor was called 43 times and the job ended `('queued', attempts=0)` of 5. At `83faeac` the same error left the job `running`, so the lease reaper counted the attempt and the job could dead-letter.
+- **Reach**: every executor catches `Exception` itself, so this needs an error raised in an executor's own failure handler or before its `try`. I did not find a natural trigger. A transient cause (a database blip while recording a failure) just retries, which is fine. A deterministic one would repeat at each idle poll and never dead-letter; since the same job is claimed again first, I expect it to hold the LLM slot (inferred from the claim order, not reproduced).
+- **Expected fix**: the invariant is that a job is released without using an attempt only for cancellation, or for a failure of the config sync step, which is about shared configuration and not about the job. An error raised by the stage dispatch must use an attempt, as it did before. For example: keep `except asyncio.CancelledError` around the dispatch and give the sync call its own release-on-error handling.
+- **Test**: an executor that always raises is not dispatched repeatedly with `attempts` staying at 0; the job reaches the state it had before `7dc99cc` (attempt counted). Keep the four `test_mi03_f1_…` cases green.
+
+### Outcome
+
+Three of the four follow-ups are resolved. `MI-03-F1` closed the cancellation leak but its error handling is too broad (`MI-03-F3`, Minor). All 14 original findings are otherwise resolved, including both Majors. The review stays at `Addressed — verification found follow-ups` until `MI-03-F3` is fixed or accepted by the owner as a residual risk.
+
+## Pass-2 follow-up resolution (2026-12-06)
+
+Addressed `MI-03-F3` on branch `milestone/1k`:
+
+- **`MI-03-F3`** — Fixed. Extracted `_release_claimed_job()` (`backend/src/smartrss/worker/llm_slot.py:1370-1386`) and narrowed the post-claim error handling in both `run_llm_daemon_loop()` (`llm_slot.py:1604-1710`) and `run_llm_once_slot()` (`llm_slot.py:2046-2200`):
+  - Only `_sync_slot_llm_config_for_dispatch(...)` is wrapped in an inner `try / except Exception:` calling `_release_claimed_job(...)` (shared-config sync error, not a job failure).
+  - The outer dispatch `try` catches only `except asyncio.CancelledError:` (`llm_slot.py:1699` and `:2192`), so any unexpected `Exception` escaping a stage executor is **not** released with `attempts - 1` and stays `('running', attempts=1)` for the lease reaper to count the attempt and eventually dead-letter.
+  - Tests: added `test_mi03_f3_stage_executor_error_counts_attempt_and_does_not_spin` (`backend/tests/integration/test_1k_review_regressions.py`), exercising both `run_llm_daemon_loop` (multiple idle-poll cycles assert `daemon_calls == 1` and `('running', 1)`) and `run_llm_once_slot` (`('running', 1)`), while keeping all four `test_mi03_f1_cancel_and_error_during_post_claim_sync_release_job` cases green.
+  - Evidence (6 independent reverts):
+    1. Widened daemon outer `except asyncio.CancelledError:` back to `except BaseException:` → `test_mi03_f3_…` failed (`assert 8 == 1`, hot-spinning); restored, passed.
+    2. Widened once-slot outer `except asyncio.CancelledError:` back to `except BaseException:` → `test_mi03_f3_…` failed (`('queued', 0) == ('running', 1)`); restored, passed.
+    3. Removed daemon inner `except Exception:` release around `_sync_slot_llm_config_for_dispatch` → `test_mi03_f1_…` failed (`('running', 1) == ('queued', 0)`); restored, passed.
+    4. Removed once-slot inner `except Exception:` release around `_sync_slot_llm_config_for_dispatch` → `test_mi03_f1_…` failed (`('running', 1) == ('queued', 0)`); restored, passed.
+    5. Moved daemon `_sync_slot_llm_config_for_dispatch` outside outer cancel `try:` → `test_mi03_f1_…` failed (`('running', 1) == ('queued', 0)`); restored, passed.
+    6. Moved once-slot `_sync_slot_llm_config_for_dispatch` outside outer cancel `try:` → `test_mi03_f1_…` failed (`('running', 1) == ('queued', 0)`); restored, passed.
+  - Fixed lines covered (`llm_slot.py` **90.41%**, none of lines `1370-1386`, `1604-1629`, `1699-1710`, `2046-2069`, `2192-2200` in `Missing`).
+
+### Pass-2 follow-up verification summary (`make check`)
+- **`make check`**: exit `0`
+  - Backend: **535 passed**, 10 `live_llm` deselected; total coverage **89.96%** (gate 80%); **47/47** critical modules `>= 90%` (`llm_slot.py` **90.41%**, `config_service.py` **94.25%**).
   - Client runner: **32 passed**, **94.87%** (gate 90%).
   - Frontend: **111 passed** across 14 files (`89.42%` statements/lines); all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed; `eslint`, `prettier`, and `tsc --noEmit` clean.

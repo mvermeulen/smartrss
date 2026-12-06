@@ -1544,3 +1544,158 @@ async def test_mi04_f1_completed_row_with_null_model_name_is_enqueued(
     finally:
         await client.aclose()
         await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# MI-03-F3: Errors escaping a stage executor count an attempt (no infinite spin)
+# ---------------------------------------------------------------------------
+
+
+async def test_mi03_f3_stage_executor_error_counts_attempt_and_does_not_spin(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MI-03-F3: Stage-executor errors must NOT release the job with attempts-1."""
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_response(_default_test_tags()))
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://127.0.0.1:11434",
+        LLM_CHAT_MODEL="gemma4:26b",
+        LLM_NUM_CTX=8192,
+        LLM_MAX_NUM_CTX=65536,
+        LLM_GPU_BUDGET_GIB=96.0,
+        LLM_EMBED_MODEL="",
+    )
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(_handler))
+
+    now = datetime.now(UTC)
+    feed_id = uuid.uuid4()
+    item1_id = uuid.uuid4()
+    item2_id = uuid.uuid4()
+    async with session_factory() as s:
+        s.add(Feed(id=feed_id, title="F3", feed_url="https://ex.test/mi03f3.xml", status="active"))
+        s.add_all(
+            [
+                Item(
+                    id=item1_id,
+                    feed_id=feed_id,
+                    guid="mi03f3-1",
+                    title="Daemon Stage Error",
+                    raw_url="https://ex.test/mi03f3-1",
+                    canonical_url="https://ex.test/mi03f3-1",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                    extraction_status="ok",
+                    extracted_text="Body 1. " * 20,
+                ),
+                Item(
+                    id=item2_id,
+                    feed_id=feed_id,
+                    guid="mi03f3-2",
+                    title="Once Stage Error",
+                    raw_url="https://ex.test/mi03f3-2",
+                    canonical_url="https://ex.test/mi03f3-2",
+                    fetched_at=now,
+                    read_state_updated_at=now,
+                    starred_updated_at=now,
+                    extraction_status="ok",
+                    extracted_text="Body 2. " * 20,
+                ),
+            ]
+        )
+        await sync_log.record(
+            s,
+            [
+                SyncEvent("feed", feed_id, "upsert"),
+                SyncEvent("item", item1_id, "upsert"),
+                SyncEvent("item", item2_id, "upsert"),
+            ],
+        )
+        job1_id = await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item1_id}",
+            feed_id=feed_id,
+            item_id=item1_id,
+            priority=10,
+        )
+        await s.commit()
+    assert job1_id is not None
+
+    daemon_calls = 0
+    first_call = asyncio.Event()
+
+    async def _always_raise(*_a: Any, **_kw: Any) -> Any:
+        nonlocal daemon_calls
+        daemon_calls += 1
+        first_call.set()
+        raise RuntimeError("unexpected stage executor crash")
+
+    monkeypatch.setattr("smartrss.worker.llm_slot.execute_enrich_job_with_breaker", _always_raise)
+
+    try:
+        # 1. Daemon loop: stage error must count attempt (stay running, not spin at attempts=0)
+        stop = asyncio.Event()
+        d_task = asyncio.create_task(
+            run_llm_daemon_loop(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f3-daemon",
+                stop=stop,
+                settings=cfg,
+                idle_poll_seconds=0.02,
+            )
+        )
+        await asyncio.wait_for(first_call.wait(), timeout=5.0)
+        # Allow multiple idle-poll intervals; a bug releasing with attempts=0 would spin here.
+        await asyncio.sleep(0.25)
+        stop.set()
+        await asyncio.wait_for(d_task, timeout=5.0)
+
+        assert daemon_calls == 1
+        async with session_factory() as s:
+            j1 = await s.get(Job, job1_id)
+            assert j1 is not None and (j1.status, j1.attempts) == ("running", 1)
+
+        # 2. run_llm_once_slot: stage error also counts attempt (not released to ('queued', 0))
+        async with session_factory() as s:
+            job2_id = await enqueue_job(
+                s,
+                job_type="enrich_item",
+                dedupe_key=f"item:{item2_id}",
+                feed_id=feed_id,
+                item_id=item2_id,
+                priority=10,
+            )
+            await s.commit()
+        assert job2_id is not None
+
+        io_done = asyncio.Event()
+        io_done.set()
+        work_changed = asyncio.Event()
+        with pytest.raises(RuntimeError, match="unexpected stage executor crash"):
+            await run_llm_once_slot(
+                db_engine,
+                session_factory,
+                adapter,
+                worker_id="mi03f3-once",
+                allowed_job_types=("enrich_item",),
+                deadline=asyncio.get_running_loop().time() + 30.0,
+                io_done=io_done,
+                work_changed=work_changed,
+                settings=cfg,
+            )
+        assert daemon_calls == 2
+        async with session_factory() as s:
+            j2 = await s.get(Job, job2_id)
+            assert j2 is not None and (j2.status, j2.attempts) == ("running", 1)
+    finally:
+        await adapter.aclose()
