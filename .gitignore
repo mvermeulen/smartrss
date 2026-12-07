@@ -12,9 +12,11 @@ venv/
 coverage.xml
 htmlcov/
 
-# Environment & secrets
+# Environment & secrets (only the checked-in examples are tracked)
 .env
-.env.local
+.env.*
+!.env.example
+!.env.dev.example
 
 # Backups & local data
 backups/
