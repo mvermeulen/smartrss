@@ -3,7 +3,8 @@
 - **Date**: 2026-12-06
 - **Scope**: `milestone/1l` at `c94c764` (`feat(1l): implement Milestone 1l model evaluation, eval-hhem profile, Compare UI & first 96 GiB decision record`), diffed against `main` at `2835277` (65 files, +15,708). Checked against the approved design [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md), ADR 0008, `requirements.md` §4.10 and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-07, pass 2) — awaiting verification
+- **Status**: Verified (2026-12-07) — 17 of 19 findings resolved plus seven follow-ups (`EV-01-F1`, `EV-01-F2`, `EV-02-F1`, `EV-03-F1`, `EV-04-F1`, `EV-05-F1`, `EV-18-F1`) over 2 passes; `EV-14` and `EV-15` accepted by the project owner as residual risks
+- **Owner decision**: Milestone `1l` implementation **Approved** by the project owner on 2026-12-07 (`Implementation Approved`).
 
 ## Review outcome
 
@@ -379,3 +380,40 @@ All 7 verification-pass follow-ups (`EV-01-F1`, `EV-01-F2`, `EV-02-F1`, `EV-03-F
 | **`EV-05-F1`** (Minor) | **Fixed** | Added test asserting (1) a podcast/transcript digest uses `compute_context_scaled_budgets(8192).digest_transcript_batch_size` (`4 < 6`), and (2) a digest batch hitting `LLMContextTruncatedError` (`prompt_eval_count == num_ctx`) halves recursively `[4, 2, 2]` and passes the ID contract. | `tests/integration/test_1l_review_regressions.py::test_ev05_f1_transcript_batch_size_and_context_truncated_split` | 2 independent reverts: (a) using `digest_batch_size` for transcript digests → `assert 6 == 4`; (b) catching only `LLMContextLengthError` → `assert [4] == [4, 2, 2]`. |
 | **`EV-18-F1`** (Minor) | **Fixed** | Added unit test distinguishing all four `G3` / digest HHEM paths: (1) candidate with failing `mean_overall_score=0.40` & `below_threshold_item_share=0.90` but passing `mean_takeaway_score=0.88` & `below_threshold_claim_share=0.10` passes `G3`; (2) passing `mean_takeaway_score` with failing `below_threshold_claim_share=0.55` fails `G3`; (3) `score_bakeoff_report_with_hhem` on a 2-gist digest with low first gist (`0.10`, `0.95`) records `tldr_score=None`, `takeaway_scores=[0.1, 0.95]`, `below_threshold=True`, `below_threshold_claim_share=0.5`. | `tests/unit/test_1l_review_unit_regressions.py::test_ev18_f1_g3_distinguishes_takeaway_metrics_from_overall_and_digest_gists` | 4 independent reverts: (a) `G3` reading `mean_overall_score` → `assert False is True`; (b) `G3` reading `below_threshold_item_share` → `assert False is True`; (c) dropping below-threshold clause → `assert True is False`; (d) digest scoring placing first gist in `tldr_chunk_scores` → `assert 0.1 is None`. |
 | **Doc sync (`EV-14`, `EV-15`)** | **Synced** | Recorded owner-accepted residual risks `EV-14` and `EV-15` (2026-12-07) in [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md) §11, and synced §7.1 & §8.1 for `EV-01-F1`/`EV-01-F2`. | — | Verified in diff of `docs/design/1l-model-evaluation.md`. |
+
+---
+
+## Verification pass 2 (2026-12-07)
+
+- **Verifier**: Claude Code (Opus 5.5), fresh pass on `milestone/1l` at `575e552`.
+- **Result**: all seven follow-ups resolved. The review is `Verified`: 17 of 19 findings resolved plus seven follow-ups over 2 passes; `EV-14` and `EV-15` are not fixed and were accepted by the project owner as residual risks on 2026-12-07.
+
+**`make check`**: exit 0.
+
+- Backend: 575 passed, 12 deselected (matches the resolution); total coverage 89.59%.
+- Critical gate: 53 of 53 modules at or above 90%. `domain/bakeoff.py` 95.11%, `bakeoff_runner.py` 92.42%, `hhem_client.py` 97.16%, `judge_runner.py` 93.44%, `shadow_enrich_item.py` 93.78%, `api/routes/eval.py` 92.36%, `llm_slot.py` 90.50%, `adapter.py` 90.20%. All equal the recorded figures.
+- Scripts: 32 passed, 94.87%. `eval-hhem`: 2 passed, 1 skipped. Frontend: 114 passed in 15 files, all gates passed.
+- Not re-run: `make test-e2e`, the live bake-off on `loveland`.
+
+**Method**: 36 single reverts, one path at a time, run against the four 1l test files; each restored and the tree checked clean. These are the reverts that survived in pass 1, plus each new guard.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `EV-01-F1` | ✅ | `JudgeRunner.run` rejects an A/B report with a different model pair or context; the pass-1 reproduction is now a `JudgeValidationError`. Reverting the baseline-model half, the candidate-model half, either context half, or the `ab_trial_id` stamp each fails `test_ev01_f1_f2_judge_runner_and_cli_ab_and_trial_binding`. Reverting the CLI `--trial-id` vs `--ab-report` check, the trial-model check or the trial-context check each fails the same test. Reverting the decision rule's `ab_trial_id` check, or its `n_ab_shared > 0` arm, fails `test_ev01_f1_f2_decision_rule_and_cli_binding`. Design §7.1 and §8.1 updated. |
+| `EV-01-F2` | ✅ | An unknown budget is rejected (re-run on the real report with the budget removed: "missing gpu_budget_gib"). Reverts of the unknown-budget guard, the A/B baseline-context check, `eval decide` passing no hash, `eval decide` forcing the tier override, and `eval judge` passing no hash each fail a test. |
+| `EV-02-F1` | ✅ | Both reverts fail `'sysfs_vram_plus_gtt' == 'ollama_ps'` in `test_ev02_f1_no_clean_baseline_and_zero_delta_fallback`. |
+| `EV-03-F1` | ✅ | In `test_ev03_f1_blind_panel_assignment_and_tier_pick_feedback`: swapping the panels, always showing the baseline first, and always showing the candidate first each fail on the panel text. Swapping `panel_a_tier`, swapping `panel_b_tier`, swapping the tier side for `a` and for `b`, dropping the equal-tier condition for `same`, and moving the thumbs boundary to tier 4 or to tier 2 each fail. |
+| `EV-04-F1` | ✅ | Revert fails `'qwen4:35b-a3b' in [...]`; `llm_slot.py:1764-1766` is covered. |
+| `EV-05-F1` | ✅ | Reverts fail `6 == 4` and `[4] == [4, 2, 2]`. |
+| `EV-18-F1` | ✅ | All four reverts fail `test_ev18_f1_g3_distinguishes_takeaway_metrics_from_overall_and_digest_gists`. |
+| `EV-14`, `EV-15` | ⏸ | Owner-accepted residual risks, now recorded in design §11. |
+
+**Decision record**: recomputed from `eval-artifacts/bakeoff_96gib.json` (SHA-256 `4fa8719f…`, unchanged) with the amended rule: `G1` pass, `G2` pass, `G3` fail, `G4` pending, verdict `keep_baseline`. The record is unchanged and still correct.
+
+**Note (Nit, not raised)**: forcing `allow_no_noise_floor=True` in `eval decide` leaves the suite green. The rule-level guard is tested; only the flag's CLI wiring is not.
+
+**Drift checks**: status headers agree (`In Implementation Review` in `AGENTS.md`, `README.md`, `docs/design/README.md` and the design header); one index row for this review; 53 critical modules as in design §10.1; the only untracked file is `.env.1a-1c`.
+
+**Next step**: the milestone is ready for the project owner's approval decision.
+
+**Owner decision (2026-12-07)**: the project owner approved the `1l` implementation. Status locations updated in the same commit.
