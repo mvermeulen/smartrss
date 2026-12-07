@@ -3354,10 +3354,48 @@ def eval_judge_cmd(
         extra_pairs: list[JudgePairInput] = []
         try:
             if trial_id is not None and factory is not None:
+                from smartrss.domain.llm_catalog import canonical_model_name, load_catalog
+                from smartrss.llm.judge_runner import _find_model_run
+
+                catalog = load_catalog()
+                bo_base_run = _find_model_run(bo_rep, base_model, catalog=catalog)
+                bo_cand_run = _find_model_run(bo_rep, cand_model, catalog=catalog)
                 async with factory() as session:
                     trial = await session.get(ModelAbTrial, trial_id)
                     if trial is None:
                         raise JudgeValidationError(f"Trial {trial_id} not found")
+                    # EV-01-F1: Verify --trial-id matches both --ab-report (if given) and bakeoff
+                    if ab_rep_obj is not None and ab_rep_obj.trial_id != trial.id:
+                        raise JudgeValidationError(
+                            f"--trial-id ({trial.id}) does not match --ab-report trial_id "
+                            f"({ab_rep_obj.trial_id})"
+                        )
+                    if bo_base_run is not None and bo_cand_run is not None:
+                        t_base = canonical_model_name(trial.baseline_model, catalog=catalog)
+                        t_cand = canonical_model_name(trial.candidate_model, catalog=catalog)
+                        b_base = canonical_model_name(
+                            bo_base_run.canonical_model_name or bo_base_run.model_name,
+                            catalog=catalog,
+                        )
+                        b_cand = canonical_model_name(
+                            bo_cand_run.canonical_model_name or bo_cand_run.model_name,
+                            catalog=catalog,
+                        )
+                        if t_base != b_base or t_cand != b_cand:
+                            raise JudgeValidationError(
+                                f"Trial {trial.id} models ({trial.baseline_model!r} vs "
+                                f"{trial.candidate_model!r}) do not match judged bake-off pair "
+                                f"({bo_base_run.model_name!r} vs {bo_cand_run.model_name!r})"
+                            )
+                        if (
+                            trial.baseline_num_ctx != bo_base_run.num_ctx
+                            or trial.candidate_num_ctx != bo_cand_run.num_ctx
+                        ):
+                            raise JudgeValidationError(
+                                f"Trial {trial.id} num_ctx ({trial.baseline_num_ctx}/"
+                                f"{trial.candidate_num_ctx}) does not match judged bake-off "
+                                f"num_ctx ({bo_base_run.num_ctx}/{bo_cand_run.num_ctx})"
+                            )
                     if ab_rep_obj is None:
                         ab_rep_obj = await build_ab_trial_report(session, trial, env_settings=cfg)
                     base_alias = sa.orm.aliased(ItemEnrichment)

@@ -443,7 +443,8 @@ All routes under `/api/v1/eval/trials` (`backend/src/smartrss/api/routes/eval.py
    - **96 GiB tier gate (`FR-EVAL-05`)**: calls `resolve_gpu_budget()` (env or sysfs); rejects with exit `2` if `gpu_budget_gib is None or gpu_budget_gib < 90.0`.
    - **Installed & fit gate (`NFR-SEC-06`)**: verifies `judge_model` is installed via `list_installed_models(force=True)` and fits at `judge_num_ctx`.
    - **Prompt/dataset consistency (`ME-07`)**: verifies `--bakeoff` prompt/profile SHA-256s match `--dataset` (failing with exit `2` unless `--allow-prompt-mismatch`).
-   - **Exclusive lock (`FR-EVAL-05`, `NFR-OPS-04`)**: ALWAYS acquires `LOCK_LLM_SLOT` exclusively, logs `eval_exclusive_pause_started`, unloads the currently loaded model before starting, and in `finally` unloads `judge_model`, logs `eval_exclusive_pause_finished`, and releases `LOCK_LLM_SLOT`.
+   - **A/B & trial binding (`EV-01-F1`)**: verifies any supplied `--ab-report` or `--trial-id` matches the judged bake-off's canonical `(baseline_model, candidate_model)` and `(baseline_num_ctx, candidate_num_ctx)` (and each other when both are supplied), failing with exit `2` on mismatch, and stamps `ab_trial_id` and the `--bakeoff` file SHA-256 (`bakeoff_report_sha256`) into `JudgeReport`.
+   - **Exclusive lock (`FR-EVAL-05`, `NFR-OPS-04`)**: ALWAYS acquires `LOCK_LLM_SLOT` exclusively, logs `eval_exclusive_pause_started`, unloads every running chat model from `/api/ps` (`EV-04`), and in `finally` unloads `judge_model`, logs `eval_exclusive_pause_finished`, and releases `LOCK_LLM_SLOT`.
 3. **Versioned Nonce-Fenced Rubric (`JUDGE_RUBRIC_VERSION = "1l-judge-v1"`, `sha256` recorded in report)**:
    - Wraps bounded source text (`judge_num_ctx - 2048` tokens), Summary A, and Summary B in distinct nonce-fenced tags (`<untrusted_source_{nonce}>`, `<untrusted_summary_a_{nonce}>`, `<untrusted_summary_b_{nonce}>`).
    - Structured JSON output (`JudgePairwiseOutput`): `faithfulness_winner`, `usefulness_winner`, `overall_winner` (`Literal["A", "B", "tie"]`), `rationale` (`<= 400` chars). Called at `temperature = 0.0`, `max_output_tokens = 512`.
@@ -467,12 +468,12 @@ All routes under `/api/v1/eval/trials` (`backend/src/smartrss/api/routes/eval.py
 ### 8.1 Pure Promotion Rule (`evaluate_promotion_decision` in `domain/bakeoff.py`, `ME-09`, `ME-10`, `EV-01`, `EV-18`)
 Implements investigation §6.4 deterministically using the measured 2-pass baseline noise floor.
 
-**Mandatory evidence-binding pre-checks (`EV-01`)** — raises `ValueError` (CLI exit `2`, no record written) if any check fails:
+**Mandatory evidence-binding pre-checks (`EV-01`, `EV-01-F1`, `EV-01-F2`)** — raises `ValueError` (CLI exit `2`, no record written) if any check fails:
 - `bakeoff_report.completed` must be `True`.
 - `baseline_model` must be marked `is_baseline=True` in `bakeoff_report.runs` and have a 2-pass noise floor (`noise_floor_pass2_summary is not None`, unless `--allow-no-noise-floor` is explicitly passed).
-- Requested `--tier` must match the bake-off host's detected GPU tier (`select_gpu_tier(provenance.gpu_budget_gib)`) and candidate measured `peak_memory_gib` must not exceed `--tier` (unless `--allow-tier-mismatch` is explicitly passed).
+- `provenance.gpu_budget_gib` must be present and map via `select_gpu_tier(...)` to requested `--tier`, and candidate measured `peak_memory_gib` must not exceed `--tier` (unless `--allow-tier-mismatch` is explicitly passed, `EV-01-F2`).
 - If `ab_report` is supplied, its canonical `(baseline_model, candidate_model)` and `(baseline_num_ctx, candidate_num_ctx)` must exactly match the bake-off runs.
-- If `judge_report` is supplied, it must be `completed=True`, match canonical `(baseline_model, candidate_model)`, and carry a `bakeoff_report_sha256` matching the bake-off report SHA-256.
+- If `judge_report` is supplied, it must be `completed=True`, match canonical `(baseline_model, candidate_model)`, carry a `bakeoff_report_sha256` matching the bake-off report SHA-256, and (when `ab_report` is supplied and `judge_report.ab_trial_id` is set or `n_ab_shared > 0`) carry `ab_trial_id == ab_report.trial_id` (`EV-01-F1`).
 
 | Gate | Requirement |
 | :--- | :--- |
@@ -584,9 +585,9 @@ Record verbatim fixtures from `loveland` into `backend/tests/fixtures/llm/` (doc
 
 ---
 
-## 11. Recorded Owner Decisions (2026-12-06)
+## 11. Recorded Owner Decisions (2026-12-06 – 2026-12-07)
 
-All six open questions from the initial draft (`1l-Q1`–`1l-Q3`) and the design review ([`2026-12-06-1l-design-review.md`](../reviews/2026-12-06-1l-design-review.md) §4) were decided by the project owner on 2026-12-06:
+All open questions from the initial draft (`1l-Q1`–`1l-Q3`), design review ([`2026-12-06-1l-design-review.md`](../reviews/2026-12-06-1l-design-review.md) §4), and implementation review ([`2026-12-06-1l-implementation-review.md`](../reviews/2026-12-06-1l-implementation-review.md) §4 & verification pass) were decided by the project owner:
 
 | ID / Topic | Decision | Spec Reference |
 | :--- | :--- | :--- |
@@ -598,3 +599,5 @@ All six open questions from the initial draft (`1l-Q1`–`1l-Q3`) and the design
 | **Tier-pick feedback label (`ME-03`)** | Absolute mapping matching `1g`: resolved tier `3..5` → `thumbs_up`, `1..2` → `thumbs_down`, with `reason_text = "ab_compare:trial=<uuid>:tier=<1..5>"`. If the item already has an active thumbs vote, keep it untouched and record no new event (`recorded_feedback_type = null`, `feedback_skip_reason = "existing_item_vote_preserved"`). | §6.5 |
 | **Gate `G3` faithfulness claims (`EV-18`)** | Gate `G3` on takeaway and digest-gist claims only (`mean_takeaway_score` & `below_threshold_claim_share`). Keep article TL;DR scores in the report and decision record, labelled as informational / unreliable when the source spans more than one 320-word chunk. | `1l-D04`, §5.2, §8.1 |
 | **Regenerate first decision record (`EV-19`)** | First decision record is accepted as the milestone deliverable once regenerated on `loveland` with `EV-01`, `EV-02`, `EV-05`, `EV-11`, and `EV-18` applied (plausible cold peak memory & load time for both models, dataset SHA-256, and takeaway-only `G3`). Blind A/B votes are not required for approval; verdict may be any of the three. | §1.1, §10.3 |
+| **Calibration vote drift during shadow (`EV-14`, 2026-12-07)** | **Accepted as residual risk** (no code change in `1l`): rebuilding calibration examples from current item votes can differ slightly if an owner changes a thumbs vote within the 72-hour window between baseline and shadow enrichment; rare and negligible across `>= 25` decisive votes. | §6.3, [`2026-12-06-1l-implementation-review.md`](../reviews/2026-12-06-1l-implementation-review.md) |
+| **Single-keypress Compare vote undo (`EV-15`, 2026-12-07)** | **Accepted as residual risk** (no code change in `1l`): a vote is recorded on one keypress without post-vote undo; mis-keyed votes can be flagged in the notes field and revisited later if needed in practice. | §6.5, [`2026-12-06-1l-implementation-review.md`](../reviews/2026-12-06-1l-implementation-review.md) |

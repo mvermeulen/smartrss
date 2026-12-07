@@ -498,6 +498,7 @@ class JudgeReport(BaseModel):
     baseline_model: str
     candidate_model: str
     bakeoff_report_sha256: str | None = None
+    ab_trial_id: uuid.UUID | None = None
     bakeoff_set_summary: JudgePreferenceSummary
     ab_calibration_set_summary: JudgePreferenceSummary | None = None
     agreement_gate: JudgeAgreementGateResult
@@ -1559,13 +1560,17 @@ def evaluate_promotion_decision(
 
     if not allow_tier_mismatch:
         measured_budget = bakeoff_report.provenance.gpu_budget_gib
-        if measured_budget is not None:
-            measured_tier = select_gpu_tier(measured_budget)
-            if measured_tier != tier_gib:
-                raise ValueError(
-                    f"Requested --tier {tier_gib} GiB does not match bake-off host GPU budget "
-                    f"{measured_budget} GiB (tier {measured_tier} GiB)"
-                )
+        if measured_budget is None:
+            raise ValueError(
+                f"Bake-off report provenance is missing gpu_budget_gib; cannot verify "
+                f"--tier {tier_gib} GiB (pass --allow-tier-mismatch to override)"
+            )
+        measured_tier = select_gpu_tier(measured_budget)
+        if measured_tier != tier_gib:
+            raise ValueError(
+                f"Requested --tier {tier_gib} GiB does not match bake-off host GPU budget "
+                f"{measured_budget} GiB (tier {measured_tier} GiB)"
+            )
         cand_peak = cand_run.summary.peak_memory_gib
         if cand_peak is not None and cand_peak > float(tier_gib):
             raise ValueError(
@@ -1617,6 +1622,17 @@ def evaluate_promotion_decision(
                     f"({judge_report.bakeoff_report_sha256[:12]}) "
                     f"does not match bake-off report SHA-256 ({bakeoff_sha256[:12]})"
                 )
+        if (
+            ab_report is not None
+            and (
+                judge_report.ab_trial_id is not None or judge_report.agreement_gate.n_ab_shared > 0
+            )
+            and judge_report.ab_trial_id != ab_report.trial_id
+        ):
+            raise ValueError(
+                f"Judge report ab_trial_id ({judge_report.ab_trial_id}) does not match "
+                f"A/B report trial_id ({ab_report.trial_id})"
+            )
 
     b1 = base_run.summary
     b2 = base_run.noise_floor_pass2_summary

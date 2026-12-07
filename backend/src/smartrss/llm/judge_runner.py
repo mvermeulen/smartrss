@@ -367,6 +367,32 @@ class JudgeRunner:
                 f"Candidate model '{candidate_model}' not found in bakeoff report"
             )
 
+        # EV-01-F1: Bind A/B report to the exact (baseline, candidate, num_ctx) being judged
+        if ab_report is not None:
+            base_canon = canonical_model_name(
+                base_run.canonical_model_name or base_run.model_name, catalog=catalog
+            )
+            cand_canon = canonical_model_name(
+                cand_run.canonical_model_name or cand_run.model_name, catalog=catalog
+            )
+            ab_base_canon = canonical_model_name(ab_report.baseline_model, catalog=catalog)
+            ab_cand_canon = canonical_model_name(ab_report.candidate_model, catalog=catalog)
+            if ab_base_canon != base_canon or ab_cand_canon != cand_canon:
+                raise JudgeValidationError(
+                    f"A/B report models ({ab_report.baseline_model!r} vs "
+                    f"{ab_report.candidate_model!r}) do not match judged bake-off pair "
+                    f"({base_run.model_name!r} vs {cand_run.model_name!r})"
+                )
+            if (
+                ab_report.baseline_num_ctx != base_run.num_ctx
+                or ab_report.candidate_num_ctx != cand_run.num_ctx
+            ):
+                raise JudgeValidationError(
+                    f"A/B report num_ctx ({ab_report.baseline_num_ctx}/"
+                    f"{ab_report.candidate_num_ctx}) does not match judged bake-off num_ctx "
+                    f"({base_run.num_ctx}/{cand_run.num_ctx})"
+                )
+
         ab_voted_ids = {v.item_id for v in (ab_report.votes if ab_report is not None else ())}
         base_by_id = {r.item_id: r for r in base_run.results if r.error is None}
         cand_by_id = {r.item_id: r for r in cand_run.results if r.error is None}
@@ -577,6 +603,7 @@ class JudgeRunner:
             baseline_model=base_run.model_name,
             candidate_model=cand_run.model_name,
             bakeoff_report_sha256=eff_bakeoff_sha,
+            ab_trial_id=(ab_report.trial_id if ab_report is not None else None),
             bakeoff_set_summary=bakeoff_summary,
             ab_calibration_set_summary=ab_cal_summary,
             agreement_gate=agreement_gate,

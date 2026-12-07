@@ -1353,3 +1353,937 @@ async def test_ev03_ev09_missing_matrix_rows_eval_api_coverage_and_d10_exclusion
         assert sig_rep.abort_reason == "interrupted"
         assert len(sig_rep.runs["qwen4:35b-a3b"].results) == 1
         assert "qwen4:35b-a3b" in sig_unloads
+
+
+# ---------------------------------------------------------------------------
+# Pass-2 Follow-Ups: EV-01-F1, EV-01-F2, EV-02-F1, EV-03-F1, EV-04-F1, EV-05-F1
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ev01_f1_f2_judge_runner_and_cli_ab_and_trial_binding(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EV-01-F1 + EV-01-F2: JudgeRunner & eval judge CLI bind A/B/trial models, ctx & file SHA."""
+    from tests.unit.test_1l_review_unit_regressions import _make_ab_report
+    from typer.testing import CliRunner
+
+    from smartrss.cli import app as cli_app
+    from smartrss.domain.bakeoff import JudgeReport
+    from smartrss.llm.judge_runner import JudgeValidationError
+
+    with bypass_sync_guard():
+        async with session_factory() as s:
+            feed = Feed(
+                id=uuid.uuid4(),
+                feed_url="https://ev01f1.example/rss",
+                title="EV01F1 Feed",
+                status="active",
+            )
+            s.add(feed)
+            await s.flush()
+            item, _ = await _seed_article_item(s, feed=feed, idx=1)
+            now = datetime.now(UTC)
+            good_trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="good-trial",
+                status="completed",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=8192,
+                candidate_model="qwen4:35b-a3b",
+                candidate_num_ctx=8192,
+                order_salt=secrets.token_hex(32),
+                started_at=now,
+                ended_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            bad_model_trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="bad-model-trial",
+                status="completed",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=8192,
+                candidate_model="gemma4:26b",
+                candidate_num_ctx=8192,
+                order_salt=secrets.token_hex(32),
+                started_at=now,
+                ended_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            bad_ctx_trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="bad-ctx-trial",
+                status="completed",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=16384,
+                candidate_model="qwen4:35b-a3b",
+                candidate_num_ctx=8192,
+                order_salt=secrets.token_hex(32),
+                started_at=now,
+                ended_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            s.add_all([good_trial, bad_model_trial, bad_ctx_trial])
+            await s.commit()
+            ds = await export_bakeoff_dataset(s, max_num_ctx=16384)
+    assert item is not None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                return httpx.Response(200, json={"done": True})
+            if body["model"] == "qwen3.5:122b":
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "qwen3.5:122b",
+                        "done": True,
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "faithfulness_winner": "A",
+                                    "usefulness_winner": "A",
+                                    "overall_winner": "A",
+                                    "rationale": "Summary A.",
+                                }
+                            ),
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "message": {"role": "assistant", "content": _ollama_enrichment_json()},
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(handler)) as ad:
+        bo_rep = await BakeoffRunner(
+            ad, settings=cfg, engine=db_engine, session_factory=session_factory, sysfs_root=tmp_path
+        ).run(
+            ds,
+            models=["qwen3.5:35b-a3b-q8_0", "qwen4:35b-a3b"],
+            exclusive_lock=True,
+            noise_floor=False,
+        )
+        jrunner = JudgeRunner(ad, settings=cfg, engine=db_engine, session_factory=session_factory)
+
+        # EV-01-F1: JudgeRunner.run rejects every A/B model & num_ctx mismatch
+        for bad_ab in (
+            _make_ab_report(baseline_model="gemma4:26b"),
+            _make_ab_report(candidate_model="gemma4:26b"),
+            _make_ab_report(baseline_num_ctx=16384),
+            _make_ab_report(candidate_num_ctx=16384),
+        ):
+            with pytest.raises(JudgeValidationError):
+                await jrunner.run(
+                    bakeoff_report=bo_rep,
+                    dataset=ds,
+                    baseline_model="qwen3.5:35b-a3b-q8_0",
+                    candidate_model="qwen4:35b-a3b",
+                    judge_model="qwen3.5:122b",
+                    judge_num_ctx=8192,
+                    ab_report=bad_ab,
+                )
+
+        good_ab = _make_ab_report()
+        jrep_ok = await jrunner.run(
+            bakeoff_report=bo_rep,
+            dataset=ds,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            judge_model="qwen3.5:122b",
+            judge_num_ctx=8192,
+            ab_report=good_ab,
+        )
+        assert jrep_ok.ab_trial_id == good_ab.trial_id
+
+    # EV-01-F1 + EV-01-F2 CLI wiring via eval judge:
+    # Write pretty-printed bakeoff JSON so file SHA-256 != compact model_dump_json() SHA-256!
+    bo_path = tmp_path / "bakeoff_pretty.json"
+    pretty_bo_text = bo_rep.model_dump_json(indent=4) + "\n"
+    bo_path.write_text(pretty_bo_text, encoding="utf-8")
+    expected_file_sha = text_sha256(pretty_bo_text)
+    assert expected_file_sha != text_sha256(bo_rep.model_dump_json())
+
+    ds_path = tmp_path / "dataset.json"
+    ds_path.write_text(ds.model_dump_json(indent=2), encoding="utf-8")
+    ab_path = tmp_path / "ab_good.json"
+    ab_path.write_text(good_ab.model_dump_json(indent=2), encoding="utf-8")
+
+    test_db_url = str(db_engine.url.render_as_string(hide_password=False))
+    cli_cfg = Settings(
+        DATABASE_URL=test_db_url,
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+    monkeypatch.setattr("smartrss.cli.get_settings", lambda: cli_cfg)
+
+    orig_adapter_cls = LLMAdapter
+
+    cli_requests: list[str] = []
+
+    def _mock_adapter(c: Settings, **kw: Any) -> LLMAdapter:
+        def _counting_handler(req: httpx.Request) -> httpx.Response:
+            cli_requests.append(req.url.path)
+            return handler(req)
+
+        return orig_adapter_cls(c, transport=httpx.MockTransport(_counting_handler), **kw)
+
+    monkeypatch.setattr("smartrss.cli.LLMAdapter", _mock_adapter)
+
+    cli_runner = CliRunner()
+
+    # 1. Mismatched --trial-id model -> exit 2 BEFORE probing Ollama!
+    cli_requests.clear()
+    r_bad_m = await asyncio.to_thread(
+        cli_runner.invoke,
+        cli_app,
+        [
+            "eval",
+            "judge",
+            "--bakeoff",
+            str(bo_path),
+            "--dataset",
+            str(ds_path),
+            "--models",
+            "qwen3.5:35b-a3b-q8_0,qwen4:35b-a3b",
+            "--judge-model",
+            "qwen3.5:122b",
+            "--judge-num-ctx",
+            "8192",
+            "--trial-id",
+            str(bad_model_trial.id),
+            "--no-lock",
+        ],
+    )
+    assert r_bad_m.exit_code == 2
+    assert cli_requests == []
+
+    # 2. Mismatched --trial-id num_ctx -> exit 2 BEFORE probing Ollama!
+    cli_requests.clear()
+    r_bad_c = await asyncio.to_thread(
+        cli_runner.invoke,
+        cli_app,
+        [
+            "eval",
+            "judge",
+            "--bakeoff",
+            str(bo_path),
+            "--dataset",
+            str(ds_path),
+            "--models",
+            "qwen3.5:35b-a3b-q8_0,qwen4:35b-a3b",
+            "--judge-model",
+            "qwen3.5:122b",
+            "--judge-num-ctx",
+            "8192",
+            "--trial-id",
+            str(bad_ctx_trial.id),
+            "--no-lock",
+        ],
+    )
+    assert r_bad_c.exit_code == 2
+    assert cli_requests == []
+
+    # 3. Conflicting --trial-id and --ab-report trial_id -> exit 2
+    r_conflict = await asyncio.to_thread(
+        cli_runner.invoke,
+        cli_app,
+        [
+            "eval",
+            "judge",
+            "--bakeoff",
+            str(bo_path),
+            "--dataset",
+            str(ds_path),
+            "--models",
+            "qwen3.5:35b-a3b-q8_0,qwen4:35b-a3b",
+            "--judge-model",
+            "qwen3.5:122b",
+            "--judge-num-ctx",
+            "8192",
+            "--trial-id",
+            str(good_trial.id),
+            "--ab-report",
+            str(ab_path),
+            "--no-lock",
+        ],
+    )
+    assert r_conflict.exit_code == 2
+
+    # 4. Matching --trial-id succeeds and stamps BOTH exact file SHA-256 and ab_trial_id!
+    out_judge = tmp_path / "judge_ok.json"
+    r_ok = await asyncio.to_thread(
+        cli_runner.invoke,
+        cli_app,
+        [
+            "eval",
+            "judge",
+            "--bakeoff",
+            str(bo_path),
+            "--dataset",
+            str(ds_path),
+            "--models",
+            "qwen3.5:35b-a3b-q8_0,qwen4:35b-a3b",
+            "--judge-model",
+            "qwen3.5:122b",
+            "--judge-num-ctx",
+            "8192",
+            "--trial-id",
+            str(good_trial.id),
+            "--no-lock",
+            "--out",
+            str(out_judge),
+        ],
+    )
+    assert r_ok.exit_code == 0, r_ok.output
+    parsed_j = JudgeReport.model_validate_json(out_judge.read_text(encoding="utf-8"))
+    assert parsed_j.bakeoff_report_sha256 == expected_file_sha
+    assert parsed_j.ab_trial_id == good_trial.id
+
+
+@pytest.mark.asyncio
+async def test_ev02_f1_no_clean_baseline_and_zero_delta_fallback(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """EV-02-F1: Failed unload -> no sysfs delta; <0.05 GiB sysfs delta falls back to ollama_ps."""
+    with bypass_sync_guard():
+        async with session_factory() as s:
+            feed = Feed(
+                id=uuid.uuid4(),
+                feed_url="https://ev02f1.example/rss",
+                title="EV02F1 Feed",
+                status="active",
+            )
+            s.add(feed)
+            await s.flush()
+            await _seed_article_item(s, feed=feed, idx=1)
+            await s.commit()
+            ds = await export_bakeoff_dataset(s, max_num_ctx=16384)
+
+    dev = tmp_path / "card0" / "device"
+    dev.mkdir(parents=True)
+    (dev / "mem_info_vram_total").write_text(str(96 * 2**30))
+    (dev / "mem_info_gtt_used").write_text("0")
+    (dev / "mem_info_vram_used").write_text(str(int(40.0 * 2**30)))
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+
+    # Case 1: /api/ps never empties -> unload_all_running_chat_models returns False -> NO sysfs!
+    # Sysfs starts at 42 GiB and dips to 40 GiB during unload (so _wait_for_sysfs_idle_baseline
+    # WOULD accept 40 GiB if clean_unloaded were ignored!) before jumping to 80 GiB on inference.
+    (dev / "mem_info_vram_used").write_text(str(int(42.0 * 2**30)))
+
+    def stuck_ps_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/ps":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen3.5:35b-a3b-q8_0", "size_vram": int(35.0 * 2**30)},
+                    ]
+                },
+            )
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                (dev / "mem_info_vram_used").write_text(str(int(40.0 * 2**30)))
+                return httpx.Response(200, json={"done": True})
+            (dev / "mem_info_vram_used").write_text(str(int(80.0 * 2**30)))
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "message": {"role": "assistant", "content": _ollama_enrichment_json()},
+                },
+            )
+        return httpx.Response(404)
+
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(stuck_ps_handler)) as ad1:
+        orig_unload = ad1.unload_all_running_chat_models
+
+        async def _fast_unload(**kw: Any) -> bool:
+            return await orig_unload(wait_timeout_seconds=0.05, poll_interval_seconds=0.01, **kw)
+
+        ad1.unload_all_running_chat_models = _fast_unload  # type: ignore[method-assign]
+        rep1 = await BakeoffRunner(
+            ad1,
+            settings=cfg,
+            engine=db_engine,
+            session_factory=session_factory,
+            sysfs_root=tmp_path,
+            sysfs_settle_poll_interval=0.01,
+        ).run(ds, models=["qwen3.5:35b-a3b-q8_0"], exclusive_lock=True, noise_floor=False)
+        s1 = rep1.runs["qwen3.5:35b-a3b-q8_0"].summary
+        assert s1.peak_memory_source == "ollama_ps"
+        assert s1.peak_memory_gib == 35.0
+
+    # Case 2: Clean baseline read (40 GiB), then sysfs stays 40 GiB (delta=0.0 < 0.05) -> ollama_ps
+    (dev / "mem_info_vram_used").write_text(str(int(40.0 * 2**30)))
+    ps_models: list[dict[str, Any]] = []
+
+    def flat_sysfs_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": list(ps_models)})
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                ps_models.clear()
+                return httpx.Response(200, json={"done": True})
+            ps_models[:] = [{"name": body["model"], "size_vram": int(35.0 * 2**30)}]
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "message": {"role": "assistant", "content": _ollama_enrichment_json()},
+                },
+            )
+        return httpx.Response(404)
+
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(flat_sysfs_handler)) as ad2:
+        rep2 = await BakeoffRunner(
+            ad2,
+            settings=cfg,
+            engine=db_engine,
+            session_factory=session_factory,
+            sysfs_root=tmp_path,
+            sysfs_settle_poll_interval=0.01,
+        ).run(ds, models=["qwen3.5:35b-a3b-q8_0"], exclusive_lock=True, noise_floor=False)
+        s2 = rep2.runs["qwen3.5:35b-a3b-q8_0"].summary
+        assert s2.peak_memory_source == "ollama_ps"
+        assert s2.peak_memory_gib == 35.0
+
+
+@pytest.mark.asyncio
+async def test_ev03_f1_blind_panel_assignment_and_tier_pick_feedback(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """EV-03-F1: Assert exact panel A/B text per blind order, better_tier_side & thumbs boundary."""
+    from smartrss.db.models import FeedbackEvent, ModelComparisonVote
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+
+    def ollama_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        return httpx.Response(200, json={"models": []})
+
+    adapter = LLMAdapter(cfg, transport=httpx.MockTransport(ollama_handler))
+    app = create_app(
+        settings=cfg, engine=db_engine, session_factory=session_factory, llm_adapter=adapter
+    )
+
+    async with session_factory() as s:
+        pair = await create_pairing_code(s, device_name="EV03F1 Device")
+        await s.commit()
+    async with session_factory() as s:
+        paired = await redeem_pairing_code(
+            s, raw_code=pair.code, device_name="EV03F1 Device", platform="ubuntu"
+        )
+        await s.commit()
+    headers = {"Authorization": f"Bearer {paired.bearer_token}", "Host": "localhost:8080"}
+
+    salt = secrets.token_hex(32)
+    # 5 targeted items: exact blind orders + baseline/candidate tiers exercising every branch!
+    specs: list[tuple[str, str, int, int, str, str, str, str | None, str | None]] = [
+        # (label, order, base_tier, cand_tier, choice, btc, exp_bt_side, exp_fb, exp_tier_str)
+        ("bf_a_t3", "baseline_first", 3, 5, "a", "a", "baseline", "thumbs_up", ":tier=3"),
+        ("cf_a_t2", "candidate_first", 5, 2, "b", "a", "candidate", "thumbs_down", ":tier=2"),
+        ("bf_b_t2", "baseline_first", 5, 2, "b", "b", "candidate", "thumbs_down", ":tier=2"),
+        ("bf_same_eq", "baseline_first", 3, 3, "same", "same", "same", "thumbs_up", ":tier=3"),
+        ("cf_same_uneq", "candidate_first", 2, 5, "same", "same", "same", None, None),
+    ]
+    item_specs_by_id: dict[
+        str, tuple[str, str, int, int, str, str, str, str | None, str | None]
+    ] = {}
+
+    with bypass_sync_guard():
+        async with session_factory() as s:
+            now = datetime.now(UTC)
+            trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="ev03f1-trial",
+                status="active",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=8192,
+                candidate_model="qwen4:35b-a3b",
+                candidate_num_ctx=8192,
+                order_salt=salt,
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(trial)
+            feed = Feed(
+                id=uuid.uuid4(),
+                feed_url="https://ev03f1.example/rss",
+                title="EV03F1 Feed",
+                status="active",
+            )
+            s.add(feed)
+            await s.flush()
+            for idx, sp in enumerate(specs, start=1):
+                label, order, base_tier, cand_tier = sp[0], sp[1], sp[2], sp[3]
+                iid = _find_item_id_for_order(salt, order)
+                item_specs_by_id[str(iid)] = sp
+                ts = now - timedelta(minutes=idx)
+                s.add(
+                    Item(
+                        id=iid,
+                        feed_id=feed.id,
+                        guid=f"ev03f1-{label}",
+                        raw_url=f"https://ev03f1.example/{label}",
+                        canonical_url=f"https://ev03f1.example/{label}",
+                        title=f"Item {label}",
+                        fetched_at=ts,
+                        extraction_status="ok",
+                        extracted_text="Body text " * 20,
+                        state="unread",
+                        read_state_updated_at=ts,
+                        starred_updated_at=ts,
+                    )
+                )
+                await s.flush()
+                base_e = ItemEnrichment(
+                    id=uuid.uuid4(),
+                    item_id=iid,
+                    is_current=True,
+                    status="completed",
+                    model_name="qwen3.5:35b-a3b-q8_0",
+                    num_ctx=8192,
+                    tldr=f"BASE_TLDR_{label}",
+                    takeaways=[f"BASE_TW_{label}"],
+                    depth_type="deep-dive",
+                    relevance_tier=base_tier,
+                    relevance_rationale="Base",
+                    created_at=ts + timedelta(seconds=5),
+                )
+                s.add(base_e)
+                await s.flush()
+                s.add(
+                    ItemEnrichment(
+                        id=uuid.uuid4(),
+                        item_id=iid,
+                        is_current=False,
+                        status="completed",
+                        model_name="qwen4:35b-a3b",
+                        num_ctx=8192,
+                        tldr=f"CAND_TLDR_{label}",
+                        takeaways=[f"CAND_TW_{label}"],
+                        depth_type="deep-dive",
+                        relevance_tier=cand_tier,
+                        relevance_rationale="Cand",
+                        trial_id=trial.id,
+                        baseline_enrichment_id=base_e.id,
+                        created_at=ts + timedelta(seconds=10),
+                    )
+                )
+            await s.commit()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost:8080"
+    ) as client:
+        for _ in range(len(specs)):
+            r_next = await client.get(f"/api/v1/eval/trials/{trial.id}/next", headers=headers)
+            assert r_next.status_code == 200
+            pair_dto = r_next.json()["pair"]
+            assert pair_dto is not None
+            iid_str = pair_dto["item_id"]
+            label, order, base_tier, cand_tier, choice, btc, exp_bt_side, exp_fb, exp_tier_str = (
+                item_specs_by_id[iid_str]
+            )
+
+            # EV-03-F1: Directly verify GET .../next panel A & B content matches presented_order!
+            if order == "baseline_first":
+                assert pair_dto["panel_a"]["tldr"] == f"BASE_TLDR_{label}"
+                assert pair_dto["panel_b"]["tldr"] == f"CAND_TLDR_{label}"
+                assert pair_dto["panel_a"]["relevance_tier"] == base_tier
+                assert pair_dto["panel_b"]["relevance_tier"] == cand_tier
+            else:
+                assert pair_dto["panel_a"]["tldr"] == f"CAND_TLDR_{label}"
+                assert pair_dto["panel_b"]["tldr"] == f"BASE_TLDR_{label}"
+                assert pair_dto["panel_a"]["relevance_tier"] == cand_tier
+                assert pair_dto["panel_b"]["relevance_tier"] == base_tier
+
+            r_vote = await client.post(
+                f"/api/v1/eval/trials/{trial.id}/votes",
+                headers=headers,
+                json={
+                    "item_id": iid_str,
+                    "pair_token": pair_dto["pair_token"],
+                    "choice": choice,
+                    "better_tier_choice": btc,
+                },
+            )
+            assert r_vote.status_code == 200, r_vote.text
+            vbody = r_vote.json()
+            assert vbody["presented_order"] == order
+            assert vbody["recorded_feedback_type"] == exp_fb
+
+            async with session_factory() as s:
+                vrow = (
+                    await s.execute(
+                        sa.select(ModelComparisonVote).where(
+                            ModelComparisonVote.trial_id == trial.id,
+                            ModelComparisonVote.item_id == uuid.UUID(iid_str),
+                        )
+                    )
+                ).scalar_one()
+                assert vrow.better_tier_side == exp_bt_side
+                fb_rows = (
+                    (
+                        await s.execute(
+                            sa.select(FeedbackEvent).where(
+                                FeedbackEvent.target_id == uuid.UUID(iid_str)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if exp_fb is None:
+                    assert fb_rows == []
+                    assert vrow.feedback_event_id is None
+                else:
+                    assert len(fb_rows) == 1
+                    assert vrow.feedback_event_id == fb_rows[0].id
+                    assert fb_rows[0].feedback_type == exp_fb
+                    assert exp_tier_str is not None and exp_tier_str in (
+                        fb_rows[0].reason_text or ""
+                    )
+
+
+@pytest.mark.asyncio
+async def test_ev04_f1_daemon_shutdown_unloads_shadow_before_idle(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """EV-04-F1: Stopping run_llm_daemon_loop immediately after shadow job unloads in finally."""
+    with bypass_sync_guard():
+        async with session_factory() as s:
+            feed = Feed(
+                id=uuid.uuid4(),
+                feed_url="https://ev04f1.example/rss",
+                title="EV04F1 Feed",
+                status="active",
+            )
+            s.add(feed)
+            await s.flush()
+            sys_p = (
+                await s.execute(
+                    sa.select(PromptConfig).where(
+                        PromptConfig.is_active.is_(True),
+                        PromptConfig.name == "enrichment_system",
+                    )
+                )
+            ).scalar_one_or_none()
+            usr_p = (
+                await s.execute(
+                    sa.select(PromptConfig).where(
+                        PromptConfig.is_active.is_(True),
+                        PromptConfig.name == "enrichment_user",
+                    )
+                )
+            ).scalar_one_or_none()
+            item1, _ = await _seed_article_item(
+                s,
+                feed=feed,
+                idx=1,
+                prompt_config_id=(sys_p.id if sys_p else None),
+                user_prompt_config_id=(usr_p.id if usr_p else None),
+                interest_profile_version=1,
+            )
+            now = datetime.now(UTC)
+            trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="ev04f1-trial",
+                status="active",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=8192,
+                candidate_model="qwen4:35b-a3b",
+                candidate_num_ctx=8192,
+                order_salt=secrets.token_hex(32),
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(trial)
+            await s.flush()
+            await enqueue_job(
+                s,
+                job_type=SHADOW_ENRICH_JOB_TYPE,
+                dedupe_key=f"shadow:{trial.id}:{item1.id}",
+                item_id=item1.id,
+                priority=120,
+                payload={"trial_id": str(trial.id)},
+            )
+            await s.commit()
+
+    unloads: list[str] = []
+    stop_ev = asyncio.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                unloads.append(body["model"])
+                return httpx.Response(200, json={"done": True})
+            # Signal shutdown while the shadow job is running so the while-loop exits
+            # straight into finally: without ever hitting the idle (job is None) branch!
+            stop_ev.set()
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "message": {"role": "assistant", "content": _ollama_enrichment_json()},
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+    )
+
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(handler)) as adapter:
+        await run_llm_daemon_loop(
+            db_engine,
+            session_factory,
+            adapter,
+            worker_id="w-ev04f1-shutdown",
+            stop=stop_ev,
+            settings=cfg,
+            idle_poll_seconds=0.02,
+        )
+    assert "qwen4:35b-a3b" in unloads
+
+
+@pytest.mark.asyncio
+async def test_ev05_f1_transcript_batch_size_and_context_truncated_split(
+    db_engine: AsyncEngine,
+) -> None:
+    """EV-05-F1: Transcript digests use transcript batch size; truncated JSON splits batch."""
+    from smartrss.llm.prompts import compute_context_scaled_budgets
+
+    assert db_engine is not None
+    now = datetime.now(UTC)
+    profile = "Systems engineering"
+    expected_tr_batch = compute_context_scaled_budgets(8192).digest_transcript_batch_size
+    assert expected_tr_batch < compute_context_scaled_budgets(8192).digest_batch_size
+
+    # 1. Transcript digest uses digest_transcript_batch_size
+    ds_tr = BakeoffDataset(
+        exported_at=now,
+        source="fixture",
+        seed=1,
+        calibration_mode="off",
+        supported_max_num_ctx=8192,
+        prompts_snapshot=BakeoffPromptsSnapshot(
+            system_prompt_sha256=text_sha256(DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE),
+            system_template=DEFAULT_ENRICHMENT_SYSTEM_TEMPLATE,
+            user_prompt_sha256=text_sha256(DEFAULT_ENRICHMENT_USER_TEMPLATE),
+            user_template=DEFAULT_ENRICHMENT_USER_TEMPLATE,
+            interest_profile_sha256=text_sha256(profile),
+            interest_profile_markdown=profile,
+        ),
+        cases=[
+            BakeoffCase(
+                case_kind="digest",
+                item_id=uuid.uuid4(),
+                feed_id=uuid.uuid4(),
+                feed_title="Podcast Digest",
+                content_kind="podcast",
+                title="Episode 42",
+                raw_url="https://pod.example/42",
+                canonical_url="https://pod.example/42",
+                fetched_at=now,
+                digest_entries_input=[
+                    BakeoffDigestEntryInput(
+                        entry_id=f"E{i}",
+                        ordinal=i,
+                        headline=f"Segment {i}",
+                        source_excerpt=f"Notes {i}",
+                        transcript_window=f"Transcript discussion for segment {i}.",
+                    )
+                    for i in range(1, expected_tr_batch + 3)
+                ],
+            )
+        ],
+    )
+    tr_batch_sizes: list[int] = []
+
+    def tr_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                return httpx.Response(200, json={"done": True})
+            msg = body["messages"][-1]["content"]
+            ids = [f"E{i}" for i in range(1, expected_tr_batch + 3) if f"[E{i}]" in msg]
+            tr_batch_sizes.append(len(ids))
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "entries": [
+                                    {"id": eid, "gist": f"Gist {eid}.", "tier": 4, "why": "Ok."}
+                                    for eid in ids
+                                ]
+                            }
+                        ),
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        LLM_RUNTIME="ollama",
+        LLM_BASE_URL="http://ollama:11434",
+        LLM_CHAT_MODEL="qwen3.5:35b-a3b-q8_0",
+        LLM_NUM_CTX=8192,
+        LLM_GPU_BUDGET_GIB=96.0,
+    )
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(tr_handler)) as ad1:
+        rep_tr = await BakeoffRunner(ad1, settings=cfg).run(
+            ds_tr, models=["qwen3.5:35b-a3b-q8_0"], exclusive_lock=False, noise_floor=False
+        )
+        assert tr_batch_sizes[0] == expected_tr_batch
+        assert rep_tr.runs["qwen3.5:35b-a3b-q8_0"].results[0].error is None
+
+    # 2. LLMContextTruncatedError triggers recursive batch split ([4, 2, 2])
+    ds_trunc = ds_tr.model_copy(
+        update={
+            "cases": [
+                ds_tr.cases[0].model_copy(
+                    update={
+                        "content_kind": "digest",
+                        "digest_entries_input": [
+                            BakeoffDigestEntryInput(
+                                entry_id=f"E{i}",
+                                ordinal=i,
+                                headline=f"Story {i}",
+                                source_excerpt=f"Excerpt {i}.",
+                            )
+                            for i in range(1, 5)
+                        ],
+                    }
+                )
+            ]
+        }
+    )
+    trunc_sizes: list[int] = []
+
+    def trunc_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json=_make_ollama_tags_payload())
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if req.url.path == "/api/chat":
+            body = json.loads(req.content)
+            if body.get("keep_alive") == 0:
+                return httpx.Response(200, json={"done": True})
+            msg = body["messages"][-1]["content"]
+            ids = [f"E{i}" for i in range(1, 5) if f"[E{i}]" in msg]
+            trunc_sizes.append(len(ids))
+            if len(ids) > 2:
+                # Simulate silent Ollama context truncation: prompt_eval_count == num_ctx (8192)
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": body["model"],
+                        "done": True,
+                        "prompt_eval_count": 8192,
+                        "eval_count": 20,
+                        "message": {"role": "assistant", "content": "{}"},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "done": True,
+                    "prompt_eval_count": 1000,
+                    "eval_count": 80,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "entries": [
+                                    {"id": eid, "gist": f"Gist {eid}.", "tier": 4, "why": "Ok."}
+                                    for eid in ids
+                                ]
+                            }
+                        ),
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with LLMAdapter(cfg, transport=httpx.MockTransport(trunc_handler)) as ad2:
+        rep_t = await BakeoffRunner(ad2, settings=cfg).run(
+            ds_trunc, models=["qwen3.5:35b-a3b-q8_0"], exclusive_lock=False, noise_floor=False
+        )
+        res_t = rep_t.runs["qwen3.5:35b-a3b-q8_0"].results[0]
+        assert trunc_sizes == [4, 2, 2]
+        assert res_t.error is None
+        assert res_t.digest_id_contract is not None and res_t.digest_id_contract.passed is True

@@ -579,6 +579,8 @@ def _make_bakeoff_report_for_decision(
             system_prompt_sha256="sys1",
             user_prompt_sha256="usr1",
             interest_profile_sha256="ip1",
+            gpu_budget_gib=96.0,
+            gpu_budget_source="env",
             started_at=now,
             finished_at=now,
         ),
@@ -710,6 +712,7 @@ def test_1l_t04_dual_order_judge_gate_and_noise_aware_decision() -> None:
         rubric_sha256="abc123" * 8,
         baseline_model="qwen3.5:35b-a3b-q8_0",
         candidate_model="qwen4:35b-a3b",
+        ab_trial_id=ab_tie.trial_id,
         bakeoff_set_summary=JudgePreferenceSummary(
             evaluated_items=25,
             candidate_wins=21,

@@ -3,7 +3,7 @@
 - **Date**: 2026-12-06
 - **Scope**: `milestone/1l` at `c94c764` (`feat(1l): implement Milestone 1l model evaluation, eval-hhem profile, Compare UI & first 96 GiB decision record`), diffed against `main` at `2835277` (65 files, +15,708). Checked against the approved design [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md), ADR 0008, `requirements.md` §4.10 and [`review-checklist.md`](../review-checklist.md).
 - **Reviewer**: Claude Code (Opus 5.5)
-- **Status**: Addressed (2026-12-07) — awaiting verification
+- **Status**: Addressed (2026-12-07, pass 2) — awaiting verification
 
 ## Review outcome
 
@@ -234,3 +234,148 @@ All Major (`EV-01`–`EV-03`), Minor (`EV-04`–`EV-11`), owner-decision (`EV-18
 | **`EV-17`** (Nit) | **Fixed** | `eval_decide_cmd` (`cli.py`) now loads, updates, and validates `catalog.yaml` against `CatalogFile` in memory **before** calling `_atomic_write_text(out_record, md)`. Updated `docs/design/1l-model-evaluation.md` §8.2. | `tests/unit/test_1l_review_unit_regressions.py::test_ev01_ev17_eval_decide_cli_rejects_mismatches_and_validates_catalog_first` | Reverting write order so `out_record` is written before catalog validation failed `AssertionError: assert not True` (`rec_path.exists()`). |
 | **`EV-18`** (Minor, owner decision) | **Fixed** | Per owner decision 2026-12-06: updated `aggregate_hhem_item_scores`, `summarize_hhem_scores`, `evaluate_promotion_decision` (`G3`), `format_bakeoff_comparison_table`, and `render_decision_record_markdown` (`domain/bakeoff.py`, `llm/bakeoff_runner.py`, `cli.py`) so `G3` gates strictly on takeaway and digest-gist claims (`mean_takeaway_score` & `below_threshold_claim_share`). Retained `tldr_score` (`float | None`), `chunk_count`, and `mean_tldr_score` as informational only, printed with an explicit note in the decision record. Updated `docs/design/1l-model-evaluation.md` (`1l-D04`, §5.2, §8.1, §11). | `tests/unit/test_1l_review_unit_regressions.py::test_ev18_ev11_g3_gates_on_takeaway_and_gist_claims_not_tldr` | Reverting `gated_claims` to include `tldr_score` failed `AssertionError: assert 0.5933 == 0.875` (low TL;DR score dragged down `overall_score` and falsely failed `G3`). |
 | **`EV-19`** (Minor, owner decision) | **Fixed** | Re-ran the real 58-case (50 articles + 8 digests) 96 GiB bake-off + 2-pass noise floor + pinned `eval-hhem` scoring on `loveland` (`qwen3.5:35b-a3b-q8_0` vs `qwen4:35b-a3b` @ `num_ctx=8192`) and regenerated `docs/evaluations/2026-12-06-96gib-qwen35-vs-qwen4.md` via `smartrss eval decide --apply-catalog`. Results: `Valid=100.0%` & `Digest ID=100.0%` for both models (recovering the previously overflowing digest), cold loads `21,973 ms` / `29,421 ms`, cold `sysfs_vram_plus_gtt` peak memory `36.00 GiB` / `22.55 GiB`, `BakeoffDataset` SHA-256 `fecc20a7…` in §5, takeaway-only `G3` (`0.6838` vs floor `0.7030`, `Δ_noise=0.0211`; `below_thresh_claims=0.2577` vs ceil `0.2654`), verdict **`keep_baseline`**. | Live run on `loveland` + regenerated [`docs/evaluations/2026-12-06-96gib-qwen35-vs-qwen4.md`](../evaluations/2026-12-06-96gib-qwen35-vs-qwen4.md) | Empirical hardware verification on `loveland` caught the ~600 ms `amdgpu` reclamation lag after `/api/ps` empties (fixing `qwen4:35b-a3b` from `0.00 GiB` → `22.55 GiB` on re-run). |
+
+---
+
+## Verification pass (2026-12-07)
+
+- **Verifier**: Claude Code (Opus 5.5), fresh pass on `milestone/1l` at `1be2643`.
+- **Result**: 11 resolved, 6 partially resolved, 2 not fixed and accepted by the owner as residual risks. Status stays `Addressed — verification found follow-ups`.
+
+**`make check`**: exit 0.
+
+- Backend: 568 passed, 12 deselected (matches the resolution); total coverage 89.32%.
+- Critical gate: 53 of 53 modules at or above 90%. `domain/bakeoff.py` 94.77%, `bakeoff_runner.py` 92.42%, `hhem_client.py` 97.16%, `judge_runner.py` 93.11%, `shadow_enrich_item.py` 93.53%, `api/routes/eval.py` 91.99%, `llm_slot.py` 90.19%, `adapter.py` 90.20%.
+- Three modules differ from the recorded figures by more than 0.1 point (`eval.py` 92.36 → 91.99, `shadow_enrich_item.py` 93.78 → 93.53, `llm_slot.py` 90.04 → 90.19). The test count is the same, so some branches are timing-dependent. `llm_slot.py` and `adapter.py` are within 0.2 point of the gate.
+- Scripts: 32 passed, 94.87%. `eval-hhem`: 2 passed, 1 skipped. Frontend: 114 passed in 15 files, all gates passed.
+- Not re-run: `make test-e2e`, the live bake-off on `loveland`, and the image rebuild.
+
+**Method**: each fix was reverted one path at a time (71 single reverts) and the four 1l test files were run; each revert was restored and the tree checked clean. Reverts that left the 1l tests green were then run against the full backend suite.
+
+| Finding | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `EV-01` | ⚠️ | Original reproduction is now rejected (incomplete report; tier 16 vs measured 160 GiB). 14 guard reverts each fail `test_ev01_decision_rule_rejects_every_evidence_mismatch`. Gaps: `EV-01-F1`, `EV-01-F2`. |
+| `EV-02` | ⚠️ | Skipping the sysfs settle wait, the `/api/ps` wait, or the unload of all running models each fails a test. The real report shows 36.00 GiB / 21,973 ms and 22.55 GiB / 29,421 ms, both `sysfs_vram_plus_gtt`. Gap: `EV-02-F1`. |
+| `EV-03` | ⚠️ | Resume guard, `MissingGreenlet` fix, vote-side mapping for both orders, post-vote reveal, `already_voted`, `same_model_and_ctx`, `trial_already_active`, interrupt handling and the readiness-lag filter each fail a test when reverted. `eval.py` is in the critical gate. Gap: `EV-03-F1`. |
+| `EV-04` | ⚠️ | Reverting the once-slot unload, the daemon idle unload or the judge unload each fails a test. Gap: `EV-04-F1`. |
+| `EV-05` | ⚠️ | Reverting the batch split fails `[4] == [4, 2, 2]`. The real report has 0 errors in 58 cases for both models. Gap: `EV-05-F1`. |
+| `EV-06` | ✅ | Both reverts fail (`assert 1 == 0`; uncaught `RuntimeError`). Failed shadow jobs are never pruned (retention deletes `done` jobs only), so the exclusion holds for the life of the trial. |
+| `EV-07` | ✅ | Revert fails `assert 1 == 0`. |
+| `EV-08` | ✅ | Removing the `try` or only the savepoint each fails the test. |
+| `EV-09` | ✅ | Revert of the voted-pair skip fails `assert 1 == 0`. Queries select scalar columns only. Note 1 below. |
+| `EV-10` | ✅ | Both key-mapping reverts fail. The tiny-T5 strict-load test is skipped in `make check` (no `torch` in the backend venv); I ran its body inside `smartrss-eval-hhem:local` with `--network none`: strict load passes with the remap and fails without it. `uv export` emits 716 hashes. |
+| `EV-11` | ✅ | Runner and record reverts fail. The record's dataset hash `fecc20a7…` equals `sha256sum` of the dataset file. |
+| `EV-12` | ✅ | With the `trial_id IS NULL` line removed from one statement in `jobs/metrics.py`, the guard fails while other statements in the file stay filtered. |
+| `EV-13` | ✅ | Revert fails `DID NOT RAISE IntegrityError`. |
+| `EV-14` | ⏸ | Not fixed. **Accepted by the project owner as a residual risk (2026-12-07).** The design has no note yet; see below. |
+| `EV-15` | ⏸ | Not fixed. **Accepted by the project owner as a residual risk (2026-12-07).** |
+| `EV-16` | ✅ | Model-filter revert fails `assert 0 == 1`. The `num_ctx` clause can be removed with the suite green (Nit, not raised). |
+| `EV-17` | ✅ | Writing the record before validation fails `assert not True`. |
+| `EV-18` | ⚠️ | Aggregation and summary reverts fail. Design §5.2, §8.1, `1l-D04` and §11 are updated. Gap: `EV-18-F1`. |
+| `EV-19` | ✅ | Recomputed from `eval-artifacts/bakeoff_96gib.json` (SHA-256 `4fa8719f…`, matches the record): `completed`, 58 results and 0 errors per model, same gate details and verdict `keep_baseline`. |
+
+### Follow-ups
+
+#### EV-01-F1 (Minor) — The judge's agreement gate is not bound to the model pair
+
+- **Location**: `llm/judge_runner.py:370`, `:556`; `cli.py` (`eval_judge_cmd`, `--ab-report` and `--trial-id`).
+- **Verified by reproduction**: a temporary test ran `JudgeRunner.run(...)` for `qwen3.5:35b-a3b-q8_0` vs `qwen4:35b-a3b` with an `AbTrialReport` for `gemma4:26b` vs another model at a different context. It completed with no error.
+- **Problem**: `eval decide` checks the judge report's models and bake-off hash, but the human votes inside the judge report are taken from whatever trial was passed to `eval judge`. With `--trial-id` of another trial, the calibration pairs are that trial's summaries and the agreement gate is computed against its votes. Gate `G4` path B then trusts `agreement_gate_passed`.
+- **Fix**: the invariant from `EV-01` applies here too. In `JudgeRunner.run` and `eval_judge_cmd`, reject an A/B report or trial whose canonical models and contexts differ from the bake-off runs being judged. Record the trial id in the `JudgeReport`, and have the decision rule reject a judge report whose trial id differs from the A/B report's.
+- **Test**: one case per mismatch, each failing without its check.
+
+#### EV-01-F2 (Minor) — Unknown GPU budget skips the tier check; CLI wiring is untested
+
+- `evaluate_promotion_decision` skips the tier check when `provenance.gpu_budget_gib` is `None` (reproduced: `--tier 32` accepted on the real report with the budget removed). A missing judge hash is rejected, so the two are inconsistent. Reject an unknown budget unless `--allow-tier-mismatch` is given.
+- These reverts leave the full suite green:
+  - `eval decide` passing `bakeoff_sha256=None` to the rule. This silently disables the judge-hash check.
+  - `eval decide` forcing `allow_tier_mismatch=True`.
+  - `eval judge` not passing the file hash.
+  - The A/B `baseline_num_ctx` comparison (only the candidate context is tested).
+- **Test**: CLI cases for a judge report with a wrong hash and for a tier mismatch, both exit 2; a rule case for a baseline-context mismatch.
+
+#### EV-03-F1 (Major, remainder of `EV-03`) — Panel order in `GET …/next` and the tier pick are not asserted
+
+- **Location**: `api/routes/eval.py:952-954` (panel assignment), `:1084-1106` (tier side and tier resolution), `:1157` (thumbs mapping).
+- **Verified by revert**: swapping the two panels in `get_next_blind_pair` leaves the full backend suite green (568 passed). So does showing the baseline first for every item.
+- **Problem**: the new test checks the stored `winner` and the revealed models, both computed in `submit_vote`. Nothing checks that panel A in the `next` response holds the baseline's text when the order is `baseline_first`. If the two disagree, every `a`/`b` vote is credited to the wrong model. This is the failure the original finding described.
+- These reverts also leave the full suite green: swapping `panel_a_tier`, swapping `better_tier_side` for choice `a`, and moving the thumbs boundary from tier 3 to tier 4. The test sends `better_tier_choice` but asserts nothing about it.
+- **Fix (tests only)**: for one item of each order, assert `panel_a.tldr` and `panel_b.tldr` in the `next` response against the baseline and candidate rows. Assert `better_tier_side`, `recorded_feedback_type` and the feedback event's tier for `better_tier_choice` `a`, `b` and `same` (equal and unequal tiers), including a pick that resolves to tier 3 and one that resolves to tier 2.
+
+#### EV-02-F1 (Minor) — The "no clean baseline" path is untested
+
+- Forcing the sysfs baseline to be read when `unload_all_running_chat_models` returns `False` leaves the suite green. So does removing the `measured >= 0.05` fallback.
+- **Test**: with `/api/ps` never emptying (or failing), the report has `peak_memory_source` `ollama_ps` or `unavailable`, never a sysfs delta.
+
+#### EV-04-F1 (Minor) — Daemon shutdown unload is untested
+
+- Disabling the unload in the `finally` of `run_llm_daemon_loop` leaves the suite green (`llm_slot.py:1764-1766` uncovered).
+- **Test**: stop the daemon while a shadow model is loaded and before it goes idle; assert the unload.
+
+#### EV-05-F1 (Minor) — Two digest recovery paths are untested
+
+- Using `digest_batch_size` for transcript digests, or splitting only on `LLMContextLengthError`, leaves the suite green.
+- **Test**: a transcript digest uses `digest_transcript_batch_size`; a batch that raises `LLMContextTruncatedError` is split.
+
+#### EV-18-F1 (Minor) — The `G3` test does not tell takeaway metrics from the old ones
+
+- These reverts leave the suite green: `G3` reading `mean_overall_score`; `G3` reading `below_threshold_item_share`; `G3` dropping the below-threshold clause; digest scoring treating the first gist as a TL;DR again.
+- The test helper sets all HHEM means to one value, and the "low TL;DR" case changes `mean_tldr_score`, which `G3` never read.
+- **Test**: a report where `mean_overall_score` and `mean_takeaway_score` differ and only the takeaway figure passes; one where only the claim share fails; a digest case in `score_bakeoff_report_with_hhem` where a low first gist counts as a gated claim.
+
+### Notes (no action required)
+
+1. `GET …/next` scans the 500 newest unvoted pairs, unread first. If 500 unread stale pairs exist, older valid pairs are never served. Unlikely at 100 shadow items a day.
+2. On `llama.cpp` the exclusive bake-off now reports peak memory as `unavailable`, because `/api/ps` does not exist there. This matches "record `null` when no clean baseline".
+3. The decision record shows `gpu_budget_gib=160.0`, which maps to the 96 GiB tier.
+
+### Residual items for the owner
+
+- **Owner decision (2026-12-07): `EV-14` and `EV-15` are accepted as residual risks.** No code change in `1l`.
+  - `EV-14`: a thumbs vote changed on a calibration item between the baseline and shadow enrichment of the same article (at most 72 hours apart) makes the candidate's prompt differ slightly for that pair. Rare, and small against 25 or more decisive votes.
+  - `EV-15`: a vote is recorded on one keypress and cannot be undone. A mis-keyed vote can be flagged in the notes field. Revisit if it is a problem in use.
+  - Doc sync for the implementer: add both to design §11 (owner decisions) with the next round of fixes, citing this decision.
+- `G3` fails in the regenerated record on takeaway scores alone (0.6838 against a floor of 0.7030), so the verdict `keep_baseline` stands under the amended gate.
+
+### Drift checks
+
+- Status headers agree (`AGENTS.md`, `README.md`, `docs/design/README.md`, the design header: `In Implementation Review`).
+- `CRITICAL_MODULES` has 53 entries, matching design §10.1.
+- No duplicate index rows. The only untracked file is `.env.1a-1c`, which must stay uncommitted.
+
+---
+
+## Pass 2 Resolutions (2026-12-07 — Antigravity)
+
+All 7 verification-pass follow-ups (`EV-01-F1`, `EV-01-F2`, `EV-02-F1`, `EV-03-F1`, `EV-04-F1`, `EV-05-F1`, `EV-18-F1`) are fixed and independently revert-proven across all 24 listed revert paths, and the owner-accepted residual risks (`EV-14`, `EV-15`) are recorded in [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md) §11 alongside §7.1 and §8.1 updates.
+
+### Summary of Pass 2 Verification
+- **`make check`** (exit `0`):
+  - Lint & format (`ruff check`, `ruff format --check` across 210 files incl. `eval-hhem/`): **0 issues**.
+  - Type check (`mypy src` across 103 source files): **Success: no issues found**.
+  - Backend pytest (`pytest --cov=smartrss --cov-branch`): **575 passed, 12 deselected**; **90% total coverage** (gate `>= 80%`).
+  - Critical core module gate (`scripts/check-critical-coverage.py`): **53/53 modules >= 90%**:
+    - `src/smartrss/domain/bakeoff.py`: **95.11%**
+    - `src/smartrss/llm/bakeoff_runner.py`: **92.42%**
+    - `src/smartrss/llm/hhem_client.py`: **97.16%**
+    - `src/smartrss/llm/judge_runner.py`: **93.44%**
+    - `src/smartrss/worker/stages/shadow_enrich_item.py`: **93.78%**
+    - `src/smartrss/api/routes/eval.py`: **92.36%**
+    - `src/smartrss/worker/llm_slot.py`: **90.50%** *(up from 90.04% after covering `finally:` unload)*
+    - `src/smartrss/llm/adapter.py`: **90.20%**
+  - Runner tests (`client-runner`): **32 passed, 95% coverage**.
+  - `eval-hhem` tests (`make eval-hhem-test`): **2 passed, 1 skipped**.
+  - Frontend Vitest: **114 passed in 15 files**; all critical (`>= 90%`) and core (`>= 80%`) coverage gates passed.
+
+### Per-Follow-Up Resolutions & Revert-Proof Evidence
+
+| Finding | Status | Fix Summary | Regression Test(s) | Revert-Proof Evidence (every path reverted independently) |
+| :--- | :---: | :--- | :--- | :--- |
+| **`EV-01-F1`** (Minor) | **Fixed** | Added `ab_trial_id: uuid.UUID | None = None` to `JudgeReport` (`domain/bakeoff.py`). `JudgeRunner.run` (`llm/judge_runner.py`) validates canonical `(baseline_model, candidate_model)` and `(baseline_num_ctx, candidate_num_ctx)` of any supplied `ab_report` against the judged bake-off runs and stamps `ab_trial_id`. `eval_judge_cmd` (`cli.py`) validates `--trial-id` against both `--ab-report` (when both given) and the bake-off pair before probing Ollama. `evaluate_promotion_decision` (`domain/bakeoff.py`) rejects `judge_report.ab_trial_id != ab_report.trial_id` (including `None` when `n_ab_shared > 0`). Updated design §7.1 & §8.1. | `tests/integration/test_1l_review_regressions.py::test_ev01_f1_f2_judge_runner_and_cli_ab_and_trial_binding`, `tests/unit/test_1l_review_unit_regressions.py::test_ev01_f1_f2_decision_rule_and_cli_binding` | 5 independent reverts: (a) `JudgeRunner` model check → `DID NOT RAISE JudgeValidationError`; (b) `JudgeRunner` `num_ctx` check → `DID NOT RAISE JudgeValidationError`; (c) `eval judge` `--trial-id` vs `--ab-report` conflict → `assert 0 == 2`; (d) `eval judge` `--trial-id` pre-flight check → `assert ['/api/tags'] == []`; (e) `evaluate_promotion_decision` `ab_trial_id` check → `DID NOT RAISE ValueError`. Fixed lines covered (`judge_runner.py` 93.44%, `bakeoff.py` 95.11%). |
+| **`EV-01-F2`** (Minor) | **Fixed** | `evaluate_promotion_decision` (`domain/bakeoff.py`) now raises `ValueError` when `provenance.gpu_budget_gib is None` unless `allow_tier_mismatch=True`. Added unit + CLI tests covering `gpu_budget_gib=None`, `ab_report.baseline_num_ctx` mismatch, `eval decide` passing `bakeoff_sha256` & `allow_tier_mismatch`, and `eval judge` passing exact `--bakeoff` file SHA-256 (verified with pretty-printed JSON whose file SHA differs from compact `model_dump_json()`). Updated design §8.1. | `tests/unit/test_1l_review_unit_regressions.py::test_ev01_f1_f2_decision_rule_and_cli_binding`, `tests/integration/test_1l_review_regressions.py::test_ev01_f1_f2_judge_runner_and_cli_ab_and_trial_binding` | 5 independent reverts: (a) skipping `measured_budget is None` → `DID NOT RAISE ValueError`; (b) skipping `baseline_num_ctx` check → `DID NOT RAISE ValueError`; (c) `eval decide` passing `bakeoff_sha256=None` → `assert 0 == 2`; (d) `eval decide` forcing `allow_tier_mismatch=True` → `assert 0 == 2`; (e) `eval judge` passing `bakeoff_report_sha256=None` → SHA-256 mismatch assertion failure. |
+| **`EV-02-F1`** (Minor) | **Fixed** | Added dedicated PG16 integration test for both untested `EV-02` fallback paths: (1) `/api/ps` refusing to empty (`clean_unloaded=False`) even with dipping sysfs (`42 → 40 → 80 GiB`) reports `ollama_ps` (`35.0 GiB`), never a sysfs delta; (2) clean baseline followed by flat sysfs (`delta=0.0 < 0.05 GiB`) falls back to `ollama_ps` (`35.0 GiB`). | `tests/integration/test_1l_review_regressions.py::test_ev02_f1_no_clean_baseline_and_zero_delta_fallback` | 2 independent reverts: (a) forcing `sysfs_base` when `clean_unloaded` is `False` → `assert 'sysfs_vram_plus_gtt' == 'ollama_ps'`; (b) removing `if measured >= 0.05:` → `assert 'sysfs_vram_plus_gtt' == 'ollama_ps'`. |
+| **`EV-03-F1`** (Major) | **Fixed** | Added dedicated PG16 integration test asserting `GET /api/v1/eval/trials/{id}/next` `panel_a`/`panel_b` TL;DR and tier values directly against baseline & candidate `ItemEnrichment` rows for both `baseline_first` and `candidate_first` orders, plus asserting stored `ModelComparisonVote.better_tier_side`, response `recorded_feedback_type`, and stored `FeedbackEvent` (`feedback_type` + `:tier=N`) for `better_tier_choice` `"a"` (resolving to tier 3 → `thumbs_up` and tier 2 → `thumbs_down`), `"b"` (tier 2 → `thumbs_down`), and `"same"` (equal tier 3 → `thumbs_up`; unequal tiers 2/5 → no event). | `tests/integration/test_1l_review_regressions.py::test_ev03_f1_blind_panel_assignment_and_tier_pick_feedback` | 5 independent reverts: (a) swapping `panel_a`/`panel_b` in `get_next_blind_pair` → `assert 'CAND_TLDR_bf_a_t3' == 'BASE_TLDR_bf_a_t3'`; (b) always returning `(base_panel, cand_panel)` → `assert 'BASE_TLDR_cf_a_t2' == 'CAND_TLDR_cf_a_t2'`; (c) swapping `panel_a_tier`/`panel_b_tier` → `':tier=3' in '...:tier=5'`; (d) swapping `better_tier_side` for `"a"` → `assert 'candidate' == 'baseline'`; (e) shifting thumbs threshold `>= 3` → `>= 4` → `assert 'thumbs_down' == 'thumbs_up'`. |
+| **`EV-04-F1`** (Minor) | **Fixed** | Added PG16 daemon-loop test setting `stop_ev.set()` inside the shadow job's `/api/chat` handler so `run_llm_daemon_loop` exits directly into `finally:` before ever reaching the idle (`job is None`) branch, asserting `qwen4:35b-a3b` is unloaded. | `tests/integration/test_1l_review_regressions.py::test_ev04_f1_daemon_shutdown_unloads_shadow_before_idle` | Reverting `finally:` shadow unload in `run_llm_daemon_loop` failed `assert 'qwen4:35b-a3b' in ['qwen3.5:35b-a3b-q8_0']`. Covered `llm_slot.py:1764-1766` (`llm_slot.py` coverage rose to **90.50%**). |
+| **`EV-05-F1`** (Minor) | **Fixed** | Added test asserting (1) a podcast/transcript digest uses `compute_context_scaled_budgets(8192).digest_transcript_batch_size` (`4 < 6`), and (2) a digest batch hitting `LLMContextTruncatedError` (`prompt_eval_count == num_ctx`) halves recursively `[4, 2, 2]` and passes the ID contract. | `tests/integration/test_1l_review_regressions.py::test_ev05_f1_transcript_batch_size_and_context_truncated_split` | 2 independent reverts: (a) using `digest_batch_size` for transcript digests → `assert 6 == 4`; (b) catching only `LLMContextLengthError` → `assert [4] == [4, 2, 2]`. |
+| **`EV-18-F1`** (Minor) | **Fixed** | Added unit test distinguishing all four `G3` / digest HHEM paths: (1) candidate with failing `mean_overall_score=0.40` & `below_threshold_item_share=0.90` but passing `mean_takeaway_score=0.88` & `below_threshold_claim_share=0.10` passes `G3`; (2) passing `mean_takeaway_score` with failing `below_threshold_claim_share=0.55` fails `G3`; (3) `score_bakeoff_report_with_hhem` on a 2-gist digest with low first gist (`0.10`, `0.95`) records `tldr_score=None`, `takeaway_scores=[0.1, 0.95]`, `below_threshold=True`, `below_threshold_claim_share=0.5`. | `tests/unit/test_1l_review_unit_regressions.py::test_ev18_f1_g3_distinguishes_takeaway_metrics_from_overall_and_digest_gists` | 4 independent reverts: (a) `G3` reading `mean_overall_score` → `assert False is True`; (b) `G3` reading `below_threshold_item_share` → `assert False is True`; (c) dropping below-threshold clause → `assert True is False`; (d) digest scoring placing first gist in `tldr_chunk_scores` → `assert 0.1 is None`. |
+| **Doc sync (`EV-14`, `EV-15`)** | **Synced** | Recorded owner-accepted residual risks `EV-14` and `EV-15` (2026-12-07) in [`docs/design/1l-model-evaluation.md`](../design/1l-model-evaluation.md) §11, and synced §7.1 & §8.1 for `EV-01-F1`/`EV-01-F2`. | — | Verified in diff of `docs/design/1l-model-evaluation.md`. |

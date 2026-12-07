@@ -110,7 +110,9 @@ def test_ev01_decision_rule_rejects_every_evidence_mismatch() -> None:
         }
     )
     good_ab = _make_ab_report()
-    good_judge = _make_judge_report(bakeoff_report_sha256="b" * 64)
+    good_judge = _make_judge_report(bakeoff_report_sha256="b" * 64).model_copy(
+        update={"ab_trial_id": good_ab.trial_id}
+    )
 
     # Sanity: exact matching evidence succeeds
     ok = evaluate_promotion_decision(
@@ -257,19 +259,19 @@ def test_ev01_decision_rule_rejects_every_evidence_mismatch() -> None:
             candidate_model="qwen4:35b-a3b",
             bakeoff_report=base_rep,
         )
-    # Peak memory exceeding requested tier rejected when gpu_budget_gib is None
-    nobudget_runs = dict(base_rep.runs)
-    nobudget_runs["qwen4:35b-a3b"] = nobudget_runs["qwen4:35b-a3b"].model_copy(
+    # Peak memory exceeding requested tier rejected even when host gpu_budget_gib matches tier 16
+    overmem_runs = dict(base_rep.runs)
+    overmem_runs["qwen4:35b-a3b"] = overmem_runs["qwen4:35b-a3b"].model_copy(
         update={
-            "summary": nobudget_runs["qwen4:35b-a3b"].summary.model_copy(
+            "summary": overmem_runs["qwen4:35b-a3b"].summary.model_copy(
                 update={"peak_memory_gib": 34.0}
             )
         }
     )
-    nobudget_rep = base_rep.model_copy(
+    overmem_rep = base_rep.model_copy(
         update={
-            "provenance": base_rep.provenance.model_copy(update={"gpu_budget_gib": None}),
-            "runs": nobudget_runs,
+            "provenance": base_rep.provenance.model_copy(update={"gpu_budget_gib": 16.0}),
+            "runs": overmem_runs,
         }
     )
     with pytest.raises(ValueError, match="exceeds requested --tier 16"):
@@ -277,7 +279,7 @@ def test_ev01_decision_rule_rejects_every_evidence_mismatch() -> None:
             tier_gib=16,
             baseline_model="qwen3.5:35b-a3b-q8_0",
             candidate_model="qwen4:35b-a3b",
-            bakeoff_report=nobudget_rep,
+            bakeoff_report=overmem_rep,
         )
 
 
@@ -540,3 +542,334 @@ def test_ev01_ev17_eval_decide_cli_rejects_mismatches_and_validates_catalog_firs
     assert res_ok.exit_code == 0, res_ok.output
     assert rec_ok.is_file()
     assert "a" * 64 in rec_ok.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Pass-2 Follow-Ups: EV-01-F1, EV-01-F2, EV-18-F1
+# ---------------------------------------------------------------------------
+
+
+def test_ev01_f1_f2_decision_rule_and_cli_binding(tmp_path: Path) -> None:
+    """EV-01-F1 + EV-01-F2: Unknown GPU budget, baseline_num_ctx, ab_trial_id & CLI wiring."""
+    base_rep = _make_bakeoff_report_for_decision()
+    good_ab = _make_ab_report()
+    good_sha = "c" * 64
+    good_judge = _make_judge_report(bakeoff_report_sha256=good_sha).model_copy(
+        update={"ab_trial_id": good_ab.trial_id}
+    )
+
+    # Matching ab_trial_id passes cleanly
+    ok = evaluate_promotion_decision(
+        tier_gib=96,
+        baseline_model="qwen3.5:35b-a3b-q8_0",
+        candidate_model="qwen4:35b-a3b",
+        bakeoff_report=base_rep,
+        ab_report=good_ab,
+        judge_report=good_judge,
+        bakeoff_sha256=good_sha,
+    )
+    assert ok.verdict == "promote"
+
+    # EV-01-F1: Judge report with DIFFERENT ab_trial_id rejected
+    other_trial_judge = good_judge.model_copy(update={"ab_trial_id": uuid.uuid4()})
+    with pytest.raises(ValueError, match="ab_trial_id"):
+        evaluate_promotion_decision(
+            tier_gib=96,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            bakeoff_report=base_rep,
+            ab_report=good_ab,
+            judge_report=other_trial_judge,
+            bakeoff_sha256=good_sha,
+        )
+
+    # EV-01-F1: Judge report with n_ab_shared > 0 and ab_trial_id=None rejected
+    unbound_judge = good_judge.model_copy(update={"ab_trial_id": None})
+    with pytest.raises(ValueError, match="ab_trial_id"):
+        evaluate_promotion_decision(
+            tier_gib=96,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            bakeoff_report=base_rep,
+            ab_report=good_ab,
+            judge_report=unbound_judge,
+            bakeoff_sha256=good_sha,
+        )
+
+    # EV-01-F2: Unknown gpu_budget_gib rejected unless allow_tier_mismatch=True
+    unknown_budget_rep = base_rep.model_copy(
+        update={"provenance": base_rep.provenance.model_copy(update={"gpu_budget_gib": None})}
+    )
+    with pytest.raises(ValueError, match="missing gpu_budget_gib"):
+        evaluate_promotion_decision(
+            tier_gib=32,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            bakeoff_report=unknown_budget_rep,
+        )
+    assert (
+        evaluate_promotion_decision(
+            tier_gib=32,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            bakeoff_report=unknown_budget_rep,
+            allow_tier_mismatch=True,
+        ).verdict
+        == "inconclusive"
+    )
+
+    # EV-01-F2: A/B report baseline_num_ctx mismatch rejected
+    with pytest.raises(ValueError, match="A/B report num_ctx"):
+        evaluate_promotion_decision(
+            tier_gib=96,
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            candidate_model="qwen4:35b-a3b",
+            bakeoff_report=base_rep,
+            ab_report=_make_ab_report(baseline_num_ctx=16384),
+        )
+
+    # EV-01-F2 CLI wiring: eval decide rejects wrong judge bakeoff_report_sha256 & tier mismatch
+    runner = CliRunner()
+    bo_path = tmp_path / "bakeoff.json"
+    bo_path.write_text(base_rep.model_dump_json(indent=2), encoding="utf-8")
+    wrong_judge_path = tmp_path / "wrong_judge.json"
+    wrong_judge_path.write_text(
+        _make_judge_report(bakeoff_report_sha256="0" * 64).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    out_j_bad = tmp_path / "judge_bad.md"
+    res_j_bad = runner.invoke(
+        cli_app,
+        [
+            "eval",
+            "decide",
+            "--tier",
+            "96",
+            "--baseline",
+            "qwen3.5:35b-a3b-q8_0",
+            "--candidate",
+            "qwen4:35b-a3b",
+            "--bakeoff",
+            str(bo_path),
+            "--judge",
+            str(wrong_judge_path),
+            "--out-record",
+            str(out_j_bad),
+        ],
+    )
+    assert res_j_bad.exit_code == 2
+    assert not out_j_bad.exists()
+
+    out_tier_bad = tmp_path / "tier_bad.md"
+    res_tier_bad = runner.invoke(
+        cli_app,
+        [
+            "eval",
+            "decide",
+            "--tier",
+            "32",
+            "--baseline",
+            "qwen3.5:35b-a3b-q8_0",
+            "--candidate",
+            "qwen4:35b-a3b",
+            "--bakeoff",
+            str(bo_path),
+            "--out-record",
+            str(out_tier_bad),
+        ],
+    )
+    assert res_tier_bad.exit_code == 2
+    assert not out_tier_bad.exists()
+
+
+@pytest.mark.asyncio
+async def test_ev18_f1_g3_distinguishes_takeaway_metrics_from_overall_and_digest_gists() -> None:
+    """EV-18-F1: G3 reads takeaway mean & claim share, and scores all digest gists as gated."""
+    import json
+
+    from smartrss.domain.bakeoff import (
+        BakeoffCase,
+        BakeoffCaseResult,
+        BakeoffDataset,
+        BakeoffDigestEntryInput,
+        BakeoffModelRun,
+        BakeoffPassSummary,
+        BakeoffPromptsSnapshot,
+        BakeoffProvenance,
+        BakeoffReport,
+    )
+    from smartrss.llm.bakeoff_runner import score_bakeoff_report_with_hhem
+    from smartrss.llm.hhem_client import HhemClient
+
+    rep = _make_bakeoff_report_for_decision(b1_hhem=0.88, b2_hhem=0.86, c_hhem=0.88)
+    # 1. Candidate has terrible mean_overall_score (0.40) and below_threshold_item_share (0.90),
+    #    but GOOD mean_takeaway_score (0.88) and below_threshold_claim_share (0.10) -> G3 PASSES!
+    c_run = rep.runs["qwen4:35b-a3b"]
+    assert c_run.summary.hhem is not None
+    c_good_tk = c_run.summary.hhem.model_copy(
+        update={
+            "mean_overall_score": 0.40,
+            "below_threshold_item_share": 0.90,
+            "mean_takeaway_score": 0.88,
+            "below_threshold_claim_share": 0.10,
+        }
+    )
+    rep_tk_pass = rep.model_copy(
+        update={
+            "runs": {
+                **rep.runs,
+                "qwen4:35b-a3b": c_run.model_copy(
+                    update={"summary": c_run.summary.model_copy(update={"hhem": c_good_tk})}
+                ),
+            }
+        }
+    )
+    dec_pass = evaluate_promotion_decision(
+        tier_gib=96,
+        baseline_model="qwen3.5:35b-a3b-q8_0",
+        candidate_model="qwen4:35b-a3b",
+        bakeoff_report=rep_tk_pass,
+    )
+    g3_pass = next(g for g in dec_pass.checks if g.gate_id == "G3")
+    assert g3_pass.passed is True
+
+    # 2. Candidate has good mean_takeaway_score (0.88) & good below_threshold_item_share (0.05),
+    #    but BAD below_threshold_claim_share (0.55 vs baseline 0.10) -> G3 FAILS!
+    c_bad_claims = c_run.summary.hhem.model_copy(
+        update={
+            "mean_overall_score": 0.88,
+            "mean_takeaway_score": 0.88,
+            "below_threshold_item_share": 0.05,
+            "below_threshold_claim_share": 0.55,
+        }
+    )
+    rep_claims_fail = rep.model_copy(
+        update={
+            "runs": {
+                **rep.runs,
+                "qwen4:35b-a3b": c_run.model_copy(
+                    update={"summary": c_run.summary.model_copy(update={"hhem": c_bad_claims})}
+                ),
+            }
+        }
+    )
+    dec_fail = evaluate_promotion_decision(
+        tier_gib=96,
+        baseline_model="qwen3.5:35b-a3b-q8_0",
+        candidate_model="qwen4:35b-a3b",
+        bakeoff_report=rep_claims_fail,
+    )
+    g3_fail = next(g for g in dec_fail.checks if g.gate_id == "G3")
+    assert g3_fail.passed is False
+
+    # 3. Digest scoring in score_bakeoff_report_with_hhem: ALL digest gists (incl. first) are gated
+    #    takeaway/gist claims, NEVER treated as informational tldr_score!
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    item_id = uuid.uuid4()
+    feed_id = uuid.uuid4()
+    ds_dig = BakeoffDataset(
+        exported_at=now,
+        source="fixture",
+        seed=1,
+        calibration_mode="off",
+        supported_max_num_ctx=8192,
+        prompts_snapshot=BakeoffPromptsSnapshot(
+            system_prompt_sha256="s",
+            system_template="sys",
+            user_prompt_sha256="u",
+            user_template="usr",
+            interest_profile_sha256="p",
+            interest_profile_markdown="prof",
+        ),
+        cases=[
+            BakeoffCase(
+                case_kind="digest",
+                item_id=item_id,
+                feed_id=feed_id,
+                feed_title="Digest",
+                content_kind="digest",
+                title="Weekly",
+                raw_url="https://d.example/1",
+                canonical_url="https://d.example/1",
+                fetched_at=now,
+                digest_entries_input=[
+                    BakeoffDigestEntryInput(
+                        entry_id="E1", ordinal=1, headline="H1", source_excerpt="Source text one."
+                    ),
+                    BakeoffDigestEntryInput(
+                        entry_id="E2", ordinal=2, headline="H2", source_excerpt="Source text two."
+                    ),
+                ],
+            )
+        ],
+    )
+    bo_dig = BakeoffReport(
+        provenance=BakeoffProvenance(
+            runtime="ollama",
+            baseline_model="qwen3.5:35b-a3b-q8_0",
+            num_ctx=8192,
+            system_prompt_sha256="s",
+            user_prompt_sha256="u",
+            interest_profile_sha256="p",
+            gpu_budget_gib=96.0,
+            started_at=now,
+            finished_at=now,
+        ),
+        runs={
+            "qwen3.5:35b-a3b-q8_0": BakeoffModelRun(
+                model_name="qwen3.5:35b-a3b-q8_0",
+                canonical_model_name="qwen3.5:35b-a3b-q8_0",
+                num_ctx=8192,
+                is_baseline=True,
+                summary=BakeoffPassSummary(total_cases=1),
+                results=[
+                    BakeoffCaseResult(
+                        item_id=item_id,
+                        case_kind="digest",
+                        feed_id=feed_id,
+                        feed_title="Digest",
+                        title="Weekly",
+                        digest_entry_gists={"E1": "Hallucinated gist 1.", "E2": "Grounded gist 2."},
+                        latency_ms=100,
+                    )
+                ],
+            )
+        },
+    )
+
+    def hhem_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "model_id": HHEM_MODEL_ID,
+                    "model_revision": HHEM_MODEL_REVISION,
+                },
+            )
+        if req.url.path == "/score":
+            pairs = json.loads(req.content)["pairs"]
+            scores = [0.10 if "Hallucinated" in p["hypothesis"] else 0.95 for p in pairs]
+            return httpx.Response(
+                200,
+                json={
+                    "scores": scores,
+                    "model_id": HHEM_MODEL_ID,
+                    "model_revision": HHEM_MODEL_REVISION,
+                },
+            )
+        return httpx.Response(404)
+
+    async with HhemClient(
+        "http://eval-hhem:8180", transport=httpx.MockTransport(hhem_handler)
+    ) as hclient:
+        scored_rep = await score_bakeoff_report_with_hhem(bo_dig, ds_dig, hclient)
+    run_scored = scored_rep.runs["qwen3.5:35b-a3b-q8_0"]
+    item_hhem = run_scored.results[0].hhem
+    assert item_hhem is not None
+    assert item_hhem.tldr_score is None
+    assert item_hhem.takeaway_scores == [0.1, 0.95]
+    assert item_hhem.below_threshold is True
+    assert run_scored.summary.hhem is not None
+    assert run_scored.summary.hhem.below_threshold_claim_share == 0.5
+    assert run_scored.summary.hhem.mean_takeaway_score == 0.525
