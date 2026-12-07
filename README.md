@@ -2,7 +2,9 @@
 
 Self-hosted, single-user, LAN-first RSS reader with an SSRF-hardened backend, commit-ordered sync engine + PostgreSQL FTS search, and a local-first Ubuntu SPA with Service Worker offline reload survival.
 
-> **Current Implementation:** Milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g`, `1h`, `1i`, `1k` & `1l` (`Implemented & Approved`; Milestone [`1l`](docs/design/1l-model-evaluation.md) Model Evaluation approved 2026-12-07) — Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)), Explicit Feedback Loop, Feed Instructions & Offline Relevance Evaluation ([`1g`](docs/design/1g-feedback-and-evaluation.md)), Digests, Newsletters & Podcast Show Notes ([`1h`](docs/design/1h-digests-newsletters-and-podcasts.md)), Podcast Audio & Transcripts on Request ([`1i`](docs/design/1i-podcast-audio-and-transcripts.md)), and Model Catalog, GPU Fit & Runtime Model Settings ([`1k`](docs/design/1k-model-catalog-and-settings.md)).
+> **Release 1.0** (tag `v1.0`, 2026-12-07) — Phase 1 is complete: milestones `1a`–`1c`, `1d-ops`, `1d`–`1i`, `1k` & `1l` are `Implemented & Approved`. See the [changelog](CHANGELOG.md) for what changed since `v0.9` and how to upgrade. Milestone `1j` (automatic transcription) and the Phase 2 Android client are not part of 1.0.
+>
+> **Included:** Backend Foundation & Extraction ([`1a`](docs/design/1a-backend-ingestion-and-security.md)), Sync Engine & Search ([`1b`](docs/design/1b-sync-protocol-and-search.md)), Local-First Ubuntu Reader UI, Detached Offline Shell & System Health ([`1c`](docs/design/1c-client-ui-and-offline-shell.md)), Guided Server Setup, Headless Feed CLI, Backup OPML & Sync Resync Fencing ([`1d-ops`](docs/design/1d-ops-setup-and-cli.md)), Local LLM Adapter, Structured Enrichment, Prompt/Profile Config & Scheduling ([`1d`](docs/design/1d-llm-adapter-and-enrichment.md)), Deduplication, Versioned Embeddings & Story Clustering ([`1e`](docs/design/1e-deduplication-and-clustering.md)), Mini-Research & Sandboxed PDFs ([`1f`](docs/design/1f-mini-research-and-pdfs.md)), Explicit Feedback Loop, Feed Instructions & Offline Relevance Evaluation ([`1g`](docs/design/1g-feedback-and-evaluation.md)), Digests, Newsletters & Podcast Show Notes ([`1h`](docs/design/1h-digests-newsletters-and-podcasts.md)), Podcast Audio & Transcripts on Request ([`1i`](docs/design/1i-podcast-audio-and-transcripts.md)), Model Catalog, GPU Fit & Runtime Model Settings ([`1k`](docs/design/1k-model-catalog-and-settings.md)), and Model Evaluation ([`1l`](docs/design/1l-model-evaluation.md)).
 
 ## Guided First-Time Setup (`make setup`)
 
@@ -223,6 +225,75 @@ SmartRSS deduplicates cross-feed URL reposts and groups overlapping story covera
    docker compose exec api smartrss cluster re-embed --model qwen3-embedding:8b-q8_0 --since-days 30 --recluster
    ```
    See [`.agents/skills/re-embed-and-recluster/SKILL.md`](.agents/skills/re-embed-and-recluster/SKILL.md) for the full model-switching runbook.
+
+## Digests, Newsletters & Podcast Show Notes (`1h`)
+
+Feeds whose items are round-ups (newsletters such as TLDR, or podcast show notes) can be split into separately triaged entries. Each feed has a content kind, `article` (default), `digest` or `podcast`; the server suggests a kind in Edit Feed, and you can set it there or from the CLI:
+```bash
+# Find the RSS/Atom feeds behind a site URL (SSRF-checked like every other fetch)
+docker compose exec api smartrss feeds discover https://example.com/newsletter
+
+# Subscribe as a digest, or change an existing feed and reprocess its 10 newest items
+docker compose exec api smartrss feeds add https://example.com/feed.xml --content-kind digest
+docker compose exec api smartrss feeds set-kind <feed_id> digest --reprocess-recent 10
+
+# Re-run entry extraction and enrichment for a digest/podcast feed's recent items
+docker compose exec api smartrss digest reprocess --feed <feed_id> --limit 10
+```
+Entries get their own tier, summary and "Dig Deeper"; "Also in your feeds" links an entry to matching items you already have. `feed_id` values come from `smartrss feeds list`.
+
+## Podcast Transcripts on Request (`1i`)
+
+"Transcribe episode" on an audio item first looks for a publisher transcript in the show notes. Without one, the worker downloads the audio and sends it to a host-native **`whisper.cpp`** `whisper-server`. Transcription is **opt-in**: with `TRANSCRIBER_BASE_URL` empty (the default), only publisher transcripts are used.
+
+1. **Run `whisper-server` on the host, bound to the Docker bridge only** (it has no built-in HTTP auth — never `0.0.0.0`):
+   ```bash
+   make install-whisper    # or: make setup SETUP_ARGS="--install-whisper-service"
+   ```
+   This installs the user unit [`deploy/systemd/smartrss-whisper.service`](deploy/systemd/smartrss-whisper.service) and, on first run, `~/.config/smartrss-whisper/whisper.env`. Edit that file so `WHISPER_SERVER_BIN`, `WHISPER_MODEL` and `WHISPER_VAD_MODEL` point at your `whisper.cpp` build and model files, then `systemctl --user restart smartrss-whisper.service`. User units stop at logout unless you run `sudo loginctl enable-linger "$USER"`.
+2. **Point SmartRSS at it** in `.env`, then `make up`:
+   ```env
+   TRANSCRIBER_BASE_URL=http://host.docker.internal:8178
+   ```
+   Allow the port from the Docker bridge only, as for Ollama (`sudo ufw allow in on docker0 to any port 8178 proto tcp`).
+3. **Check and use it**:
+   ```bash
+   docker compose exec api smartrss audio health            # transcriber, cache usage, effective settings
+   docker compose exec api smartrss audio transcribe <item_id>
+   docker compose exec api smartrss audio config get        # Level-2 settings with provenance and ceilings
+   docker compose exec api smartrss feeds set-audio <feed_id> --mode off   # per-feed: off | on_demand (default)
+   docker compose exec -T worker smartrss audio evict --dry-run
+   ```
+   The audio cache (`audio_cache` volume) is rebuildable and is not part of `make backup`; its hard limits are the `AUDIO_CEILING_*` values in `.env`.
+
+## Model Evaluation (`1l`)
+
+Compare a candidate chat model with the current one before switching (`smartrss llm config set`, above). Raw artefacts contain article text and go under `eval-artifacts/`, which is git-ignored; only the sanitized decision record in [`docs/evaluations/`](docs/evaluations/) is committed.
+```bash
+mkdir -p eval-artifacts
+sr_eval() { docker compose run --rm -v "$PWD/eval-artifacts:/eval-artifacts" api smartrss eval "$@"; }
+
+# 1. Freeze a dataset (prompts, profile and calibration examples are frozen with it)
+sr_eval bakeoff-export -o /eval-artifacts/dataset.json
+
+# 2. Objective bake-off. --exclusive holds the LLM slot, so normal enrichment pauses until it ends;
+#    it is required for a model that is not the active one.
+sr_eval bakeoff -d /eval-artifacts/dataset.json -m qwen3.5:35b-a3b-q8_0,qwen4:35b-a3b \
+  --exclusive -o /eval-artifacts/bakeoff.json
+
+# 3. Optional faithfulness scoring (CPU-only HHEM-2.1-open; see below)
+sr_eval hhem -r /eval-artifacts/bakeoff.json -d /eval-artifacts/dataset.json
+
+# 4. Apply the decision rule and write the decision record. This step runs from the git checkout
+#    (add --apply-catalog to record the result in catalog.yaml).
+uv run --directory backend smartrss eval decide --tier 96 \
+  --baseline qwen3.5:35b-a3b-q8_0 --candidate qwen4:35b-a3b \
+  --bakeoff ../eval-artifacts/bakeoff.json -o ../docs/evaluations/<date>-<name>.md
+```
+- **`eval-hhem` profile (opt-in, [ADR 0008](docs/decisions/0008-opt-in-eval-classifier-profile.md)):** `make up` never starts it. Populate the weight cache once with `HHEM_ALLOW_DOWNLOAD=1 docker compose --profile eval up -d eval-hhem`, set `HHEM_BASE_URL=http://eval-hhem:8180` in `.env`, and restart `api` / `worker`. Later starts need no network access.
+- **Blind A/B and judge:** **Start Trial** in the **Compare** view shadow-enriches new items with the candidate and shows the two results unlabelled for you to vote on; export the result with `smartrss eval ab-report`. On a 96 GiB host, `smartrss eval judge` adds a larger-model pairwise judge, accepted only when it agrees with HHEM and your votes. Pass either report to `eval decide` with `--ab-report` / `--judge`.
+
+The full runbook is [`1l` §8.3](docs/design/1l-model-evaluation.md).
 
 ## Backups & Restore Runbook
 

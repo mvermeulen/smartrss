@@ -1,6 +1,6 @@
 # User-Trial Review — Milestone `1f` (Mini-Research & Sandboxed PDFs) on the Live Deployment
 
-- **Date**: opened 2026-11-30 (16:10 MST); the trial is ongoing.
+- **Date**: opened 2026-11-30 (16:10 MST); closed 2026-12-07 (no entries after 2026-11-30).
 - **Scope**: `main` at `4818abb` (the merge of PR #10, `milestone/1f`), on the same host as the [`1a`–`1e` user test](2026-11-29-1a-1e-user-test-review.md): `loveland`, LAN `10.0.0.64`, Docker 29.1.3, Compose 2.40.3.
   - **Upgrade path:** the existing `1e` database (23 active feeds, about 2,160 items). Backup `smartrss-20261130T231029Z.dump` was taken first; then `make up` applied migration `0007_milestone_1f_mini_research` and seeded the `1f-v1` default prompts ("default prompts added: 2").
   - **LLM:** host Ollama 0.40.18 with `qwen3.5:35b-a3b-q8_0-ctx256k`, `LLM_NUM_CTX = 8192`. The containers reach it through the user-level relay, which listens only on the Docker bridge (`172.17.0.1:11434`).
@@ -9,7 +9,7 @@
 - **Checked against**: the [`1f` design](../design/1f-mini-research-and-pdfs.md) and its [implementation review](2026-11-30-1f-implementation-review.md).
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request.
 - **Finding prefix**: `TR-`
-- **Status**: `Open` — the trial is running; findings accumulate below.
+- **Status**: `Closed (2026-12-07)` — closed at the `v1.0` release. The trial produced no entries after 2026-11-30. On 2026-12-01 the owner added `TR-01`–`TR-03` and `TR-05`–`TR-07` to milestone `1g` and decided `TR-04` (Option B) ([`1g` design review](2026-12-01-1g-design-review.md), `OQ-2`). They were implemented with tests `1g-T17`–`1g-T21` and checked in the [`1g` implementation review](2026-12-01-1g-implementation-review.md), which is `Verified`. This review was never marked `Addressed` or verified on its own; the text below is the record as it stood when the trial stopped.
 
 ## Review outcome (so far)
 

@@ -798,6 +798,7 @@ Extend `smartrss/domain/evaluation.py` and `smartrss/llm/eval_runner.py` (both c
   - Pinned model files documented with SHA-256 checksums: `ggml-large-v3-turbo-q8_0.bin` and `ggml-silero-v6.2.0.bin`.
   - New systemd user unit `deploy/systemd/smartrss-whisper.service` + `deploy/systemd/smartrss-whisper.env.example` (mirroring `deploy/systemd/smartrss-client.service`):
     - Binds to `WHISPER_HOST=172.17.0.1`, `WHISPER_PORT=8178` (never `0.0.0.0`, owner `1i-Q1`).
+    - Starts the binary as `ExecStart=/usr/bin/env ${WHISPER_SERVER_BIN} …`: systemd does not expand a variable in the executable position, so a bare `ExecStart=${WHISPER_SERVER_BIN} …` fails to start (fixed in the `v1.0` release; guarded by `test_shipped_systemd_units_exec_lines_start_with_absolute_path`).
     - Passes `--public %h/.local/share/smartrss/whisper-empty` (mode-`0700` empty directory created by setup so `examples/server/public` is never served, `ID-11`), `--model`, `--vad-model`, `-t 8`, and explicitly **omits** `--convert`.
     - Sets `Restart=on-failure`, `RestartSec=5`, `StartLimitIntervalSec=120`, `StartLimitBurst=10` (recovering cleanly from both `/load` `exit(1)` crashes and boot ordering before `docker0` is created, `ID-11`).
     - Documents that `whisper-server` has no built-in HTTP auth (`TRANSCRIBER_API_KEY` applies only behind an operator reverse proxy).

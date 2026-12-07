@@ -1,0 +1,52 @@
+# Changelog
+
+Notable changes to SmartRSS, newest first. Versions are git tags (`vMAJOR.MINOR`); the backend (`smartrss.__version__`, reported by `/api/v1/health`) and the frontend package carry the matching `MAJOR.MINOR.0`.
+
+Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
+
+## 1.0.0 — 2026-12-07
+
+Phase 1 (Ubuntu server and local-first laptop client) is complete: every Phase 1 milestone with approved requirements is implemented and approved. Milestone `1j` (automatic transcription and whole-episode summaries) was only noted in the requirements and is not part of 1.0.
+
+### Added since 0.9
+
+- **Digests, newsletters and podcast show notes (`1h`)** — per-feed content kind (`article` / `digest` / `podcast`) with server suggestions, deterministic per-entry extraction and triage for digest issues, per-entry "Dig Deeper", "Also in your feeds" coverage, and feed discovery from a site URL (`smartrss feeds discover`). Design: [`1h`](docs/design/1h-digests-newsletters-and-podcasts.md).
+- **Podcast audio and transcripts on request (`1i`)** — "Transcribe episode" on any audio item, publisher-transcript parsing, a host-native `whisper.cpp` transcriber behind the Docker bridge, a bounded rebuildable audio cache, transcript-grounded digest entries and transcript search. Design: [`1i`](docs/design/1i-podcast-audio-and-transcripts.md), [ADR 0007](docs/decisions/0007-host-native-transcriber-and-audio-cache-boundary.md).
+- **Model catalog, GPU fit and runtime model settings (`1k`)** — a checked-in chat model catalog, GPU-fit estimates for installed models with 96 / 32 / 16 GiB tier presets, and switching the chat model and `num_ctx` from Settings → Model or `smartrss llm config` without restarting containers, with audit and one-command revert. Design: [`1k`](docs/design/1k-model-catalog-and-settings.md).
+- **Model evaluation (`1l`)** — frozen bake-off datasets, an objective bake-off with a self-consistency noise floor, the opt-in `eval-hhem` faithfulness profile, blind A/B shadow enrichment with a Compare view, a larger-model judge behind an agreement gate, and decision records under [`docs/evaluations/`](docs/evaluations/). Design: [`1l`](docs/design/1l-model-evaluation.md), [ADR 0008](docs/decisions/0008-opt-in-eval-classifier-profile.md).
+- Model catalog refreshed from the 2026-12-06 upstream update.
+
+### Fixed in this release
+
+- `deploy/systemd/smartrss-whisper.service` could not start on a fresh install: `ExecStart=${WHISPER_SERVER_BIN} …` fails with "Command ${WHISPER_SERVER_BIN} is not executable" because systemd does not expand a variable in the executable position. The unit now runs `/usr/bin/env ${WHISPER_SERVER_BIN} …`. Re-run `make install-whisper` to pick it up (an existing `whisper.env` is kept).
+
+### Upgrading from 0.9
+
+1. `make backup`
+2. `git pull` (or check out `v1.0`), then `make up`. This rebuilds the images, stops the worker, applies migrations `0009`–`0012`, and restarts the stack.
+3. `curl http://localhost:8080/api/v1/health` (reports `"version": "1.0.0"`) and `docker compose exec api smartrss llm health`.
+4. On each client machine: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then click **Reload** on the "A new version of SmartRSS is ready." banner.
+5. Optional, per feature:
+   - digest or podcast feeds: `smartrss feeds set-kind <feed_id> digest --reprocess-recent 10`;
+   - transcription: set `TRANSCRIBER_BASE_URL` in `.env` and run `make install-whisper`;
+   - model evaluation: `docker compose --profile eval up -d eval-hhem` and set `HHEM_BASE_URL`. `make up` does not start this profile.
+
+See the [README](README.md) for the full commands.
+
+### Known limitations
+
+- Benchmark and threshold figures in the README were measured on the Ryzen AI Max+ PRO 495 development host; they have not been re-run on the Ryzen AI Max+ 395 target.
+- PyMuPDF is AGPL-3.0 / commercial. This matters only to someone who redistributes SmartRSS together with it; see [License](README.md#license).
+
+## 0.9.0 — 2026-12-01
+
+First tagged release: milestones `1a`–`1g` and `1d-ops`.
+
+- **`1a`** backend foundation: Docker Compose stack, PostgreSQL job queue, device pairing and `Host` / CORS hardening, the SSRF-safe `SafeHttpClient`, polite polling and sandboxed full-text extraction.
+- **`1b`** commit-ordered sync (`bootstrap` / `pull` / `push`, `instance_epoch` restore detection, per-field last-writer-wins) and PostgreSQL full-text search.
+- **`1c`** local-first React + Dexie.js reader served from `localhost`, Service Worker offline shell, mutation outbox and detached local search.
+- **`1d-ops`** guided `make setup`, headless feed CLI, OPML backup snapshot, fenced full resync.
+- **`1d`** local LLM adapter (Ollama and `llama.cpp`), structured enrichment, prompt and Interest Profile editor, pause / quiet hours / cron-window scheduling.
+- **`1e`** exact-URL deduplication, versioned embeddings and story clustering.
+- **`1f`** mini-research with sandboxed PDF and HTML extraction, and "Dig Deeper".
+- **`1g`** thumbs up / down feedback, per-feed instruction notes, calibration examples and offline relevance evaluation.

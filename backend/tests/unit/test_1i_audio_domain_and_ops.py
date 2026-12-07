@@ -1006,3 +1006,28 @@ def test_1i_t16_static_id11_systemd_unit_hardening() -> None:
     assert "172.17.0.1" in env_non_comment
     assert "8178" in env_non_comment
     assert not re.search(r"0\.0\.0\.0", env_non_comment)
+
+
+def test_shipped_systemd_units_exec_lines_start_with_absolute_path() -> None:
+    """Regression (v1.0 release audit): systemd never expands a variable in the executable position.
+
+    `ExecStart=${WHISPER_SERVER_BIN} ...` made a freshly installed smartrss-whisper.service fail
+    with "Command ${WHISPER_SERVER_BIN} is not executable"; the unit must go through `/usr/bin/env`.
+    """
+    units = sorted((REPO_ROOT / "deploy" / "systemd").glob("*.service"))
+    assert units
+    checked = 0
+    for unit_path in units:
+        for line in unit_path.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^Exec(?:Start|StartPre|StartPost|Stop|Reload)=(.*)$", line.strip())
+            if match is None:
+                continue
+            command = match.group(1).lstrip("-@:+!")
+            checked += 1
+            assert command.startswith("/"), f"{unit_path.name}: {line.strip()}"
+    assert checked >= len(units)
+
+    whisper = (REPO_ROOT / "deploy" / "systemd" / "smartrss-whisper.service").read_text(
+        encoding="utf-8"
+    )
+    assert "ExecStart=/usr/bin/env ${WHISPER_SERVER_BIN} " in whisper

@@ -26,7 +26,7 @@ Environment=WHISPER_MODEL=%h/source/whisper.cpp/models/ggml-large-v3-turbo-q8_0.
 Environment=WHISPER_VAD_MODEL=%h/source/whisper.cpp/models/ggml-silero-v6.2.0.bin
 Environment=WHISPER_PUBLIC_DIR=%h/.local/share/smartrss/whisper-empty
 ExecStartPre=/bin/mkdir -p -m 0700 ${WHISPER_PUBLIC_DIR}
-ExecStart=${WHISPER_SERVER_BIN} --host ${WHISPER_HOST} --port ${WHISPER_PORT} --public ${WHISPER_PUBLIC_DIR} --model ${WHISPER_MODEL} --vad-model ${WHISPER_VAD_MODEL} -t ${WHISPER_THREADS}
+ExecStart=/usr/bin/env ${WHISPER_SERVER_BIN} --host ${WHISPER_HOST} --port ${WHISPER_PORT} --public ${WHISPER_PUBLIC_DIR} --model ${WHISPER_MODEL} --vad-model ${WHISPER_VAD_MODEL} -t ${WHISPER_THREADS}
 Restart=on-failure
 RestartSec=5
 
