@@ -17,6 +17,7 @@ import httpx
 from pydantic import ValidationError
 
 from smartrss.config import Settings, redact_secret
+from smartrss.domain.bakeoff import JudgePairwiseOutput
 from smartrss.domain.clustering import compute_embed_max_bytes, normalize_embedding_vectors
 from smartrss.domain.llm_catalog import (
     DEFAULT_UNKNOWN_KV_MIB_PER_1K,
@@ -50,6 +51,8 @@ from smartrss.llm.schema import (
     extract_and_validate_digest_entry_research,
     extract_and_validate_enrichment,
     format_validation_errors,
+    strip_think_blocks,
+    unwrap_markdown_fence,
 )
 
 logger = logging.getLogger(__name__)
@@ -162,6 +165,8 @@ class LLMCallMetrics:
     completion_tokens: int | None = None
     tokens_per_sec: float | None = None
     parse_retries: int = 0
+    load_duration_ms: int | None = None
+    output_truncated: bool = False
 
     def finalize_tokens_per_sec(self, fallback_tps: float | None = None) -> None:
         if (
@@ -197,6 +202,14 @@ class DigestEntryResearchCallResult:
     """Successful validated per-entry Dig Deeper synthesis paired with metrics (1h §6.3)."""
 
     output: DigestEntryResearchOutput
+    metrics: LLMCallMetrics
+
+
+@dataclass(frozen=True, slots=True)
+class JudgePairCallResult:
+    """Validated dual-order pairwise judge output paired with metrics (1l §7.1)."""
+
+    output: JudgePairwiseOutput
     metrics: LLMCallMetrics
 
 
@@ -620,9 +633,19 @@ class LLMAdapter:
     def _parse_runtime_response(
         self,
         raw_body: bytes,
-    ) -> tuple[str, int | None, int | None, int | None, int | None, int | None, float | None]:
+    ) -> tuple[
+        str,
+        int | None,
+        int | None,
+        int | None,
+        int | None,
+        int | None,
+        float | None,
+        int | None,
+        bool,
+    ]:
         """Extract (content, eval_prompt_tokens, total_prompt_tokens, completion_tokens,
-        prompt_eval_ms, generation_ms, fallback_tps)."""
+        prompt_eval_ms, generation_ms, fallback_tps, load_duration_ms, output_truncated)."""
         try:
             data = json.loads(raw_body.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
@@ -641,9 +664,22 @@ class LLMAdapter:
             comp_int = int(comp) if isinstance(comp, int) else None
             p_ns = data.get("prompt_eval_duration")
             g_ns = data.get("eval_duration")
+            load_ns = data.get("load_duration")
             p_ms = round(p_ns / 1_000_000) if isinstance(p_ns, (int, float)) else None
             g_ms = round(g_ns / 1_000_000) if isinstance(g_ns, (int, float)) else None
-            return content, eval_prompt_int, eval_prompt_int, comp_int, p_ms, g_ms, None
+            load_ms = round(load_ns / 1_000_000) if isinstance(load_ns, (int, float)) else None
+            output_truncated = data.get("done_reason") == "length"
+            return (
+                content,
+                eval_prompt_int,
+                eval_prompt_int,
+                comp_int,
+                p_ms,
+                g_ms,
+                None,
+                load_ms,
+                output_truncated,
+            )
 
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -653,6 +689,7 @@ class LLMAdapter:
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
             raise LLMUnavailableError("llama.cpp response missing choices[0].message.content")
         content = msg["content"]
+        output_truncated = isinstance(first, dict) and first.get("finish_reason") == "length"
 
         raw_usage = data.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
@@ -680,7 +717,17 @@ class LLMAdapter:
         g_ms = round(g_ms_raw) if isinstance(g_ms_raw, (int, float)) else None
         tps_raw = timings.get("predicted_per_second")
         fallback_tps = float(tps_raw) if isinstance(tps_raw, (int, float)) else None
-        return content, eval_prompt_int, total_prompt_int, usage_comp_int, p_ms, g_ms, fallback_tps
+        return (
+            content,
+            eval_prompt_int,
+            total_prompt_int,
+            usage_comp_int,
+            p_ms,
+            g_ms,
+            fallback_tps,
+            None,
+            output_truncated,
+        )
 
     def _raise_for_http_error(
         self,
@@ -733,7 +780,17 @@ class LLMAdapter:
         temperature: float | None = None,
         max_output_tokens: int | None = None,
         estimated_prompt_tokens: int | None = None,
-    ) -> tuple[str, int | None, int | None, int | None, int | None, int | None, float | None]:
+    ) -> tuple[
+        str,
+        int | None,
+        int | None,
+        int | None,
+        int | None,
+        int | None,
+        float | None,
+        int | None,
+        bool,
+    ]:
         think_key, _ = self._resolve_think_payload(
             model=model,
             thinking_mode=thinking_mode,
@@ -899,6 +956,8 @@ class LLMAdapter:
                 p_ms,
                 g_ms,
                 fallback_tps,
+                load_ms,
+                turn_truncated,
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
@@ -913,6 +972,8 @@ class LLMAdapter:
             metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
             metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
             metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            metrics.load_duration_ms = _sum_opt_int(metrics.load_duration_ms, load_ms)
+            metrics.output_truncated = metrics.output_truncated or turn_truncated
             if fallback_tps is not None:
                 last_fallback_tps = fallback_tps
 
@@ -1009,6 +1070,8 @@ class LLMAdapter:
                 p_ms,
                 g_ms,
                 fallback_tps,
+                load_ms,
+                turn_truncated,
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
@@ -1024,6 +1087,8 @@ class LLMAdapter:
             metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
             metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
             metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            metrics.load_duration_ms = _sum_opt_int(metrics.load_duration_ms, load_ms)
+            metrics.output_truncated = metrics.output_truncated or turn_truncated
             if fallback_tps is not None:
                 last_fallback_tps = fallback_tps
 
@@ -1108,6 +1173,8 @@ class LLMAdapter:
                 p_ms,
                 g_ms,
                 fallback_tps,
+                load_ms,
+                turn_truncated,
             ) = await self._single_chat_turn(
                 turn_messages,
                 model=eff_model,
@@ -1122,6 +1189,8 @@ class LLMAdapter:
             metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
             metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
             metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            metrics.load_duration_ms = _sum_opt_int(metrics.load_duration_ms, load_ms)
+            metrics.output_truncated = metrics.output_truncated or turn_truncated
             if fallback_tps is not None:
                 last_fallback_tps = fallback_tps
 
@@ -1163,6 +1232,144 @@ class LLMAdapter:
             parse_retries=MAX_PARSE_RETRIES,
             metrics=metrics,
         )
+
+    async def judge_pair(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        num_ctx: int | None = None,
+        thinking_mode: ThinkingMode | None = None,
+        max_output_tokens: int = 512,
+    ) -> JudgePairCallResult:
+        """Run a deterministic (temperature=0.0) pairwise judge call (1l §7.1)."""
+        eff_model = model.strip()
+        eff_ctx = self.resolve_call_num_ctx(num_ctx)
+        metrics = LLMCallMetrics(model_name=eff_model)
+        started = time.monotonic()
+        last_fallback_tps: float | None = None
+        last_error_summary = ""
+        req_schema: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "faithfulness_winner",
+                "usefulness_winner",
+                "overall_winner",
+                "rationale",
+            ],
+            "properties": {
+                "faithfulness_winner": {"type": "string", "enum": ["A", "B", "tie"]},
+                "usefulness_winner": {"type": "string", "enum": ["A", "B", "tie"]},
+                "overall_winner": {"type": "string", "enum": ["A", "B", "tie"]},
+                "rationale": {"type": "string", "minLength": 1, "maxLength": 400},
+            },
+        }
+
+        for attempt in range(MAX_PARSE_RETRIES + 1):
+            turn_messages = list(messages)
+            if attempt > 0:
+                corrective = (
+                    "Your previous response did not match the required JSON schema. "
+                    f"Validation error: {last_error_summary}. "
+                    "Return ONLY a JSON object with keys: faithfulness_winner, usefulness_winner, "
+                    "overall_winner (each 'A', 'B', or 'tie'), and rationale (<= 400 chars)."
+                )[:MAX_CORRECTIVE_TURN_CHARS]
+                turn_messages.append({"role": "user", "content": corrective})
+
+            (
+                content,
+                eval_prompt_tokens,
+                _total_prompt_tokens,
+                comp_tokens,
+                p_ms,
+                g_ms,
+                fallback_tps,
+                load_ms,
+                turn_truncated,
+            ) = await self._single_chat_turn(
+                turn_messages,
+                model=eff_model,
+                num_ctx=eff_ctx,
+                thinking_mode=thinking_mode,
+                schema=req_schema,
+                schema_name="judge_pairwise",
+                temperature=0.0,
+                max_output_tokens=max_output_tokens,
+            )
+
+            metrics.prompt_tokens = _sum_opt_int(metrics.prompt_tokens, eval_prompt_tokens)
+            metrics.completion_tokens = _sum_opt_int(metrics.completion_tokens, comp_tokens)
+            metrics.prompt_eval_ms = _sum_opt_int(metrics.prompt_eval_ms, p_ms)
+            metrics.generation_ms = _sum_opt_int(metrics.generation_ms, g_ms)
+            metrics.load_duration_ms = _sum_opt_int(metrics.load_duration_ms, load_ms)
+            metrics.output_truncated = metrics.output_truncated or turn_truncated
+            if fallback_tps is not None:
+                last_fallback_tps = fallback_tps
+
+            try:
+                cleaned = unwrap_markdown_fence(strip_think_blocks(content))
+                parsed = json.loads(cleaned)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Judge pairwise output must be a JSON object")
+                output = JudgePairwiseOutput.model_validate(parsed)
+                metrics.parse_retries = attempt
+                metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+                metrics.finalize_tokens_per_sec(last_fallback_tps)
+                return JudgePairCallResult(output=output, metrics=metrics)
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_error_summary = format_validation_errors(exc)
+                metrics.parse_retries = attempt
+
+        metrics.total_latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        metrics.finalize_tokens_per_sec(last_fallback_tps)
+        raise EnrichmentParseError(
+            f"Pairwise judge JSON validation failed after {MAX_PARSE_RETRIES} retries: "
+            f"{last_error_summary}",
+            parse_retries=MAX_PARSE_RETRIES,
+            metrics=metrics,
+        )
+
+    async def get_running_model_vram_gib(self, model: str) -> float | None:
+        """Query Ollama GET /api/ps for a running model's reported VRAM footprint in GiB (1l)."""
+        if not self._settings.llm_base_url or self._profile.name != "ollama":
+            return None
+        target_norm = normalize_ollama_model_tag(model)
+        if not target_norm:
+            return None
+        try:
+            code, body = await self._request_json(
+                "GET",
+                "/api/ps",
+                timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if code != 200:
+            return None
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return None
+        raw_models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(raw_models, list):
+            return None
+        for entry in raw_models:
+            if not isinstance(entry, dict):
+                continue
+            cand_names = {
+                normalize_ollama_model_tag(str(entry.get("name") or "")),
+                normalize_ollama_model_tag(str(entry.get("model") or "")),
+            }
+            if target_norm not in cand_names:
+                continue
+            size_vram = entry.get("size_vram")
+            size_total = entry.get("size")
+            if isinstance(size_vram, (int, float)) and size_vram > 0:
+                return round(float(size_vram) / float(2**30), 3)
+            if isinstance(size_total, (int, float)) and size_total > 0:
+                return round(float(size_total) / float(2**30), 3)
+        return None
 
     async def check_llm_health(
         self,

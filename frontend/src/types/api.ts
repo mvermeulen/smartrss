@@ -1059,3 +1059,141 @@ export interface ReEnrichBulkResponse {
   already_active_count: number;
   estimated_seconds: number;
 }
+
+// --- Milestone 1l: Blind A/B Model Evaluation & Compare View ---
+export interface WilsonIntervalDTO {
+  low: number;
+  high: number;
+}
+
+export interface AbTrialSummaryDTO {
+  total_votes: number;
+  candidate_wins: number;
+  baseline_wins: number;
+  ties: number;
+  both_bad: number;
+  decisive_votes: number;
+  win_rate_decisive: number | null;
+  win_rate_ties_split: number | null;
+  wilson_ci_95: WilsonIntervalDTO;
+  binomial_p_value: number;
+  outcome: "candidate_preferred" | "baseline_preferred" | "tie" | "insufficient_data";
+  early_stop_ready: boolean;
+}
+
+export interface AbTrialDTO {
+  id: string;
+  name: string;
+  status: "active" | "paused" | "completed" | "cancelled";
+  baseline_model: string;
+  baseline_num_ctx: number;
+  candidate_model: string;
+  candidate_num_ctx: number;
+  daily_shadow_quota: number;
+  queue_pause_threshold: number;
+  consecutive_failures: number;
+  pause_reason: string | null;
+  notes: string;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  updated_at: string;
+  shadow_completed_count: number;
+  pending_pairs_count: number;
+  stale_pairs_count: number;
+  votes_summary: AbTrialSummaryDTO;
+}
+
+export interface ListAbTrialsResponse {
+  trials: AbTrialDTO[];
+}
+
+export interface CreateAbTrialRequest {
+  candidate_model: string;
+  candidate_num_ctx?: number | null;
+  daily_shadow_quota?: number;
+  queue_pause_threshold?: number;
+  name?: string | null;
+  notes?: string;
+  confirm_fit?: boolean;
+}
+
+export interface PatchAbTrialRequest {
+  status?: "active" | "paused" | "completed" | "cancelled";
+  daily_shadow_quota?: number;
+  queue_pause_threshold?: number;
+  notes?: string;
+}
+
+export interface BlindPanelDTO {
+  tldr: string | null;
+  takeaways: string[];
+  depth_type: string | null;
+  relevance_tier: number | null;
+  relevance_rationale: string | null;
+  research_context: string | null;
+}
+
+export interface BlindPairDTO {
+  item_id: string;
+  feed_id: string;
+  feed_title: string;
+  title: string;
+  raw_url: string;
+  canonical_url: string;
+  published_at: string | null;
+  item_state: string;
+  excerpt: string;
+  pair_token: string;
+  panel_a: BlindPanelDTO;
+  panel_b: BlindPanelDTO;
+}
+
+export interface NextBlindPairResponse {
+  pair: BlindPairDTO | null;
+  pending_pairs_count: number;
+  stale_pairs_count: number;
+  summary: AbTrialSummaryDTO;
+  unread_only_summary: AbTrialSummaryDTO;
+}
+
+export interface SubmitAbVoteRequest {
+  item_id: string;
+  pair_token: string;
+  choice: "a" | "b" | "same" | "both_bad";
+  better_tier_choice?: "a" | "b" | "same" | null;
+  chosen_tier?: number | null;
+  notes?: string | null;
+}
+
+export interface SubmitAbVoteResponse {
+  vote_id: string;
+  item_id: string;
+  presented_order: "baseline_first" | "candidate_first";
+  winner: "baseline" | "candidate" | "tie" | "both_bad";
+  panel_a_model: string;
+  panel_b_model: string;
+  panel_a_num_ctx: number;
+  panel_b_num_ctx: number;
+  recorded_feedback_type: "thumbs_up" | "thumbs_down" | null;
+  feedback_skip_reason: string | null;
+  summary: AbTrialSummaryDTO;
+  unread_only_summary: AbTrialSummaryDTO;
+}
+
+export interface AbTrialReportResponse {
+  schema_version: "1l-ab-v1";
+  trial_id: string;
+  trial_name: string;
+  status: string;
+  baseline_model: string;
+  baseline_num_ctx: number;
+  candidate_model: string;
+  candidate_num_ctx: number;
+  shadow_completed_count: number;
+  pending_pairs_count: number;
+  stale_pairs_count: number;
+  summary: AbTrialSummaryDTO;
+  unread_only_summary: AbTrialSummaryDTO;
+  generated_at: string;
+}

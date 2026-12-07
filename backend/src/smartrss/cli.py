@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -2614,26 +2615,112 @@ def eval_run_cmd(
         raise typer.Exit(code=EX_TEMPFAIL)
 
 
+MAX_EVAL_REPORT_BYTES = 50 * 1024 * 1024  # 50 MiB bounded JSON loader cap (1l S5/S6)
+
+
+def _read_bounded_eval_json(path: Path) -> tuple[str, str]:
+    """Read an evaluation JSON file enforcing MAX_EVAL_REPORT_BYTES and return (text, sha256)."""
+    if not path.is_file():
+        typer.echo(f"ERROR: File not found: {path}", err=True)
+        raise typer.Exit(code=2)
+    size = path.stat().st_size
+    if size > MAX_EVAL_REPORT_BYTES:
+        typer.echo(
+            f"ERROR: Evaluation file {path} exceeds {MAX_EVAL_REPORT_BYTES} bytes ({size})",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    raw = path.read_bytes()
+    return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+
+
 @eval_app.command("compare")
 def eval_compare_cmd(
-    baseline: Path = typer.Argument(..., help="Baseline EvalReport JSON path"),
-    candidate: Path = typer.Argument(..., help="Candidate EvalReport JSON path"),
-    json_output: bool = typer.Option(False, "--json", help="Emit EvalComparison JSON to stdout"),
+    baseline: Path = typer.Argument(..., help="Baseline EvalReport or BakeoffReport JSON path"),
+    candidate: Path | None = typer.Argument(
+        None,
+        help=(
+            "Optional second report path (required for 1g-eval-v1; "
+            "optional for multi-model 1l-bakeoff-v1)"
+        ),
+    ),
+    models: str | None = typer.Option(
+        None,
+        "--models",
+        help="Optional baseline,candidate model pair for a multi-model 1l-bakeoff-v1 report",
+    ),
+    allow_prompt_mismatch: bool = typer.Option(
+        False,
+        "--allow-prompt-mismatch",
+        help=(
+            "Allow comparing two 1l-bakeoff-v1 reports whose prompt/profile SHA-256s differ (ME-07)"
+        ),
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit comparison JSON to stdout"),
 ) -> None:
-    """Compare two EvalReport files on their shared items and display deltas (1g §6.1)."""
+    """Compare 1g-eval-v1 or 1l-bakeoff-v1 reports and show side-by-side deltas (1g, 1l)."""
+    from smartrss.domain.bakeoff import (
+        BAKEOFF_SCHEMA_VERSION,
+        BakeoffReport,
+        compare_bakeoff_reports,
+        format_bakeoff_comparison_table,
+    )
     from smartrss.domain.evaluation import (
         EvalReport,
         compare_eval_reports,
         format_eval_comparison_table,
     )
 
-    base_rep = EvalReport.model_validate_json(baseline.read_text(encoding="utf-8"))
-    cand_rep = EvalReport.model_validate_json(candidate.read_text(encoding="utf-8"))
-    comp = compare_eval_reports(base_rep, cand_rep)
+    base_text, _ = _read_bounded_eval_json(baseline)
+    try:
+        base_obj = json.loads(base_text)
+    except json.JSONDecodeError as exc:
+        typer.echo(f"ERROR: Invalid JSON in {baseline}: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    schema_ver = base_obj.get("schema_version") if isinstance(base_obj, dict) else None
+    if schema_ver == BAKEOFF_SCHEMA_VERSION:
+        base_bakeoff = BakeoffReport.model_validate(base_obj)
+        cand_bakeoff: BakeoffReport | None = None
+        if candidate is not None:
+            cand_text, _ = _read_bounded_eval_json(candidate)
+            cand_bakeoff = BakeoffReport.model_validate_json(cand_text)
+        base_model_arg: str | None = None
+        if models:
+            parts = [p.strip() for p in models.split(",") if p.strip()]
+            if not parts:
+                typer.echo("ERROR: --models must specify a baseline model", err=True)
+                raise typer.Exit(code=2)
+            base_model_arg = parts[0]
+        try:
+            comp = compare_bakeoff_reports(
+                base_bakeoff,
+                cand_bakeoff,
+                baseline_model=base_model_arg,
+                allow_prompt_mismatch=allow_prompt_mismatch,
+            )
+        except ValueError as exc:
+            typer.echo(f"ERROR: {exc}", err=True)
+            raise typer.Exit(code=2) from None
+        if comp.prompt_mismatch_warning:
+            typer.echo(f"WARNING: {comp.prompt_mismatch_warning}", err=True)
+        if json_output:
+            typer.echo(comp.model_dump_json(indent=2))
+        else:
+            typer.echo(format_bakeoff_comparison_table(comp))
+        return
+
+    if candidate is None:
+        typer.echo("ERROR: 1g-eval-v1 compare requires both BASELINE and CANDIDATE paths", err=True)
+        raise typer.Exit(code=2)
+    cand_text, _ = _read_bounded_eval_json(candidate)
+    base_rep = EvalReport.model_validate_json(base_text)
+    cand_rep = EvalReport.model_validate_json(cand_text)
+    comp_1g = compare_eval_reports(base_rep, cand_rep)
     if json_output:
-        typer.echo(comp.model_dump_json(indent=2))
+        typer.echo(comp_1g.model_dump_json(indent=2))
     else:
-        typer.echo(format_eval_comparison_table(comp))
+        typer.echo(format_eval_comparison_table(comp_1g))
 
 
 @eval_app.command("digest-export")
@@ -2816,6 +2903,766 @@ def eval_digest_run_cmd(
         if report.abort_reason == "interrupted":
             raise typer.Exit(code=130)
         raise typer.Exit(code=EX_TEMPFAIL)
+
+
+# ---------------------------------------------------------------------------
+# Milestone 1l — Model Evaluation CLI Commands (FR-EVAL-01..06, NFR-OPS-04)
+# ---------------------------------------------------------------------------
+
+
+@eval_app.command("bakeoff-export")
+def eval_bakeoff_export_cmd(
+    output: Path = typer.Option(
+        ..., "--output", "-o", help="Output JSON path for BakeoffDataset (e.g. eval-artifacts/...)"
+    ),
+    articles: int = typer.Option(50, "--articles", min=1, max=500, help="Target article count"),
+    digests: int = typer.Option(10, "--digests", min=0, max=200, help="Target digest count"),
+    max_per_feed: int = typer.Option(3, "--max-per-feed", min=1, max=50, help="Max items per feed"),
+    days: int = typer.Option(30, "--days", min=1, max=365, help="Lookback window in days"),
+    seed: int = typer.Option(42, "--seed", help="Deterministic stratified sampling seed"),
+    calibration: str = typer.Option(
+        "production",
+        "--calibration",
+        help="Calibration mode: production (freeze live examples) | off",
+    ),
+    max_num_ctx: int | None = typer.Option(
+        None,
+        "--max-num-ctx",
+        min=2048,
+        max=1_048_576,
+        help="Highest num_ctx this dataset supports (scales exported article char cap, ME-08)",
+    ),
+    include_trial: uuid.UUID | None = typer.Option(
+        None,
+        "--include-trial",
+        help="Seed owner-voted items from this blind A/B trial UUID into the dataset",
+    ),
+    volume_window_days: int = typer.Option(
+        14,
+        "--volume-window-days",
+        min=1,
+        max=90,
+        help="Days of stage_metrics used to measure daily production volume (ME-04)",
+    ),
+) -> None:
+    """Export stratified zero-label BakeoffDataset with frozen prompts & calibration."""
+    from smartrss.llm.bakeoff_runner import BakeoffValidationError, export_bakeoff_dataset
+
+    if calibration not in ("production", "off"):
+        typer.echo("ERROR: --calibration must be 'production' or 'off'", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+
+    async def _run() -> Any:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                return await export_bakeoff_dataset(
+                    session,
+                    env_settings=cfg,
+                    article_target=articles,
+                    digest_target=digests,
+                    max_per_feed=max_per_feed,
+                    days=days,
+                    seed=seed,
+                    calibration_mode=calibration,  # type: ignore[arg-type]
+                    max_num_ctx=max_num_ctx,
+                    include_trial_id=include_trial,
+                    volume_window_days=volume_window_days,
+                )
+        finally:
+            await engine.dispose()
+
+    try:
+        dataset = asyncio.run(_run())
+    except BakeoffValidationError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    _atomic_write_text(output, dataset.model_dump_json(indent=2) + "\n")
+    art_cnt = sum(1 for c in dataset.cases if c.case_kind == "article")
+    dig_cnt = sum(1 for c in dataset.cases if c.case_kind == "digest")
+    typer.echo(
+        f"Exported {len(dataset.cases)} bake-off cases ({art_cnt} articles, {dig_cnt} digests; "
+        f"max_num_ctx={dataset.supported_max_num_ctx}, max_chars={dataset.max_extracted_chars}, "
+        f"calibration={dataset.calibration_mode}) to {output}"
+    )
+
+
+@eval_app.command("bakeoff")
+def eval_bakeoff_cmd(
+    dataset: Path = typer.Option(..., "--dataset", "-d", help="Path to BakeoffDataset JSON"),
+    models: str = typer.Option(
+        ..., "--models", "-m", help="Comma-separated installed chat models to evaluate"
+    ),
+    baseline: str | None = typer.Option(
+        None, "--baseline", help="Baseline model name (defaults to active production model)"
+    ),
+    num_ctx: int | None = typer.Option(
+        None, "--num-ctx", min=2048, max=1_048_576, help="Context length override"
+    ),
+    exclusive: bool = typer.Option(
+        False,
+        "--exclusive",
+        help="Hold LOCK_LLM_SLOT exclusively (required for non-active models or alternate num_ctx)",
+    ),
+    noise_floor: bool = typer.Option(
+        True,
+        "--noise-floor/--no-noise-floor",
+        help="Run 2-pass self-consistency noise floor on the baseline model (ME-09)",
+    ),
+    use_live_prompts: bool = typer.Option(
+        False,
+        "--use-live-prompts",
+        help="Use live active DB prompts/profile instead of frozen dataset snapshot (ME-07)",
+    ),
+    daily_gpu_hours_budget: float | None = typer.Option(
+        None,
+        "--daily-gpu-hours-budget",
+        min=0.25,
+        max=24.0,
+        help="Override EVAL_DAILY_GPU_HOURS_BUDGET for daily headroom calculation",
+    ),
+    hhem: bool = typer.Option(
+        False, "--hhem", help="Run HHEM faithfulness scoring immediately after the bake-off"
+    ),
+    hhem_url: str | None = typer.Option(
+        None, "--hhem-url", help="Override HHEM_BASE_URL (e.g. http://127.0.0.1:8180)"
+    ),
+    hhem_threshold: float = typer.Option(
+        0.50, "--hhem-threshold", min=0.0, max=1.0, help="HHEM below-threshold claim cutoff"
+    ),
+    lock_wait_seconds: int = typer.Option(60, "--lock-wait-seconds", min=1, max=3600),
+    max_duration_seconds: int | None = typer.Option(None, "--max-duration-seconds", min=1),
+    no_lock: bool = typer.Option(
+        False, "--no-lock", help="Skip DB LOCK_LLM_SLOT (offline testing)"
+    ),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Write BakeoffReport JSON to path"),
+    json_output: bool = typer.Option(False, "--json", help="Emit BakeoffReport JSON to stdout"),
+) -> None:
+    """Run zero-mutation objective bake-off with 2-pass noise floor (FR-EVAL-02)."""
+    from smartrss.domain.bakeoff import (
+        BakeoffDataset,
+        compare_bakeoff_reports,
+        format_bakeoff_comparison_table,
+    )
+    from smartrss.llm.bakeoff_runner import (
+        BakeoffRunner,
+        BakeoffValidationError,
+        load_prompts_snapshot,
+        score_bakeoff_report_with_hhem,
+    )
+    from smartrss.llm.hhem_client import HhemClient, HhemClientError
+
+    ds_text, _ = _read_bounded_eval_json(dataset)
+    ds = BakeoffDataset.model_validate_json(ds_text)
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    if not model_list:
+        typer.echo("ERROR: --models must contain at least one model name", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = get_settings()
+
+    async def _run() -> Any:
+        engine = None if no_lock else build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine) if engine is not None else None
+        try:
+            live_prompts = None
+            if use_live_prompts and factory is not None:
+                async with factory() as session:
+                    live_prompts = await load_prompts_snapshot(session)
+
+            async with LLMAdapter(cfg) as adapter:
+                runner = BakeoffRunner(
+                    adapter,
+                    settings=cfg,
+                    engine=engine,
+                    session_factory=factory,
+                )
+                run_task = asyncio.create_task(
+                    runner.run(
+                        ds,
+                        models=model_list,
+                        baseline_model=baseline,
+                        num_ctx=num_ctx,
+                        exclusive_lock=exclusive,
+                        noise_floor=noise_floor,
+                        use_live_prompts=use_live_prompts,
+                        live_prompts=live_prompts,
+                        daily_gpu_hours_budget=daily_gpu_hours_budget,
+                        lock_wait_seconds=float(lock_wait_seconds),
+                        max_duration_seconds=(
+                            float(max_duration_seconds)
+                            if max_duration_seconds is not None
+                            else None
+                        ),
+                    )
+                )
+                loop = asyncio.get_running_loop()
+                installed_sigs: list[signal.Signals] = []
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, run_task.cancel)
+                        installed_sigs.append(sig)
+                    except (NotImplementedError, ValueError, RuntimeError):
+                        pass
+                try:
+                    report = await run_task
+                finally:
+                    for sig in installed_sigs:
+                        loop.remove_signal_handler(sig)
+
+            if hhem and report.completed:
+                eff_hhem_url = (hhem_url or "").strip() or cfg.hhem_base_url
+                async with HhemClient(
+                    eff_hhem_url, timeout_seconds=float(cfg.hhem_timeout_seconds)
+                ) as hc:
+                    report = await score_bakeoff_report_with_hhem(
+                        report, ds, hc, threshold=hhem_threshold
+                    )
+            return report
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    try:
+        report = asyncio.run(_run())
+    except (BakeoffValidationError, HhemClientError) as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if out is not None:
+        _atomic_write_text(out, report.model_dump_json(indent=2) + "\n")
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    elif len(report.runs) >= 2:
+        comp = compare_bakeoff_reports(report)
+        typer.echo(format_bakeoff_comparison_table(comp))
+    else:
+        m0 = next(iter(report.runs.values()))
+        p1 = m0.summary
+        typer.echo(
+            f"Model: {m0.model_name} @ {m0.num_ctx} ctx | valid={p1.schema_valid_rate:.1%} | "
+            f"p50={p1.p50_latency_ms}ms | headroom={p1.headroom.headroom_ratio} "
+            f"(within_budget={p1.headroom.within_budget})"
+        )
+
+    if not report.completed:
+        if report.abort_reason == "interrupted":
+            raise typer.Exit(code=130)
+        raise typer.Exit(code=EX_TEMPFAIL)
+
+
+@eval_app.command("hhem")
+def eval_hhem_cmd(
+    report: Path = typer.Option(..., "--report", "-r", help="Input BakeoffReport JSON path"),
+    dataset: Path = typer.Option(..., "--dataset", "-d", help="Matching BakeoffDataset JSON path"),
+    hhem_url: str | None = typer.Option(
+        None, "--hhem-url", help="Override HHEM_BASE_URL (default from .env)"
+    ),
+    threshold: float = typer.Option(0.50, "--threshold", min=0.0, max=1.0),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Output BakeoffReport path (defaults to updating --report)"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit updated BakeoffReport JSON"),
+) -> None:
+    """Score an existing BakeoffReport (including baseline pass 2) with eval-hhem (FR-EVAL-03)."""
+    from smartrss.domain.bakeoff import BakeoffDataset, BakeoffReport
+    from smartrss.llm.bakeoff_runner import score_bakeoff_report_with_hhem
+    from smartrss.llm.hhem_client import HhemClient, HhemClientError
+
+    rep_text, _ = _read_bounded_eval_json(report)
+    ds_text, _ = _read_bounded_eval_json(dataset)
+    bakeoff_rep = BakeoffReport.model_validate_json(rep_text)
+    bakeoff_ds = BakeoffDataset.model_validate_json(ds_text)
+    cfg = get_settings()
+    eff_url = (hhem_url or "").strip() or cfg.hhem_base_url
+
+    async def _run() -> BakeoffReport:
+        async with HhemClient(eff_url, timeout_seconds=float(cfg.hhem_timeout_seconds)) as hc:
+            return await score_bakeoff_report_with_hhem(
+                bakeoff_rep, bakeoff_ds, hc, threshold=threshold
+            )
+
+    try:
+        updated = asyncio.run(_run())
+    except HhemClientError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    target_out = out or report
+    _atomic_write_text(target_out, updated.model_dump_json(indent=2) + "\n")
+    if json_output:
+        typer.echo(updated.model_dump_json(indent=2))
+    else:
+        for m in updated.runs.values():
+            h1 = m.summary.hhem
+            h2 = m.noise_floor_pass2_summary.hhem if m.noise_floor_pass2_summary else None
+            s1 = (
+                f"mean={h1.mean_overall_score} below={(h1.below_threshold_item_share or 0.0):.1%} "
+                f"(n={h1.scored_items})"
+                if h1
+                else "n/a"
+            )
+            s2 = (
+                f" | pass2 mean={h2.mean_overall_score} "
+                f"below={(h2.below_threshold_item_share or 0.0):.1%}"
+                if h2
+                else ""
+            )
+            typer.echo(f"{m.model_name}: {s1}{s2}")
+
+
+@eval_app.command("ab-report")
+def eval_ab_report_cmd(
+    trial_id: uuid.UUID | None = typer.Option(
+        None, "--trial-id", help="Blind A/B trial UUID (defaults to latest trial)"
+    ),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Write AbTrialReport JSON to path"),
+    json_output: bool = typer.Option(False, "--json", help="Emit AbTrialReport JSON to stdout"),
+) -> None:
+    """Export AbTrialReport JSON & summary for a blind A/B trial (FR-EVAL-04)."""
+    from smartrss.api.routes.eval import build_ab_trial_report
+    from smartrss.db.models import ModelAbTrial
+
+    cfg = get_settings()
+
+    async def _run() -> Any:
+        engine = build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine)
+        try:
+            async with factory() as session:
+                if trial_id is not None:
+                    trial = await session.get(ModelAbTrial, trial_id)
+                else:
+                    trial = (
+                        await session.execute(
+                            sa.select(ModelAbTrial)
+                            .order_by(ModelAbTrial.created_at.desc(), ModelAbTrial.id.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                if trial is None:
+                    return None
+                return await build_ab_trial_report(session, trial, env_settings=cfg)
+        finally:
+            await engine.dispose()
+
+    report = asyncio.run(_run())
+    if report is None:
+        typer.echo("ERROR: No blind A/B trial found", err=True)
+        raise typer.Exit(code=2)
+
+    if out is not None:
+        _atomic_write_text(out, report.model_dump_json(indent=2) + "\n")
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        s = report.summary
+        u = report.unread_only_summary
+        typer.echo(
+            f"Trial: {report.trial_name} ({report.trial_id}) [{report.status}]\n"
+            f"  Baseline:  {report.baseline_model} @ {report.baseline_num_ctx}\n"
+            f"  Candidate: {report.candidate_model} @ {report.candidate_num_ctx}\n"
+            f"  All votes:    total={s.total_votes} decisive={s.decisive_votes} "
+            f"(cand={s.candidate_wins}, base={s.baseline_wins}, tie={s.ties}, bad={s.both_bad}) "
+            f"CI95=[{s.wilson_ci_95.low:.3f}, {s.wilson_ci_95.high:.3f}] "
+            f"p={s.binomial_p_value:.4f} outcome={s.outcome}\n"
+            f"  Unread-only:  total={u.total_votes} decisive={u.decisive_votes} "
+            f"CI95=[{u.wilson_ci_95.low:.3f}, {u.wilson_ci_95.high:.3f}] outcome={u.outcome}\n"
+            f"  Stale pairs:  {report.stale_pairs_count}"
+        )
+
+
+@eval_app.command("judge")
+def eval_judge_cmd(
+    bakeoff: Path = typer.Option(..., "--bakeoff", help="BakeoffReport JSON path"),
+    dataset: Path = typer.Option(..., "--dataset", help="Matching BakeoffDataset JSON path"),
+    models: str = typer.Option(..., "--models", help="baseline,candidate model pair"),
+    judge_model: str | None = typer.Option(
+        None, "--judge-model", help="Judge model tag (defaults to EVAL_DEFAULT_JUDGE_MODEL)"
+    ),
+    judge_num_ctx: int = typer.Option(16384, "--judge-num-ctx", min=2048, max=1_048_576),
+    ab_report: Path | None = typer.Option(
+        None, "--ab-report", help="Optional AbTrialReport JSON for kappa_vs_ab anchor"
+    ),
+    trial_id: uuid.UUID | None = typer.Option(
+        None, "--trial-id", help="Optional DB blind A/B trial UUID for kappa_vs_ab + extra pairs"
+    ),
+    kappa_threshold: float = typer.Option(0.60, "--kappa-threshold", min=0.0, max=1.0),
+    min_overlap: int = typer.Option(30, "--min-overlap", min=2, max=500),
+    allow_prompt_mismatch: bool = typer.Option(False, "--allow-prompt-mismatch"),
+    confirm_fit: bool = typer.Option(False, "--confirm-fit"),
+    lock_wait_seconds: int = typer.Option(60, "--lock-wait-seconds", min=1, max=3600),
+    max_duration_seconds: int | None = typer.Option(None, "--max-duration-seconds", min=1),
+    no_lock: bool = typer.Option(False, "--no-lock"),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Write JudgeReport JSON to path"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run exclusive 96+ GiB dual-order pairwise judge with κ agreement gate (FR-EVAL-05)."""
+    from smartrss.api.routes.eval import build_ab_trial_report
+    from smartrss.db.models import Item, ItemEnrichment, ModelAbTrial, ModelComparisonVote
+    from smartrss.domain.bakeoff import AbTrialReport, BakeoffDataset, BakeoffReport
+    from smartrss.domain.fts_text import strip_html_to_plain_text
+    from smartrss.llm.judge_runner import JudgePairInput, JudgeRunner, JudgeValidationError
+
+    parts = [p.strip() for p in models.split(",") if p.strip()]
+    if len(parts) != 2:
+        typer.echo("ERROR: --models must specify exactly 'baseline,candidate'", err=True)
+        raise typer.Exit(code=2)
+    base_model, cand_model = parts[0], parts[1]
+
+    bo_text, _ = _read_bounded_eval_json(bakeoff)
+    ds_text, _ = _read_bounded_eval_json(dataset)
+    bo_rep = BakeoffReport.model_validate_json(bo_text)
+    bo_ds = BakeoffDataset.model_validate_json(ds_text)
+    ab_rep_obj: AbTrialReport | None = None
+    if ab_report is not None:
+        ab_text, _ = _read_bounded_eval_json(ab_report)
+        ab_rep_obj = AbTrialReport.model_validate_json(ab_text)
+
+    cfg = get_settings()
+
+    def _fmt_enr(enr: ItemEnrichment) -> str:
+        lines: list[str] = []
+        if enr.tldr:
+            lines.append(f"TL;DR: {enr.tldr}")
+        if enr.takeaways:
+            lines.append("Takeaways:")
+            for tw in enr.takeaways:
+                lines.append(f"- {tw}")
+        if enr.depth_type:
+            lines.append(f"Depth: {enr.depth_type}")
+        if enr.relevance_tier is not None:
+            lines.append(f"Relevance Tier: {enr.relevance_tier}/5")
+        if enr.relevance_rationale:
+            lines.append(f"Rationale: {enr.relevance_rationale}")
+        if enr.research_context:
+            lines.append(f"Research Context: {enr.research_context}")
+        return "\n".join(lines).strip()
+
+    async def _run() -> Any:
+        nonlocal ab_rep_obj
+        engine = None if (no_lock and trial_id is None) else build_engine(cfg.database_url)
+        factory = build_sessionmaker(engine) if engine is not None else None
+        extra_pairs: list[JudgePairInput] = []
+        try:
+            if trial_id is not None and factory is not None:
+                async with factory() as session:
+                    trial = await session.get(ModelAbTrial, trial_id)
+                    if trial is None:
+                        raise JudgeValidationError(f"Trial {trial_id} not found")
+                    if ab_rep_obj is None:
+                        ab_rep_obj = await build_ab_trial_report(session, trial, env_settings=cfg)
+                    base_alias = sa.orm.aliased(ItemEnrichment)
+                    cand_alias = sa.orm.aliased(ItemEnrichment)
+                    vote_rows = (
+                        await session.execute(
+                            sa.select(ModelComparisonVote, Item, base_alias, cand_alias)
+                            .join(Item, Item.id == ModelComparisonVote.item_id)
+                            .join(
+                                base_alias,
+                                base_alias.id == ModelComparisonVote.baseline_enrichment_id,
+                            )
+                            .join(
+                                cand_alias,
+                                cand_alias.id == ModelComparisonVote.candidate_enrichment_id,
+                            )
+                            .where(ModelComparisonVote.trial_id == trial_id)
+                            .order_by(ModelComparisonVote.created_at.asc())
+                        )
+                    ).all()
+                    for _v, item, b_enr, c_enr in vote_rows:
+                        src_txt = (item.extracted_text or "").strip() or strip_html_to_plain_text(
+                            item.raw_summary or ""
+                        )
+                        extra_pairs.append(
+                            JudgePairInput(
+                                item_id=item.id,
+                                source_set="ab_only",
+                                title=item.title,
+                                source_text=src_txt,
+                                baseline_summary=_fmt_enr(b_enr),
+                                candidate_summary=_fmt_enr(c_enr),
+                            )
+                        )
+
+            async with LLMAdapter(cfg) as adapter:
+                runner = JudgeRunner(
+                    adapter,
+                    settings=cfg,
+                    engine=(None if no_lock else engine),
+                    session_factory=factory,
+                )
+                run_task = asyncio.create_task(
+                    runner.run(
+                        bakeoff_report=bo_rep,
+                        dataset=bo_ds,
+                        baseline_model=base_model,
+                        candidate_model=cand_model,
+                        judge_model=judge_model,
+                        judge_num_ctx=judge_num_ctx,
+                        ab_report=ab_rep_obj,
+                        ab_extra_pairs=extra_pairs,
+                        kappa_threshold=kappa_threshold,
+                        min_overlap=min_overlap,
+                        allow_prompt_mismatch=allow_prompt_mismatch,
+                        confirm_fit=confirm_fit,
+                        lock_wait_seconds=float(lock_wait_seconds),
+                        max_duration_seconds=(
+                            float(max_duration_seconds)
+                            if max_duration_seconds is not None
+                            else None
+                        ),
+                    )
+                )
+                loop = asyncio.get_running_loop()
+                installed_sigs: list[signal.Signals] = []
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, run_task.cancel)
+                        installed_sigs.append(sig)
+                    except (NotImplementedError, ValueError, RuntimeError):
+                        pass
+                try:
+                    return await run_task
+                finally:
+                    for sig in installed_sigs:
+                        loop.remove_signal_handler(sig)
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    try:
+        report = asyncio.run(_run())
+    except JudgeValidationError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if out is not None:
+        _atomic_write_text(out, report.model_dump_json(indent=2) + "\n")
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        bs = report.bakeoff_set_summary
+        g = report.agreement_gate
+        typer.echo(
+            f"Judge: {report.judge_model} ({report.rubric_version}) | "
+            f"bakeoff decisive={bs.decisive_votes} (cand={bs.candidate_wins}, "
+            f"base={bs.baseline_wins}, tie={bs.consistent_ties}, flips={bs.inconsistent_ties}) "
+            f"CI95=[{bs.wilson_ci_95.low:.3f}, {bs.wilson_ci_95.high:.3f}]\n"
+            f"Agreement gate: passed={g.agreement_gate_passed} | "
+            f"kappa_vs_hhem={g.kappa_vs_hhem} (n={g.n_hhem_shared}) | "
+            f"kappa_vs_ab={g.kappa_vs_ab} (n={g.n_ab_shared})"
+        )
+
+    if not report.completed:
+        if report.abort_reason == "interrupted":
+            raise typer.Exit(code=130)
+        raise typer.Exit(code=EX_TEMPFAIL)
+
+
+@eval_app.command("decide")
+def eval_decide_cmd(
+    tier: int = typer.Option(..., "--tier", help="GPU tier in GiB: 96, 32, or 16"),
+    baseline: str = typer.Option(..., "--baseline", help="Baseline model name"),
+    candidate: str = typer.Option(..., "--candidate", help="Candidate model name"),
+    bakeoff: Path = typer.Option(..., "--bakeoff", help="BakeoffReport JSON path"),
+    ab_report: Path | None = typer.Option(
+        None, "--ab-report", help="Optional AbTrialReport JSON path"
+    ),
+    judge: Path | None = typer.Option(None, "--judge", help="Optional JudgeReport JSON path"),
+    out_record: Path = typer.Option(
+        ...,
+        "--out-record",
+        "-o",
+        help="Output Markdown decision record path (e.g. docs/evaluations/YYYY-MM-DD-....md)",
+    ),
+    apply_catalog: bool = typer.Option(
+        False,
+        "--apply-catalog",
+        help="Update eval_report in catalog.yaml (must run from a SmartRSS git checkout, ME-12)",
+    ),
+    promote: bool = typer.Option(
+        False,
+        "--promote",
+        help="Also promote candidate status=vetted & tier preset (requires verdict == 'promote')",
+    ),
+    catalog_path: Path = typer.Option(
+        Path("backend/src/smartrss/llm/catalog.yaml"),
+        "--catalog",
+        help="Path to catalog.yaml (relative to repo root or absolute)",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit DecisionEvaluation JSON"),
+) -> None:
+    """Evaluate noise-aware §6.4 gates, write decision record, and optionally update catalog."""
+    from datetime import date
+
+    import yaml
+
+    from smartrss.domain.bakeoff import (
+        AbTrialReport,
+        BakeoffReport,
+        JudgeReport,
+        evaluate_promotion_decision,
+        render_decision_record_markdown,
+    )
+    from smartrss.domain.llm_catalog import CatalogFile, canonical_model_name
+
+    if tier not in (96, 32, 16):
+        typer.echo("ERROR: --tier must be 96, 32, or 16", err=True)
+        raise typer.Exit(code=2)
+    tier_lit: Literal[16, 32, 96] = tier  # type: ignore[assignment]
+
+    bo_text, bo_sha = _read_bounded_eval_json(bakeoff)
+    bo_rep = BakeoffReport.model_validate_json(bo_text)
+
+    ab_rep_obj: AbTrialReport | None = None
+    ab_sha: str | None = None
+    if ab_report is not None:
+        ab_text, ab_sha = _read_bounded_eval_json(ab_report)
+        ab_rep_obj = AbTrialReport.model_validate_json(ab_text)
+
+    judge_rep_obj: JudgeReport | None = None
+    judge_sha: str | None = None
+    if judge is not None:
+        j_text, judge_sha = _read_bounded_eval_json(judge)
+        judge_rep_obj = JudgeReport.model_validate_json(j_text)
+
+    try:
+        decision = evaluate_promotion_decision(
+            tier_gib=tier_lit,
+            baseline_model=baseline,
+            candidate_model=candidate,
+            bakeoff_report=bo_rep,
+            ab_report=ab_rep_obj,
+            judge_report=judge_rep_obj,
+        )
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    # Validate git checkout & repo-relative path before writing when --apply-catalog is set (ME-12)
+    resolved_catalog = catalog_path.resolve()
+    repo_root: Path | None = None
+    rel_record_path: str | None = None
+    if apply_catalog or promote:
+        if not resolved_catalog.is_file():
+            typer.echo(
+                f"ERROR: --apply-catalog must run from a SmartRSS git checkout "
+                f"(catalog not found at {resolved_catalog})",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        # Walk up from catalog.yaml to find repo root containing docs/
+        for parent in resolved_catalog.parents:
+            if (parent / "docs").is_dir():
+                repo_root = parent
+                break
+        if repo_root is None:
+            typer.echo(
+                "ERROR: --apply-catalog must run from a SmartRSS git checkout "
+                "(no docs/ directory found above catalog.yaml)",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        resolved_out = out_record.resolve()
+        try:
+            rel_record_path = resolved_out.relative_to(repo_root).as_posix()
+        except ValueError:
+            typer.echo(
+                f"ERROR: --out-record ({resolved_out}) must resolve inside repository root "
+                f"({repo_root}) when using --apply-catalog",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+
+    if promote and decision.verdict != "promote":
+        typer.echo(
+            f"ERROR: Refusing --promote because verdict is '{decision.verdict}' (not 'promote')",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    md = render_decision_record_markdown(
+        decision=decision,
+        recorded_date=date.today().isoformat(),
+        bakeoff_report=bo_rep,
+        bakeoff_path=bakeoff.name,
+        bakeoff_sha256=bo_sha,
+        ab_report=ab_rep_obj,
+        ab_path=(ab_report.name if ab_report is not None else None),
+        ab_sha256=ab_sha,
+        judge_report=judge_rep_obj,
+        judge_path=(judge.name if judge is not None else None),
+        judge_sha256=judge_sha,
+    )
+    _atomic_write_text(out_record, md)
+
+    if apply_catalog or promote:
+        assert rel_record_path is not None
+
+        class _IndentedSafeDumper(yaml.SafeDumper):
+            def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
+                return super().increase_indent(flow, False)
+
+        raw_doc = yaml.safe_load(resolved_catalog.read_text(encoding="utf-8"))
+        if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("models"), list):
+            typer.echo(f"ERROR: Unexpected catalog structure in {resolved_catalog}", err=True)
+            raise typer.Exit(code=2)
+
+        cand_canon = canonical_model_name(candidate)
+        matched_entry: dict[str, Any] | None = None
+        for entry in raw_doc["models"]:
+            if isinstance(entry, dict) and (
+                entry.get("name") == candidate
+                or canonical_model_name(str(entry.get("name") or "")) == cand_canon
+            ):
+                matched_entry = entry
+                break
+        if matched_entry is None:
+            typer.echo(
+                f"ERROR: Candidate model '{candidate}' not found in {resolved_catalog}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+        matched_entry["eval_report"] = rel_record_path
+        if promote:
+            matched_entry["status"] = "vetted"
+            matched_entry["status_date"] = date.today().isoformat()
+            rec_tiers = list(matched_entry.get("recommended_for_tiers") or [])
+            if tier not in rec_tiers:
+                rec_tiers.append(tier)
+                rec_tiers.sort(reverse=True)
+            matched_entry["recommended_for_tiers"] = rec_tiers
+            for preset in raw_doc.get("presets") or []:
+                if isinstance(preset, dict) and preset.get("tier_gib") == tier:
+                    preset["recommended_model"] = matched_entry["name"]
+
+        # Validate updated catalog against CatalogFile before writing atomically
+        CatalogFile.model_validate(raw_doc)
+        rendered_yaml = yaml.dump(
+            raw_doc,
+            Dumper=_IndentedSafeDumper,
+            sort_keys=False,
+            allow_unicode=False,
+            width=120,
+        )
+        _atomic_write_text(resolved_catalog, rendered_yaml)
+
+    if json_output:
+        typer.echo(decision.model_dump_json(indent=2))
+    else:
+        typer.echo(
+            f"Decision ({tier} GiB): {decision.baseline_model} vs {decision.candidate_model} -> "
+            f"{decision.verdict.upper()} (record written to {out_record})"
+        )
 
 
 # ---------------------------------------------------------------------------

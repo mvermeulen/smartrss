@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "smartrss-eval-hhem"
+version = "0.1.0"
+description = "Opt-in CPU-only HHEM-2.1-open faithfulness scoring sidecar for SmartRSS (ADR 0008)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "huggingface-hub>=0.26,<1.0",
+    "pydantic>=2.9,<3.0",
+    "safetensors>=0.4.5,<1.0",
+    "sentencepiece>=0.2.0,<1.0",
+    "torch>=2.5,<3.0",
+    "transformers>=4.46,<5.0",
+    "uvicorn>=0.32,<1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eval_hhem"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

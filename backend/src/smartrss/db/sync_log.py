@@ -342,6 +342,8 @@ def _entity_requires_sync(obj: Any, *, is_new: bool) -> tuple[str, uuid.UUID] | 
     if isinstance(obj, InterestProfile):
         return ("interest_profile", INTEREST_PROFILE_ENTITY_ID)
     if isinstance(obj, ItemEnrichment):
+        if obj.trial_id is not None:
+            return None
         return ("item", obj.item_id)
     if isinstance(obj, ItemTag):
         return ("item", obj.item_id)

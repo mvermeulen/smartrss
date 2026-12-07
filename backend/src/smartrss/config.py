@@ -131,6 +131,14 @@ class Settings(BaseSettings):
         default=365, alias="AUDIO_CEILING_MAX_RETENTION_DAYS", ge=1, le=3650
     )
 
+    # Milestone 1l: Model evaluation Level-1 settings (env-only, NFR-SEC-06, ADR 0008)
+    hhem_base_url: str = Field(default="", alias="HHEM_BASE_URL")
+    hhem_timeout_seconds: int = Field(default=120, alias="HHEM_TIMEOUT_SECONDS", ge=5, le=600)
+    eval_daily_gpu_hours_budget: float = Field(
+        default=4.0, alias="EVAL_DAILY_GPU_HOURS_BUDGET", ge=0.25, le=24.0
+    )
+    eval_default_judge_model: str = Field(default="qwen3.5:122b", alias="EVAL_DEFAULT_JUDGE_MODEL")
+
     synclog_strict_guard: bool = Field(default=False, alias="SYNCLOG_STRICT_GUARD")
     fts_language: str = Field(default="english", alias="FTS_LANGUAGE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -156,7 +164,7 @@ class Settings(BaseSettings):
             raise ValueError("Wildcards are forbidden in ALLOWED_HOSTS")
         return value
 
-    @field_validator("llm_base_url", "llm_embed_base_url", "transcriber_base_url")
+    @field_validator("llm_base_url", "llm_embed_base_url", "transcriber_base_url", "hhem_base_url")
     @classmethod
     def _validate_llm_base_url(cls, value: str) -> str:
         cleaned = value.strip()
@@ -226,6 +234,14 @@ class Settings(BaseSettings):
         cleaned = value.strip()
         if len(cleaned) > 200:
             raise ValueError("LLM_EMBED_MODEL must be <= 200 characters")
+        return cleaned
+
+    @field_validator("eval_default_judge_model")
+    @classmethod
+    def _validate_eval_default_judge_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 200:
+            raise ValueError("EVAL_DEFAULT_JUDGE_MODEL must be 1..200 non-whitespace characters")
         return cleaned
 
     @field_validator("llm_gpu_budget_gib", mode="before")

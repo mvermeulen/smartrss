@@ -723,6 +723,19 @@ class ItemEnrichment(Base):
     completion_tokens: Mapped[int | None] = mapped_column(sa.Integer(), nullable=True)
     parse_retries: Mapped[int] = mapped_column(sa.SmallInteger(), nullable=False, default=0)
     error_message: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    # Milestone 1l blind A/B shadow enrichment provenance (D10: trial_id != NULL => non-current)
+    trial_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("model_ab_trials.id", ondelete="RESTRICT"),
+        nullable=True,
+        default=None,
+    )
+    baseline_enrichment_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("item_enrichments.id", ondelete="RESTRICT"),
+        nullable=True,
+        default=None,
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -1021,4 +1034,95 @@ class LlmConfigAudit(Base):
     )
     notes: Mapped[str] = mapped_column(
         sa.Text(), nullable=False, default="", server_default=sa.text("''")
+    )
+
+
+class ModelAbTrial(Base):
+    """Blind A/B shadow-enrichment model comparison trial (Milestone 1l, FR-EVAL-04)."""
+
+    __tablename__ = "model_ab_trials"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    status: Mapped[str] = mapped_column(sa.Text(), nullable=False, default="active")
+    baseline_model: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    baseline_num_ctx: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    candidate_model: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    candidate_num_ctx: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    daily_shadow_quota: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=10, server_default=sa.text("10")
+    )
+    queue_pause_threshold: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=20, server_default=sa.text("20")
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        sa.SmallInteger(), nullable=False, default=0, server_default=sa.text("0")
+    )
+    pause_reason: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    order_salt: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    notes: Mapped[str] = mapped_column(
+        sa.Text(), nullable=False, default="", server_default=sa.text("''")
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+    )
+
+
+class ModelComparisonVote(Base):
+    """Owner blind A/B preference vote for a ModelAbTrial item pair (Milestone 1l, FR-EVAL-04)."""
+
+    __tablename__ = "model_comparison_votes"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    trial_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("model_ab_trials.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("items.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    baseline_enrichment_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("item_enrichments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    candidate_enrichment_id: Mapped[uuid.UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("item_enrichments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    presented_order: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    winner: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    better_tier_side: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    chosen_tier: Mapped[int | None] = mapped_column(sa.SmallInteger(), nullable=True)
+    item_was_read: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.text("false")
+    )
+    feedback_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("feedback_events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    device_id: Mapped[uuid.UUID | None] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        sa.ForeignKey("devices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    notes: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
     )

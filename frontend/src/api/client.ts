@@ -9,6 +9,8 @@
  */
 
 import type {
+  AbTrialDTO,
+  AbTrialReportResponse,
   AppSettingsResponse,
   AppSettingsUpdateRequest,
   CategoryCreateRequest,
@@ -16,6 +18,7 @@ import type {
   CategoryUpdateRequest,
   ClientRuntimeConfig,
   ClusterDetailResponse,
+  CreateAbTrialRequest,
   CreatePairingCodeRequest,
   CreatePairingCodeResponse,
   DeadLetterJobResponse,
@@ -40,16 +43,19 @@ import type {
   ItemResearchSourcesResponse,
   ItemResponse,
   ItemTranscriptResponse,
+  ListAbTrialsResponse,
   LLMConfigPatchRequest,
   LLMConfigResponse,
   LLMConfigRevertRequest,
   LLMConfigUpdateResponse,
   LLMModelsResponse,
   MetricsWindow,
+  NextBlindPairResponse,
   OpmlImportRequest,
   OpmlImportResponse,
   PairExchangeRequest,
   PairExchangeResponse,
+  PatchAbTrialRequest,
   PromoteFeedInstructionsRequest,
   PromoteFeedInstructionsResponse,
   PromptConfigResponse,
@@ -65,6 +71,8 @@ import type {
   ResearchRecentFeedRequest,
   ResearchRecentFeedResponse,
   SearchResponse,
+  SubmitAbVoteRequest,
+  SubmitAbVoteResponse,
   SystemHealthResponse,
   SystemMetricsResponse,
   TriggerEntryResearchResponse,
@@ -832,6 +840,45 @@ export class SmartRSSApiClient {
     return this.requestJson<ReEnrichBulkResponse>("POST", "/api/v1/llm/re-enrich-unread", {
       body,
     });
+  }
+
+  // --- Blind A/B Model Evaluation Trials & Compare (1l) ---
+  async listEvalTrials(): Promise<ListAbTrialsResponse> {
+    return this.requestJson<ListAbTrialsResponse>("GET", "/api/v1/eval/trials");
+  }
+
+  async createEvalTrial(body: CreateAbTrialRequest): Promise<AbTrialDTO> {
+    return this.requestJson<AbTrialDTO>("POST", "/api/v1/eval/trials", { body });
+  }
+
+  async patchEvalTrial(trialId: string, body: PatchAbTrialRequest): Promise<AbTrialDTO> {
+    return this.requestJson<AbTrialDTO>(
+      "PATCH",
+      `/api/v1/eval/trials/${encodeURIComponent(trialId)}`,
+      { body },
+    );
+  }
+
+  async getNextEvalPair(trialId: string): Promise<NextBlindPairResponse> {
+    return this.requestJson<NextBlindPairResponse>(
+      "GET",
+      `/api/v1/eval/trials/${encodeURIComponent(trialId)}/next`,
+    );
+  }
+
+  async submitEvalVote(trialId: string, body: SubmitAbVoteRequest): Promise<SubmitAbVoteResponse> {
+    return this.requestJson<SubmitAbVoteResponse>(
+      "POST",
+      `/api/v1/eval/trials/${encodeURIComponent(trialId)}/votes`,
+      { body },
+    );
+  }
+
+  async getEvalTrialReport(trialId: string): Promise<AbTrialReportResponse> {
+    return this.requestJson<AbTrialReportResponse>(
+      "GET",
+      `/api/v1/eval/trials/${encodeURIComponent(trialId)}/report`,
+    );
   }
 
   // --- System Health & Metrics ---

@@ -25,6 +25,7 @@ from smartrss.db.models import (
     ItemEnrichment,
     Job,
     LlmConfigAudit,
+    ModelAbTrial,
     PromptConfig,
     StageMetric,
 )
@@ -1074,6 +1075,46 @@ async def _validate_candidate_against_runtime(
     return eff_cfg, fit, gpu_budget_source, catalog
 
 
+async def _auto_pause_active_ab_trial_on_config_change(
+    session: AsyncSession,
+    *,
+    prev_eff: EffectiveLLMConfig,
+    new_eff: EffectiveLLMConfig,
+    catalog: CatalogFile,
+    db_now: datetime,
+) -> None:
+    """Auto-pause any active A/B trial if effective canonical (model, num_ctx) changed (ME-02).
+
+    Called inside Phase-2 DB tx right after updating app_settings (lock order:
+    app_settings -> model_ab_trials -> jobs -> sync_state, C10).
+    """
+    prev_canon = canonical_model_name(prev_eff.chat_model, catalog=catalog)
+    new_canon = canonical_model_name(new_eff.chat_model, catalog=catalog)
+    if (prev_canon, prev_eff.num_ctx) == (new_canon, new_eff.num_ctx):
+        return
+
+    active_trial = (
+        await session.execute(
+            sa.select(ModelAbTrial).where(ModelAbTrial.status == "active").with_for_update()
+        )
+    ).scalar_one_or_none()
+    if active_trial is None:
+        return
+
+    active_trial.status = "paused"
+    active_trial.pause_reason = (
+        f"auto_paused_config_change: active config changed to {new_canon} @ {new_eff.num_ctx}"
+    )
+    active_trial.updated_at = db_now
+    await session.execute(
+        sa.delete(Job).where(
+            Job.job_type == "shadow_enrich_item",
+            Job.status == "queued",
+            Job.dedupe_key.like(f"shadow:{active_trial.id}:%"),
+        )
+    )
+
+
 async def _ensure_app_settings_locked(session: AsyncSession) -> AppSettings:
     row = (
         await session.execute(sa.select(AppSettings).where(AppSettings.id == 1).with_for_update())
@@ -1193,6 +1234,14 @@ async def apply_llm_config_change(
     locked.llm_chat_model = target_chat_model
     locked.llm_num_ctx = target_num_ctx
     locked.updated_at = db_now
+
+    await _auto_pause_active_ab_trial_on_config_change(
+        session,
+        prev_eff=prev_eff,
+        new_eff=eff_cfg,
+        catalog=catalog,
+        db_now=db_now,
+    )
 
     audit_row = LlmConfigAudit(
         id=uuid.uuid4(),
@@ -1326,6 +1375,14 @@ async def revert_llm_config_change(
     locked.llm_chat_model = target_chat_model
     locked.llm_num_ctx = target_num_ctx
     locked.updated_at = db_now
+
+    await _auto_pause_active_ab_trial_on_config_change(
+        session,
+        prev_eff=prev_eff,
+        new_eff=eff_cfg,
+        catalog=catalog,
+        db_now=db_now,
+    )
 
     audit_row = LlmConfigAudit(
         id=uuid.uuid4(),

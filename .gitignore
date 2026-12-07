@@ -18,6 +18,7 @@ htmlcov/
 
 # Backups & local data
 backups/
+eval-artifacts/
 *.dump
 *.tmp
 

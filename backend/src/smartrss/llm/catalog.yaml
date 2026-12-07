@@ -57,7 +57,7 @@ models:
     status: experimental
     status_date: '2026-12-05'
     recommended_for_tiers: []
-    eval_report: docs/investigations/2026-12-05-llm-model-selection-and-evaluation.md#81-x-l0-results-2026-12-05-qwen3535b-a3b-q8_0-vs-qwen435b-a3b
+    eval_report: docs/evaluations/2026-12-06-96gib-qwen35-vs-qwen4.md
     public_links:
       - source: Artificial Analysis (CometAPI coverage)
         url: https://www.cometapi.com/qwen4-35b-a3b-released/

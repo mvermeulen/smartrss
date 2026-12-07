@@ -81,6 +81,11 @@ from smartrss.worker.stages.enrich_item import (
     mark_enrich_item_failed,
     run_enrich_item,
 )
+from smartrss.worker.stages.shadow_enrich_item import (
+    SHADOW_ENRICH_JOB_TYPE,
+    execute_shadow_enrich_job_with_breaker,
+    is_shadow_claiming_allowed,
+)
 from smartrss.worker.stages.transcribe_audio import (
     clear_worker_transcriber_outage,
     mark_transcribe_audio_failed,
@@ -98,6 +103,7 @@ LLM_JOB_TYPES: tuple[str, ...] = (
     "transcribe_audio",
     "ground_digest_transcript",
     "enrich_item",
+    SHADOW_ENRICH_JOB_TYPE,
 )
 BREAKER_BACKOFF_SECONDS: tuple[int, ...] = (30, 60, 120, 240, 480, 600)
 LLM_HEARTBEAT_INTERVAL_SECONDS = 30.0
@@ -1416,6 +1422,7 @@ async def run_llm_daemon_loop(
     transcriber_outage_cleared = cfg.transcriber_configured
     last_seen_llm_config: tuple[str, int] | None = None
     pending_unload_model: str | None = None
+    loaded_shadow_model: str | None = None
 
     try:
         while not stop.is_set():
@@ -1510,6 +1517,11 @@ async def run_llm_daemon_loop(
                     )
                     app_s = await session.get(AppSettings, 1)
                     audio_enabled = bool(app_s.audio_enabled) if app_s is not None else True
+                    shadow_allowed, active_shadow_trial = await is_shadow_claiming_allowed(
+                        session,
+                        chat_breaker_open=chat_breaker.is_open,
+                        chat_breaker_half_open=chat_breaker.half_open,
+                    )
 
                 job_type_max_priorities: dict[str, int | None] = {}
                 if cluster_gate.allow_any:
@@ -1523,6 +1535,8 @@ async def run_llm_daemon_loop(
                         job_type_max_priorities["refresh_digest_coverage"] = (
                             enrich_gate.max_priority
                         )
+                    if shadow_allowed and active_shadow_trial is not None:
+                        job_type_max_priorities[SHADOW_ENRICH_JOB_TYPE] = None
                 if (
                     audio_enabled
                     and active_transcriber.configured
@@ -1627,6 +1641,13 @@ async def run_llm_daemon_loop(
                             )
                             raise
                         pending_unload_model = None
+                        if (
+                            job.job_type != SHADOW_ENRICH_JOB_TYPE
+                            and loaded_shadow_model is not None
+                        ):
+                            if loaded_shadow_model != dispatch_eff_cfg.chat_model:
+                                await llm_adapter.unload_models([loaded_shadow_model])
+                            loaded_shadow_model = None
                         if job.job_type == "cluster_item":
                             await execute_cluster_job_with_breaker(
                                 session_factory,
@@ -1680,6 +1701,23 @@ async def run_llm_daemon_loop(
                                 job=job,
                                 worker_id=worker_id,
                                 embed_breaker=slot_embed_breaker,
+                                heartbeat_interval=heartbeat_interval_seconds,
+                                lease_seconds=lease_seconds,
+                            )
+                        elif job.job_type == SHADOW_ENRICH_JOB_TYPE:
+                            # Unload prior model once when entering shadow burst (MC-05, ME-14)
+                            if active_shadow_trial is not None:
+                                prev_loaded = loaded_shadow_model or dispatch_eff_cfg.chat_model
+                                if prev_loaded != active_shadow_trial.candidate_model:
+                                    await llm_adapter.unload_models([prev_loaded])
+                                loaded_shadow_model = active_shadow_trial.candidate_model
+                            await execute_shadow_enrich_job_with_breaker(
+                                session_factory,
+                                llm_adapter,
+                                job=job,
+                                worker_id=worker_id,
+                                settings=cfg,
+                                active_prod_model=dispatch_eff_cfg.chat_model,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                             )
@@ -1788,6 +1826,8 @@ async def run_llm_once_slot(
     transcribe_enabled = "transcribe_audio" in allowed_set
     coverage_refresh_enabled = "refresh_digest_coverage" in allowed_set
     cluster_enabled = "cluster_item" in allowed_set
+    shadow_enabled = SHADOW_ENRICH_JOB_TYPE in allowed_set
+    active_shadow_trial_once: Any = None
     gate_reasons: list[str] = []
     gated_types: set[str] = set()
     embed_health_verified = False
@@ -1801,7 +1841,12 @@ async def run_llm_once_slot(
     async def _evaluate_active_filters() -> tuple[
         dict[str, int | None], EnrichmentGateDecision, EnrichmentGateDecision
     ]:
-        nonlocal enrich_enabled, digest_entry_enabled, ground_transcript_enabled, transcribe_enabled
+        nonlocal \
+            enrich_enabled, \
+            digest_entry_enabled, \
+            ground_transcript_enabled, \
+            transcribe_enabled, \
+            active_shadow_trial_once
         async with session_factory() as session:
             c_gate, e_gate = await load_slot_gates(
                 session,
@@ -1812,6 +1857,11 @@ async def run_llm_once_slot(
             )
             app_s = await session.get(AppSettings, 1)
             audio_enabled = bool(app_s.audio_enabled) if app_s is not None else True
+            shadow_ok, active_shadow_trial_once = await is_shadow_claiming_allowed(
+                session,
+                chat_breaker_open=chat_breaker.is_open,
+                chat_breaker_half_open=chat_breaker.half_open,
+            )
         filters: dict[str, int | None] = {}
         if cluster_enabled:
             if c_gate.allow_any:
@@ -1863,6 +1913,13 @@ async def run_llm_once_slot(
                 filters["refresh_digest_coverage"] = e_gate.max_priority
             else:
                 _record_gate("refresh_digest_coverage", c_gate.reason or e_gate.reason)
+        if (
+            shadow_enabled
+            and e_gate.allow_any
+            and shadow_ok
+            and active_shadow_trial_once is not None
+        ):
+            filters[SHADOW_ENRICH_JOB_TYPE] = None
         return filters, c_gate, e_gate
 
     async def _maybe_enqueue_cron_recovery(
@@ -1956,6 +2013,7 @@ async def run_llm_once_slot(
                 )
 
             last_seen_llm_config: tuple[str, int] | None = None
+            loaded_shadow_model_once: str | None = None
             while True:
                 if time.monotonic() >= deadline:
                     return LLMSlotOnceResult(
@@ -2066,6 +2124,13 @@ async def run_llm_once_slot(
                             claimed_attempt=job.attempts,
                         )
                         raise
+                    if (
+                        job.job_type != SHADOW_ENRICH_JOB_TYPE
+                        and loaded_shadow_model_once is not None
+                    ):
+                        if loaded_shadow_model_once != dispatch_eff_cfg.chat_model:
+                            await llm_adapter.unload_models([loaded_shadow_model_once])
+                        loaded_shadow_model_once = None
                     if job.job_type == "cluster_item":
                         await execute_cluster_job_with_breaker(
                             session_factory,
@@ -2161,6 +2226,22 @@ async def run_llm_once_slot(
                             worker_id=worker_id,
                             embed_breaker=embed_breaker,
                             counters=counters,
+                            heartbeat_interval=heartbeat_interval_seconds,
+                            lease_seconds=lease_seconds,
+                        )
+                    elif job.job_type == SHADOW_ENRICH_JOB_TYPE:
+                        if active_shadow_trial_once is not None:
+                            prev_loaded = loaded_shadow_model_once or dispatch_eff_cfg.chat_model
+                            if prev_loaded != active_shadow_trial_once.candidate_model:
+                                await llm_adapter.unload_models([prev_loaded])
+                            loaded_shadow_model_once = active_shadow_trial_once.candidate_model
+                        await execute_shadow_enrich_job_with_breaker(
+                            session_factory,
+                            llm_adapter,
+                            job=job,
+                            worker_id=worker_id,
+                            settings=cfg,
+                            active_prod_model=dispatch_eff_cfg.chat_model,
                             heartbeat_interval=heartbeat_interval_seconds,
                             lease_seconds=lease_seconds,
                         )

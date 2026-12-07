@@ -9,7 +9,7 @@ export type ConnectionState =
   | "sync_error"
   | "auth_revoked";
 
-export type AppView = "reader" | "feeds" | "health" | "settings";
+export type AppView = "reader" | "compare" | "feeds" | "health" | "settings";
 
 export type StateFilter = "unread" | "starred" | "all" | "expired";
 export type ScopeReadFilter = "all" | "unread" | "starred";

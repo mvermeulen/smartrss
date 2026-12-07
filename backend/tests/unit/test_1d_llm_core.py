@@ -65,6 +65,7 @@ def test_1d_t01_static_s2_httpx_boundary_guard() -> None:
     allowed = {
         (src_root / "security" / "safe_http.py").resolve(),
         (src_root / "llm" / "adapter.py").resolve(),
+        (src_root / "llm" / "hhem_client.py").resolve(),
         transcriber_path,
     }
     pattern = re.compile(

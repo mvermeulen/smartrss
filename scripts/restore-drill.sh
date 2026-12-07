@@ -47,6 +47,8 @@ DRILL_TABLES=(
   interest_profiles
   prompt_configs
   llm_config_audit
+  model_ab_trials
+  model_comparison_votes
   sync_changes
 )
 

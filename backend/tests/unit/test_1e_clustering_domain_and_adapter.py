@@ -99,10 +99,15 @@ def test_1e_t01_embed_config_validation_and_secret_redaction() -> None:
 
 def test_1e_t01_static_j08_enriched_statuses_guard() -> None:
     """J-08 static guard: forbid bare ItemEnrichment.status == 'completed' outside allow-list."""
-    # Allowed files: enrich_item.py (primary lookup & fresh-completed skip check)
+    # Allowed files: enrich_item.py (primary lookup & fresh-completed skip check),
+    # clustering.py (status rank), and 1l model-eval modules (which intentionally
+    # exclude 'inherited' exact-URL duplicates from bake-offs and blind A/B pairs).
     allow_listed_files = {
         SRC_DIR / "worker" / "stages" / "enrich_item.py",
         SRC_DIR / "domain" / "clustering.py",  # status rank ordering
+        SRC_DIR / "llm" / "bakeoff_runner.py",
+        SRC_DIR / "worker" / "stages" / "shadow_enrich_item.py",
+        SRC_DIR / "api" / "routes" / "eval.py",
     }
     violations: list[str] = []
     for py_file in sorted(SRC_DIR.rglob("*.py")):

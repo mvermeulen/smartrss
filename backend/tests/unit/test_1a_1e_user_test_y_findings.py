@@ -687,7 +687,8 @@ def test_y09_classify_schema_revisions_ok_behind_ahead() -> None:
     )
 
     heads, known = load_expected_alembic_revisions()
-    assert "0011_milestone_1k_model_settings" in heads
+    assert "0012_milestone_1l_model_eval" in heads
+    assert "0011_milestone_1k_model_settings" in known
     assert "0009_milestone_1h_digests" in known
     assert "0008_milestone_1g_feedback" in known
     assert "0007_milestone_1f_mini_research" in known
