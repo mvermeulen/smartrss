@@ -71,6 +71,10 @@ services:
       AUDIO_CEILING_MAX_DURATION_MINUTES: ${AUDIO_CEILING_MAX_DURATION_MINUTES:-360}
       AUDIO_CEILING_MAX_CACHE_GB: ${AUDIO_CEILING_MAX_CACHE_GB:-100}
       AUDIO_CEILING_MAX_RETENTION_DAYS: ${AUDIO_CEILING_MAX_RETENTION_DAYS:-365}
+      HHEM_BASE_URL: ${HHEM_BASE_URL:-}
+      HHEM_TIMEOUT_SECONDS: ${HHEM_TIMEOUT_SECONDS:-120}
+      EVAL_DAILY_GPU_HOURS_BUDGET: ${EVAL_DAILY_GPU_HOURS_BUDGET:-4.0}
+      EVAL_DEFAULT_JUDGE_MODEL: ${EVAL_DEFAULT_JUDGE_MODEL:-qwen3.5:122b}
     volumes:
       - audio_cache:/var/lib/smartrss/audio:ro
     depends_on:
@@ -142,6 +146,10 @@ services:
       AUDIO_CEILING_MAX_DURATION_MINUTES: ${AUDIO_CEILING_MAX_DURATION_MINUTES:-360}
       AUDIO_CEILING_MAX_CACHE_GB: ${AUDIO_CEILING_MAX_CACHE_GB:-100}
       AUDIO_CEILING_MAX_RETENTION_DAYS: ${AUDIO_CEILING_MAX_RETENTION_DAYS:-365}
+      HHEM_BASE_URL: ${HHEM_BASE_URL:-}
+      HHEM_TIMEOUT_SECONDS: ${HHEM_TIMEOUT_SECONDS:-120}
+      EVAL_DAILY_GPU_HOURS_BUDGET: ${EVAL_DAILY_GPU_HOURS_BUDGET:-4.0}
+      EVAL_DEFAULT_JUDGE_MODEL: ${EVAL_DEFAULT_JUDGE_MODEL:-qwen3.5:122b}
     volumes:
       - audio_cache:/var/lib/smartrss/audio
     depends_on:
@@ -164,6 +172,31 @@ services:
     depends_on:
       api:
         condition: service_healthy
+
+  eval-hhem:
+    image: smartrss-eval-hhem:local
+    build:
+      context: ./eval-hhem
+    profiles:
+      - eval
+    logging: *default-logging
+    environment:
+      HHEM_CACHE_DIR: /var/cache/hhem
+      HHEM_ALLOW_DOWNLOAD: ${HHEM_ALLOW_DOWNLOAD:-0}
+      OMP_NUM_THREADS: ${HHEM_CPU_THREADS:-4}
+    volumes:
+      - hhem_cache:/var/cache/hhem
+    mem_limit: 2g
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8180/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
 
   db-test:
     image: pgvector/pgvector:pg16
@@ -196,3 +229,4 @@ services:
 volumes:
   pgdata:
   audio_cache:
+  hhem_cache:

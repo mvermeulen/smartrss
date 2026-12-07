@@ -8,6 +8,7 @@ export function TopBar({
   connectionState,
   statusDetail,
   pendingOutboxCount,
+  pendingCompareCount = 0,
   searchQuery,
   onSearchQueryChange,
   searchInputRef,
@@ -24,6 +25,7 @@ export function TopBar({
   connectionState: ConnectionState;
   statusDetail: string | null;
   pendingOutboxCount: number;
+  pendingCompareCount?: number;
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -40,6 +42,7 @@ export function TopBar({
 
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: "reader", label: "Reader" },
+    { id: "compare", label: "Compare" },
     { id: "feeds", label: "Feeds & OPML" },
     { id: "health", label: "Health & Metrics" },
     { id: "settings", label: "Settings & Devices" },
@@ -73,6 +76,14 @@ export function TopBar({
               }`}
             >
               {tab.label}
+              {tab.id === "compare" && isOnline && pendingCompareCount > 0 && (
+                <span
+                  data-testid="nav-compare-badge"
+                  className="ml-1.5 inline-flex items-center rounded-full bg-sky-600 px-1.5 py-0.2 text-[10px] font-bold text-white"
+                >
+                  {pendingCompareCount}
+                </span>
+              )}
             </button>
           ))}
         </nav>

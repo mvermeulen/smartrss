@@ -4,6 +4,7 @@ import { ApiHttpError, SmartRSSApiClient } from "./api/client";
 import { PairingScreen } from "./components/auth/PairingScreen";
 import { ConfirmDialog } from "./components/common/ConfirmDialog";
 import { ShortcutsModal } from "./components/common/ShortcutsModal";
+import { CompareView } from "./components/eval/CompareView";
 import { FeedManagerView } from "./components/feeds/FeedManagerView";
 import { SystemHealthView } from "./components/health/SystemHealthView";
 import { AlertStrip } from "./components/layout/AlertStrip";
@@ -117,6 +118,7 @@ export function App() {
 
   const [swUpdateFn, setSwUpdateFn] = useState<(() => void) | null>(null);
   const [schemaUpgradeRequired, setSchemaUpgradeRequired] = useState(false);
+  const [pendingCompareCount, setPendingCompareCount] = useState(0);
 
   const storage = useStoragePersistence();
 
@@ -259,6 +261,29 @@ export function App() {
 
   const isOnline =
     engineSnap.connectionState === "online" || engineSnap.connectionState === "syncing";
+
+  useEffect(() => {
+    if (!isOnline || !apiClient) {
+      setPendingCompareCount(0);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .listEvalTrials()
+      .then((res) => {
+        if (cancelled) return;
+        const count = res.trials
+          .filter((t) => t.status === "active" || t.status === "paused")
+          .reduce((acc, t) => acc + t.pending_pairs_count, 0);
+        setPendingCompareCount(count);
+      })
+      .catch(() => {
+        // Non-fatal: badge stays at 0 if trials endpoint unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, apiClient]);
 
   const feedsById = useMemo(() => {
     const m = new Map<string, SyncFeedDTO>();
@@ -906,6 +931,7 @@ export function App() {
         connectionState={engineSnap.connectionState}
         statusDetail={engineSnap.statusDetail}
         pendingOutboxCount={outboxRows.length}
+        pendingCompareCount={pendingCompareCount}
         searchQuery={searchQuery}
         onSearchQueryChange={setSearchQuery}
         searchInputRef={searchInputRef}
@@ -1056,6 +1082,16 @@ export function App() {
             onTranscriptCached={handleTranscriptCached}
           />
         </div>
+      )}
+
+      {activeView === "compare" && (
+        <CompareView
+          isOnline={isOnline}
+          apiClient={apiClient}
+          isActive={activeView === "compare"}
+          onPendingCountChange={setPendingCompareCount}
+          onSyncAfterOnlineWrite={() => engineRef.current?.triggerSync() ?? Promise.resolve()}
+        />
       )}
 
       {activeView === "feeds" && (

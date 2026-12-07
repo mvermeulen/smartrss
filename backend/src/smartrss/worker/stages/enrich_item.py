@@ -650,6 +650,7 @@ async def _try_lazy_inherit_enrichment(
                     sa.select(ItemEnrichment.id)
                     .where(
                         ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.trial_id.is_(None),
                         ItemEnrichment.status.in_(ENRICHED_STATUSES),
                     )
                     .limit(1)
@@ -1704,6 +1705,7 @@ async def run_enrich_item(
                     sa.select(ItemEnrichment.id)
                     .where(
                         ItemEnrichment.item_id == item_id,
+                        ItemEnrichment.trial_id.is_(None),
                         ItemEnrichment.status.in_(ENRICHED_STATUSES),
                     )
                     .limit(1)

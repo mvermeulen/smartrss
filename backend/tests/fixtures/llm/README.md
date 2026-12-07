@@ -40,3 +40,12 @@
   - `ollama_show_unvetted.json` — `POST /api/show` for unvetted `gemma4:asst` (55 `model_info` GGUF metadata keys retained; huge tokenizer vocab arrays omitted for repo size while preserving all attention & context fields).
 - **llama.cpp discovery**: reuses recorded verbatim `llamacpp_models.json` (`GET /v1/models`, GGUF path `id`, `aliases`, `meta.n_ctx=8192`) and `llamacpp_props.json` (`GET /props`, `default_generation_settings.n_ctx=8192`).
 - **`2604_sample/`** — real 4-model slice from `~/source/2604/{model_meta.json,model_tiers.tsv}` (`qwen3.5:35b-a3b-q8_0`, `qwen3.6:35b`, `qwen3.5:9b`, `llama3.2:3b`) used by `1k-T02` to test `scripts/sync_model_catalog.py` (happy path + mutated error cases).
+
+## Model Evaluation Fixtures (`1l-T03`, `1l-T11`, `T8`)
+
+- **Ollama (`0.40.21`, recorded verbatim on `loveland` — AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S, 2026-12-06)**:
+  - `ollama_ps.json` — verbatim `GET /api/ps` response while `qwen3.5:35b-a3b-q8_0` (`size_vram` 34.35 GiB) is loaded in VRAM.
+  - `ollama_judge_pair.json` — verbatim `POST /api/chat` structured `JudgePairwiseOutput` response from `qwen3.5:122b` (`think: false`, `num_ctx: 8192`, `temperature: 0`).
+- **Opt-in `eval-hhem` CPU container (`smartrss-eval-hhem:local`, `vectara/hallucination_evaluation_model@de9a5e6ba9ba49531a022dba17e35ffeb2a6fad8` / `google/flan-t5-base@7bcac572ce56db69c1ea7c8af255c5d7c9672fc2`, `local_files_only=True`, `trust_remote_code=False`, `read_only: true`, `mem_limit: 2g`, measured 765.6 MiB RSS on `loveland`, 2026-12-06)**:
+  - `hhem_health.json` — verbatim `GET /health` response.
+  - `hhem_score.json` — verbatim `POST /score` response on a 2-pair sample (grounded PostgreSQL 17 summary `0.946764`, hallucinated GraphQL/dropped-Linux summary `0.006084`).

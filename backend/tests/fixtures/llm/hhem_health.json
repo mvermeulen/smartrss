@@ -1,0 +1,1 @@
+{"status":"ok","model_id":"vectara/hallucination_evaluation_model","model_revision":"de9a5e6ba9ba49531a022dba17e35ffeb2a6fad8","foundation_id":"google/flan-t5-base","foundation_revision":"7bcac572ce56db69c1ea7c8af255c5d7c9672fc2","device":"cpu"}

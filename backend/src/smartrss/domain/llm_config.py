@@ -128,6 +128,53 @@ def detect_gpu_budget_gib(
     return None, "unconfigured"
 
 
+def detect_sysfs_vram_plus_gtt_used_gib(
+    *,
+    sysfs_root: Path | None = None,
+) -> float | None:
+    """Read current VRAM + GTT used (GiB) on the largest single AMD DRM card (1l ME-18).
+
+    Selects the card with the largest `mem_info_vram_total` (matching `detect_gpu_budget_gib`)
+    and sums `mem_info_vram_used` + optional `mem_info_gtt_used` so small-carve-out APUs
+    spilling into GTT are measured alongside dedicated VRAM.
+    """
+    root = DEFAULT_SYSFS_DRM_ROOT if sysfs_root is None else sysfs_root
+    best_device_dir: Path | None = None
+    max_total_bytes = 0
+    try:
+        if not root.is_dir():
+            return None
+        for path in sorted(root.glob("card*/device/mem_info_vram_total")):
+            try:
+                val = int(path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                continue
+            if val > max_total_bytes:
+                max_total_bytes = val
+                best_device_dir = path.parent
+    except OSError:
+        return None
+
+    if best_device_dir is None:
+        return None
+
+    vram_used_path = best_device_dir / "mem_info_vram_used"
+    try:
+        vram_used = int(vram_used_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+    gtt_used = 0
+    gtt_used_path = best_device_dir / "mem_info_gtt_used"
+    try:
+        if gtt_used_path.is_file():
+            gtt_used = max(0, int(gtt_used_path.read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        gtt_used = 0
+
+    return round(max(0, vram_used + gtt_used) / float(2**30), 3)
+
+
 def resolve_effective_llm_config(
     app_settings: Any | None,
     env_settings: Settings,

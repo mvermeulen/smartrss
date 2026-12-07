@@ -30,6 +30,7 @@ from smartrss.db.models import (
     ItemTag,
     ItemTranscript,
     Job,
+    ModelAbTrial,
     PipelineRun,
     ResearchSource,
     StageMetric,
@@ -73,7 +74,7 @@ async def cmd_reset_and_seed(args: argparse.Namespace) -> dict[str, Any]:
             async with engine.begin() as conn:
                 await conn.execute(
                     sa.text(
-                        "TRUNCATE TABLE llm_config_audit, stage_metrics, jobs, pipeline_runs, sync_mutations, "
+                        "TRUNCATE TABLE model_comparison_votes, model_ab_trials, llm_config_audit, stage_metrics, jobs, pipeline_runs, sync_mutations, "
                         "feedback_events, research_sources, item_transcripts, audio_assets, "
                         "item_embeddings, cluster_exclusions, "
                         "item_enrichments, item_tags, tags, items, clusters, feeds, categories, "
@@ -1305,6 +1306,86 @@ async def cmd_complete_transcription(args: argparse.Namespace) -> dict[str, Any]
         await engine.dispose()
 
 
+async def cmd_seed_ab_trial(_args: argparse.Namespace) -> dict[str, Any]:
+    """Seed an active blind A/B trial + shadow enrichment pair on the first enriched item (1l-T15)."""
+    import secrets
+
+    db_url = get_db_url()
+    ensure_migrated(db_url)
+    engine = build_engine(db_url, strict_sync_guard=True)
+    factory = build_sessionmaker(engine, strict_sync_guard=True)
+    try:
+        async with factory() as session:
+            row = (
+                await session.execute(
+                    sa.select(Item, ItemEnrichment)
+                    .join(
+                        ItemEnrichment,
+                        sa.and_(
+                            ItemEnrichment.item_id == Item.id,
+                            ItemEnrichment.is_current.is_(True),
+                            ItemEnrichment.trial_id.is_(None),
+                        ),
+                    )
+                    .where(ItemEnrichment.status == "completed")
+                    .order_by(Item.fetched_at.desc())
+                    .limit(1)
+                )
+            ).first()
+            if row is None:
+                raise RuntimeError("No enriched item found to seed blind A/B pair")
+            item, baseline = row
+            now = datetime.now(UTC)
+            trial = ModelAbTrial(
+                id=uuid.uuid4(),
+                name="qwen3.5 vs qwen4 E2E",
+                status="active",
+                baseline_model="qwen3.5:35b-a3b-q8_0",
+                baseline_num_ctx=8192,
+                candidate_model="qwen4:35b-a3b",
+                candidate_num_ctx=8192,
+                daily_shadow_quota=10,
+                queue_pause_threshold=20,
+                order_salt=secrets.token_hex(32),
+                notes="E2E seeded trial",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(trial)
+            await session.flush()
+            # Normalize baseline model_name/num_ctx to match trial baseline
+            with bypass_sync_guard():
+                baseline.model_name = "qwen3.5:35b-a3b-q8_0"
+                baseline.num_ctx = 8192
+                await session.flush()
+                shadow = ItemEnrichment(
+                    id=uuid.uuid4(),
+                    item_id=item.id,
+                    is_current=False,
+                    status="completed",
+                    prompt_config_id=baseline.prompt_config_id,
+                    user_prompt_config_id=baseline.user_prompt_config_id,
+                    interest_profile_version=baseline.interest_profile_version,
+                    model_name="qwen4:35b-a3b",
+                    num_ctx=8192,
+                    tldr="Candidate model TL;DR for E2E blind comparison.",
+                    takeaways=["Candidate insight one.", "Candidate insight two."],
+                    depth_type=baseline.depth_type or "deep-dive",
+                    relevance_tier=5,
+                    relevance_rationale="Candidate rationale highlighting technical depth.",
+                    feed_instructions_hash=baseline.feed_instructions_hash,
+                    trial_id=trial.id,
+                    baseline_enrichment_id=baseline.id,
+                    created_at=now,
+                )
+                session.add(shadow)
+                await session.commit()
+            return {"trial_id": str(trial.id), "item_id": str(item.id)}
+    finally:
+        await engine.dispose()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E backend helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1344,6 +1425,7 @@ def main() -> int:
     p_tr = sub.add_parser("complete-transcription")
     p_tr.add_argument("item_id")
 
+    sub.add_parser("seed-ab-trial")
     sub.add_parser("query-state")
 
     args = parser.parse_args()
@@ -1355,6 +1437,7 @@ def main() -> int:
         "bump-interest-profile": cmd_bump_interest_profile,
         "complete-entry-dig-deeper": cmd_complete_entry_dig_deeper,
         "complete-transcription": cmd_complete_transcription,
+        "seed-ab-trial": cmd_seed_ab_trial,
         "query-state": cmd_query_state,
     }
     res = asyncio.run(handlers[args.cmd](args))

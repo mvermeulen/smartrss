@@ -12,6 +12,7 @@ Record significant architectural and design choices here as numbered files (`000
 - [0005: Phase 1 Client Origin, Frontend Stack & Offline Shell](0005-phase1-client-origin-and-offline-shell.md) — Accepted
 - [0006: LAN Security, SSRF Prevention & Untrusted Content Isolation](0006-lan-security-ssrf-and-content-isolation.md) — Accepted
 - [0007: Host-Native Transcriber Boundary, Isolated Audio Decoding & Rebuildable Audio Cache](0007-host-native-transcriber-and-audio-cache-boundary.md) — Accepted
+- [0008: Opt-In CPU Evaluation Classifier Container Profile (`eval-hhem`)](0008-opt-in-eval-classifier-profile.md) — Accepted
 
 ## Template
 ```markdown

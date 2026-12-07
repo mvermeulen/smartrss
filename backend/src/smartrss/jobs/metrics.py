@@ -314,6 +314,7 @@ async def query_metrics_summary(
             COUNT(*) FILTER (WHERE parse_retries > 0)::int AS retried_enrichments
         FROM item_enrichments
         WHERE created_at >= :since
+          AND trial_id IS NULL
           AND model_name IS NOT NULL
         GROUP BY model_name, prompt_config_id, user_prompt_config_id
         """

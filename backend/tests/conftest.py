@@ -89,7 +89,8 @@ async def _clean_db_for_integration(
         async with engine.begin() as conn:
             await conn.execute(
                 sa.text(
-                    "TRUNCATE TABLE llm_config_audit, stage_metrics, jobs, pipeline_runs, "
+                    "TRUNCATE TABLE model_comparison_votes, model_ab_trials, llm_config_audit, "
+                    "stage_metrics, jobs, pipeline_runs, "
                     "sync_mutations, "
                     "feedback_events, research_sources, item_embeddings, cluster_exclusions, "
                     "item_enrichments, item_tags, tags, item_transcripts, audio_assets, "

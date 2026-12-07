@@ -25,6 +25,9 @@ from smartrss.api.routes import (
     sync,
     system,
 )
+from smartrss.api.routes import (
+    eval as eval_routes,
+)
 from smartrss.api.routes import settings as settings_routes
 from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.config import Settings, get_settings
@@ -142,6 +145,7 @@ def create_app(
     app.include_router(items.router)
     app.include_router(settings_routes.router)
     app.include_router(llm.router)
+    app.include_router(eval_routes.router)
     app.include_router(interest_profile.router)
     app.include_router(prompts.router)
     app.include_router(sync.router)
