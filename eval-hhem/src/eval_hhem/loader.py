@@ -1,15 +1,10 @@
-"""Pinned HHEM-2.1-open weight downloader, direct T5 loader (trust_remote_code=False), and scorer."""
+"""Pinned HHEM-2.1-open weight downloader, direct T5 loader (trust_remote_code=False) & scorer."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-
-import torch
-from huggingface_hub import hf_hub_download, snapshot_download
-from safetensors.torch import load_file
-from transformers import AutoTokenizer, T5Config, T5ForTokenClassification
 
 HHEM_MODEL_ID = "vectara/hallucination_evaluation_model"
 HHEM_MODEL_REVISION = "de9a5e6ba9ba49531a022dba17e35ffeb2a6fad8"
@@ -37,8 +32,36 @@ _HHEM_ALLOW_PATTERNS = [
 ]
 
 
+def remap_hhem_state_dict(raw_state: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip leading 't5.' wrapper prefix and populate tied T5 embedding weights (ADR 0008)."""
+    stripped_state: dict[str, Any] = {}
+    for key, tensor in raw_state.items():
+        clean_key = key[3:] if key.startswith("t5.") else key
+        stripped_state[clean_key] = tensor
+
+    # T5ForTokenClassification ties transformer.shared.weight and
+    # transformer.encoder.embed_tokens.weight; safetensors omits duplicate tied tensors.
+    if (
+        "transformer.shared.weight" in stripped_state
+        and "transformer.encoder.embed_tokens.weight" not in stripped_state
+    ):
+        stripped_state["transformer.encoder.embed_tokens.weight"] = stripped_state[
+            "transformer.shared.weight"
+        ]
+    elif (
+        "transformer.encoder.embed_tokens.weight" in stripped_state
+        and "transformer.shared.weight" not in stripped_state
+    ):
+        stripped_state["transformer.shared.weight"] = stripped_state[
+            "transformer.encoder.embed_tokens.weight"
+        ]
+    return stripped_state
+
+
 def download_weights(cache_dir: Path) -> tuple[Path, Path]:
     """Download pinned foundation tokenizer/config and HHEM safetensors into cache_dir."""
+    from huggingface_hub import snapshot_download
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     foundation_path = Path(
         snapshot_download(
@@ -63,8 +86,12 @@ def load_hhem_model(
     cache_dir: Path,
     *,
     allow_download: bool = False,
-) -> tuple[T5ForTokenClassification, Any]:
-    """Load pinned HHEM-2.1-open directly into T5ForTokenClassification (trust_remote_code=False)."""
+) -> tuple[Any, Any]:
+    """Load pinned HHEM-2.1-open into T5ForTokenClassification (trust_remote_code=False)."""
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer, T5Config, T5ForTokenClassification
+
     if allow_download:
         download_weights(cache_dir)
 
@@ -95,27 +122,7 @@ def load_hhem_model(
 
     model = T5ForTokenClassification(config)
     raw_state = load_file(weights_path, device="cpu")
-    stripped_state: dict[str, torch.Tensor] = {}
-    for key, tensor in raw_state.items():
-        clean_key = key[3:] if key.startswith("t5.") else key
-        stripped_state[clean_key] = tensor
-
-    # T5ForTokenClassification ties transformer.shared.weight and transformer.encoder.embed_tokens.weight;
-    # safetensors omits duplicate tied tensors, so populate the tied key explicitly before strict load.
-    if (
-        "transformer.shared.weight" in stripped_state
-        and "transformer.encoder.embed_tokens.weight" not in stripped_state
-    ):
-        stripped_state["transformer.encoder.embed_tokens.weight"] = stripped_state[
-            "transformer.shared.weight"
-        ]
-    elif (
-        "transformer.encoder.embed_tokens.weight" in stripped_state
-        and "transformer.shared.weight" not in stripped_state
-    ):
-        stripped_state["transformer.shared.weight"] = stripped_state[
-            "transformer.encoder.embed_tokens.weight"
-        ]
+    stripped_state = remap_hhem_state_dict(raw_state)
 
     model.load_state_dict(stripped_state, strict=True)
     model.eval()
@@ -123,14 +130,16 @@ def load_hhem_model(
 
 
 def score_pairs(
-    model: T5ForTokenClassification,
+    model: Any,
     tokenizer: Any,
     pairs: Sequence[tuple[str, str]],
     *,
     max_length: int = HHEM_MAX_TOKEN_LENGTH,
     batch_size: int = HHEM_MICRO_BATCH_SIZE,
 ) -> list[float]:
-    """Score (premise, hypothesis) pairs in bounded micro-batches on CPU with explicit truncation."""
+    """Score (premise, hypothesis) pairs in bounded CPU micro-batches with explicit truncation."""
+    import torch
+
     if not pairs:
         return []
 

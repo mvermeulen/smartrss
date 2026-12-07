@@ -195,6 +195,46 @@ def _raise_config_error(exc: Exception) -> NoReturn:
     raise exc
 
 
+def _parity_columns_match_trial(
+    *,
+    base_is_current: bool,
+    base_trial_id: uuid.UUID | None,
+    base_status: str,
+    base_model_name: str | None,
+    base_num_ctx: int | None,
+    base_prompt_config_id: uuid.UUID | None,
+    base_user_prompt_config_id: uuid.UUID | None,
+    base_interest_profile_version: int | None,
+    base_feed_instructions_hash: str | None,
+    shadow_prompt_config_id: uuid.UUID | None,
+    shadow_user_prompt_config_id: uuid.UUID | None,
+    shadow_interest_profile_version: int | None,
+    shadow_feed_instructions_hash: str | None,
+    trial: ModelAbTrial,
+    env_num_ctx: int,
+    catalog: Any,
+) -> bool:
+    """Scalar-column parity check avoiding full ORM hydration of large text/JSONB columns."""
+    if (
+        not base_is_current
+        or base_trial_id is not None
+        or base_status != "completed"
+        or not base_model_name
+    ):
+        return False
+    base_canon = canonical_model_name(base_model_name, catalog=catalog)
+    eff_base_ctx = base_num_ctx if base_num_ctx is not None else env_num_ctx
+    if base_canon != trial.baseline_model or eff_base_ctx != trial.baseline_num_ctx:
+        return False
+    if base_prompt_config_id != shadow_prompt_config_id:
+        return False
+    if base_user_prompt_config_id != shadow_user_prompt_config_id:
+        return False
+    if base_interest_profile_version != shadow_interest_profile_version:
+        return False
+    return base_feed_instructions_hash == shadow_feed_instructions_hash
+
+
 def _pair_matches_trial_parity(
     *,
     baseline: ItemEnrichment,
@@ -204,19 +244,24 @@ def _pair_matches_trial_parity(
     catalog: Any,
 ) -> bool:
     """Verify baseline is current, matches trial baseline, and has NULL-safe parity with shadow."""
-    if not baseline.is_current or baseline.trial_id is not None or baseline.status != "completed":
-        return False
-    base_canon = canonical_model_name(baseline.model_name, catalog=catalog)
-    eff_base_ctx = baseline.num_ctx if baseline.num_ctx is not None else env_num_ctx
-    if base_canon != trial.baseline_model or eff_base_ctx != trial.baseline_num_ctx:
-        return False
-    if baseline.prompt_config_id != shadow.prompt_config_id:
-        return False
-    if baseline.user_prompt_config_id != shadow.user_prompt_config_id:
-        return False
-    if baseline.interest_profile_version != shadow.interest_profile_version:
-        return False
-    return baseline.feed_instructions_hash == shadow.feed_instructions_hash
+    return _parity_columns_match_trial(
+        base_is_current=bool(baseline.is_current),
+        base_trial_id=baseline.trial_id,
+        base_status=baseline.status,
+        base_model_name=baseline.model_name,
+        base_num_ctx=baseline.num_ctx,
+        base_prompt_config_id=baseline.prompt_config_id,
+        base_user_prompt_config_id=baseline.user_prompt_config_id,
+        base_interest_profile_version=baseline.interest_profile_version,
+        base_feed_instructions_hash=baseline.feed_instructions_hash,
+        shadow_prompt_config_id=shadow.prompt_config_id,
+        shadow_user_prompt_config_id=shadow.user_prompt_config_id,
+        shadow_interest_profile_version=shadow.interest_profile_version,
+        shadow_feed_instructions_hash=shadow.feed_instructions_hash,
+        trial=trial,
+        env_num_ctx=env_num_ctx,
+        catalog=catalog,
+    )
 
 
 def _enrichment_to_blind_panel(enr: ItemEnrichment) -> BlindPanelDTO:
@@ -315,7 +360,12 @@ async def _count_trial_pair_stats(
     env_num_ctx: int,
     catalog: Any,
 ) -> tuple[int, int, int]:
-    """Return (shadow_completed_count, pending_pairs_count, stale_pairs_count)."""
+    """Return (shadow_completed_count, pending_pairs_count, stale_pairs_count) using scalar columns.
+
+    EV-09: Only selects lightweight parity columns (no tldr/takeaways/extracted_text) and counts
+    stale pairs strictly among unvoted pairs so validly voted pairs whose baseline is later
+    re-enriched do not inflate stale_pairs_count.
+    """
     base_alias = sa.orm.aliased(ItemEnrichment)
     voted_subq = sa.exists(
         sa.select(sa.literal(1))
@@ -326,35 +376,65 @@ async def _count_trial_pair_stats(
         )
     )
     rows = (
-        await session.execute(
-            sa.select(
-                ItemEnrichment,
-                base_alias,
-                voted_subq.label("is_voted"),
-            )
-            .join(base_alias, base_alias.id == ItemEnrichment.baseline_enrichment_id)
-            .where(
-                ItemEnrichment.trial_id == trial.id,
-                ItemEnrichment.status == "completed",
+        (
+            await session.execute(
+                sa.select(
+                    voted_subq.label("is_voted"),
+                    base_alias.is_current.label("b_is_current"),
+                    base_alias.trial_id.label("b_trial_id"),
+                    base_alias.status.label("b_status"),
+                    base_alias.model_name.label("b_model_name"),
+                    base_alias.num_ctx.label("b_num_ctx"),
+                    base_alias.prompt_config_id.label("b_prompt_id"),
+                    base_alias.user_prompt_config_id.label("b_user_prompt_id"),
+                    base_alias.interest_profile_version.label("b_profile_ver"),
+                    base_alias.feed_instructions_hash.label("b_feed_hash"),
+                    ItemEnrichment.prompt_config_id.label("s_prompt_id"),
+                    ItemEnrichment.user_prompt_config_id.label("s_user_prompt_id"),
+                    ItemEnrichment.interest_profile_version.label("s_profile_ver"),
+                    ItemEnrichment.feed_instructions_hash.label("s_feed_hash"),
+                )
+                .select_from(ItemEnrichment)
+                .join(base_alias, base_alias.id == ItemEnrichment.baseline_enrichment_id)
+                .where(
+                    ItemEnrichment.trial_id == trial.id,
+                    ItemEnrichment.status == "completed",
+                )
             )
         )
-    ).all()
+        .mappings()
+        .all()
+    )
 
     shadow_completed = len(rows)
     pending = 0
     stale = 0
-    for shadow, baseline, is_voted in rows:
-        is_valid = _pair_matches_trial_parity(
-            baseline=baseline,
-            shadow=shadow,
+    for row in rows:
+        is_voted = bool(row["is_voted"])
+        if is_voted:
+            continue
+        is_valid = _parity_columns_match_trial(
+            base_is_current=bool(row["b_is_current"]),
+            base_trial_id=row["b_trial_id"],
+            base_status=row["b_status"],
+            base_model_name=row["b_model_name"],
+            base_num_ctx=row["b_num_ctx"],
+            base_prompt_config_id=row["b_prompt_id"],
+            base_user_prompt_config_id=row["b_user_prompt_id"],
+            base_interest_profile_version=row["b_profile_ver"],
+            base_feed_instructions_hash=row["b_feed_hash"],
+            shadow_prompt_config_id=row["s_prompt_id"],
+            shadow_user_prompt_config_id=row["s_user_prompt_id"],
+            shadow_interest_profile_version=row["s_profile_ver"],
+            shadow_feed_instructions_hash=row["s_feed_hash"],
             trial=trial,
             env_num_ctx=env_num_ctx,
             catalog=catalog,
         )
-        if not is_valid:
-            stale += 1
-        elif not is_voted:
+        if is_valid:
             pending += 1
+        else:
+            stale += 1
     return shadow_completed, pending, stale
 
 
@@ -684,7 +764,9 @@ async def patch_trial(
                 server_n_ctx=server_n_ctx if isinstance(server_n_ctx, int) else None,
             )
             eff_canon = canonical_model_name(eff.chat_model, catalog=catalog)
-            if (eff_canon, eff.num_ctx) != (trial.baseline_model, trial.baseline_num_ctx):
+            base_model = trial.baseline_model
+            base_ctx = trial.baseline_num_ctx
+            if (eff_canon, eff.num_ctx) != (base_model, base_ctx):
                 await session.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -692,8 +774,7 @@ async def patch_trial(
                         "code": "baseline_mismatch",
                         "message": (
                             f"Cannot resume trial: active model is '{eff_canon}' @ {eff.num_ctx}, "
-                            f"but trial baseline is '{trial.baseline_model}' @ "
-                            f"{trial.baseline_num_ctx}"
+                            f"but trial baseline is '{base_model}' @ {base_ctx}"
                         ),
                     },
                 )
@@ -757,6 +838,8 @@ async def get_next_blind_pair(
     summary = compute_ab_trial_summary(votes)
     unread_summary = compute_ab_trial_summary([v for v in votes if not v.item_was_read])
 
+    # EV-09: Select only IDs + lightweight parity columns with bounded LIMIT, then hydrate ONLY
+    # the single chosen (shadow, baseline, item, feed) pair (never loading extracted_text for all).
     base_alias = sa.orm.aliased(ItemEnrichment)
     voted_subq = sa.exists(
         sa.select(sa.literal(1))
@@ -766,40 +849,76 @@ async def get_next_blind_pair(
             ModelComparisonVote.item_id == ItemEnrichment.item_id,
         )
     )
-    rows = (
-        await session.execute(
-            sa.select(ItemEnrichment, base_alias, Item, Feed)
-            .join(base_alias, base_alias.id == ItemEnrichment.baseline_enrichment_id)
-            .join(Item, Item.id == ItemEnrichment.item_id)
-            .join(Feed, Feed.id == Item.feed_id)
-            .where(
-                ItemEnrichment.trial_id == trial.id,
-                ItemEnrichment.status == "completed",
-                sa.not_(voted_subq),
-            )
-            .order_by(
-                sa.case((Item.state == "unread", 0), else_=1).asc(),
-                ItemEnrichment.created_at.desc(),
-                Item.id.desc(),
+    light_rows = (
+        (
+            await session.execute(
+                sa.select(
+                    ItemEnrichment.id.label("shadow_id"),
+                    base_alias.id.label("base_id"),
+                    Item.id.label("item_id"),
+                    base_alias.is_current.label("b_is_current"),
+                    base_alias.trial_id.label("b_trial_id"),
+                    base_alias.status.label("b_status"),
+                    base_alias.model_name.label("b_model_name"),
+                    base_alias.num_ctx.label("b_num_ctx"),
+                    base_alias.prompt_config_id.label("b_prompt_id"),
+                    base_alias.user_prompt_config_id.label("b_user_prompt_id"),
+                    base_alias.interest_profile_version.label("b_profile_ver"),
+                    base_alias.feed_instructions_hash.label("b_feed_hash"),
+                    ItemEnrichment.prompt_config_id.label("s_prompt_id"),
+                    ItemEnrichment.user_prompt_config_id.label("s_user_prompt_id"),
+                    ItemEnrichment.interest_profile_version.label("s_profile_ver"),
+                    ItemEnrichment.feed_instructions_hash.label("s_feed_hash"),
+                )
+                .select_from(ItemEnrichment)
+                .join(base_alias, base_alias.id == ItemEnrichment.baseline_enrichment_id)
+                .join(Item, Item.id == ItemEnrichment.item_id)
+                .where(
+                    ItemEnrichment.trial_id == trial.id,
+                    ItemEnrichment.status == "completed",
+                    sa.not_(voted_subq),
+                )
+                .order_by(
+                    sa.case((Item.state == "unread", 0), else_=1).asc(),
+                    ItemEnrichment.created_at.desc(),
+                    Item.id.desc(),
+                )
+                .limit(500)
             )
         )
-    ).all()
+        .mappings()
+        .all()
+    )
 
-    eligible_rows: list[tuple[ItemEnrichment, ItemEnrichment, Item, Feed]] = []
+    first_ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID] | None = None
+    pending_count = 0
     stale_count = 0
-    for shadow, baseline, item, feed in rows:
-        if _pair_matches_trial_parity(
-            baseline=baseline,
-            shadow=shadow,
+    for r in light_rows:
+        if _parity_columns_match_trial(
+            base_is_current=bool(r["b_is_current"]),
+            base_trial_id=r["b_trial_id"],
+            base_status=r["b_status"],
+            base_model_name=r["b_model_name"],
+            base_num_ctx=r["b_num_ctx"],
+            base_prompt_config_id=r["b_prompt_id"],
+            base_user_prompt_config_id=r["b_user_prompt_id"],
+            base_interest_profile_version=r["b_profile_ver"],
+            base_feed_instructions_hash=r["b_feed_hash"],
+            shadow_prompt_config_id=r["s_prompt_id"],
+            shadow_user_prompt_config_id=r["s_user_prompt_id"],
+            shadow_interest_profile_version=r["s_profile_ver"],
+            shadow_feed_instructions_hash=r["s_feed_hash"],
             trial=trial,
             env_num_ctx=env_settings.llm_num_ctx,
             catalog=catalog,
         ):
-            eligible_rows.append((shadow, baseline, item, feed))
+            pending_count += 1
+            if first_ids is None:
+                first_ids = (r["shadow_id"], r["base_id"], r["item_id"])
         else:
             stale_count += 1
 
-    if not eligible_rows:
+    if first_ids is None:
         return NextBlindPairResponse(
             pair=None,
             pending_pairs_count=0,
@@ -808,7 +927,18 @@ async def get_next_blind_pair(
             unread_only_summary=unread_summary,
         )
 
-    shadow, baseline, item, feed = eligible_rows[0]
+    shadow_id, baseline_id, item_id = first_ids
+    hydrated = (
+        await session.execute(
+            sa.select(ItemEnrichment, base_alias, Item, Feed)
+            .select_from(ItemEnrichment)
+            .join(base_alias, base_alias.id == baseline_id)
+            .join(Item, Item.id == item_id)
+            .join(Feed, Feed.id == Item.feed_id)
+            .where(ItemEnrichment.id == shadow_id)
+        )
+    ).one()
+    shadow, baseline, item, feed = hydrated
     order = compute_blind_order(trial.order_salt, item.id)
     pair_token = compute_pair_token(
         trial.order_salt,
@@ -838,7 +968,7 @@ async def get_next_blind_pair(
             panel_a=panel_a,
             panel_b=panel_b,
         ),
-        pending_pairs_count=len(eligible_rows),
+        pending_pairs_count=pending_count,
         stale_pairs_count=stale_count,
         summary=summary,
         unread_only_summary=unread_summary,

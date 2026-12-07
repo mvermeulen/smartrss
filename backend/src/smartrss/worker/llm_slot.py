@@ -1609,6 +1609,9 @@ async def run_llm_daemon_loop(
                         await session.commit()
 
                     if job is None:
+                        if loaded_shadow_model is not None:
+                            await llm_adapter.unload_models([loaded_shadow_model])
+                            loaded_shadow_model = None
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
                         continue
@@ -1757,6 +1760,10 @@ async def run_llm_daemon_loop(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
     finally:
+        if loaded_shadow_model is not None:
+            with contextlib.suppress(Exception):
+                await llm_adapter.unload_models([loaded_shadow_model])
+            loaded_shadow_model = None
         if owns_transcriber:
             await active_transcriber.aclose()
 
@@ -1997,6 +2004,7 @@ async def run_llm_once_slot(
         return count
 
     # Evaluate gates immediately before acquiring LOCK_LLM_SLOT
+    loaded_shadow_model_once: str | None = None
     try:
         init_filters, _, _ = await _evaluate_active_filters()
         if not init_filters:
@@ -2013,7 +2021,6 @@ async def run_llm_once_slot(
                 )
 
             last_seen_llm_config: tuple[str, int] | None = None
-            loaded_shadow_model_once: str | None = None
             while True:
                 if time.monotonic() >= deadline:
                     return LLMSlotOnceResult(
@@ -2279,5 +2286,9 @@ async def run_llm_once_slot(
                     )
                     raise
     finally:
+        if loaded_shadow_model_once is not None:
+            with contextlib.suppress(Exception):
+                await llm_adapter.unload_models([loaded_shadow_model_once])
+            loaded_shadow_model_once = None
         if owns_transcriber:
             await active_transcriber.aclose()

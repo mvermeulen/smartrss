@@ -8,13 +8,10 @@ WORKDIR /build
 RUN pip install --no-cache-dir --upgrade pip hatchling uv
 
 COPY pyproject.toml uv.lock ./
-RUN uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt \
-    && pip install --no-cache-dir --prefix=/install --no-deps \
+RUN uv export --frozen --no-dev --no-emit-project -o requirements.txt \
+    && pip install --no-cache-dir --prefix=/install --no-deps --ignore-installed --require-hashes \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         -r requirements.txt
-# Re-install packages also present in builder's /usr/local (e.g. packaging via hatchling) into /install
-RUN grep -E '^packaging==' requirements.txt > /tmp/overlap.txt \
-    && pip install --no-cache-dir --prefix=/install --no-deps --ignore-installed -r /tmp/overlap.txt
 
 COPY src ./src
 RUN pip install --no-cache-dir --prefix=/install --no-deps --no-build-isolation .

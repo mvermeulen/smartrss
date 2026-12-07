@@ -241,6 +241,7 @@ class JudgeRunner:
         judge_num_ctx: int = DEFAULT_JUDGE_NUM_CTX,
         ab_report: AbTrialReport | None = None,
         ab_extra_pairs: Sequence[JudgePairInput] = (),
+        bakeoff_report_sha256: str | None = None,
         kappa_threshold: float = 0.60,
         min_overlap: int = 30,
         allow_prompt_mismatch: bool = False,
@@ -438,10 +439,11 @@ class JudgeRunner:
                     )
                     pause_logged = True
                     try:
-                        if normalize_ollama_model_tag(active_model) != normalize_ollama_model_tag(
-                            eff_judge_model
-                        ):
-                            await self.llm_adapter.unload_models([active_model])
+                        # EV-04: Unload EVERY running chat model reported by /api/ps before
+                        # loading the judge model (not only active_model).
+                        await self.llm_adapter.unload_all_running_chat_models(
+                            fallback_models=(active_model,),
+                        )
 
                         for idx, pair in enumerate(worklist, start=1):
                             if (
@@ -563,6 +565,7 @@ class JudgeRunner:
             min_overlap=min_overlap,
         )
 
+        eff_bakeoff_sha = bakeoff_report_sha256 or text_sha256(bakeoff_report.model_dump_json())
         return JudgeReport(
             schema_version=JUDGE_SCHEMA_VERSION,
             completed=completed,
@@ -573,6 +576,7 @@ class JudgeRunner:
             rubric_sha256=JUDGE_RUBRIC_SHA256,
             baseline_model=base_run.model_name,
             candidate_model=cand_run.model_name,
+            bakeoff_report_sha256=eff_bakeoff_sha,
             bakeoff_set_summary=bakeoff_summary,
             ab_calibration_set_summary=ab_cal_summary,
             agreement_gate=agreement_gate,

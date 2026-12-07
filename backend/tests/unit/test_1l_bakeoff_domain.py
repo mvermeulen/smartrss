@@ -536,7 +536,10 @@ def _make_bakeoff_report_for_decision(
                     model_revision=HHEM_MODEL_REVISION,
                     scored_items=50,
                     mean_overall_score=hhem_mean,
+                    mean_takeaway_score=hhem_mean,
+                    mean_tldr_score=hhem_mean,
                     below_threshold_item_share=0.10,
+                    below_threshold_claim_share=0.10,
                 )
                 if include_hhem
                 else None

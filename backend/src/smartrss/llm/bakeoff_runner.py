@@ -67,6 +67,7 @@ from smartrss.domain.llm_catalog import (
     load_catalog,
 )
 from smartrss.domain.llm_config import (
+    detect_gpu_budget_gib,
     detect_sysfs_vram_plus_gtt_used_gib,
     resolve_effective_llm_config,
 )
@@ -74,7 +75,12 @@ from smartrss.feedback.service import (
     load_active_feed_instruction_texts,
     load_calibration_candidates,
 )
-from smartrss.llm.adapter import LLMAdapter, LLMCallMetrics
+from smartrss.llm.adapter import (
+    LLMAdapter,
+    LLMCallMetrics,
+    LLMContextLengthError,
+    LLMContextTruncatedError,
+)
 from smartrss.llm.eval_runner import (
     LOCK_POLL_INTERVAL_SECONDS,
     _acquire_llm_slot_with_wait,
@@ -546,6 +552,8 @@ class BakeoffRunner:
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sysfs_root: Path | None = None,
+        sysfs_settle_timeout: float = 10.0,
+        sysfs_settle_poll_interval: float = 0.25,
     ) -> None:
         self.llm_adapter = llm_adapter
         self.settings = settings or get_settings()
@@ -553,6 +561,8 @@ class BakeoffRunner:
         self.session_factory = session_factory
         self.clock = clock
         self.sysfs_root = sysfs_root
+        self.sysfs_settle_timeout = sysfs_settle_timeout
+        self.sysfs_settle_poll_interval = sysfs_settle_poll_interval
 
     async def _load_active_prod_config(
         self,
@@ -576,23 +586,70 @@ class BakeoffRunner:
         )
         return eff.chat_model, eff.num_ctx
 
+    async def _wait_for_sysfs_idle_baseline(
+        self,
+        *,
+        pre_unload_sysfs: float | None,
+        unloaded_chat_model: bool,
+        expected_idle_gib: float | None,
+    ) -> float | None:
+        """Wait for kernel VRAM+GTT reclamation to settle after /api/ps empties (EV-02).
+
+        Ollama removes an unloaded model from /api/ps before the child llama-server
+        process exits and amdgpu finishes freeing VRAM pages (~0.5-2s lag). Waiting
+        for sysfs to drop and stabilize prevents measuring a stale high baseline that
+        would zero out the next model's peak memory delta.
+        """
+        cur = detect_sysfs_vram_plus_gtt_used_gib(sysfs_root=self.sysfs_root)
+        if cur is None:
+            return None
+        if not unloaded_chat_model and (
+            expected_idle_gib is None or cur <= expected_idle_gib + 1.0
+        ):
+            return cur
+
+        deadline = self.clock() + max(0.0, self.sysfs_settle_timeout)
+        prev = cur
+        stable_after_drop = 0
+        while True:
+            dropped = (pre_unload_sysfs is not None and cur <= pre_unload_sysfs - 0.5) or (
+                expected_idle_gib is not None and cur <= expected_idle_gib + 1.0
+            )
+            if dropped:
+                if abs(cur - prev) <= 0.15:
+                    stable_after_drop += 1
+                    if stable_after_drop >= 2:
+                        return cur
+                else:
+                    stable_after_drop = 0
+            if self.clock() >= deadline:
+                return cur if dropped else None
+            prev = cur
+            await asyncio.sleep(max(0.005, self.sysfs_settle_poll_interval))
+            nxt = detect_sysfs_vram_plus_gtt_used_gib(sysfs_root=self.sysfs_root)
+            if nxt is None:
+                return None
+            cur = nxt
+
     async def _sample_peak_memory(
         self,
         model_name: str,
         *,
         sysfs_baseline_gib: float | None,
+        allow_sysfs: bool = True,
         current_peak: float | None,
         current_source: Literal["sysfs_vram_plus_gtt", "ollama_ps", "unavailable"],
     ) -> tuple[float | None, Literal["sysfs_vram_plus_gtt", "ollama_ps", "unavailable"]]:
-        cur_sysfs = detect_sysfs_vram_plus_gtt_used_gib(sysfs_root=self.sysfs_root)
-        if cur_sysfs is not None:
-            measured = (
-                round(max(0.0, cur_sysfs - sysfs_baseline_gib), 3)
-                if sysfs_baseline_gib is not None
-                else cur_sysfs
-            )
-            new_peak = measured if current_peak is None else max(current_peak, measured)
-            return new_peak, "sysfs_vram_plus_gtt"
+        # EV-02: Only report sysfs delta when a clean unloaded baseline was established in
+        # exclusive mode. In cooperative mode (or when clean unload could not be confirmed),
+        # never report raw card totals — use /api/ps or 'unavailable'.
+        if allow_sysfs and sysfs_baseline_gib is not None:
+            cur_sysfs = detect_sysfs_vram_plus_gtt_used_gib(sysfs_root=self.sysfs_root)
+            if cur_sysfs is not None:
+                measured = round(max(0.0, cur_sysfs - sysfs_baseline_gib), 3)
+                if measured >= 0.05:
+                    new_peak = measured if current_peak is None else max(current_peak, measured)
+                    return new_peak, "sysfs_vram_plus_gtt"
 
         ps_gib = await self.llm_adapter.get_running_model_vram_gib(model_name)
         if ps_gib is not None:
@@ -700,13 +757,18 @@ class BakeoffRunner:
                     error=f"{type(exc).__name__}: {exc}"[:500],
                 )
 
-        # Digest case: batch via compute_context_scaled_budgets(eff_num_ctx).digest_batch_size
+        # Digest case: batch via compute_context_scaled_budgets(eff_num_ctx) with production
+        # recursive halving on context overflow (EV-05, matches enrich_digest_entry.py).
         budgets = compute_context_scaled_budgets(
             eff_num_ctx,
             base_max_output_tokens=self.settings.llm_max_output_tokens,
         )
-        batch_size = max(1, budgets.digest_batch_size)
-        expected_ids_all: list[str] = []
+        has_transcript = any(bool(e.transcript_window) for e in case.digest_entries_input)
+        batch_size = max(
+            1,
+            budgets.digest_transcript_batch_size if has_transcript else budgets.digest_batch_size,
+        )
+        expected_ids_all: list[str] = [e.entry_id for e in case.digest_entries_input]
         returned_ids_all: list[str] = []
         digest_tiers: dict[str, int] = {}
         digest_gists: dict[str, str] = {}
@@ -726,8 +788,9 @@ class BakeoffRunner:
                 return acc
             return val if acc is None else acc + val
 
-        for start in range(0, len(case.digest_entries_input), batch_size):
-            chunk = case.digest_entries_input[start : start + batch_size]
+        async def _score_digest_chunk(chunk: Sequence[BakeoffDigestEntryInput]) -> None:
+            nonlocal total_retries, any_truncated, total_lat, total_p_ms, total_g_ms
+            nonlocal total_load_ms, total_p_toks, total_c_toks
             prompt_inputs = [
                 DigestEntryPromptInput(
                     batch_id=e.entry_id,
@@ -739,7 +802,6 @@ class BakeoffRunner:
                 )
                 for e in chunk
             ]
-            expected_ids_all.extend(e.entry_id for e in chunk)
             built = build_digest_entries_prompt(
                 entries=prompt_inputs,
                 digest_title=case.title,
@@ -761,22 +823,12 @@ class BakeoffRunner:
                     estimated_prompt_tokens=built.estimated_prompt_tokens,
                     estimated_system_tokens=built.estimated_system_tokens,
                 )
-                m = digest_res.metrics
-                total_retries += m.parse_retries
-                any_truncated = any_truncated or m.output_truncated
-                total_lat += m.total_latency_ms or max(0, int((self.clock() - bt0) * 1000))
-                total_p_ms = _acc(total_p_ms, m.prompt_eval_ms)
-                total_g_ms = _acc(total_g_ms, m.generation_ms)
-                total_load_ms = _acc(total_load_ms, m.load_duration_ms)
-                total_p_toks += m.prompt_tokens or 0
-                total_c_toks += m.completion_tokens or 0
-                for scored in digest_res.output.entries:
-                    returned_ids_all.append(scored.id)
-                    digest_tiers[scored.id] = scored.tier
-                    digest_gists[scored.id] = scored.gist
-                    generated_texts.append(scored.gist)
-                    generated_texts.append(scored.why)
-            except Exception as exc:  # noqa: BLE001
+            except (LLMContextLengthError, LLMContextTruncatedError) as exc:
+                if len(chunk) >= 2:
+                    mid = len(chunk) // 2
+                    await _score_digest_chunk(chunk[:mid])
+                    await _score_digest_chunk(chunk[mid:])
+                    return
                 err_m: LLMCallMetrics | None = getattr(exc, "metrics", None)
                 total_retries += err_m.parse_retries if err_m is not None else 0
                 any_truncated = any_truncated or (
@@ -788,6 +840,39 @@ class BakeoffRunner:
                     else max(0, int((self.clock() - bt0) * 1000))
                 )
                 batch_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+                return
+            except Exception as exc:  # noqa: BLE001
+                err_m2: LLMCallMetrics | None = getattr(exc, "metrics", None)
+                total_retries += err_m2.parse_retries if err_m2 is not None else 0
+                any_truncated = any_truncated or (
+                    err_m2.output_truncated if err_m2 is not None else False
+                )
+                total_lat += (
+                    err_m2.total_latency_ms
+                    if err_m2 is not None and err_m2.total_latency_ms > 0
+                    else max(0, int((self.clock() - bt0) * 1000))
+                )
+                batch_errors.append(f"{type(exc).__name__}: {exc}"[:300])
+                return
+
+            m = digest_res.metrics
+            total_retries += m.parse_retries
+            any_truncated = any_truncated or m.output_truncated
+            total_lat += m.total_latency_ms or max(0, int((self.clock() - bt0) * 1000))
+            total_p_ms = _acc(total_p_ms, m.prompt_eval_ms)
+            total_g_ms = _acc(total_g_ms, m.generation_ms)
+            total_load_ms = _acc(total_load_ms, m.load_duration_ms)
+            total_p_toks += m.prompt_tokens or 0
+            total_c_toks += m.completion_tokens or 0
+            for scored in digest_res.output.entries:
+                returned_ids_all.append(scored.id)
+                digest_tiers[scored.id] = scored.tier
+                digest_gists[scored.id] = scored.gist
+                generated_texts.append(scored.gist)
+                generated_texts.append(scored.why)
+
+        for start in range(0, len(case.digest_entries_input), batch_size):
+            await _score_digest_chunk(case.digest_entries_input[start : start + batch_size])
 
         id_contract = check_digest_id_contract(expected_ids_all, returned_ids_all)
         if batch_errors:
@@ -969,6 +1054,7 @@ class BakeoffRunner:
                             },
                         )
                         exclusive_pause_logged = True
+                        clean_idle_sysfs_ref: float | None = None
                         try:
                             for model_name in cleaned_models:
                                 if _time_exceeded():
@@ -976,15 +1062,40 @@ class BakeoffRunner:
                                     abort_reason = "max_duration"
                                     break
 
-                                if last_loaded_model is not None and normalize_ollama_model_tag(
-                                    last_loaded_model
-                                ) != normalize_ollama_model_tag(model_name):
-                                    await self.llm_adapter.unload_models([last_loaded_model])
-                                    last_loaded_model = None
-
-                                sysfs_base = detect_sysfs_vram_plus_gtt_used_gib(
+                                # EV-02 / EV-04: Unload EVERY running chat model reported by
+                                # /api/ps, wait until /api/ps confirms empty, AND wait for
+                                # kernel VRAM+GTT reclamation to settle BEFORE reading the
+                                # sysfs baseline, so both baseline and candidate models are
+                                # measured from a clean cold load with accurate deltas.
+                                pre_unload_sysfs = detect_sysfs_vram_plus_gtt_used_gib(
                                     sysfs_root=self.sysfs_root
                                 )
+                                running_before = await self.llm_adapter.list_running_chat_models()
+                                had_loaded_chat = bool(running_before)
+                                fallback_to_unload = [
+                                    m for m in (last_loaded_model, active_model) if m
+                                ]
+                                clean_unloaded = (
+                                    await self.llm_adapter.unload_all_running_chat_models(
+                                        fallback_models=fallback_to_unload,
+                                    )
+                                )
+                                last_loaded_model = None
+                                sysfs_base = (
+                                    await self._wait_for_sysfs_idle_baseline(
+                                        pre_unload_sysfs=pre_unload_sysfs,
+                                        unloaded_chat_model=had_loaded_chat,
+                                        expected_idle_gib=clean_idle_sysfs_ref,
+                                    )
+                                    if clean_unloaded
+                                    else None
+                                )
+                                if sysfs_base is not None:
+                                    clean_idle_sysfs_ref = (
+                                        sysfs_base
+                                        if clean_idle_sysfs_ref is None
+                                        else min(clean_idle_sysfs_ref, sysfs_base)
+                                    )
                                 thinking_mode = _resolve_model_thinking_mode(
                                     model_name,
                                     self.settings,
@@ -1025,6 +1136,7 @@ class BakeoffRunner:
                                         peak_val, peak_src = await self._sample_peak_memory(
                                             model_name,
                                             sysfs_baseline_gib=sysfs_base,
+                                            allow_sysfs=True,
                                             current_peak=peak_val,
                                             current_source=peak_src,
                                         )
@@ -1118,6 +1230,7 @@ class BakeoffRunner:
                                 peak_val, peak_src = await self._sample_peak_memory(
                                     model_name,
                                     sysfs_baseline_gib=None,
+                                    allow_sysfs=False,
                                     current_peak=peak_val,
                                     current_source=peak_src,
                                 )
@@ -1204,6 +1317,10 @@ class BakeoffRunner:
                 agreement_vs_baseline=vs_baseline,
             )
 
+        eff_dataset_sha = dataset_sha256 or text_sha256(dataset.model_dump_json())
+        gpu_budget_gib, gpu_budget_source = detect_gpu_budget_gib(
+            self.settings, sysfs_root=self.sysfs_root
+        )
         provenance = BakeoffProvenance(
             runtime=self.settings.llm_runtime,
             baseline_model=eff_baseline,
@@ -1218,7 +1335,9 @@ class BakeoffRunner:
             user_prompt_sha256=eff_prompts.user_prompt_sha256,
             interest_profile_version=eff_prompts.interest_profile_version,
             interest_profile_sha256=eff_prompts.interest_profile_sha256,
-            dataset_sha256=dataset_sha256,
+            dataset_sha256=eff_dataset_sha,
+            gpu_budget_gib=gpu_budget_gib,
+            gpu_budget_source=gpu_budget_source,
             started_at=started_at,
             finished_at=finished_at,
         )
@@ -1289,18 +1408,21 @@ async def score_bakeoff_report_with_hhem(
         for r_idx, case_kind, spans in claim_plan:
             res = results[r_idx]
             per_claim_chunks = [all_scores[a:b] for a, b in spans]
+            chunk_cnt = max(1, len(chunks_by_id.get(res.item_id, [])))
             if case_kind == "article":
                 has_tldr = bool(res.tldr and res.tldr.strip())
                 tldr_chunks = per_claim_chunks[0] if has_tldr else []
                 tw_chunks = per_claim_chunks[1:] if has_tldr else per_claim_chunks
             else:
-                tldr_chunks = per_claim_chunks[0] if per_claim_chunks else []
-                tw_chunks = per_claim_chunks[1:] if len(per_claim_chunks) > 1 else []
+                # EV-18: All digest entry gists are gated claims; no article TL;DR.
+                tldr_chunks = []
+                tw_chunks = per_claim_chunks
             item_hhem = aggregate_hhem_item_scores(
                 item_id=res.item_id,
                 tldr_chunk_scores=tldr_chunks,
                 takeaway_chunk_scores=tw_chunks,
                 threshold=threshold,
+                chunk_count=chunk_cnt,
             )
             item_scores.append(item_hhem)
             updated_results[r_idx] = res.model_copy(update={"hhem": item_hhem})

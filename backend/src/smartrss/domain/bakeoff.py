@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field
 
 from smartrss.domain.evaluation import EvalResearchSource, _percentile
+from smartrss.domain.llm_catalog import canonical_model_name, select_gpu_tier
 from smartrss.domain.url_canon import canonicalize_url
 
 BAKEOFF_SCHEMA_VERSION = "1l-bakeoff-v1"
@@ -159,13 +160,14 @@ class DigestIdContractResult(BaseModel):
 
 class HhemItemScore(BaseModel):
     item_id: uuid.UUID
-    tldr_score: float = Field(ge=0.0, le=1.0)
+    tldr_score: float | None = Field(default=None, ge=0.0, le=1.0)
     takeaway_scores: list[float] = Field(default_factory=list)
     mean_takeaway_score: float | None = Field(default=None, ge=0.0, le=1.0)
     min_takeaway_score: float | None = Field(default=None, ge=0.0, le=1.0)
     overall_score: float = Field(ge=0.0, le=1.0)
     min_claim_score: float = Field(ge=0.0, le=1.0)
     below_threshold: bool = False
+    chunk_count: int = Field(default=1, ge=1)
 
 
 class HhemModelSummary(BaseModel):
@@ -300,6 +302,8 @@ class BakeoffProvenance(BaseModel):
     interest_profile_version: int | None = None
     interest_profile_sha256: str
     dataset_sha256: str | None = None
+    gpu_budget_gib: float | None = None
+    gpu_budget_source: str | None = None
     started_at: datetime
     finished_at: datetime
 
@@ -328,10 +332,16 @@ class BakeoffModelComparisonRow(BaseModel):
     p95_latency_ms: int | None = None
     p50_gen_tokens_per_sec: float | None = None
     p50_completion_tokens: int | None = None
+    load_time_ms: int | None = None
+    peak_memory_gib: float | None = None
+    peak_memory_source: str = "unavailable"
     within_headroom_budget: bool = False
     headroom_ratio: float | None = None
     hhem_mean_overall: float | None = None
+    hhem_mean_takeaway: float | None = None
+    hhem_mean_tldr: float | None = None
     hhem_below_threshold_share: float | None = None
+    hhem_below_threshold_claim_share: float | None = None
 
 
 class BakeoffComparison(BaseModel):
@@ -487,6 +497,7 @@ class JudgeReport(BaseModel):
     rubric_sha256: str
     baseline_model: str
     candidate_model: str
+    bakeoff_report_sha256: str | None = None
     bakeoff_set_summary: JudgePreferenceSummary
     ab_calibration_set_summary: JudgePreferenceSummary | None = None
     agreement_gate: JudgeAgreementGateResult
@@ -1139,13 +1150,25 @@ def aggregate_hhem_item_scores(
     tldr_chunk_scores: Sequence[float],
     takeaway_chunk_scores: Sequence[Sequence[float]],
     threshold: float = DEFAULT_HHEM_THRESHOLD,
+    chunk_count: int | None = None,
 ) -> HhemItemScore:
-    """Aggregate chunk scores per claim using max-over-chunks (1l-D04)."""
-    tldr_score = round(max(tldr_chunk_scores) if tldr_chunk_scores else 0.0, 4)
+    """Aggregate chunk scores per claim using max-over-chunks (1l-D04, EV-18).
+
+    Per owner decision 2026-12-06 (EV-18), gated item metrics (overall_score,
+    min_claim_score, below_threshold) are computed strictly over takeaway and
+    digest-gist claims (takeaway_chunk_scores). Article TL;DR scores are retained
+    as informational tldr_score and never fail G3.
+    """
+    tldr_score = round(max(tldr_chunk_scores), 4) if tldr_chunk_scores else None
     tk_scores = [round(max(cs) if cs else 0.0, 4) for cs in takeaway_chunk_scores]
-    all_claims = [tldr_score, *tk_scores]
-    overall = round(sum(all_claims) / len(all_claims), 4)
-    min_claim = min(all_claims)
+    inferred_chunks = (
+        chunk_count
+        if chunk_count is not None
+        else max([1, len(tldr_chunk_scores), *(len(cs) for cs in takeaway_chunk_scores)])
+    )
+    gated_claims = tk_scores if tk_scores else ([tldr_score] if tldr_score is not None else [0.0])
+    overall = round(sum(gated_claims) / len(gated_claims), 4)
+    min_claim = min(gated_claims)
     mean_tk = round(sum(tk_scores) / len(tk_scores), 4) if tk_scores else None
     min_tk = min(tk_scores) if tk_scores else None
     return HhemItemScore(
@@ -1157,6 +1180,7 @@ def aggregate_hhem_item_scores(
         overall_score=overall,
         min_claim_score=min_claim,
         below_threshold=min_claim < threshold,
+        chunk_count=max(1, inferred_chunks),
     )
 
 
@@ -1176,23 +1200,22 @@ def summarize_hhem_scores(
         )
     n = len(item_scores)
     overall_vals = sorted(s.overall_score for s in item_scores)
-    tldr_vals = [s.tldr_score for s in item_scores]
+    tldr_vals = [s.tldr_score for s in item_scores if s.tldr_score is not None]
     tk_vals = [sc for s in item_scores for sc in s.takeaway_scores]
-    all_claims = tldr_vals + tk_vals
     p10_idx = max(0, min(n - 1, math.floor(0.10 * (n - 1))))
     below_items = sum(1 for s in item_scores if s.below_threshold)
-    below_claims = sum(1 for sc in all_claims if sc < threshold)
+    below_claims = sum(1 for sc in tk_vals if sc < threshold)
     return HhemModelSummary(
         model_id=model_id,
         model_revision=model_revision,
         threshold=threshold,
         scored_items=n,
         mean_overall_score=round(sum(overall_vals) / n, 4),
-        mean_tldr_score=round(sum(tldr_vals) / n, 4),
+        mean_tldr_score=round(sum(tldr_vals) / len(tldr_vals), 4) if tldr_vals else None,
         p10_overall_score=round(overall_vals[p10_idx], 4),
         mean_takeaway_score=round(sum(tk_vals) / len(tk_vals), 4) if tk_vals else None,
         below_threshold_item_share=round(below_items / n, 4),
-        below_threshold_claim_share=round(below_claims / len(all_claims), 4) if all_claims else 0.0,
+        below_threshold_claim_share=round(below_claims / len(tk_vals), 4) if tk_vals else 0.0,
     )
 
 
@@ -1422,10 +1445,18 @@ def compare_bakeoff_reports(
                 p95_latency_ms=s.p95_latency_ms,
                 p50_gen_tokens_per_sec=s.p50_gen_tokens_per_sec,
                 p50_completion_tokens=s.p50_completion_tokens,
+                load_time_ms=s.load_time_ms,
+                peak_memory_gib=s.peak_memory_gib,
+                peak_memory_source=s.peak_memory_source,
                 within_headroom_budget=s.headroom.within_budget,
                 headroom_ratio=s.headroom.headroom_ratio,
                 hhem_mean_overall=s.hhem.mean_overall_score if s.hhem else None,
+                hhem_mean_takeaway=s.hhem.mean_takeaway_score if s.hhem else None,
+                hhem_mean_tldr=s.hhem.mean_tldr_score if s.hhem else None,
                 hhem_below_threshold_share=s.hhem.below_threshold_item_share if s.hhem else None,
+                hhem_below_threshold_claim_share=(
+                    s.hhem.below_threshold_claim_share if s.hhem else None
+                ),
             )
         )
 
@@ -1452,20 +1483,27 @@ def format_bakeoff_comparison_table(comp: BakeoffComparison) -> str:
     )
     lines.append(
         "| Model | Valid | Digest ID | Inv URL | Exact / ±1 / κw "
-        "| p50/p95 ms | tok/s | Headroom | HHEM mean (<0.5) |"
+        "| p50/p95 ms | tok/s | Load ms | Peak GiB | Headroom | HHEM takeaways (<0.5 claims) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append(
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    )
     for r in comp.rows:
-        hhem_str = (
-            f"{r.hhem_mean_overall:.3f} ({(r.hhem_below_threshold_share or 0.0) * 100:.1f}%)"
-            if r.hhem_mean_overall is not None
-            else "—"
+        tk_val = r.hhem_mean_takeaway if r.hhem_mean_takeaway is not None else r.hhem_mean_overall
+        cl_val = (
+            r.hhem_below_threshold_claim_share
+            if r.hhem_below_threshold_claim_share is not None
+            else (r.hhem_below_threshold_share or 0.0)
         )
+        tldr_note = f" [tldr {r.hhem_mean_tldr:.3f}*]" if r.hhem_mean_tldr is not None else ""
+        hhem_str = f"{tk_val:.3f} ({cl_val * 100:.1f}%){tldr_note}" if tk_val is not None else "—"
         hr = (
             f"{'OK' if r.within_headroom_budget else 'OVER'} ({r.headroom_ratio:.2f}x)"
             if r.headroom_ratio is not None
             else "—"
         )
+        peak_str = f"{r.peak_memory_gib:.2f}" if r.peak_memory_gib is not None else "—"
+        load_str = str(r.load_time_ms) if r.load_time_ms is not None else "—"
         lines.append(
             f"| `{r.model_name}` | {r.schema_valid_rate * 100:.1f}% "
             f"| {r.digest_id_contract_pass_rate * 100:.1f}% "
@@ -1473,7 +1511,7 @@ def format_bakeoff_comparison_table(comp: BakeoffComparison) -> str:
             f"| {r.tier_exact_vs_baseline} / {r.tier_within_one_vs_baseline} "
             f"/ {r.tier_kappa_vs_baseline} "
             f"| {r.p50_latency_ms} / {r.p95_latency_ms} "
-            f"| {r.p50_gen_tokens_per_sec} | {hr} | {hhem_str} |"
+            f"| {r.p50_gen_tokens_per_sec} | {load_str} | {peak_str} | {hr} | {hhem_str} |"
         )
     return "\n".join(lines)
 
@@ -1486,10 +1524,19 @@ def evaluate_promotion_decision(
     bakeoff_report: BakeoffReport,
     ab_report: AbTrialReport | None = None,
     judge_report: JudgeReport | None = None,
+    bakeoff_sha256: str | None = None,
+    allow_no_noise_floor: bool = False,
+    allow_tier_mismatch: bool = False,
     min_decisive_ab_votes: int = DEFAULT_AB_MIN_DECISIVE_VOTES,
     min_decisive_judge_votes: int = DEFAULT_AB_MIN_DECISIVE_VOTES,
 ) -> DecisionEvaluation:
-    """Pure noise-aware §6.4 promotion rule evaluator (FR-EVAL-06, ME-09, ME-10)."""
+    """Pure noise-aware §6.4 promotion rule evaluator (FR-EVAL-06, ME-09, ME-10, EV-01, EV-18)."""
+    # EV-01: Evidence completeness and exact (baseline, candidate, ctx, tier, SHA) binding
+    if not bakeoff_report.completed:
+        raise ValueError(
+            f"Bake-off report is incomplete (completed=False, "
+            f"abort_reason={bakeoff_report.abort_reason!r}); refusing to evaluate decision."
+        )
     if baseline_model not in bakeoff_report.runs:
         raise ValueError(f"Baseline model {baseline_model!r} not found in bakeoff report")
     if candidate_model not in bakeoff_report.runs:
@@ -1497,6 +1544,80 @@ def evaluate_promotion_decision(
 
     base_run = bakeoff_report.runs[baseline_model]
     cand_run = bakeoff_report.runs[candidate_model]
+    if not base_run.is_baseline:
+        raise ValueError(
+            f"Model {baseline_model!r} is not marked is_baseline=True in bake-off report"
+        )
+    if base_run.noise_floor_pass2_summary is None and not allow_no_noise_floor:
+        raise ValueError(
+            f"Baseline run {baseline_model!r} lacks 2-pass noise floor "
+            "(noise_floor_pass2_summary is None); pass --allow-no-noise-floor to override"
+        )
+
+    base_canon = canonical_model_name(base_run.canonical_model_name or base_run.model_name)
+    cand_canon = canonical_model_name(cand_run.canonical_model_name or cand_run.model_name)
+
+    if not allow_tier_mismatch:
+        measured_budget = bakeoff_report.provenance.gpu_budget_gib
+        if measured_budget is not None:
+            measured_tier = select_gpu_tier(measured_budget)
+            if measured_tier != tier_gib:
+                raise ValueError(
+                    f"Requested --tier {tier_gib} GiB does not match bake-off host GPU budget "
+                    f"{measured_budget} GiB (tier {measured_tier} GiB)"
+                )
+        cand_peak = cand_run.summary.peak_memory_gib
+        if cand_peak is not None and cand_peak > float(tier_gib):
+            raise ValueError(
+                f"Candidate {candidate_model!r} measured peak memory "
+                f"{cand_run.summary.peak_memory_gib} GiB exceeds requested --tier {tier_gib} GiB"
+            )
+
+    if ab_report is not None:
+        ab_base_canon = canonical_model_name(ab_report.baseline_model)
+        ab_cand_canon = canonical_model_name(ab_report.candidate_model)
+        if ab_base_canon != base_canon or ab_cand_canon != cand_canon:
+            raise ValueError(
+                f"A/B report models ({ab_report.baseline_model!r} vs "
+                f"{ab_report.candidate_model!r}) do not match bake-off decision pair "
+                f"({baseline_model!r} vs {candidate_model!r})"
+            )
+        if (
+            ab_report.baseline_num_ctx != base_run.num_ctx
+            or ab_report.candidate_num_ctx != cand_run.num_ctx
+        ):
+            raise ValueError(
+                f"A/B report num_ctx ({ab_report.baseline_num_ctx}/{ab_report.candidate_num_ctx}) "
+                f"does not match bake-off num_ctx ({base_run.num_ctx}/{cand_run.num_ctx})"
+            )
+
+    if judge_report is not None:
+        if not judge_report.completed:
+            raise ValueError(
+                f"Judge report is incomplete (completed=False, "
+                f"abort_reason={judge_report.abort_reason!r})"
+            )
+        j_base_canon = canonical_model_name(judge_report.baseline_model)
+        j_cand_canon = canonical_model_name(judge_report.candidate_model)
+        if j_base_canon != base_canon or j_cand_canon != cand_canon:
+            raise ValueError(
+                f"Judge report models ({judge_report.baseline_model!r} vs "
+                f"{judge_report.candidate_model!r}) do not match bake-off decision pair "
+                f"({baseline_model!r} vs {candidate_model!r})"
+            )
+        if bakeoff_sha256 is not None:
+            if not judge_report.bakeoff_report_sha256:
+                raise ValueError(
+                    "Judge report is missing bakeoff_report_sha256 provenance; "
+                    "cannot verify it was generated from this bake-off report"
+                )
+            if judge_report.bakeoff_report_sha256 != bakeoff_sha256:
+                raise ValueError(
+                    f"Judge report bakeoff_report_sha256 "
+                    f"({judge_report.bakeoff_report_sha256[:12]}) "
+                    f"does not match bake-off report SHA-256 ({bakeoff_sha256[:12]})"
+                )
+
     b1 = base_run.summary
     b2 = base_run.noise_floor_pass2_summary
     c = cand_run.summary
@@ -1554,7 +1675,7 @@ def evaluate_promotion_decision(
         )
     )
 
-    # G3 — Faithfulness (HHEM, noise-aware across baseline pass 1 & pass 2, ME-09)
+    # G3 — Faithfulness (HHEM on takeaway & digest-gist claims only, noise-aware, ME-09, EV-18)
     h1 = b1.hhem
     h2 = b2.hhem if b2 else None
     hc = c.hhem
@@ -1562,45 +1683,53 @@ def evaluate_promotion_decision(
         h1 is None
         or hc is None
         or not hc.model_revision
-        or h1.mean_overall_score is None
-        or hc.mean_overall_score is None
-        or h1.below_threshold_item_share is None
-        or hc.below_threshold_item_share is None
+        or h1.mean_takeaway_score is None
+        or hc.mean_takeaway_score is None
+        or h1.below_threshold_claim_share is None
+        or hc.below_threshold_claim_share is None
     ):
         g3_ok: bool | None = False
-        g3_detail = "Missing pinned HHEM faithfulness scores on baseline or candidate."
+        g3_detail = (
+            "Missing pinned HHEM takeaway/gist faithfulness scores on baseline or candidate."
+        )
     else:
-        h2_mean = h2.mean_overall_score if (h2 and h2.mean_overall_score is not None) else None
+        h2_mean = h2.mean_takeaway_score if (h2 and h2.mean_takeaway_score is not None) else None
         h2_below = (
-            h2.below_threshold_item_share
-            if (h2 and h2.below_threshold_item_share is not None)
+            h2.below_threshold_claim_share
+            if (h2 and h2.below_threshold_claim_share is not None)
             else None
         )
-        d_mean = max(0.01, abs(h1.mean_overall_score - h2_mean)) if h2_mean is not None else 0.01
+        d_mean = max(0.01, abs(h1.mean_takeaway_score - h2_mean)) if h2_mean is not None else 0.01
         d_below = (
-            max(0.01, abs(h1.below_threshold_item_share - h2_below))
+            max(0.01, abs(h1.below_threshold_claim_share - h2_below))
             if h2_below is not None
             else 0.01
         )
         mean_floor = (
-            min(h1.mean_overall_score, h2_mean) if h2_mean is not None else h1.mean_overall_score
+            min(h1.mean_takeaway_score, h2_mean) if h2_mean is not None else h1.mean_takeaway_score
         ) - d_mean
         below_ceil = (
-            max(h1.below_threshold_item_share, h2_below)
+            max(h1.below_threshold_claim_share, h2_below)
             if h2_below is not None
-            else h1.below_threshold_item_share
+            else h1.below_threshold_claim_share
         ) + d_below
         g3_ok = (
-            hc.mean_overall_score >= mean_floor - 1e-9
-            and hc.below_threshold_item_share <= below_ceil + 1e-9
+            hc.mean_takeaway_score >= mean_floor - 1e-9
+            and hc.below_threshold_claim_share <= below_ceil + 1e-9
         )
         g3_detail = (
-            f"mean={hc.mean_overall_score:.4f} (floor {mean_floor:.4f}, Δ_noise={d_mean:.4f}); "
-            f"below_thresh={hc.below_threshold_item_share:.4f} (ceil {below_ceil:.4f}, "
+            f"takeaway_mean={hc.mean_takeaway_score:.4f} (floor {mean_floor:.4f}, "
+            f"Δ_noise={d_mean:.4f}); "
+            f"below_thresh_claims={hc.below_threshold_claim_share:.4f} (ceil {below_ceil:.4f}, "
             f"Δ_noise={d_below:.4f}); rev={hc.model_revision[:12]}"
         )
     checks.append(
-        DecisionGateCheck(gate_id="G3", name="Faithfulness (HHEM)", passed=g3_ok, detail=g3_detail)
+        DecisionGateCheck(
+            gate_id="G3",
+            name="Faithfulness (HHEM takeaways/gists)",
+            passed=g3_ok,
+            detail=g3_detail,
+        )
     )
 
     # G4 — Preference (E-2 blind A/B or tie + gated E-3 judge on bake-off set, ME-10)
@@ -1750,6 +1879,12 @@ def render_decision_record_markdown(
             format_bakeoff_comparison_table(
                 compare_bakeoff_reports(bakeoff_report, baseline_model=decision.baseline_model)
             ),
+            "",
+            (
+                "*HHEM faithfulness note (`EV-18`): Gate `G3` evaluates takeaway and digest-gist "
+                "claims only. Article TL;DR HHEM scores (`[tldr ...]`) are informational and "
+                "unreliable when the source spans more than one 320-word chunk.*"
+            ),
         ]
     )
 
@@ -1837,6 +1972,13 @@ def render_decision_record_markdown(
             ),
         ]
     )
+    if bakeoff_report.provenance.dataset_sha256:
+        lines.append(
+            f"| `BakeoffDataset` | `{bakeoff_report.schema_version}` | "
+            f"`{bakeoff_report.provenance.dataset_sha256}` | "
+            f"frozen dataset (`calibration={bakeoff_report.provenance.calibration_mode}`, "
+            f"gpu_budget_gib={bakeoff_report.provenance.gpu_budget_gib}) |"
+        )
     if ab_report is not None and ab_path and ab_sha256:
         lines.append(
             f"| `{ab_path}` | `{ab_report.schema_version}` | `{ab_sha256}` | "

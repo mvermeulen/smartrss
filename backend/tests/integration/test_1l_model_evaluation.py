@@ -487,6 +487,7 @@ async def test_1l_t06_bakeoff_export_and_max_num_ctx_scaling(
 async def test_1l_t07_bakeoff_runner_invariants_and_hhem(
     db_engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
 ) -> None:
     with bypass_sync_guard():
         async with session_factory() as session:
@@ -507,6 +508,7 @@ async def test_1l_t07_bakeoff_runner_invariants_and_hhem(
 
     unloaded_models: list[str] = []
     chat_calls: list[str] = []
+    loaded_in_ps: set[str] = {"qwen3.5:35b-a3b-q8_0"}
 
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/api/tags":
@@ -514,13 +516,19 @@ async def test_1l_t07_bakeoff_runner_invariants_and_hhem(
         if req.url.path == "/api/ps":
             return httpx.Response(
                 200,
-                json={"models": [{"name": "qwen4:35b-a3b", "size_vram": int(21.5 * 2**30)}]},
+                json={
+                    "models": [
+                        {"name": m, "size_vram": int(21.5 * 2**30)} for m in sorted(loaded_in_ps)
+                    ]
+                },
             )
         if req.url.path == "/api/chat":
             body = json.loads(req.content)
             if body.get("keep_alive") == 0:
                 unloaded_models.append(body["model"])
+                loaded_in_ps.discard(body["model"])
                 return httpx.Response(200, json={"done": True})
+            loaded_in_ps.add(body["model"])
             chat_calls.append(body["model"])
             tier = 5 if "qwen4" in body["model"] else 4
             return httpx.Response(
@@ -552,7 +560,11 @@ async def test_1l_t07_bakeoff_runner_invariants_and_hhem(
 
     async with LLMAdapter(cfg, transport=httpx.MockTransport(handler)) as adapter:
         runner = BakeoffRunner(
-            adapter, settings=cfg, engine=db_engine, session_factory=session_factory
+            adapter,
+            settings=cfg,
+            engine=db_engine,
+            session_factory=session_factory,
+            sysfs_root=tmp_path,
         )
 
         # ME-08: num_ctx > dataset.supported_max_num_ctx rejected
@@ -1243,6 +1255,7 @@ async def test_1l_t10_blind_ab_rest_api_end_to_end(
 async def test_1l_t11_judge_runner_gates_dual_order_and_unload(
     db_engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
 ) -> None:
     with bypass_sync_guard():
         async with session_factory() as session:
@@ -1313,7 +1326,11 @@ async def test_1l_t11_judge_runner_gates_dual_order_and_unload(
     )
     async with LLMAdapter(cfg_96, transport=httpx.MockTransport(handler)) as adapter:
         bo_rep = await BakeoffRunner(
-            adapter, settings=cfg_96, engine=db_engine, session_factory=session_factory
+            adapter,
+            settings=cfg_96,
+            engine=db_engine,
+            session_factory=session_factory,
+            sysfs_root=tmp_path,
         ).run(ds, models=["qwen3.5:35b-a3b-q8_0", "qwen4:35b-a3b"], exclusive_lock=True)
 
         # < 90 GiB tier gate refused

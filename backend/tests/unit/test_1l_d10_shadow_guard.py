@@ -60,35 +60,67 @@ def find_unscoped_item_enrichment_sites(source_text: str, rel_path: str) -> list
                     "is_current or trial_id filter"
                 )
 
-    # 2. ORM AST queries referencing ItemEnrichment inside functions
+    # 2. ORM AST queries referencing ItemEnrichment checked PER STATEMENT (EV-12)
+    _query_builders = {"select", "update", "delete", "insert"}
+
+    def _walk_statements(body: list[ast.stmt]) -> list[ast.stmt]:
+        stmts: list[ast.stmt] = []
+        for s in body:
+            stmts.append(s)
+            for field_name in ("body", "orelse", "finalbody"):
+                nested = getattr(s, field_name, None)
+                if isinstance(nested, list):
+                    stmts.extend(_walk_statements(nested))
+            handlers = getattr(s, "handlers", None)
+            if isinstance(handlers, list):
+                for h in handlers:
+                    stmts.extend(_walk_statements(h.body))
+        return stmts
+
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if (rel_path, node.name) in _ORM_ALLOWLIST:
             continue
 
-        uses_ie_in_query = False
-        has_scope_attr = False
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name) and child.id == "ItemEnrichment":
-                # Check if function actually queries/selects/updates/deletes ItemEnrichment
-                uses_ie_in_query = True
-            if isinstance(child, ast.Attribute) and child.attr in ("is_current", "trial_id"):
-                has_scope_attr = True
-            if isinstance(child, ast.keyword) and child.arg in ("is_current", "trial_id"):
-                has_scope_attr = True
-
-        if uses_ie_in_query and not has_scope_attr:
-            # Verify it is not merely a type annotation (e.g. `enr: ItemEnrichment`)
-            non_ann_refs = 0
-            for child in ast.walk(node):
+        for stmt in _walk_statements(node.body):
+            # Only inspect direct expressions of this statement (not nested blocks' child stmts)
+            if isinstance(
+                stmt,
+                (
+                    ast.If,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.While,
+                    ast.With,
+                    ast.AsyncWith,
+                    ast.Try,
+                    ast.FunctionDef,
+                    ast.AsyncFunctionDef,
+                    ast.ClassDef,
+                ),
+            ):
+                continue
+            has_query_builder = False
+            has_ie_in_call = False
+            has_scope_attr = False
+            for child in ast.walk(stmt):
                 if isinstance(child, ast.Call):
+                    fn = child.func
+                    if (isinstance(fn, ast.Attribute) and fn.attr in _query_builders) or (
+                        isinstance(fn, ast.Name) and fn.id in _query_builders
+                    ):
+                        has_query_builder = True
                     for sub in ast.walk(child):
                         if isinstance(sub, ast.Name) and sub.id == "ItemEnrichment":
-                            non_ann_refs += 1
-            if non_ann_refs > 0:
+                            has_ie_in_call = True
+                if isinstance(child, ast.Attribute) and child.attr in ("is_current", "trial_id"):
+                    has_scope_attr = True
+                if isinstance(child, ast.keyword) and child.arg in ("is_current", "trial_id"):
+                    has_scope_attr = True
+            if has_query_builder and has_ie_in_call and not has_scope_attr:
                 violations.append(
-                    f"{rel_path}:{node.lineno} ({node.name}): ORM references ItemEnrichment "
+                    f"{rel_path}:{stmt.lineno} ({node.name}): ORM references ItemEnrichment "
                     "without is_current or trial_id scope"
                 )
 
@@ -127,17 +159,21 @@ BAD_SQL = sa.text("""
 
 
 def test_d10_negative_orm_fixture_is_rejected() -> None:
-    """1l-T08: Prove static guard catches an unscoped ORM select(ItemEnrichment)."""
+    """1l-T08 + EV-12: Guard catches an unscoped ORM query even alongside a scoped one."""
     bad_orm_module = """
 import sqlalchemy as sa
 from smartrss.db.models import ItemEnrichment
 
 async def leaky_query(session, item_id):
-    return (
-        await session.execute(
-            sa.select(ItemEnrichment).where(ItemEnrichment.item_id == item_id)
+    ok = await session.execute(
+        sa.select(ItemEnrichment).where(
+            ItemEnrichment.item_id == item_id, ItemEnrichment.is_current.is_(True)
         )
-    ).scalars().all()
+    )
+    bad = await session.execute(
+        sa.select(ItemEnrichment).where(ItemEnrichment.item_id == item_id)
+    )
+    return ok, bad
 """
     violations = find_unscoped_item_enrichment_sites(bad_orm_module, "synthetic/bad_orm.py")
     assert len(violations) == 1

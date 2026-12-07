@@ -3056,7 +3056,7 @@ def eval_bakeoff_cmd(
     )
     from smartrss.llm.hhem_client import HhemClient, HhemClientError
 
-    ds_text, _ = _read_bounded_eval_json(dataset)
+    ds_text, ds_sha = _read_bounded_eval_json(dataset)
     ds = BakeoffDataset.model_validate_json(ds_text)
     model_list = [m.strip() for m in models.split(",") if m.strip()]
     if not model_list:
@@ -3092,6 +3092,7 @@ def eval_bakeoff_cmd(
                         use_live_prompts=use_live_prompts,
                         live_prompts=live_prompts,
                         daily_gpu_hours_budget=daily_gpu_hours_budget,
+                        dataset_sha256=ds_sha,
                         lock_wait_seconds=float(lock_wait_seconds),
                         max_duration_seconds=(
                             float(max_duration_seconds)
@@ -3202,14 +3203,15 @@ def eval_hhem_cmd(
             h1 = m.summary.hhem
             h2 = m.noise_floor_pass2_summary.hhem if m.noise_floor_pass2_summary else None
             s1 = (
-                f"mean={h1.mean_overall_score} below={(h1.below_threshold_item_share or 0.0):.1%} "
-                f"(n={h1.scored_items})"
+                f"takeaways_mean={h1.mean_takeaway_score} "
+                f"below_claims={(h1.below_threshold_claim_share or 0.0):.1%} "
+                f"(tldr_info={h1.mean_tldr_score}, n={h1.scored_items})"
                 if h1
                 else "n/a"
             )
             s2 = (
-                f" | pass2 mean={h2.mean_overall_score} "
-                f"below={(h2.below_threshold_item_share or 0.0):.1%}"
+                f" | pass2 takeaways_mean={h2.mean_takeaway_score} "
+                f"below_claims={(h2.below_threshold_claim_share or 0.0):.1%}"
                 if h2
                 else ""
             )
@@ -3316,7 +3318,7 @@ def eval_judge_cmd(
         raise typer.Exit(code=2)
     base_model, cand_model = parts[0], parts[1]
 
-    bo_text, _ = _read_bounded_eval_json(bakeoff)
+    bo_text, bo_sha = _read_bounded_eval_json(bakeoff)
     ds_text, _ = _read_bounded_eval_json(dataset)
     bo_rep = BakeoffReport.model_validate_json(bo_text)
     bo_ds = BakeoffDataset.model_validate_json(ds_text)
@@ -3408,6 +3410,7 @@ def eval_judge_cmd(
                         judge_num_ctx=judge_num_ctx,
                         ab_report=ab_rep_obj,
                         ab_extra_pairs=extra_pairs,
+                        bakeoff_report_sha256=bo_sha,
                         kappa_threshold=kappa_threshold,
                         min_overlap=min_overlap,
                         allow_prompt_mismatch=allow_prompt_mismatch,
@@ -3498,6 +3501,16 @@ def eval_decide_cmd(
         "--catalog",
         help="Path to catalog.yaml (relative to repo root or absolute)",
     ),
+    allow_no_noise_floor: bool = typer.Option(
+        False,
+        "--allow-no-noise-floor",
+        help="Allow evaluating a baseline run without a 2-pass noise floor (EV-01 override)",
+    ),
+    allow_tier_mismatch: bool = typer.Option(
+        False,
+        "--allow-tier-mismatch",
+        help="Allow evaluating a --tier that differs from the bake-off host GPU tier",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit DecisionEvaluation JSON"),
 ) -> None:
     """Evaluate noise-aware §6.4 gates, write decision record, and optionally update catalog."""
@@ -3542,6 +3555,9 @@ def eval_decide_cmd(
             bakeoff_report=bo_rep,
             ab_report=ab_rep_obj,
             judge_report=judge_rep_obj,
+            bakeoff_sha256=bo_sha,
+            allow_no_noise_floor=allow_no_noise_floor,
+            allow_tier_mismatch=allow_tier_mismatch,
         )
     except ValueError as exc:
         typer.echo(f"ERROR: {exc}", err=True)
@@ -3602,8 +3618,10 @@ def eval_decide_cmd(
         judge_path=(judge.name if judge is not None else None),
         judge_sha256=judge_sha,
     )
-    _atomic_write_text(out_record, md)
 
+    # EV-17: Prepare and validate the updated catalog in memory BEFORE writing out_record
+    # so a catalog error never leaves an orphan decision record on disk.
+    rendered_yaml: str | None = None
     if apply_catalog or promote:
         assert rel_record_path is not None
 
@@ -3645,8 +3663,11 @@ def eval_decide_cmd(
                 if isinstance(preset, dict) and preset.get("tier_gib") == tier:
                     preset["recommended_model"] = matched_entry["name"]
 
-        # Validate updated catalog against CatalogFile before writing atomically
-        CatalogFile.model_validate(raw_doc)
+        try:
+            CatalogFile.model_validate(raw_doc)
+        except Exception as exc:  # noqa: BLE001
+            typer.echo(f"ERROR: Updated catalog failed schema validation: {exc}", err=True)
+            raise typer.Exit(code=2) from None
         rendered_yaml = yaml.dump(
             raw_doc,
             Dumper=_IndentedSafeDumper,
@@ -3654,6 +3675,9 @@ def eval_decide_cmd(
             allow_unicode=False,
             width=120,
         )
+
+    _atomic_write_text(out_record, md)
+    if rendered_yaml is not None:
         _atomic_write_text(resolved_catalog, rendered_yaml)
 
     if json_output:

@@ -1371,6 +1371,93 @@ class LLMAdapter:
                 return round(float(size_total) / float(2**30), 3)
         return None
 
+    async def list_running_chat_models(self) -> list[str] | None:
+        """Query Ollama GET /api/ps for currently loaded non-embedding chat models (EV-02, EV-04).
+
+        Returns `None` when the runtime does not expose `/api/ps` (e.g. `llamacpp`) or when the
+        probe fails, so callers can distinguish confirmed-empty `[]` from an unknown runtime state.
+        """
+        if not self._settings.llm_base_url or self._profile.name != "ollama":
+            return None
+        try:
+            code, body = await self._request_json(
+                "GET",
+                "/api/ps",
+                timeout_seconds=HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if code != 200:
+            return None
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return None
+        raw_models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(raw_models, list):
+            return None
+        embed_cfg = (
+            self._settings.llm_embed_model
+            if self._settings.effective_embed_base_url == self._settings.llm_base_url
+            else ""
+        )
+        running: list[str] = []
+        seen: set[str] = set()
+        for entry in raw_models:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("model") or "").strip()
+            if not name:
+                continue
+            raw_details = entry.get("details")
+            details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+            family = str(details.get("family") or "").strip() or None
+            if is_embedding_runtime_model(
+                name=name,
+                capabilities=(),
+                family=family,
+                configured_embed_model=embed_cfg,
+            ):
+                continue
+            norm = normalize_ollama_model_tag(name)
+            if norm not in seen:
+                seen.add(norm)
+                running.append(name)
+        return running
+
+    async def unload_all_running_chat_models(
+        self,
+        *,
+        fallback_models: Sequence[str | None] = (),
+        wait_timeout_seconds: float = 30.0,
+        poll_interval_seconds: float = 0.2,
+    ) -> bool:
+        """Unload every chat model reported by Ollama /api/ps and wait until empty (EV-02, EV-04).
+
+        Returns `True` iff `/api/ps` confirms zero running chat models after unloading.
+        Returns `False` on `llamacpp`, `/api/ps` failure, or if models remain loaded past timeout.
+        """
+        if not self._settings.llm_base_url or self._profile.name != "ollama":
+            return False
+
+        running = await self.list_running_chat_models()
+        if running is None:
+            if fallback_models:
+                await self.unload_models(fallback_models)
+            return False
+        if not running:
+            return True
+
+        await self.unload_models(running)
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_seconds))
+        while True:
+            still_running = await self.list_running_chat_models()
+            if still_running is not None and not still_running:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(max(0.01, float(poll_interval_seconds)))
+
     async def check_llm_health(
         self,
         *,

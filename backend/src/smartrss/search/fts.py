@@ -605,7 +605,6 @@ async def search_items(
     if depth is not None or min_tier is not None:
         enr_conds: list[Any] = [
             ItemEnrichment.item_id == Item.id,
-            ItemEnrichment.is_current.is_(True),
             ItemEnrichment.status.in_(ENRICHED_STATUSES),
         ]
         if depth is not None:
@@ -613,7 +612,11 @@ async def search_items(
         if min_tier is not None:
             enr_conds.append(ItemEnrichment.relevance_tier >= min_tier)
         conditions.append(
-            sa.exists(sa.select(sa.literal(1)).select_from(ItemEnrichment).where(*enr_conds))
+            sa.exists(
+                sa.select(sa.literal(1))
+                .select_from(ItemEnrichment)
+                .where(ItemEnrichment.is_current.is_(True), *enr_conds)
+            )
         )
     if has_transcript is not None:
         tr_exists = sa.exists(

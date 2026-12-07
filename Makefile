@@ -1,4 +1,4 @@
-.PHONY: check check-prereqs lint format typecheck test test-unit test-int test-cov runner-test \
+.PHONY: check check-prereqs lint format typecheck test test-unit test-int test-cov runner-test eval-hhem-test \
         frontend-install frontend-lint frontend-typecheck frontend-build frontend-test frontend-test-cov \
         test-e2e install-client install-whisper setup up down migrate backup restore-drill db-test-up db-test-down
 
@@ -11,12 +11,12 @@ check-prereqs:
 	./scripts/check-prereqs.sh --mode dev
 
 lint:
-	$(UV) run --directory $(BACKEND_DIR) ruff check src tests alembic ../client-runner
-	$(UV) run --directory $(BACKEND_DIR) ruff format --check src tests alembic ../client-runner
+	$(UV) run --directory $(BACKEND_DIR) ruff check src tests alembic ../client-runner ../eval-hhem/src ../eval-hhem/tests
+	$(UV) run --directory $(BACKEND_DIR) ruff format --check src tests alembic ../client-runner ../eval-hhem/src ../eval-hhem/tests
 
 format:
-	$(UV) run --directory $(BACKEND_DIR) ruff format src tests alembic ../client-runner
-	$(UV) run --directory $(BACKEND_DIR) ruff check --fix src tests alembic ../client-runner
+	$(UV) run --directory $(BACKEND_DIR) ruff format src tests alembic ../client-runner ../eval-hhem/src ../eval-hhem/tests
+	$(UV) run --directory $(BACKEND_DIR) ruff check --fix src tests alembic ../client-runner ../eval-hhem/src ../eval-hhem/tests
 
 typecheck:
 	$(UV) run --directory $(BACKEND_DIR) mypy src
@@ -43,6 +43,9 @@ test-cov: db-test-up
 
 runner-test:
 	PYTHONPATH=client-runner $(UV) run --directory $(BACKEND_DIR) pytest ../client-runner/tests --cov=smartrss_client_runner --cov-branch --cov-report=term-missing --cov-fail-under=90
+
+eval-hhem-test:
+	PYTHONPATH=$(CURDIR)/eval-hhem/src $(UV) run --directory $(BACKEND_DIR) pytest ../eval-hhem/tests
 
 frontend-install:
 	npm --prefix $(FRONTEND_DIR) ci
@@ -87,7 +90,7 @@ test-e2e: db-test-up frontend-build
 	./scripts/check-prereqs.sh --mode e2e
 	npm --prefix $(FRONTEND_DIR) run test:e2e
 
-check: check-prereqs lint typecheck test-cov runner-test frontend-lint frontend-typecheck frontend-test-cov
+check: check-prereqs lint typecheck test-cov runner-test eval-hhem-test frontend-lint frontend-typecheck frontend-test-cov
 
 install-client:
 	./scripts/install-client.sh $(if $(API_ORIGIN),--api-origin "$(API_ORIGIN)") $(INSTALL_CLIENT_ARGS)

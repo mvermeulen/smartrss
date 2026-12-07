@@ -55,7 +55,7 @@
 | **`1l-D01`** | **Freeze per-case calibration examples, prompt templates, and Interest Profile inside `BakeoffDataset` (`ME-07`, `ME-08`)** | Guarantees every candidate model and every future re-run evaluates the exact same prompt (`Q-G`), even if templates, Interest Profile, or feedback change later. `--max-num-ctx` scales the exported source-text cap so high-context bake-offs match production. |
 | **`1l-D02`** | **True 2-pass self-consistency noise floor covering tiers, validity, and HHEM (`ME-09`)** | Running `M_base` twice on identical frozen inputs isolates stochastic variance (`κ_self` plus pass-to-pass spread `Δ_noise` for validity `G1` and faithfulness `G3`), while reporting `stored vs. pass_1` drift separately. |
 | **`1l-D03`** | **Direct `T5ForTokenClassification` loading of pinned HHEM `model.safetensors` (`1l-Q1` Option A, ADR 0008)** | Verified from `vectara/hallucination_evaluation_model@de9a5e6b`'s 30-line `modeling_hhem_v2.py`: it wraps standard `T5ForTokenClassification` (`google/flan-t5-base@7bcac572`). Direct loading eliminates `trust_remote_code=True`, enforces `truncation=True, max_length=1024`, and enables `local_files_only=True` at scoring time. |
-| **`1l-D04`** | **Per-claim max-over-chunks HHEM aggregation** | A single factual claim in a TL;DR or takeaway need only be supported by the chunk of a long article where that fact appears; averaging across non-relevant chunks would falsely penalize long articles. Item summary reports `tldr_score`, per-takeaway scores, `mean`, `min`, and `below_threshold` share. |
+| **`1l-D04`** | **Per-claim max-over-chunks HHEM aggregation; `G3` gated on takeaways & digest gists (`EV-18`, owner decision 2026-12-06)** | A single factual claim in a takeaway or digest gist need only be supported by the chunk of a long article where that fact appears; averaging across non-relevant chunks would falsely penalize long articles. Per owner decision 2026-12-06 (`EV-18`), whole-article TL;DRs often span multiple 320-word chunks and score artificially low even when accurate, so `G3` gates strictly on takeaway and digest-gist claims (`mean_takeaway_score` and `below_threshold_claim_share`), while `tldr_score` / `mean_tldr_score` remain reported as informational only. |
 | **`1l-D05`** | **Shadow rows live in `item_enrichments` with DB-enforced `is_current = FALSE`, `baseline_enrichment_id`, `ON DELETE RESTRICT`, and ORM+SQL `D10` guard (`ME-02`, `ME-04`)** | Reuses `ItemEnrichment`'s 25-column schema without duplication; `CHECK (trial_id IS NULL OR (is_current = FALSE AND baseline_enrichment_id IS NOT NULL))`, `ON DELETE RESTRICT`, `sync_log.py` bypass, `jobs/metrics.py` `trial_id IS NULL` filter, `enrich_item.py` `prior_enriched` filter, and ORM+raw-SQL static guard prevent any shadow leakage. |
 | **`1l-D06`** | **Single-model-loaded bake-off invariant (`ME-01`) & scheduler-batched priority-`120` shadow enrichment (`ME-05`, `ME-06`, `ME-14`)** | Cooperative bake-offs run only on the active model at active `num_ctx`; non-active models require `--exclusive` with unload before/after. Shadow enrichment enqueues in scheduler-tick bursts (`FOR UPDATE` quota check, `ME-17`), gates on claimable production LLM jobs (`ME-05`) and closed `chat_breaker` (`ME-06`), and counts only candidate-specific failures toward auto-pause (`L10`). |
 | **`1l-D07`** | **Deterministic server-side HMAC panel order + stripped blind DTO + opaque `pair_token` (`ME-02`, `ME-11`)** | `presented_order` is derived via HMAC-SHA256 of `(trial_id, item_id)` with per-trial `order_salt`; unvoted `GET .../next` strips all model/enrichment/timing identifiers and binds an HMAC `pair_token` verified on `POST .../votes` (`409 pair_changed`). **Inherent blindness limit (`ME-11`)**: because the baseline panel is the item's current enrichment, the owner may recognize it on items already read in the reader or local cache; Compare therefore serves unread items first and records `item_was_read` so reports display both all-votes and unread-only win rates. |
@@ -152,16 +152,16 @@ Pure deterministic selector taking candidate pool + `(article_target=50, digest_
    - Builds the item's allowed set from canonicalized (`canonicalize_url`) URLs present in `raw_url`, `canonical_url`, `extracted_text`, `raw_summary`, `research_sources[].source_url`, and allowed hostnames from `digest_entries_input[].link_domains`.
    - Any generated URL whose canonical form is not in the allowed URL set (and for digests, whose host is not in `link_domains`) counts as an invented URL (`invented_urls: list[str]`).
 2. **Digest ID contract verification (`check_digest_id_contract`)**:
-   - For each `case_kind == "digest"` case, runs production `build_digest_entries_prompt(...)` in chunks of `compute_context_scaled_budgets(eff_num_ctx).digest_batch_size` and `LLMAdapter.enrich_digest_entries(...)`.
+   - For each `case_kind == "digest"` case, runs production `build_digest_entries_prompt(...)` in chunks of `compute_context_scaled_budgets(eff_num_ctx).digest_batch_size` (or `digest_transcript_batch_size` when transcript windows are present) and `LLMAdapter.score_digest_entries(...)`, applying the same recursive batch-halving recovery on `(LLMContextLengthError, LLMContextTruncatedError)` as production `enrich_digest_entry.py` (`EV-05`).
    - Records exact `expected_ids`, `returned_ids`, `missing_ids`, `extra_ids`, `duplicate_ids`, and whether the batch satisfied the strict `1h` ID-only contract without error.
-3. **Output truncation, load time & peak memory (`LLMAdapter` extension, `ME-18`)**:
+3. **Output truncation, load time & peak memory (`LLMAdapter` extension, `ME-18`, `EV-02`)**:
    - Extend `LLMCallMetrics` with two backward-compatible optional fields:
      - `load_duration_ms: int | None = None` (from Ollama `load_duration // 1_000_000`)
      - `output_truncated: bool = False` (`True` when Ollama `done_reason == "length"` or llama.cpp `choices[0].finish_reason == "length"`)
-   - Add `LLMAdapter.get_running_model_vram_gib(model: str) -> float | None` calling Ollama `GET /api/ps` (bounded 1 MiB, `follow_redirects=False`, `trust_env=False`).
-   - Peak memory during each model's bake-off block is sampled after warm-up (while only that single chat model is loaded under `--exclusive`, `ME-01`):
-     - On AMD sysfs hosts, read BOTH `mem_info_vram_used` and `mem_info_gtt_used` (`vram + gtt` total delta above pre-load baseline, capturing GTT spillover on small-carve-out APUs as well as dedicated VRAM on discrete GPUs, `ME-18`), recording `peak_memory_source = "sysfs_vram_plus_gtt"`.
-     - Otherwise fall back to `get_running_model_vram_gib(model)` (`"ollama_ps"`), or `None` (`"unavailable"`).
+   - Add `LLMAdapter.get_running_model_vram_gib(model: str) -> float | None` and `LLMAdapter.unload_all_running_chat_models(...)` calling Ollama `GET /api/ps` (bounded 1 MiB, `follow_redirects=False`, `trust_env=False`).
+   - Peak memory & cold load time during each model's bake-off block (`EV-02`):
+     - In `--exclusive` mode, **before every model** (including the active baseline), unload every running chat model reported by `/api/ps`, poll `/api/ps` until no chat model remains loaded, and wait for kernel VRAM+GTT reclamation to drop and stabilize (`_wait_for_sysfs_idle_baseline`, accounting for the ~0.5–2 s `amdgpu` page-free lag after `/api/ps` clears) before reading the AMD sysfs pre-load baseline (`mem_info_vram_used + mem_info_gtt_used`, `ME-18`). Subsequent samples record the positive delta above that clean baseline with `peak_memory_source = "sysfs_vram_plus_gtt"`. If clean reclamation cannot be confirmed (or delta `< 0.05 GiB`), fall back to `get_running_model_vram_gib(model)` (`"ollama_ps"`) or `None` (`"unavailable"`).
+     - In cooperative mode (where no clean unload baseline can be taken), never report raw card sysfs totals — use `get_running_model_vram_gib(model)` (`"ollama_ps"`) or `None` (`"unavailable"`).
 4. **Tier Agreement & 2-Pass Self-Consistency Noise Floor (`ME-09`)**:
    - `compute_tier_agreement(tiers_a, tiers_b) -> TierAgreementMetrics`: returns `n_shared`, `exact`, `within_one`, `weighted_kappa` (quadratic-weighted Cohen's κ over tiers `1..5`, returning `None` if `n_shared < 2` or expected disagreement `e == 0`), and `mean_tier_delta` (`mean(b - a)`).
    - **Self-consistency noise floor (`--noise-floor`, default ON)**:
@@ -183,7 +183,8 @@ Pure deterministic selector taking candidate pool + `(article_target=50, digest_
    - **Execution & unload**:
      - Reuses `_call_adapter_with_overflow_recovery` (`Y-10` overflow ladder) and `_acquire_llm_slot_with_wait` from `eval_runner.py`.
      - **Cooperative mode mid-run re-check (`ME-01-F1`)**: after **each** per-case `LOCK_LLM_SLOT` acquisition (before calling the LLM), re-reads effective `(active_model, active_num_ctx)` from DB/env (`load_effective_llm_config`); if it no longer canonically matches the cooperative run's `(model, eff_num_ctx)`, releases `LOCK_LLM_SLOT` immediately without calling the old model, writes a partial `BakeoffReport(completed=False, abort_reason="active_config_changed")`, and exits `EX_TEMPFAIL = 75`.
-     - In `--exclusive` mode: acquires `LOCK_LLM_SLOT` once, logs `eval_exclusive_pause_started` (`command="bakeoff"`, `models`, `started_at`), unloads `active_model` before the first non-active model, unloads each finished model before starting the next (`MC-05`), and in `finally` unloads the last evaluated model if it differs from `active_model`, logs `eval_exclusive_pause_finished`, and releases `LOCK_LLM_SLOT`.
+     - In `--exclusive` mode: acquires `LOCK_LLM_SLOT` once, logs `eval_exclusive_pause_started` (`command="bakeoff"`, `models`, `started_at`), calls `unload_all_running_chat_models(...)` (querying `/api/ps` rather than assuming only `active_model` is loaded) before every model including the baseline (`EV-02`, `EV-04`), unloads each finished model before starting the next (`MC-05`), and in `finally` unloads the last evaluated model if it differs from `active_model`, logs `eval_exclusive_pause_finished`, and releases `LOCK_LLM_SLOT`.
+     - Stamps `provenance.dataset_sha256` (file digest or canonical JSON digest, `EV-11`) and host `provenance.gpu_budget_gib` / `gpu_budget_source` (`EV-01`) into every `BakeoffReport`.
      - Installs `SIGTERM`/`SIGINT` handlers (`L2`) that cancel cleanly, unload any non-active model, release `LOCK_LLM_SLOT`, write a partial `BakeoffReport(completed=False, abort_reason="interrupted")`, and exit `130` (`EX_TEMPFAIL = 75` on `lock_timeout` / `max_duration` / `active_config_changed`).
 7. **Extended `smartrss eval compare` (`ME-07`)**:
    - Reads `schema_version` (enforcing `MAX_EVAL_REPORT_BYTES = 50 MiB`):
@@ -199,7 +200,7 @@ Production containers (`api`, `worker`, `web`, `db`) and `backend/pyproject.toml
 
 - New directory `eval-hhem/`:
   - `eval-hhem/pyproject.toml` + `eval-hhem/uv.lock` (`T5` reproducible frozen build): pins CPU-only `torch` (from PyTorch CPU wheel index), `transformers`, `safetensors`, `sentencepiece`, `fastapi`, `uvicorn`, `huggingface-hub`.
-  - `eval-hhem/Dockerfile`: multi-stage Python 3.12-slim image installing from `eval-hhem/uv.lock` (`uv sync --frozen --no-dev`), non-root user (`app`), exposing internal port `8180`.
+  - `eval-hhem/Dockerfile`: multi-stage Python 3.12-slim image exporting pinned hashes from `eval-hhem/uv.lock` (`uv export --frozen --no-dev --no-emit-project`) and installing with `pip install --require-hashes` (`EV-10`), non-root user (`app`), exposing internal port `8180`. `eval-hhem/tests/` (state-dict key remapping, tiny random `T5ForTokenClassification` `strict=True` load, FastAPI `/health` + `/score` caps & 503 path) and `eval-hhem/` lint run inside `make check`.
   - `eval-hhem/src/eval_hhem/loader.py`:
     - Pins exact constants: `HHEM_MODEL_ID = "vectara/hallucination_evaluation_model"`, `HHEM_MODEL_REVISION = "de9a5e6ba9ba49531a022dba17e35ffeb2a6fad8"`, `HHEM_FOUNDATION_ID = "google/flan-t5-base"`, `HHEM_FOUNDATION_REVISION = "7bcac572ce56db69c1ea7c8af255c5d7c9672fc2"`.
     - `download_weights(cache_dir)` (explicit CLI `python -m eval_hhem.download`): downloads pinned revisions into `HHEM_CACHE_DIR` (`/var/cache/hhem`).
@@ -240,10 +241,10 @@ Production containers (`api`, `worker`, `web`, `db`) and `backend/pyproject.toml
 - **Pure chunking (`chunk_source_for_hhem` in `domain/bakeoff.py`)**:
   - Builds item source text from `extracted_text` (or `raw_summary` when fallback) plus any `research_sources[].excerpt` (for articles), or `headline + source_excerpt + transcript_window` (for each digest entry).
   - Splits into overlapping word windows (`chunk_words = 320`, `overlap_words = 48`, `max_chunks = 16` → covers up to ~4,400 words ≈ 5,800 tokens with guaranteed `<= 16` chunks per claim).
-- **Aggregation (`aggregate_hhem_item_scores`)**:
+- **Aggregation (`aggregate_hhem_item_scores`, amended 2026-12-06 per owner decision `EV-18`)**:
   - For each hypothesis claim (`tldr`, each bullet in `takeaways`, or each digest entry `gist`): `claim_score = max(chunk_scores)` across all source chunks.
-  - Per item: `tldr_score`, `takeaway_scores`, `mean_takeaway_score`, `min_takeaway_score`, `overall_score = mean([tldr_score, *takeaway_scores])`, `min_claim_score = min([tldr_score, *takeaway_scores])`, `below_threshold = (min_claim_score < threshold)` (default `0.50`).
-  - Per model/pass (`HhemModelSummary`): `model_id`, `model_revision`, `threshold`, `scored_items`, `mean_overall_score`, `mean_tldr_score`, `p10_overall_score`, `mean_takeaway_score`, `below_threshold_item_share`, `below_threshold_claim_share`. Both baseline `pass_1` and `pass_2` are scored so `G3` measures baseline HHEM noise (`ME-09`).
+  - Per owner decision 2026-12-06 (`EV-18`), **gated item metrics** (`overall_score`, `min_claim_score`, `below_threshold`) are computed strictly over **takeaway and digest-gist claims** (`takeaway_scores`), because whole-article TL;DRs spanning multiple 320-word chunks score artificially low even when faithful. `tldr_score` (nullable for digests), `chunk_count`, and `mean_tldr_score` are preserved in the report as **informational only** (labelled unreliable when `chunk_count > 1`) and never fail `G3`.
+  - Per model/pass (`HhemModelSummary`): `model_id`, `model_revision`, `threshold`, `scored_items`, `mean_overall_score`, `mean_tldr_score` *(informational)*, `p10_overall_score`, `mean_takeaway_score`, `below_threshold_item_share`, `below_threshold_claim_share`. Both baseline `pass_1` and `pass_2` are scored so `G3` measures baseline HHEM noise (`ME-09`).
 - **Client (`backend/src/smartrss/llm/hhem_client.py`, added to `CRITICAL_MODULES`)**:
   - Configured via `HHEM_BASE_URL` (default `""` = disabled; `--hhem-url` CLI override).
   - Enforces `follow_redirects=False`, `trust_env=False`, `MAX_HHEM_RESPONSE_BYTES = 1 MiB` (`S2`), batching `<= 32` pairs per HTTP request, timeout `120 s` per batch.
@@ -295,7 +296,7 @@ All new durable tables (`model_ab_trials`, `model_comparison_votes`) are added t
    CREATE INDEX ix_item_enrichments_trial_created
        ON item_enrichments (trial_id, created_at DESC) WHERE trial_id IS NOT NULL;
    ```
-   - `ON DELETE RESTRICT` (`ME-04`): trials and enrichments are never deleted (trials transition to `completed`/`cancelled`), so a shadow row can never lose its `trial_id` tag and masquerade as normal history.
+   - `ON DELETE RESTRICT` (`ME-04`): trials and enrichments are never deleted (trials transition to `completed`/`cancelled`), so a shadow row can never lose its `trial_id` tag and masquerade as normal history. Migration `0012` `downgrade()` explicitly executes `DELETE FROM item_enrichments WHERE trial_id IS NOT NULL` before dropping `trial_id` so a downgrade never leaves shadow rows behind as ordinary history (`EV-07`).
    - `baseline_enrichment_id` (`ME-02`): pins every shadow row to the exact baseline `ItemEnrichment.id` whose inputs (templates, profile version, feed instructions, calibration examples, research sources) it matched.
 3. **`model_comparison_votes`** (`ME-11` `item_was_read`):
    ```sql
@@ -412,7 +413,7 @@ All routes under `/api/v1/eval/trials` (`backend/src/smartrss/api/routes/eval.py
 
 | Endpoint | Behavior |
 | :--- | :--- |
-| `GET /api/v1/eval/trials` | Lists trials ordered by `created_at DESC` with `status`, canonical models/ctx, quotas, `pause_reason`, `shadow_completed_count`, `pending_pairs_count`, `stale_pairs_count`, `votes_summary`. |
+| `GET /api/v1/eval/trials` | Lists trials ordered by `created_at DESC` with `status`, canonical models/ctx, quotas, `pause_reason`, `shadow_completed_count`, `pending_pairs_count`, `stale_pairs_count`, `votes_summary`. Pair counts read lightweight scalar parity columns only (never hydrating `tldr`/`takeaways`/`extracted_text`) and count `stale_pairs_count` strictly among unvoted pairs (`EV-09`). |
 | `POST /api/v1/eval/trials` | Starts a trial (`candidate_model`, optional `candidate_num_ctx`, `daily_shadow_quota`, `queue_pause_threshold`, `name`, `notes`, `confirm_fit`). **Two-phase `MC-01`/`C1` pattern**: Phase 1 reads `app_settings` baseline snapshot and rolls back before live `list_installed_models(force=True)` + GPU fit validation (`NFR-SEC-06`); Phase 2 locks `app_settings` (`FOR SHARE`), re-verifies baseline did not change concurrently (`409 config_changed`), compares canonical names (`canonical_model_name`, `ME-15`) rejecting identical `(canonical_model, num_ctx)` with `422`, rejects duplicate active trial (`409 trial_already_active`), and stores canonical model names + fresh 32-byte `order_salt`. |
 | `PATCH /api/v1/eval/trials/{id}` | Pause / resume / complete / cancel trial, or update `daily_shadow_quota` / `queue_pause_threshold`. Resuming (`status = "active"`) verifies under `app_settings FOR SHARE` that no other trial is active (`409 trial_already_active`) AND effective canonical `(model, num_ctx)` equals `(trial.baseline_model, trial.baseline_num_ctx)` (`409 baseline_mismatch`, `ME-02`). Pausing/completing/cancelling deletes pending `queued` `shadow_enrich_item` jobs for that trial. |
 | `GET /api/v1/eval/trials/{id}/next` | Returns `200` with next eligible unvoted pair (or `{pair: null, pending_pairs_count: 0, summary}`). Joins `shadow` directly to `shadow.baseline_enrichment_id` (`ME-02`), requiring: (a) **`baseline.is_current = TRUE`** (`ME-02-F2`), (b) baseline still matches canonical `(trial.baseline_model, trial.baseline_num_ctx)`, and (c) `(prompt_config_id, user_prompt_config_id, interest_profile_version, feed_instructions_hash)` match the shadow row via **NULL-safe equality** (`IS NOT DISTINCT FROM` in SQL, `ME-02-F1`); any shadow row failing (a)–(c) is skipped and counted in `stale_pairs_count`. Orders **`items.state = 'unread'` FIRST** (`ME-11`). **Blindness**: `panel_a`/`panel_b` (`BlindPanelDTO`) expose ONLY `tldr`, `takeaways`, `depth_type`, `relevance_tier`, `relevance_rationale`, `research_context` — zero `model_name`, `num_ctx`, `enrichment_id`, or timing fields. Computes deterministic `presented_order = hmac(order_salt, item_id)` and opaque `pair_token = hmac(order_salt, f"{trial_id}:{item_id}:{baseline_id}:{candidate_id}")` (`ME-02`). |
@@ -463,14 +464,21 @@ All routes under `/api/v1/eval/trials` (`backend/src/smartrss/api/routes/eval.py
 
 ## 8. Decision Rule, Catalog Decision Records & Runbook (`FR-EVAL-06`, `ME-09`, `ME-12`)
 
-### 8.1 Pure Promotion Rule (`evaluate_promotion_decision` in `domain/bakeoff.py`, `ME-09`, `ME-10`)
-Implements investigation §6.4 deterministically using the measured 2-pass baseline noise floor:
+### 8.1 Pure Promotion Rule (`evaluate_promotion_decision` in `domain/bakeoff.py`, `ME-09`, `ME-10`, `EV-01`, `EV-18`)
+Implements investigation §6.4 deterministically using the measured 2-pass baseline noise floor.
+
+**Mandatory evidence-binding pre-checks (`EV-01`)** — raises `ValueError` (CLI exit `2`, no record written) if any check fails:
+- `bakeoff_report.completed` must be `True`.
+- `baseline_model` must be marked `is_baseline=True` in `bakeoff_report.runs` and have a 2-pass noise floor (`noise_floor_pass2_summary is not None`, unless `--allow-no-noise-floor` is explicitly passed).
+- Requested `--tier` must match the bake-off host's detected GPU tier (`select_gpu_tier(provenance.gpu_budget_gib)`) and candidate measured `peak_memory_gib` must not exceed `--tier` (unless `--allow-tier-mismatch` is explicitly passed).
+- If `ab_report` is supplied, its canonical `(baseline_model, candidate_model)` and `(baseline_num_ctx, candidate_num_ctx)` must exactly match the bake-off runs.
+- If `judge_report` is supplied, it must be `completed=True`, match canonical `(baseline_model, candidate_model)`, and carry a `bakeoff_report_sha256` matching the bake-off report SHA-256.
 
 | Gate | Requirement |
 | :--- | :--- |
 | **G1 — Validity (noise-aware, `ME-09`)** | Let `Δ_valid = |schema_valid(p1) - schema_valid(p2)|`, `Δ_dig = |digest_id(p1) - digest_id(p2)|`, `Δ_url = |invented_url(p1) - invented_url(p2)|` (each `0.0` if 1 pass). Candidate satisfies `schema_valid_rate >= min(p1, p2) - Δ_valid`, `digest_id_contract_pass_rate >= min(p1, p2) - Δ_dig`, and `invented_url_rate <= max(p1, p2) + Δ_url`. |
 | **G2 — Throughput Headroom** | Candidate `headroom.within_budget is True` (measured production daily volume × p50 fits within available daily GPU minutes after whisper). |
-| **G3 — Faithfulness (HHEM, noise-aware, `ME-09`)** | Bake-off report includes pinned HHEM scores (`model_revision` non-empty) on candidate and baseline passes. Let `Δ_mean = max(0.01, |mean(p1) - mean(p2)|)` and `Δ_below = max(0.01, |below(p1) - below(p2)|)`. Candidate satisfies `mean_overall_score >= min(p1, p2) - Δ_mean` and `below_threshold_item_share <= max(p1, p2) + Δ_below`. |
+| **G3 — Faithfulness (HHEM takeaways & digest gists, noise-aware, `ME-09`, `EV-18`)** | Bake-off report includes pinned HHEM scores (`model_revision` non-empty) on candidate and baseline passes. Per owner decision 2026-12-06 (`EV-18`), `G3` compares takeaway & digest-gist claim metrics only (`mean_takeaway_score` and `below_threshold_claim_share`; article TL;DR scores are informational only). Let `Δ_mean = max(0.01, |mean_tk(p1) - mean_tk(p2)|)` and `Δ_below = max(0.01, |below_claims(p1) - below_claims(p2)|)`. Candidate satisfies `mean_takeaway_score >= min(p1, p2) - Δ_mean` and `below_threshold_claim_share <= max(p1, p2) + Δ_below`. |
 | **G4 — Preference (E-2 / gated E-3, `ME-10`)** | **Path A**: Blind A/B `decisive_votes >= 20` AND `wilson_ci_95.low > 0.50`; **OR Path B**: Blind A/B `outcome == "tie"` (`total_votes >= 30`, CI straddles `0.50`) AND Judge `agreement_gate_passed is True` AND Judge `bakeoff_set_summary.decisive_votes >= 20` AND `bakeoff_set_summary.wilson_ci_95.low > 0.50`. |
 
 - **Verdict**:
@@ -484,9 +492,9 @@ Implements investigation §6.4 deterministically using the measured 2-pass basel
   - Tier, baseline/candidate models & `num_ctx`, date, verdict (`promote` / `keep_baseline` / `inconclusive`).
   - Gate-by-gate table (`G1`–`G4`) showing baseline `pass_1` vs. `pass_2` values, `Δ_noise`, candidate values, Wilson 95% CIs (both all-votes and unread-only `ME-11`), and judge κ agreement gate results.
   - Explicit blindness note (`ME-11`) documenting read vs. unread vote counts.
-  - Report provenance table: filename, `schema_version`, SHA-256 digest of each JSON report, HHEM pinned model+revision, judge rubric version+SHA (zero article bodies or secrets).
+  - Report provenance table: filename, `schema_version`, SHA-256 digest of each JSON report **plus `BakeoffDataset` SHA-256 (`EV-11`)**, HHEM pinned model+revision, judge rubric version+SHA (zero article bodies or secrets), plus an explicit note that article TL;DR HHEM scores are informational only (`EV-18`).
 - With `--apply-catalog`:
-  - Verifies it is running from a SmartRSS git checkout (`catalog.yaml` and `docs/` exist under repo root; rejects `--out-record` resolving outside repo root with exit `2`, `ME-12`).
+  - Verifies it is running from a SmartRSS git checkout (`catalog.yaml` and `docs/` exist under repo root; rejects `--out-record` resolving outside repo root with exit `2`, `ME-12`), and validates the updated `catalog.yaml` in memory against `CatalogFile` **before** writing `out_record` so a catalog error never leaves an orphan decision record on disk (`EV-17`).
   - Updates `candidate.eval_report = <repo-relative path to out_record>` in `catalog.yaml` using `_IndentedSafeDumper` (preserving `1k-T13` stdlib preset parity and `CatalogFile` validation).
   - With `--promote`: promotes `candidate.status = "vetted"`, updates `status_date`, updates `recommended_for_tiers` and `presets[tier]`, ONLY when `verdict == "promote"` (otherwise exits `1` without mutating `catalog.yaml`).
 
@@ -525,12 +533,13 @@ Implements investigation §6.4 deterministically using the measured 2-pass basel
 ## 10. Verification, Test Plan & Documentation Updates (`T2`, `T3`, `T8`, `T9`, `ME-13`)
 
 ### 10.1 Critical Modules Added to `scripts/check-critical-coverage.py` (`>= 90%` Branch+Line Gate, `T3`)
-Add these 5 new `1l` modules to `CRITICAL_MODULES` (bringing the gate from 47 → **52** modules):
+Add these 6 new `1l` modules to `CRITICAL_MODULES` (bringing the gate from 47 → **53** modules, `EV-03`):
 1. `src/smartrss/domain/bakeoff.py`
 2. `src/smartrss/llm/bakeoff_runner.py`
 3. `src/smartrss/llm/hhem_client.py`
 4. `src/smartrss/llm/judge_runner.py`
 5. `src/smartrss/worker/stages/shadow_enrich_item.py`
+6. `src/smartrss/api/routes/eval.py`
 
 Plus existing `src/smartrss/worker/llm_slot.py`, `src/smartrss/db/sync_log.py`, `src/smartrss/worker/stages/enrich_item.py`, `src/smartrss/llm/config_service.py`, and `src/smartrss/llm/adapter.py` remain `>= 90%`.
 
@@ -570,7 +579,7 @@ Record verbatim fixtures from `loveland` into `backend/tests/fixtures/llm/` (doc
 - `docs/evaluations/<date>-96gib-qwen35-vs-qwen4.md` & `docs/README.md` (index `docs/evaluations/` and `1l` review rows)
 - `.env.example` (4 new Level-1 env vars from §9.2) & `.gitignore` (`eval-artifacts/`)
 - `backend/tests/fixtures/llm/README.md` (provenance for `ollama_ps.json`, `ollama_judge_pair.json`, `hhem_health.json`, `hhem_score.json`)
-- `scripts/check-critical-coverage.py` (47 → 52 critical modules) & `scripts/restore-drill.sh` (`DRILL_TABLES` += `model_ab_trials`, `model_comparison_votes`)
+- `scripts/check-critical-coverage.py` (47 → 53 critical modules) & `scripts/restore-drill.sh` (`DRILL_TABLES` += `model_ab_trials`, `model_comparison_votes`)
 - `README.md` & `AGENTS.md` (milestone status once `1l` is implemented & approved)
 
 ---
@@ -587,3 +596,5 @@ All six open questions from the initial draft (`1l-Q1`–`1l-Q3`) and the design
 | **First decision record (`ME-19`)** | Implementation approval requires a real decision record written through the `1l` workflow with the evidence available at review time; its verdict may be `inconclusive`. A conclusive record follows later as an ordinary catalog update. | §1.1, §10.3 |
 | **Model/context change during a trial (`ME-02`)** | `PATCH /api/v1/llm/config` and `/revert` succeed and auto-pause any active trial in the same transaction with `pause_reason` naming the change. Resume succeeds only while effective canonical `(model, num_ctx)` matches the trial's baseline (`409 baseline_mismatch` otherwise). | §6.3 item 5, §6.5 |
 | **Tier-pick feedback label (`ME-03`)** | Absolute mapping matching `1g`: resolved tier `3..5` → `thumbs_up`, `1..2` → `thumbs_down`, with `reason_text = "ab_compare:trial=<uuid>:tier=<1..5>"`. If the item already has an active thumbs vote, keep it untouched and record no new event (`recorded_feedback_type = null`, `feedback_skip_reason = "existing_item_vote_preserved"`). | §6.5 |
+| **Gate `G3` faithfulness claims (`EV-18`)** | Gate `G3` on takeaway and digest-gist claims only (`mean_takeaway_score` & `below_threshold_claim_share`). Keep article TL;DR scores in the report and decision record, labelled as informational / unreliable when the source spans more than one 320-word chunk. | `1l-D04`, §5.2, §8.1 |
+| **Regenerate first decision record (`EV-19`)** | First decision record is accepted as the milestone deliverable once regenerated on `loveland` with `EV-01`, `EV-02`, `EV-05`, `EV-11`, and `EV-18` applied (plausible cold peak memory & load time for both models, dataset SHA-256, and takeaway-only `G3`). Blind A/B votes are not required for approval; verdict may be any of the three. | §1.1, §10.3 |

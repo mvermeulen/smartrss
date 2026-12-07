@@ -265,14 +265,22 @@ async def enqueue_shadow_enrich_batch(
             shadow_alias.item_id == Item.id,
         )
     )
-    has_active_shadow_job = sa.exists(
+    has_shadow_job = sa.exists(
         sa.select(sa.literal(1))
         .select_from(Job)
         .where(
             Job.job_type == SHADOW_ENRICH_JOB_TYPE,
             Job.dedupe_key == sa.literal(f"shadow:{trial.id}:") + sa.cast(Item.id, sa.String),
-            Job.status.in_(("queued", "running")),
+            Job.status.in_(("queued", "running", "failed")),
         )
+    )
+
+    # EV-16: Push baseline model + effective num_ctx parity into SQL WHERE so rows enriched by
+    # another model cannot fill the scan window and starve eligible items.
+    base_model_filter = sa.or_(
+        ItemEnrichment.model_name == trial.baseline_model,
+        ItemEnrichment.model_name == f"{trial.baseline_model}:latest",
+        ItemEnrichment.model_name.like(f"{trial.baseline_model}-ctx%"),
     )
 
     # NULL-safe equality via IS NOT DISTINCT FROM (ME-02-F1)
@@ -292,6 +300,8 @@ async def enqueue_shadow_enrich_batch(
             Feed.content_kind == "article",
             Item.fetched_at >= lookback_cutoff,
             ItemEnrichment.status == "completed",
+            base_model_filter,
+            sa.func.coalesce(ItemEnrichment.num_ctx, cfg.llm_num_ctx) == trial.baseline_num_ctx,
             ItemEnrichment.prompt_config_id.is_not_distinct_from(active_prompts.system_prompt_id),
             ItemEnrichment.user_prompt_config_id.is_not_distinct_from(
                 active_prompts.user_prompt_id
@@ -300,7 +310,7 @@ async def enqueue_shadow_enrich_batch(
                 active_prompts.interest_profile_version
             ),
             sa.not_(has_shadow_row),
-            sa.not_(has_active_shadow_job),
+            sa.not_(has_shadow_job),
         )
         .order_by(
             sa.case((Item.state == "unread", 0), else_=1).asc(),
@@ -752,8 +762,23 @@ async def run_shadow_enrich_item(
             async with session.begin_nested():
                 session.add(shadow_row)
                 await session.flush()
-        except IntegrityError:
-            pass
+        except IntegrityError as exc:
+            # EV-13: Only swallow duplicate shadow unique-index collisions; re-raise CHECK/FK errors
+            orig = getattr(exc, "orig", None)
+            pgcode = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+            diag = getattr(orig, "diag", None)
+            cname = getattr(diag, "constraint_name", None)
+            if pgcode == "23505" or cname == "uq_item_enrichments_trial_item":
+                logger.debug(
+                    "shadow_enrichment_duplicate_ignored",
+                    extra={"trial_id": str(trial_id), "item_id": str(item_id)},
+                )
+            else:
+                logger.warning(
+                    "shadow_enrichment_integrity_error",
+                    extra={"trial_id": str(trial_id), "item_id": str(item_id), "pgcode": pgcode},
+                )
+                raise
         if locked_trial.consecutive_failures != 0:
             locked_trial.consecutive_failures = 0
             locked_trial.updated_at = db_now
@@ -939,6 +964,23 @@ async def execute_shadow_enrich_job_with_breaker(
             worker_id=worker_id,
             claimed_attempt=claimed_attempt,
             error_message=f"{type(exc).__name__}: {exc}",
+            duration_ms=duration_ms,
+            queue_wait_ms=queue_wait_ms,
+            settings=cfg,
+        )
+        return "candidate_auto_paused" if paused else "candidate_failed"
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        # EV-06: Unexpected errors count as candidate failures so items cannot loop indefinitely
+        duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        logger.exception("shadow_enrich_unexpected_error", extra={"job_id": str(job.id)})
+        paused = await _record_candidate_shadow_failure(
+            session_factory,
+            job=job,
+            worker_id=worker_id,
+            claimed_attempt=claimed_attempt,
+            error_message=f"Unexpected {type(exc).__name__}: {exc}",
             duration_ms=duration_ms,
             queue_wait_ms=queue_wait_ms,
             settings=cfg,

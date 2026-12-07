@@ -229,6 +229,9 @@ def downgrade() -> None:
     op.drop_index("ix_model_comparison_votes_trial_created", table_name="model_comparison_votes")
     op.drop_table("model_comparison_votes")
 
+    # EV-07: Remove shadow rows before dropping trial_id so they never become ordinary history rows
+    op.execute("DELETE FROM item_enrichments WHERE trial_id IS NOT NULL")
+
     op.drop_index("ix_item_enrichments_trial_created", table_name="item_enrichments")
     op.drop_index("uq_item_enrichments_trial_item", table_name="item_enrichments")
     op.drop_constraint(

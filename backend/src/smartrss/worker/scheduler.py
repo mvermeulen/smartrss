@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from smartrss.jobs.locks import LOCK_SCHEDULER, try_advisory_xact_lock
 from smartrss.jobs.queue import enqueue_job
 from smartrss.worker.stages.shadow_enrich_item import enqueue_shadow_enrich_batch
 
+logger = logging.getLogger(__name__)
 RETENTION_INTERVAL = timedelta(hours=24)
 
 
@@ -117,5 +119,11 @@ async def run_scheduler_tick(
     if include_hourly_expire:
         types.append("expire_items")
     res = await dispatch_due_jobs(session, job_types=types)
-    await enqueue_shadow_enrich_batch(session)
+    # EV-08: Isolate opt-in shadow enqueue in a savepoint so a shadow error can never
+    # roll back production feed polling or maintenance dispatch (L10).
+    try:
+        async with session.begin_nested():
+            await enqueue_shadow_enrich_batch(session)
+    except Exception:  # noqa: BLE001
+        logger.exception("shadow_enrich_batch_enqueue_failed")
     return res
