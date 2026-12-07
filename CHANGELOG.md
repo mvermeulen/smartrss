@@ -4,6 +4,12 @@ Notable changes to SmartRSS, newest first. Versions are git tags (`vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
+## Unreleased
+
+### Fixed
+
+- `web` kept proxying `/api/` to the old container IP after `api` was recreated (for example `make up` after editing `.env`), so the UI loaded but every API call, including pairing, returned `502` until `docker compose restart web`. nginx now re-resolves `api` through Docker's DNS on each request, so no restart is needed.
+
 ## 1.0.0 — 2026-12-07
 
 Phase 1 (Ubuntu server and local-first laptop client) is complete: every Phase 1 milestone with approved requirements is implemented and approved. Milestone `1j` (automatic transcription and whole-episode summaries) was only noted in the requirements and is not part of 1.0.

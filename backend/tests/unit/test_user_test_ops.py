@@ -232,6 +232,25 @@ def test_e13_compose_services_have_bounded_logging() -> None:
         assert opts.get("max-file"), f"Service {name!r} missing logging.options.max-file"
 
 
+def test_nginx_re_resolves_api_upstream_per_request() -> None:
+    """Regression: a literal `proxy_pass http://api:8000` is resolved once at nginx startup, so a
+    recreated api container (new IP) left `web` returning HTTP 502 for `/api/` until restarted."""
+    conf = (REPO_ROOT / "deploy" / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+    directives = [
+        line.strip()
+        for line in conf.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    proxy_passes = [d for d in directives if d.startswith("proxy_pass ")]
+    assert proxy_passes == ["proxy_pass $api_upstream;"], proxy_passes
+    assert "set $api_upstream http://api:8000;" in directives
+    resolvers = [d for d in directives if d.startswith("resolver ")]
+    assert len(resolvers) == 1, resolvers
+    # Docker's embedded DNS only; a bounded `valid=` overrides Docker's long record TTL.
+    assert resolvers[0].split()[1] == "127.0.0.11"
+    assert any(tok.startswith("valid=") for tok in resolvers[0].rstrip(";").split())
+
+
 def test_e12_compute_updated_canonical_url_fallbacks() -> None:
     from smartrss.db.recanonicalize import compute_updated_canonical_url
 
