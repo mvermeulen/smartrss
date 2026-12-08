@@ -4,7 +4,9 @@ Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
-## Unreleased
+## 1.0.3 — 2026-12-08
+
+Fix release for 1.0: deploy and client-install scripts. No database migration, no configuration change, and no change to the application itself apart from the version number.
 
 ### Fixed
 
@@ -15,6 +17,13 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 - `make recover-env` (`scripts/setup-server.sh --recover-env`) to rebuild a verified, mode-`0600` `.env` from existing Compose containers without printing secrets if `.env` is lost beside a running stack (`DP-04`).
 - `make doctor` (`scripts/doctor.sh`), a read-only server-host deployment status summary checking checkout vs. running API version, `.env`/`pgdata`/containers, Compose and `systemd` units, `smartrss llm health`, client `ALLOWED_HOSTS`/`CORS_ALLOW_ORIGINS` alignment, and newest backup age (`DP-05`).
+
+### Upgrading from 1.0.2
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.3`), then `make up`. `/api/v1/health` then reports `"version": "1.0.3"`.
+3. `make doctor` on the server should print only `[OK]` lines.
+4. Clients: optional. The browser app is unchanged from 1.0.2 except for its version number; `make install-client API_ORIGIN=http://<server-lan-ip>:8080` followed by **Reload** on the banner keeps it in step.
 
 ## 1.0.2 — 2026-12-08
 
