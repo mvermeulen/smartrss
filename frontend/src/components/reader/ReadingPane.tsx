@@ -162,6 +162,10 @@ export function ReadingPane({
   } | null>(null);
   const [noSourcesFoundItemId, setNoSourcesFoundItemId] = useState<string | null>(null);
   const feedNoteInputRef = useRef<HTMLInputElement | null>(null);
+  const feedNotesFocusTimerRef = useRef<number | null>(null);
+  const lastHandledFeedNotesTriggerRef = useRef(feedNotesOpenTrigger ?? 0);
+  const canOpenFeedNotesRef = useRef(Boolean(item && feed));
+  canOpenFeedNotesRef.current = Boolean(item && feed);
 
   const hasDigestEntries = (item?.enrichment?.digest_entries?.length ?? 0) > 0;
   const hasDigestTeaser = Boolean(item?.enrichment?.digest_teaser_kind);
@@ -183,13 +187,37 @@ export function ReadingPane({
   }, [item?.id, item?.user_feedback?.reason_text, item?.user_feedback?.feedback_type]);
 
   useEffect(() => {
-    if (feedNotesOpenTrigger && feedNotesOpenTrigger > 0 && item && feed) {
-      setFeedNotesOpen(true);
-      window.setTimeout(() => {
-        feedNoteInputRef.current?.focus();
-      }, 0);
+    if (feedNotesFocusTimerRef.current !== null) {
+      window.clearTimeout(feedNotesFocusTimerRef.current);
+      feedNotesFocusTimerRef.current = null;
     }
-  }, [feedNotesOpenTrigger, item, feed]);
+    setFeedNotesOpen(false);
+  }, [item?.id]);
+
+  useEffect(() => {
+    const trigger = feedNotesOpenTrigger ?? 0;
+    if (trigger <= 0 || trigger === lastHandledFeedNotesTriggerRef.current) {
+      return;
+    }
+    lastHandledFeedNotesTriggerRef.current = trigger;
+    if (!canOpenFeedNotesRef.current) {
+      return;
+    }
+    setFeedNotesOpen(true);
+    if (feedNotesFocusTimerRef.current !== null) {
+      window.clearTimeout(feedNotesFocusTimerRef.current);
+    }
+    feedNotesFocusTimerRef.current = window.setTimeout(() => {
+      feedNotesFocusTimerRef.current = null;
+      feedNoteInputRef.current?.focus();
+    }, 0);
+    return () => {
+      if (feedNotesFocusTimerRef.current !== null) {
+        window.clearTimeout(feedNotesFocusTimerRef.current);
+        feedNotesFocusTimerRef.current = null;
+      }
+    };
+  }, [feedNotesOpenTrigger]);
 
   useEffect(() => {
     if (

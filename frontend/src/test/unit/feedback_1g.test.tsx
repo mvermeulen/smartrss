@@ -812,3 +812,113 @@ describe("1g-T19 (frontend) & 1g-T21: ReadingPane TR-07 labels, retry hints, Fee
     expect(screen.getByTestId("copy-eval-cmd-1")).toBeVisible();
   });
 });
+
+describe("FT-01: Feed Notes drawer trigger only fires on new 'n' presses, never on item selection or sync refresh", () => {
+  function makeReadingPaneProps(
+    item: ReturnType<typeof toLocalItemDisplay>,
+    feed: ReturnType<typeof makeFeed>,
+    feedNotesOpenTrigger: number,
+  ) {
+    return {
+      item,
+      isArchiveOnly: false,
+      feed,
+      categories: [],
+      isOnline: true,
+      apiClient: null,
+      onToggleRead: vi.fn(),
+      onToggleStar: vi.fn(),
+      onOpenExternal: vi.fn(),
+      onMutateFeedField: vi.fn(),
+      onSubmitFeedback: vi.fn(),
+      onAddFeedNote: vi.fn(),
+      feedNotesOpenTrigger,
+    };
+  }
+
+  it("test_ft01_feed_notes_trigger_opens_once_and_item_switch_closes_without_stealing_focus", async () => {
+    const feed1 = makeFeed({ id: "feed-ft-1", title: "Feed One" });
+    const feed2 = makeFeed({ id: "feed-ft-2", title: "Feed Two" });
+    const item1 = toLocalItemDisplay(
+      toLocalItemBase(makeItem({ id: "item-ft-1", feed_id: feed1.id, title: "First Article" }), 1),
+    );
+    const item2 = toLocalItemDisplay(
+      toLocalItemBase(makeItem({ id: "item-ft-2", feed_id: feed2.id, title: "Second Article" }), 1),
+    );
+
+    const { rerender } = render(<ReadingPane {...makeReadingPaneProps(item1, feed1, 0)} />);
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+
+    // 1. Trigger 'n' (0 -> 1): opens drawer and focuses input
+    rerender(<ReadingPane {...makeReadingPaneProps(item1, feed1, 1)} />);
+    expect(screen.getByTestId("feed-notes-drawer")).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByTestId("add-feed-note-input")).toHaveFocus();
+    });
+
+    // 2. Switch to item2 with the same trigger value (1): drawer closes and input is NOT focused
+    (document.activeElement as HTMLElement | null)?.blur();
+    rerender(<ReadingPane {...makeReadingPaneProps(item2, feed2, 1)} />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+    expect(document.activeElement?.tagName).not.toBe("INPUT");
+
+    // 3. Same-tick trigger then immediate item switch cancels pending focus timer
+    rerender(<ReadingPane {...makeReadingPaneProps(item2, feed2, 2)} />);
+    rerender(<ReadingPane {...makeReadingPaneProps(item1, feed1, 2)} />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+    expect(document.activeElement?.tagName).not.toBe("INPUT");
+
+    // 4. Subsequent 'n' press (2 -> 3) opens drawer and focuses input again
+    rerender(<ReadingPane {...makeReadingPaneProps(item1, feed1, 3)} />);
+    expect(screen.getByTestId("feed-notes-drawer")).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByTestId("add-feed-note-input")).toHaveFocus();
+    });
+  });
+
+  it("test_ft01_sync_object_refresh_and_remount_do_not_reopen_or_steal_focus", async () => {
+    const feed1 = makeFeed({ id: "feed-ft-sync-1", title: "Sync Feed" });
+    const item1 = toLocalItemDisplay(
+      toLocalItemBase(
+        makeItem({ id: "item-ft-sync-1", feed_id: feed1.id, title: "Synced Article" }),
+        1,
+      ),
+    );
+
+    const { rerender, unmount } = render(
+      <ReadingPane {...makeReadingPaneProps(item1, feed1, 0)} />,
+    );
+
+    // Press 'n' once (0 -> 1)
+    rerender(<ReadingPane {...makeReadingPaneProps(item1, feed1, 1)} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("add-feed-note-input")).toHaveFocus();
+    });
+
+    // 1. Move focus to another button while drawer is open; new item/feed objects (sync pull) must NOT steal focus
+    const thumbsUpBtn = screen.getByTestId("feedback-thumbs-up-btn");
+    thumbsUpBtn.focus();
+    expect(thumbsUpBtn).toHaveFocus();
+    rerender(<ReadingPane {...makeReadingPaneProps({ ...item1 }, { ...feed1 }, 1)} />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByTestId("feed-notes-drawer")).toBeVisible();
+    expect(thumbsUpBtn).toHaveFocus();
+
+    // 2. Manually close drawer; another sync object refresh must NOT re-open it or steal focus
+    fireEvent.click(screen.getByTestId("feed-notes-toggle-btn"));
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+    rerender(<ReadingPane {...makeReadingPaneProps({ ...item1 }, { ...feed1 }, 1)} />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+    expect(document.activeElement?.tagName).not.toBe("INPUT");
+
+    // 3. Unmount and remount (e.g. Reader -> Settings -> Reader) with stale non-zero trigger must NOT open or focus
+    unmount();
+    render(<ReadingPane {...makeReadingPaneProps(item1, feed1, 1)} />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId("feed-notes-drawer")).toBeNull();
+    expect(document.activeElement?.tagName).not.toBe("INPUT");
+  });
+});

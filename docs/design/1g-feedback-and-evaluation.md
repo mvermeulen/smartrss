@@ -677,7 +677,7 @@ All REST endpoints enforce device bearer auth, strict `Host`/CORS middleware, JS
    - **Dedicated Curation Feedback Strip** (visually separated below the enrichment card so the top reading/research action bar stays uncluttered, `GD-08`/`TR-07`; always enabled online **and** offline, including on un-enriched and expired items):
      - `👍 Useful (u)` and `👎 Not relevant (d)` toggle buttons (clicking active button sends `clear_vote`; clicking opposite switches vote; displays `"Rated <time>"` rather than server save time, `GD-13`).
      - When a vote is active, reveals an unobtrusive inline reason strip: 4 clickable preset chips tailored to the vote polarity (`"Great depth"`, `"Core topic"`, `"Good primary source"`, `"Should be higher tier"` vs `"Too shallow"`, `"Off-topic"`, `"Clickbait / promo"`, `"Should be lower tier"`) plus a compact text input + `"Save reason"` button (max 500 chars).
-     - **`Feed Notes (n)`** toggle button (showing active note count badge when `> 0`) opening an inline **Feed Notes Drawer** directly beneath the strip:
+     - **`Feed Notes (n)`** toggle button (showing active note count badge when `> 0`) opening an inline **Feed Notes Drawer** directly beneath the strip (closes automatically when selecting a different item, matching the Feed Actions menu; never re-opens or steals keyboard focus on item selection, sync/outbox object refreshes, or view remounts, `FT-01`):
        - Displays live combined token budget computed from `base ⊕ fold(outbox)` (`"180 / 450 tokens used • 270 remaining"`, `GD-01`).
        - Lists active `active_feed_instructions[]` as plain-text chips with offline-capable `Archive (×)` buttons (`enqueueFeedInstructionArchive`).
        - Single-line input + `"Add Note"` button (`enqueueFeedInstructionAdd`, max 500 chars) that previews remaining tokens and **disables when adding the note would exceed the 450-token budget (or 20-note cap)** with `"Budget full — archive or promote notes first"` (`GD-01`).
@@ -702,7 +702,7 @@ All REST endpoints enforce device bearer auth, strict `Host`/CORS middleware, JS
 5. **Keyboard Shortcuts (`useKeyboardShortcuts.ts`, `App.tsx`, `ShortcutsModal.tsx`)**:
    - `u`: Toggle thumbs up on selected item (`thumbs_up` ↔ `clear_vote`).
    - `d`: Toggle thumbs down on selected item (`thumbs_down` ↔ `clear_vote`).
-   - `n`: Open & focus inline Feed Notes input for the selected item's feed.
+   - `n`: Open & focus inline Feed Notes input for the selected item's feed (one-shot per trigger increment; never re-fires on item change, sync refresh, or remount, `FT-01`).
    - All shortcuts strictly suppressed inside `<input>` / `<textarea>` / `<select>` / `contentEditable`.
 
 ---

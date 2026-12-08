@@ -5,7 +5,7 @@
 - **Checked against**: [`1g` design](../design/1g-feedback-and-evaluation.md) §8.2 (Feed Notes drawer, `n` shortcut) and [`1c` design](../design/1c-client-ui-and-offline-shell.md) §10.6 (keyboard shortcuts).
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request. The reviewer did not change any code.
 - **Finding prefix**: `FT-`
-- **Status**: `Open` — for Antigravity (`address-review-findings`).
+- **Status**: `Addressed (2026-12-08) — awaiting verification`
 
 ## Summary
 
@@ -101,3 +101,42 @@ useEffect(() => {
 - 12 isolated runs each on the current build and on a build of the `v1.0` frontend source (table above).
 - 14 runs of an instrumented copy that logged focus, drawer state and the IndexedDB outbox. The copy was removed and the tree is clean.
 - The manual steps under "What the user sees" were not tried in a browser by hand; steps 1–3 follow from the instrumented runs, step 4 from the code.
+
+---
+
+## Resolutions
+
+### Implemented (2026-12-08)
+
+- **`FT-01` (Minor)** — **Fixed.** Replaced the `feedNotesOpenTrigger` effect in [`frontend/src/components/reader/ReadingPane.tsx`](../../frontend/src/components/reader/ReadingPane.tsx) (`:165-168`, `:189-219`):
+  - Track the last handled trigger value in `lastHandledFeedNotesTriggerRef` initialized to `feedNotesOpenTrigger ?? 0` (so remounting `ReadingPane` after returning from another tab never replays a stale non-zero trigger).
+  - Key the trigger `useEffect` strictly on `[feedNotesOpenTrigger]` (reading `Boolean(item && feed)` from `canOpenFeedNotesRef`), open the drawer and focus `feedNoteInputRef` only when `trigger > 0 && trigger !== lastHandledFeedNotesTriggerRef.current`, and clear `feedNotesFocusTimerRef` in effect cleanup.
+  - Added a dedicated `[item?.id]` `useEffect` (`:189-195`) that cancels any pending focus timer and closes `feedNotesOpen` whenever the selected item changes (matching `feedMenuOpen` and `newFeedNoteText` reset behavior; sync/outbox object refreshes for the same `item.id` do not touch drawer state or focus).
+  - Audited all `.focus()` calls and `*Trigger` props across `frontend/src/`; no other component had this pattern.
+  - **Tests (`make check` unit suite, [`frontend/src/test/unit/feedback_1g.test.tsx`](../../frontend/src/test/unit/feedback_1g.test.tsx)):**
+    - `test_ft01_feed_notes_trigger_opens_once_and_item_switch_closes_without_stealing_focus` (covers `n` trigger opening & focusing, item switch closing drawer without focusing `<input>`, same-tick trigger → item switch cancelling the pending timer, and a subsequent `n` press opening & focusing again).
+    - `test_ft01_sync_object_refresh_and_remount_do_not_reopen_or_steal_focus` (covers cloned `{ ...item }` / `{ ...feed }` sync refreshes while drawer is open and after manual close, plus unmount/remount with stale non-zero `feedNotesOpenTrigger`).
+  - **Independent revert-proof evidence (full frontend unit suite per path):**
+    1. Reverted to original buggy effect (`[feedNotesOpenTrigger, item, feed]`, no close on item switch) → failed both `test_ft01_feed_notes_trigger_opens_once_and_item_switch_closes_without_stealing_focus` (`expected <div> to be null`) and `test_ft01_sync_object_refresh_and_remount_do_not_reopen_or_steal_focus` (`Received element with focus: <input>`); restored, passed.
+    2. Removed `setFeedNotesOpen(false)` from the `[item?.id]` effect → failed `test_ft01_feed_notes_trigger_opens_once_and_item_switch_closes_without_stealing_focus` (`expected <div> to be null`); restored, passed.
+    3. Removed `lastHandledFeedNotesTriggerRef` dedupe and re-added `item, feed` to deps → failed both `FT-01` tests (`expected <div> to be null`, `Received element with focus: <input>`); restored, passed.
+    4. Changed `lastHandledFeedNotesTriggerRef` initialization from `useRef(feedNotesOpenTrigger ?? 0)` to `useRef(0)` → failed `test_ft01_sync_object_refresh_and_remount_do_not_reopen_or_steal_focus` on remount (`expected <div> to be null`); restored, passed.
+
+- **`FT-02` (Minor)** — **Fixed.** Kept step 4 of `1g-T15` in [`frontend/src/test/e2e/feedback_1g.spec.ts:111-127`](../../frontend/src/test/e2e/feedback_1g.spec.ts) exercising item selection immediately followed by `d`, and added explicit assertions that `feed-notes-drawer` is closed and `document.activeElement` is not `add-feed-note-input` after selecting `item1`, plus assertions that pressing `n` on `item1` opens the drawer and focuses `add-feed-note-input`.
+  - **Consecutive isolated E2E runs (`playwright test src/test/e2e/feedback_1g.spec.ts --repeat-each=20`):** **20 / 20 passed** (0 failures, 1.9m total, 5.2–5.5 s per run).
+
+### Docs Synced
+
+- [`docs/design/1g-feedback-and-evaluation.md`](../design/1g-feedback-and-evaluation.md) §8.2: documented that the Feed Notes drawer closes when selecting a different item and that `n` is a one-shot trigger that never re-opens or steals focus on item change, sync refresh, or remount (`FT-01`).
+- [`docs/review-checklist.md`](../review-checklist.md): added recurring browser-client failure class **`B8`** (*One-shot UI triggers re-firing on reactive entity updates*).
+- [`docs/README.md`](../README.md): updated this review's row to `Addressed (2026-12-08) — awaiting verification`.
+
+### Verification Runs
+
+- **`make check`** (exit `0`):
+  - Backend: `ruff check`, `ruff format --check`, `mypy` clean; **577 passed** (12 deselected), total coverage **90%**, all critical core modules meet `>= 90%`.
+  - Client runner: **32 passed**, coverage **95%**.
+  - `eval-hhem`: **2 passed, 1 skipped**.
+  - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **129 passed** across 16 test files, total core coverage **89.75%** lines / **89.95%** branches; all `CRITICAL_90` and `CORE_80` gates passed.
+- **Isolated `1g-T15` stability loop** (`--repeat-each=20`): **20 / 20 passed** (1.9m).
+- **`make test-e2e`** (exit `0`): **17 / 17 passed** (1.1m).

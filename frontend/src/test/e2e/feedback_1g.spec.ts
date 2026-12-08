@@ -109,6 +109,13 @@ test.describe("1g-T15: Explicit Feedback, Inline Feed Notes, Promotion, Offline 
     await expect(page.getByTestId("dig-deeper-btn")).toBeDisabled({ timeout: 10_000 });
 
     await page.getByTestId(`item-row-${item1}`).click();
+    // FT-01 / FT-02: switching items closes Feed Notes drawer and must not move focus into the note input
+    await expect(page.getByTestId("feed-notes-drawer")).toHaveCount(0);
+    const activeAfterSelect = await page.evaluate(() => {
+      const el = document.activeElement;
+      return el ? `${el.tagName}:${el.getAttribute("data-testid") ?? ""}` : "";
+    });
+    expect(activeAfterSelect).not.toContain("add-feed-note-input");
     await page.keyboard.press("d");
     await expect(page.getByTestId("feedback-thumbs-down-btn")).toHaveAttribute(
       "aria-pressed",
@@ -117,6 +124,8 @@ test.describe("1g-T15: Explicit Feedback, Inline Feed Notes, Promotion, Offline 
 
     // Add an offline feed note, then archive it offline
     await page.keyboard.press("n");
+    await expect(page.getByTestId("feed-notes-drawer")).toBeVisible();
+    await expect(page.getByTestId("add-feed-note-input")).toBeFocused();
     await page.getByTestId("add-feed-note-input").fill("Temp offline note to archive");
     await page.getByTestId("add-feed-note-btn").click();
     const tempChip = page
