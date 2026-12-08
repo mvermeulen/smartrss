@@ -6,7 +6,7 @@ This directory holds the requirements, architecture, design specifications, ADRs
 
 | Document | Purpose | Status |
 | :--- | :--- | :--- |
-| [Changelog](../CHANGELOG.md) | Release history and upgrade steps (`v0.9`, `v1.0`, `v1.0.1`) | `v1.0` released 2026-12-07; fix release `v1.0.1` 2026-12-08 |
+| [Changelog](../CHANGELOG.md) | Release history and upgrade steps (`v0.9`, `v1.0`, `v1.0.1`, `v1.0.2`) | `v1.0` released 2026-12-07; fix releases `v1.0.1` and `v1.0.2` 2026-12-08 |
 | [Requirements](requirements.md) | User stories, requirement IDs, acceptance criteria, non-goals, and milestones (`1a`–`1i`, plus `1d-ops`; `1j` noted; `1k`–`1l`) | Approved (`NFR-OPS-02` & `1d-ops` approved 2026-11-27; §4.8 `FR-DIG-01`–`09` and milestones `1h`/`1i` approved 2026-12-02; §4.9 `FR-AUD-01`–`11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved 2026-12-03; §4.10 `FR-MOD-01`–`06`, `FR-EVAL-01`–`06`, `NFR-SEC-06`, `NFR-OPS-04` and milestones `1k`/`1l` approved 2026-12-05) |
 | [Architecture](architecture.md) | Container topology, `LLMAdapter`, capacity budgets, security, and backup/restore ops | Approved |
 | [Data Model](data-model.md) | Entities, state machines, sync surface, per-field conflict rules, job queue, and lifecycle | Approved |

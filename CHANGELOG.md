@@ -4,11 +4,23 @@ Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
-## Unreleased
+## 1.0.2 — 2026-12-08
+
+Fix release for 1.0. No database migration and no configuration change.
 
 ### Fixed
 
 - After the `n` shortcut (Feed Notes) had been used once, selecting any other item re-opened the Feed Notes drawer and moved keyboard focus into its input, so `j`, `k`, `m`, `s`, `u`, `d` and the other shortcuts were ignored until `Escape`. The drawer now opens and takes focus only when `n` is pressed, and closes when a different item is selected. Report: [`FT-01`, `FT-02`](docs/reviews/2026-12-08-1g-t15-flaky-feedback-e2e.md). Client-side: needs `make install-client` and the **Reload** banner.
+
+### Changed
+
+- The Feed Notes drawer now closes when a different item is selected. Before, it stayed open.
+
+### Upgrading from 1.0.1
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.2`), then `make up`. `/api/v1/health` then reports `"version": "1.0.2"`.
+3. On each client machine: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then click **Reload** on the "A new version of SmartRSS is ready." banner. The fix is in the client.
 
 ## 1.0.1 — 2026-12-08
 
