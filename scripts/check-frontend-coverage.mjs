@@ -20,6 +20,7 @@ const CRITICAL_90 = [
   "src/sync/outbox.ts",
   "src/sync/engine.ts",
   "src/reader/clusterGrouping.ts",
+  "src/reader/bulkReadTarget.ts",
 ];
 
 const CORE_80 = [

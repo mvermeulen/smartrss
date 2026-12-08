@@ -22,6 +22,7 @@ import {
 } from "./db/schema";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useStoragePersistence } from "./hooks/useStoragePersistence";
+import { canTriggerBulkRead, resolveBulkReadPlan } from "./reader/bulkReadTarget";
 import {
   buildGroupedEntries,
   flattenVisibleItemIds,
@@ -112,8 +113,8 @@ export function App() {
   const [repairModalOpen, setRepairModalOpen] = useState(false);
   const [expandedClusterIds, setExpandedClusterIds] = useState<Set<string>>(() => new Set());
   const [bulkConfirm, setBulkConfirm] = useState<{
-    olderThanHours?: number;
-    label: string;
+    olderThanHours: number | null;
+    olderThanTs: string | null;
   } | null>(null);
 
   const [swUpdateFn, setSwUpdateFn] = useState<(() => void) | null>(null);
@@ -742,39 +743,6 @@ export function App() {
     });
   }, []);
 
-  const executeConfirmedBulkRead = useCallback(async () => {
-    if (!bulkConfirm) return;
-    const olderThanTs = bulkConfirm.olderThanHours
-      ? new Date(Date.now() - bulkConfirm.olderThanHours * 3_600_000).toISOString()
-      : null;
-
-    if (scope.kind === "feed" && scope.feedId) {
-      await enqueueBulkMarkRead(db, {
-        scope: "feed",
-        feedId: scope.feedId,
-        olderThanTs,
-        displayLabel: bulkConfirm.label,
-      });
-    } else if (scope.kind === "category" && scope.categoryId) {
-      await enqueueBulkMarkRead(db, {
-        scope: "category",
-        categoryId: scope.categoryId,
-        olderThanTs,
-        displayLabel: bulkConfirm.label,
-      });
-    } else {
-      await enqueueBulkMarkRead(db, {
-        scope: "all",
-        olderThanTs,
-        displayLabel: bulkConfirm.label,
-      });
-    }
-    setBulkConfirm(null);
-    const all = await db.items.toArray();
-    searchIndexRef.current?.rebuild(all);
-    engineRef.current?.notifyOutboxEnqueued();
-  }, [bulkConfirm, db, scope]);
-
   const scopeLabel = useMemo(() => {
     if (isSearchActive) {
       return `Search: "${searchQuery.trim()}"`;
@@ -796,6 +764,63 @@ export function App() {
         return "Unread";
     }
   }, [categories, feedsById, isSearchActive, scope, searchQuery]);
+
+  const canBulkRead = canTriggerBulkRead({
+    activeView,
+    isSearchActive,
+    scope,
+    syncCursor: syncMeta.sync_cursor,
+    instanceEpoch: syncMeta.instance_epoch,
+  });
+
+  const openBulkConfirm = useCallback((olderThanHours?: number) => {
+    const hours = olderThanHours ?? null;
+    const olderThanTs =
+      hours !== null ? new Date(Date.now() - hours * 3_600_000).toISOString() : null;
+    setBulkConfirm({ olderThanHours: hours, olderThanTs });
+  }, []);
+
+  const bulkReadPlan = useMemo(() => {
+    if (!bulkConfirm) return null;
+    return resolveBulkReadPlan({
+      items,
+      scope,
+      scopeLabel,
+      scopeReadFilter: uiPrefs.scope_read_filter,
+      tierFilter,
+      depthFilter,
+      tagFilter,
+      feedCategoryMap,
+      unsubscribedFeedIds,
+      olderThanHours: bulkConfirm.olderThanHours,
+      olderThanTs: bulkConfirm.olderThanTs,
+      syncCursor: syncMeta.sync_cursor,
+    });
+  }, [
+    bulkConfirm,
+    depthFilter,
+    feedCategoryMap,
+    items,
+    scope,
+    scopeLabel,
+    syncMeta.sync_cursor,
+    tagFilter,
+    tierFilter,
+    uiPrefs.scope_read_filter,
+    unsubscribedFeedIds,
+  ]);
+
+  const executeConfirmedBulkRead = useCallback(async () => {
+    if (!bulkReadPlan || !bulkReadPlan.enqueueOptions) {
+      setBulkConfirm(null);
+      return;
+    }
+    await enqueueBulkMarkRead(db, bulkReadPlan.enqueueOptions);
+    setBulkConfirm(null);
+    const all = await db.items.toArray();
+    searchIndexRef.current?.rebuild(all);
+    engineRef.current?.notifyOutboxEnqueued();
+  }, [bulkReadPlan, db]);
 
   // Keyboard shortcuts (FR-UI-01, 1e §8.3)
   useKeyboardShortcuts(
@@ -863,8 +888,8 @@ export function App() {
           void engineRef.current?.triggerSync();
         },
         onBulkRead: () => {
-          if (activeView === "reader" && syncMeta.sync_cursor !== null) {
-            setBulkConfirm({ label: `Mark ${scopeLabel} read` });
+          if (canBulkRead) {
+            openBulkConfirm(undefined);
           }
         },
         onToggleHelp: () => setShortcutsOpen((v) => !v),
@@ -876,15 +901,15 @@ export function App() {
       }),
       [
         activeView,
+        canBulkRead,
         handleMarkClusterRead,
         handleSubmitItemFeedback,
+        openBulkConfirm,
         openSelectedExternal,
-        scopeLabel,
         selectedCluster?.title,
         selectedClusterMembers,
         selectedEntry,
         selectedId,
-        syncMeta.sync_cursor,
         toggleItemRead,
         toggleItemStar,
         visibleNavItemIds,
@@ -1013,15 +1038,8 @@ export function App() {
             isSearchMode={isSearchActive || isExpiredArchiveView}
             searchError={searchError}
             searchLoading={searchLoading}
-            canBulkRead={syncMeta.sync_cursor !== null && syncMeta.instance_epoch !== null}
-            onTriggerBulkRead={(olderThanHours) =>
-              setBulkConfirm({
-                olderThanHours,
-                label: olderThanHours
-                  ? `Mark ${scopeLabel} older than ${olderThanHours}h read`
-                  : `Mark ${scopeLabel} read`,
-              })
-            }
+            canBulkRead={canBulkRead}
+            onTriggerBulkRead={openBulkConfirm}
             tierFilter={tierFilter}
             onTierFilterChange={setTierFilter}
             depthFilter={depthFilter}
@@ -1154,10 +1172,12 @@ export function App() {
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       <ConfirmDialog
-        open={bulkConfirm !== null}
-        title={bulkConfirm?.label ?? "Mark Read"}
-        message={`Mark unread items in "${scopeLabel}" up to sync sequence #${syncMeta.sync_cursor ?? 0} as read? Any newer unseen items on the server will stay unread.`}
+        open={bulkReadPlan !== null}
+        title={bulkReadPlan?.title ?? "Mark Read"}
+        message={bulkReadPlan?.message ?? ""}
+        secondaryMessage={bulkReadPlan?.secondaryMessage ?? null}
         confirmLabel="Mark Read"
+        confirmDisabled={(bulkReadPlan?.affectedCount ?? 0) === 0}
         onConfirm={() => void executeConfirmedBulkRead()}
         onCancel={() => setBulkConfirm(null)}
       />
