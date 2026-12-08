@@ -145,8 +145,8 @@ smartrss/
 ### 3.2 Environment, Preflight Checks, CORS & Build Tooling (`Q-4`)
 - **Preflight Dependency Verification (`scripts/check-prereqs.sh`)**:
   - Wired into `Makefile` before build/deploy/check targets so missing or mismatched dependencies fail immediately with clear Ubuntu install commands:
-    - `--mode server` (`make up`, `make migrate`): verifies `docker` and `docker compose` (no host Node/Python required; images compile inside containers with `uv sync --frozen` / `npm ci`).
-    - `--mode client` (`make install-client`): verifies `python3 >= 3.12` and `systemctl --user`; if building `dist/` locally (neither `--from-dist` nor `--from-docker`), also verifies `node >= 22` and `npm`.
+    - `--mode server` (`make up`, `make migrate`): verifies `docker` and `docker compose` (no host Node/Python required; images compile inside containers with `uv sync --frozen` / `npm ci`). Emits a non-fatal `NOTE:` when `docker` resolves under a `/snap/` path because snap confinement cannot read or write `/tmp` or dot-directories in `$HOME` (`DP-06`).
+    - `--mode client` (`make install-client`): verifies `python3 >= 3.12` and `systemctl --user`; if building `dist/` locally (neither `--from-dist` nor `--from-docker`), also verifies `node >= 22` and `npm` — and on missing/old Node prints the Node-free alternatives `INSTALL_CLIENT_ARGS="--from-docker"` and `INSTALL_CLIENT_ARGS="--from-dist <dir>"` (`DP-06`).
     - `--mode dev` (`make check`): verifies `uv`, `python3 >= 3.12`, `docker`, `node >= 22`, `npm` (and `frontend/node_modules` installed from `package-lock.json`).
     - `--mode e2e` (`make test-e2e`): all `--mode dev` checks plus Playwright Chromium binary availability.
 - **Host-Native `make check` with Optional Container Escape Hatch (`Q-4`)**:
@@ -220,7 +220,7 @@ Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
   2. Obtains `dist/` via one of three idempotent modes:
      - Default (repo with Node 22 + npm): runs `npm --prefix frontend ci && npm --prefix frontend run build` → `frontend/dist`.
      - `--from-dist <path>`: copies a pre-built static bundle (zero Node/Docker needed on the laptop).
-     - `--from-docker`: extracts `/usr/share/nginx/html` from the built `web` Docker image into a staging directory.
+     - `--from-docker`: builds the `web` image (`docker compose -f … build web`), resolves its image name via `docker compose -f … config --format json` (`services.web.image` or `<project>-web`), creates an owned stopped container with `docker create "$WEB_IMAGE"` (trapped with `docker rm "$CID"`, never resolving or removing a live running `web` container, `DP-01`/`DP-02`), and streams `/usr/share/nginx/html/.` into `dist.new` via `docker cp "$CID:/usr/share/nginx/html/." - | tar -x -C "$SHARE_DIR/dist.new" --no-same-owner` so snap-packaged Docker confinement never blocks writes to `~/.local/share` (`DP-03`).
   3. Atomically updates `~/.local/share/smartrss/`:
      - Copies bundle to `dist.new`, moves current `dist` → `dist.prev` (removing older `dist.prev`), renames `dist.new` → `dist` (enabling 1-command rollback via `./scripts/install-client.sh --rollback`).
      - Copies `client-runner/smartrss_client_runner.py` to `~/.local/share/smartrss/smartrss_client_runner.py`.

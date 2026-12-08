@@ -54,20 +54,37 @@ check_python312() {
 }
 
 check_node22() {
-  if check_cmd node "sudo apt install nodejs (Node >= 22 LTS required)"; then
+  local node_issue=0
+  if check_cmd node "sudo apt install nodejs (Node >= 22 LTS required; see https://nodejs.org/ if distro package is older)"; then
     local ver major
     ver="$(node -v | sed 's/^v//')"
     major="${ver%%.*}"
     if (( major < 22 )); then
       echo "ERROR: Node.js >= 22 required (found v$ver)." >&2
       MISSING=1
+      node_issue=1
     fi
+  else
+    node_issue=1
   fi
-  check_cmd npm "sudo apt install npm"
+  if ! check_cmd npm "sudo apt install npm"; then
+    node_issue=1
+  fi
+  if [[ "$node_issue" -ne 0 && "$MODE" == "client" ]]; then
+    echo "  Or install the client without Node.js using:" >&2
+    echo "    make install-client INSTALL_CLIENT_ARGS=\"--from-docker\"" >&2
+    echo "    make install-client INSTALL_CLIENT_ARGS=\"--from-dist <prebuilt-dist-dir>\"" >&2
+  fi
 }
 
 check_docker() {
   if check_cmd docker "https://docs.docker.com/engine/install/ubuntu/"; then
+    local docker_path docker_real
+    docker_path="$(command -v docker)"
+    docker_real="$(readlink -f "$docker_path" 2>/dev/null || echo "$docker_path")"
+    if [[ "$docker_path" == /snap/* || "$docker_path" == */snap/bin/* || "$docker_real" == /snap/* || "$docker_real" == */snap/bin/* ]]; then
+      echo "NOTE: Docker is installed as a snap (${docker_path}); snap confinement cannot read or write /tmp or dot-directories in \$HOME." >&2
+    fi
     if ! docker compose version >/dev/null 2>&1; then
       echo "ERROR: 'docker compose' plugin is missing. Install: sudo apt install docker-compose-plugin" >&2
       MISSING=1

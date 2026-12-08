@@ -856,6 +856,581 @@ exit 0
     assert "Restore your previous .env" in res.stderr
     assert "backups/" in res.stderr
     assert "docker volume rm smartrss_pgdata" in res.stderr
+    assert "make recover-env" not in res.stderr
     cmds = docker_log.read_text(encoding="utf-8")
     assert "compose build" not in cmds
     assert "compose up" not in cmds
+
+
+def test_dp04_recover_env_from_containers_and_guard_options(tmp_path: Path) -> None:
+    """DP-04: recover a missing .env (mode 0600) from existing containers with compose-config
+    verification, zero secret leakage, refusal when .env exists, and option 1 in the G-02 guard."""
+    import sys
+
+    secret_pw = "super-secret-pg-pass-987654321"
+    secret_llm_key = "sk-local-secret-llm-key-abcde"
+    db_url = f"postgresql+psycopg://smartrss:{secret_pw}@db:5432/smartrss"
+
+    inspect_payload = [
+        {
+            "Id": "cid-db-1",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "smartrss",
+                    "com.docker.compose.service": "db",
+                },
+                "Env": [
+                    "POSTGRES_USER=smartrss",
+                    f"POSTGRES_PASSWORD={secret_pw}",
+                    "POSTGRES_DB=smartrss",
+                    "TZ=UTC",
+                ],
+            },
+        },
+        {
+            "Id": "cid-api-1",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "smartrss",
+                    "com.docker.compose.service": "api",
+                },
+                "Env": [
+                    f"DATABASE_URL={db_url}",
+                    "ALLOWED_HOSTS=localhost,localhost:8081,127.0.0.1,127.0.0.1:8081,roswell.lan:8081",
+                    "CORS_ALLOW_ORIGINS=http://localhost:8081,http://localhost:4180,http://roswell.lan:8081",
+                    "LLM_RUNTIME=ollama",
+                    "LLM_BASE_URL=http://host.docker.internal:11434",
+                    "LLM_CHAT_MODEL=qwen3.5:35b-a3b-q8_0-ctx256k",
+                    f"LLM_API_KEY={secret_llm_key}",
+                    "LLM_NUM_CTX=16384",
+                    "LAN_PORT=8081",
+                    "WORKER_MODE=daemon",
+                    "COMPOSE_PROFILES=daemon",
+                ],
+            },
+        },
+        {
+            "Id": "cid-worker-1",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "smartrss",
+                    "com.docker.compose.service": "worker",
+                },
+                "Env": [
+                    f"DATABASE_URL={db_url}",
+                    "WORKER_MODE=daemon",
+                    "WORKER_IO_CONCURRENCY=4",
+                    "LLM_NUM_CTX=16384",
+                ],
+            },
+        },
+        {
+            "Id": "cid-web-1",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "smartrss",
+                    "com.docker.compose.service": "web",
+                },
+                "Env": [],
+            },
+            "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8081"}]}},
+        },
+    ]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    has_containers_flag = state_dir / "has_containers"
+    mismatch_flag = state_dir / "mismatch"
+    has_containers_flag.write_text("1", encoding="utf-8")
+
+    inspect_file = state_dir / "inspect.json"
+    inspect_file.write_text(json.dumps(inspect_payload), encoding="utf-8")
+
+    # Python docker stub simulating volume inspect, ps, inspect, and compose config --env-file
+    _make_executable(
+        bin_dir / "docker",
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:2] == ["compose", "version"]:
+    print("Docker Compose version v5.7.2")
+    raise SystemExit(0)
+if args[:1] == ["info"]:
+    print("Server Version: 29.10.0")
+    raise SystemExit(0)
+if args[:2] == ["volume", "inspect"] and args[2:3] == ["smartrss_pgdata"]:
+    print('[{{"Name":"smartrss_pgdata"}}]')
+    raise SystemExit(0)
+if args[:1] == ["ps"]:
+    if Path({str(has_containers_flag)!r}).exists():
+        fmt = ""
+        for idx, tok in enumerate(args):
+            if tok == "--format" and idx + 1 < len(args):
+                fmt = args[idx + 1]
+        if "Label" in fmt:
+            print("db cid-db-1\\napi cid-api-1\\nworker cid-worker-1\\nweb cid-web-1")
+        else:
+            print("cid-db-1\\ncid-api-1\\ncid-worker-1\\ncid-web-1")
+    raise SystemExit(0)
+if args[:1] == ["inspect"]:
+    print(Path({str(inspect_file)!r}).read_text(encoding="utf-8"))
+    raise SystemExit(0)
+if args[:1] == ["compose"] and "config" in args:
+    env_file = None
+    for idx, tok in enumerate(args):
+        if tok == "--env-file" and idx + 1 < len(args):
+            env_file = Path(args[idx + 1])
+    parsed = {{}}
+    if env_file and env_file.is_file():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            parsed[k.strip()] = v.strip()
+    allowed = parsed.get("ALLOWED_HOSTS", "")
+    if Path({str(mismatch_flag)!r}).exists():
+        allowed = "mismatched.invalid"
+    out = {{
+        "name": "smartrss",
+        "volumes": {{"pgdata": {{"name": "smartrss_pgdata"}}}},
+        "services": {{
+            "db": {{
+                "environment": {{
+                    "POSTGRES_USER": parsed.get("POSTGRES_USER", "smartrss"),
+                    "POSTGRES_PASSWORD": parsed.get("POSTGRES_PASSWORD", ""),
+                    "POSTGRES_DB": parsed.get("POSTGRES_DB", "smartrss"),
+                    "TZ": "UTC",
+                }}
+            }},
+            "api": {{
+                "environment": {{
+                    "DATABASE_URL": parsed.get("DATABASE_URL", ""),
+                    "ALLOWED_HOSTS": allowed,
+                    "CORS_ALLOW_ORIGINS": parsed.get("CORS_ALLOW_ORIGINS", ""),
+                    "LLM_RUNTIME": parsed.get("LLM_RUNTIME", "ollama"),
+                    "LLM_BASE_URL": parsed.get("LLM_BASE_URL", ""),
+                    "LLM_CHAT_MODEL": parsed.get("LLM_CHAT_MODEL", ""),
+                    "LLM_API_KEY": parsed.get("LLM_API_KEY", ""),
+                    "LLM_NUM_CTX": parsed.get("LLM_NUM_CTX", "8192"),
+                }}
+            }},
+            "worker": {{
+                "environment": {{
+                    "DATABASE_URL": parsed.get("DATABASE_URL", ""),
+                    "WORKER_MODE": parsed.get("WORKER_MODE", "daemon"),
+                    "WORKER_IO_CONCURRENCY": parsed.get("WORKER_IO_CONCURRENCY", "4"),
+                    "LLM_NUM_CTX": parsed.get("LLM_NUM_CTX", "8192"),
+                }}
+            }},
+        }},
+    }}
+    print(json.dumps(out))
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+    )
+
+    run_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+    script = str(REPO_ROOT / "scripts" / "setup-server.sh")
+    env_file = tmp_path / "recovered.env"
+
+    # 1. With pgdata + existing containers and missing .env, setup-server.sh guard prints
+    # `make recover-env` as option 1 (and points to `make doctor`).
+    r_guard = subprocess.run(
+        [script, "--non-interactive", "--env-file", str(env_file), "--skip-pair"],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert r_guard.returncode == 1
+    assert not env_file.exists()
+    assert "1. Recover .env from existing containers: make recover-env" in r_guard.stderr
+    assert "make doctor" in r_guard.stderr
+
+    # 2. `--recover-env` writes mode-0600 .env with container values, verifies via compose config,
+    # and prints ZERO secret values to stdout or stderr.
+    r_rec = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_file)],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert r_rec.returncode == 0, f"STDOUT:\n{r_rec.stdout}\nSTDERR:\n{r_rec.stderr}"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert secret_pw not in r_rec.stdout
+    assert secret_pw not in r_rec.stderr
+    assert secret_llm_key not in r_rec.stdout
+    assert secret_llm_key not in r_rec.stderr
+    assert "pins every setting" in r_rec.stdout
+    assert "Verified resolved environment" in r_rec.stdout
+
+    mod = _load_render_env_module()
+    parsed_env = mod.parse_env_file(env_file)
+    assert parsed_env["POSTGRES_PASSWORD"] == secret_pw
+    assert parsed_env["DATABASE_URL"] == db_url
+    assert parsed_env["LLM_API_KEY"] == secret_llm_key
+    assert parsed_env["LAN_PORT"] == "8081"
+    assert parsed_env["LLM_NUM_CTX"] == "16384"
+    assert "roswell.lan:8081" in parsed_env["ALLOWED_HOSTS"]
+    assert parsed_env["COMPOSE_PROFILES"] == "daemon"
+
+    # 3. When .env already exists, `--recover-env` refuses and leaves it untouched.
+    original_bytes = env_file.read_bytes()
+    r_exists = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_file)],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert r_exists.returncode == 1
+    assert "already exists" in r_exists.stderr
+    assert env_file.read_bytes() == original_bytes
+
+    # 4. If `docker compose config` disagrees with containers, recovery removes the unverified
+    # file, fails non-zero, names ONLY the mismatching key, and prints no secret values.
+    env_file2 = tmp_path / "mismatch.env"
+    mismatch_flag.write_text("1", encoding="utf-8")
+    r_mismatch = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_file2)],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert r_mismatch.returncode == 1
+    assert not env_file2.exists()
+    assert "api.ALLOWED_HOSTS" in r_mismatch.stderr
+    assert secret_pw not in r_mismatch.stderr
+    assert secret_llm_key not in r_mismatch.stderr
+    mismatch_flag.unlink()
+
+    # 5. When no containers exist, `--recover-env` fails cleanly and leaves no file.
+    has_containers_flag.unlink()
+    env_file3 = tmp_path / "nocontainer.env"
+    r_none = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_file3)],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert r_none.returncode == 1
+    assert not env_file3.exists()
+    assert "No existing Docker containers" in r_none.stderr
+
+
+def test_dp05_doctor_reports_healthy_and_detects_all_failure_modes(tmp_path: Path) -> None:
+    """DP-05: read-only `scripts/doctor.sh` reports checkout vs API version, .env/pgdata/containers,
+    Compose & systemd states, LLM health, client host/CORS alignment, and newest backup age;
+    exits 0 when healthy, exits 1 on any issue, and never prints secrets."""
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    secret_pw = "doctor-secret-pg-password-xyz987"
+    secret_llm_key = "sk-doctor-secret-key-54321"
+
+    # Determine actual checkout version from backend/pyproject.toml
+    pyproject_text = (REPO_ROOT / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    checkout_ver = ""
+    for line in pyproject_text.splitlines():
+        if line.strip().startswith('version = "'):
+            checkout_ver = line.split('"', 2)[1]
+            break
+    assert checkout_ver
+
+    health_state: dict[str, Any] = {
+        "status": "ok",
+        "db": "ok",
+        "schema": "ok",
+        "version": checkout_ver,
+    }
+
+    class _DoctorHealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(health_state).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _DoctorHealthHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    state_dir = tmp_path / "doctor-state"
+    state_dir.mkdir()
+    ps_file = state_dir / "ps.txt"
+    llm_file = state_dir / "llm.json"
+    sys_file = state_dir / "client_unit_state.txt"
+
+    def _set_healthy_stubs() -> None:
+        health_state.update({"status": "ok", "db": "ok", "schema": "ok", "version": checkout_ver})
+        ps_file.write_text(
+            "cid-db\tdb\trunning\tUp 2 hours (healthy)\n"
+            "cid-api\tapi\trunning\tUp 2 hours (healthy)\n"
+            "cid-worker\tworker\trunning\tUp 2 hours\n"
+            "cid-web\tweb\trunning\tUp 2 hours\n",
+            encoding="utf-8",
+        )
+        llm_file.write_text(
+            json.dumps(
+                {
+                    "configured": True,
+                    "runtime": "ollama",
+                    "model_name": "qwen3.5:35b-a3b-q8_0-ctx256k",
+                    "status": "ok",
+                    "effective_num_ctx": 8192,
+                    "error": None,
+                    "embedding": {
+                        "configured": True,
+                        "enabled": True,
+                        "runtime": "ollama",
+                        "model_name": "nomic-embed-text:latest",
+                        "status": "ok",
+                        "error": None,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        sys_file.write_text("active\n", encoding="utf-8")
+
+    _set_healthy_stubs()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_executable(
+        bin_dir / "docker",
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:1] == ["compose"] and "config" in args:
+    print('{{"name":"smartrss","volumes":{{"pgdata":{{"name":"smartrss_pgdata"}}}}}}')
+    raise SystemExit(0)
+if args[:2] == ["volume", "inspect"]:
+    print('[{{"Name":"smartrss_pgdata"}}]')
+    raise SystemExit(0)
+if args[:1] == ["ps"]:
+    sys.stdout.write(Path({str(ps_file)!r}).read_text(encoding="utf-8"))
+    raise SystemExit(0)
+if args[:1] == ["exec"] and "health" in args:
+    sys.stdout.write(Path({str(llm_file)!r}).read_text(encoding="utf-8"))
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+    )
+    _make_executable(
+        bin_dir / "systemctl",
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "list-unit-files" in args:
+    if "smartrss-client.service" in args:
+        print("smartrss-client.service enabled")
+    raise SystemExit(0)
+if "is-active" in args:
+    if "smartrss-client.service" in args:
+        state = Path({str(sys_file)!r}).read_text(encoding="utf-8").strip()
+        print(state)
+        raise SystemExit(0 if state == "active" else 3)
+    print("inactive")
+    raise SystemExit(3)
+raise SystemExit(0)
+""",
+    )
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    (backup_dir / "smartrss-20261208T120000Z.dump").write_bytes(b"PGDMP-test-archive")
+
+    env_file = tmp_path / "test.env"
+    env_file.write_text(
+        f"POSTGRES_USER=smartrss\n"
+        f"POSTGRES_PASSWORD={secret_pw}\n"
+        f"POSTGRES_DB=smartrss\n"
+        f"DATABASE_URL=postgresql+psycopg://smartrss:{secret_pw}@db:5432/smartrss\n"
+        f"LAN_PORT={port}\n"
+        f"ALLOWED_HOSTS=localhost,localhost:{port},127.0.0.1,127.0.0.1:{port},roswell.lan:{port}\n"
+        f"CORS_ALLOW_ORIGINS=http://localhost:{port},http://localhost:4180,http://roswell.lan:{port}\n"
+        f"WORKER_MODE=daemon\n"
+        f"LLM_API_KEY={secret_llm_key}\n"
+        f"BACKUP_DIR={backup_dir}\n",
+        encoding="utf-8",
+    )
+    env_file.chmod(0o600)
+
+    xdg_cfg = tmp_path / "xdg-config"
+    (xdg_cfg / "smartrss-client").mkdir(parents=True)
+    (xdg_cfg / "systemd" / "user").mkdir(parents=True)
+    (xdg_cfg / "systemd" / "user" / "smartrss-client.service").write_text(
+        "[Unit]\n", encoding="utf-8"
+    )
+    client_cfg = xdg_cfg / "smartrss-client" / "config.env"
+    client_cfg.write_text(
+        f"SMARTRSS_API_ORIGIN=http://roswell.lan:{port}\nSMARTRSS_CLIENT_PORT=4180\n",
+        encoding="utf-8",
+    )
+
+    run_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "XDG_CONFIG_HOME": str(xdg_cfg),
+    }
+    doctor_script = str(REPO_ROOT / "scripts" / "doctor.sh")
+    health_url = f"http://127.0.0.1:{port}/api/v1/health"
+
+    def _run_doctor(ef: Path = env_file) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                doctor_script,
+                "--env-file",
+                str(ef),
+                "--client-config",
+                str(client_cfg),
+                "--health-url",
+                health_url,
+            ],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            check=False,
+        )
+
+    try:
+        # 1. Healthy deployment -> exit 0, all 7 lines [OK], zero secrets leaked
+        r_ok = _run_doctor()
+        assert r_ok.returncode == 0, f"STDOUT:\n{r_ok.stdout}\nSTDERR:\n{r_ok.stderr}"
+        assert secret_pw not in r_ok.stdout
+        assert secret_llm_key not in r_ok.stdout
+        out_lines = r_ok.stdout.strip().splitlines()
+        assert len(out_lines) == 7
+        assert all(line.startswith("[OK]") for line in out_lines), out_lines
+        assert "smartrss-20261208T120000Z.dump" in r_ok.stdout
+
+        # 2. Version mismatch -> exit 1 + "upgrade pending"
+        health_state["version"] = "1.0.0"
+        r_ver = _run_doctor()
+        assert r_ver.returncode == 1
+        assert "upgrade pending" in r_ver.stdout
+        health_state["version"] = checkout_ver
+
+        # 3. Missing .env with pgdata + running containers (DP-04) -> exit 1 + make recover-env
+        r_no_env = _run_doctor(tmp_path / "absent.env")
+        assert r_no_env.returncode == 1
+        assert "make recover-env" in r_no_env.stdout
+
+        # 4. Insecure .env mode -> exit 1 + chmod 600
+        env_file.chmod(0o644)
+        r_mode = _run_doctor()
+        assert r_mode.returncode == 1
+        assert "chmod 600" in r_mode.stdout
+        env_file.chmod(0o600)
+
+        # 5. Stopped Compose service -> exit 1
+        ps_file.write_text(
+            "cid-db\tdb\trunning\tUp 2 hours (healthy)\n"
+            "cid-api\tapi\trunning\tUp 2 hours (healthy)\n"
+            "cid-worker\tworker\trunning\tUp 2 hours\n"
+            "cid-web\tweb\texited\tExited (1) 2 minutes ago\n",
+            encoding="utf-8",
+        )
+        r_svc = _run_doctor()
+        assert r_svc.returncode == 1
+        assert "web=exited" in r_svc.stdout
+        _set_healthy_stubs()
+
+        # 6. LLM health failure with sensitive error string -> exit 1 + redacted
+        llm_file.write_text(
+            json.dumps(
+                {
+                    "configured": True,
+                    "runtime": "ollama",
+                    "model_name": "qwen3.5:35b-a3b",
+                    "status": "model_missing",
+                    "effective_num_ctx": 8192,
+                    "error": f"Bearer {secret_llm_key} rejected at http://user:{secret_pw}@host:11434",
+                    "embedding": {
+                        "configured": True,
+                        "enabled": True,
+                        "runtime": "ollama",
+                        "model_name": "nomic-embed-text:latest",
+                        "status": "ok",
+                        "error": None,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_llm = _run_doctor()
+        assert r_llm.returncode == 1
+        assert "chat=model_missing" in r_llm.stdout
+        assert secret_llm_key not in r_llm.stdout
+        assert secret_pw not in r_llm.stdout
+        _set_healthy_stubs()
+
+        # 7. Client host & CORS mismatch -> exit 1 naming both
+        client_cfg.write_text(
+            f"SMARTRSS_API_ORIGIN=http://wrong.lan:{port}\nSMARTRSS_CLIENT_PORT=4199\n",
+            encoding="utf-8",
+        )
+        r_cli = _run_doctor()
+        assert r_cli.returncode == 1
+        assert "ALLOWED_HOSTS" in r_cli.stdout
+        assert "CORS_ALLOW_ORIGINS" in r_cli.stdout
+        client_cfg.write_text(
+            f"SMARTRSS_API_ORIGIN=http://roswell.lan:{port}\nSMARTRSS_CLIENT_PORT=4180\n",
+            encoding="utf-8",
+        )
+
+        # 8. Installed systemd unit inactive -> exit 1
+        sys_file.write_text("inactive\n", encoding="utf-8")
+        r_sys = _run_doctor()
+        assert r_sys.returncode == 1
+        assert "smartrss-client=inactive" in r_sys.stdout
+        _set_healthy_stubs()
+
+        # 9. Makefile targets (`make -n recover-env`, `make -n doctor`, and `make up` failure hint)
+        r_mk_rec = subprocess.run(
+            ["make", "-n", "recover-env"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        )
+        assert "./scripts/setup-server.sh --recover-env" in r_mk_rec.stdout
+        r_mk_doc = subprocess.run(
+            ["make", "-n", "doctor"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        )
+        assert "./scripts/doctor.sh" in r_mk_doc.stdout
+
+        fail_bin = tmp_path / "fail-bin"
+        fail_bin.mkdir()
+        _make_executable(fail_bin / "docker", "#!/usr/bin/env bash\nexit 1\n")
+        r_mk_up = subprocess.run(
+            ["make", "up"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{fail_bin}:{os.environ.get('PATH', '')}"},
+            check=False,
+        )
+        assert r_mk_up.returncode != 0
+        assert "make doctor" in r_mk_up.stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()

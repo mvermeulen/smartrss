@@ -1,6 +1,6 @@
 .PHONY: check check-prereqs lint format typecheck test test-unit test-int test-cov runner-test eval-hhem-test \
         frontend-install frontend-lint frontend-typecheck frontend-build frontend-test frontend-test-cov \
-        test-e2e install-client install-whisper setup up down migrate backup restore-drill db-test-up db-test-down
+        test-e2e install-client install-whisper setup recover-env doctor up down migrate backup restore-drill db-test-up db-test-down
 
 UV ?= uv
 BACKEND_DIR := backend
@@ -106,13 +106,21 @@ install-whisper:
 setup:
 	./scripts/setup-server.sh $(SETUP_ARGS)
 
+recover-env:
+	./scripts/setup-server.sh --recover-env $(SETUP_ARGS)
+
+doctor:
+	./scripts/doctor.sh $(DOCTOR_ARGS)
+
 up:
-	./scripts/check-prereqs.sh --mode server
-	docker compose build api web
-	docker compose stop worker
-	docker compose up -d --wait db
-	docker compose run --rm -T api smartrss db migrate
-	docker compose up -d --wait
+	@( \
+	  ./scripts/check-prereqs.sh --mode server && \
+	  docker compose build api web && \
+	  docker compose stop worker && \
+	  docker compose up -d --wait db && \
+	  docker compose run --rm -T api smartrss db migrate && \
+	  docker compose up -d --wait \
+	) || { echo "ERROR: 'make up' failed. Run 'make doctor' for a deployment status summary." >&2; exit 1; }
 
 down:
 	docker compose down

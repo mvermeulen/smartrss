@@ -91,15 +91,21 @@ frontend/src/test/unit/
   setup:
   	./scripts/setup-server.sh $(SETUP_ARGS)
 
+  recover-env:
+  	./scripts/setup-server.sh --recover-env $(SETUP_ARGS)
+
+  doctor:
+  	./scripts/doctor.sh $(DOCTOR_ARGS)
+
   up:
-  	./scripts/check-prereqs.sh --mode server
-  	docker compose build api web
-  	docker compose up -d --wait
+  	@( ./scripts/check-prereqs.sh --mode server && docker compose build api web && docker compose stop worker && docker compose up -d --wait db && docker compose run --rm -T api smartrss db migrate && docker compose up -d --wait ) || { echo "ERROR: 'make up' failed. Run 'make doctor' for a deployment status summary." >&2; exit 1; }
 
   install-client:
   	./scripts/install-client.sh $(if $(API_ORIGIN),--api-origin "$(API_ORIGIN)") $(INSTALL_CLIENT_ARGS)
   ```
-  - `make up` explicitly builds `api` (`smartrss-backend:local`, shared by `worker`) and `web` so cron-mode users running `make up` also upgrade the worker image (`O-01`).
+  - `make up` explicitly builds `api` (`smartrss-backend:local`, shared by `worker`) and `web` so cron-mode users running `make up` also upgrade the worker image (`O-01`), stops any running `worker` and runs migrations before starting services (`Y-09`, `Y-09-F1`), and directs operators to `make doctor` on failure (`DP-05`).
+  - `make recover-env` (`scripts/setup-server.sh --recover-env` / `_render_env.py recover`, `DP-04`) rebuilds a missing `.env` atomically at mode `0600` from existing Compose project containers (`db`/`api`/`worker`/`web`), refuses if `.env` already exists, verifies the resolved environment against the containers via `docker compose --env-file … config --format json` (removing the file on mismatch), and never prints a secret value.
+  - `make doctor` (`scripts/doctor.sh` / `scripts/_doctor.py`, `DP-05`) is a read-only, secret-free deployment summary checking checkout vs. running API version (`upgrade pending`), `.env`/permissions/`pgdata`/containers (`DP-04`), Compose services, user `systemd` units, `smartrss llm health`, client `ALLOWED_HOSTS`/`CORS_ALLOW_ORIGINS` alignment, and newest backup age; exits non-zero if any check fails.
   - `make install-client` preserves `INSTALL_CLIENT_ARGS="--api-origin ..."` while also supporting `make install-client API_ORIGIN=http://host:8080`.
 - **`scripts/setup-server.sh` options**:
   - `--non-interactive`: Never prompt on stdin; use explicit flags and auto-detected LAN defaults. Fails with exit `2` on invalid flag values.
@@ -112,6 +118,7 @@ frontend/src/test/unit/
   - `--device-platform <ubuntu|android|web>`: Default `ubuntu`.
   - `--install-worker-timer` / `--no-worker-timer`: Controls installing `deploy/systemd/smartrss-worker.{service,timer}` in `cron` mode (interactive mode asks; `--non-interactive` defaults to skipping unless `--install-worker-timer` is explicitly passed so CI/containers without systemd user sessions work cleanly).
   - `--skip-pair`: Skip generating a pairing code (useful on scripted re-runs).
+  - `--recover-env`: Recover a missing `.env` (mode `0600`) from existing project containers without starting or rebuilding containers (`DP-04`).
   - `--env-file <path>`: Default `$REPO_ROOT/.env` (used primarily for automated tests; Docker Compose reads `.env` in `$REPO_ROOT`).
   - `-h` / `--help`: Print usage and exit `0`.
 
@@ -139,7 +146,7 @@ Every step is safe to re-run on an already-configured host:
        - Extract non-secret display metadata (`LAN_PORT`, `WORKER_MODE`, primary non-loopback `ALLOWED_HOSTS` entry — preferring IPv4/first non-loopback host without port) for Steps 4–7.
      - Compare any **explicitly passed** `--worker-mode`, `--install-worker-timer`, `--lan-port`, `--lan-host`, and `--ssrf-blocked-cidrs` flags against the preserved `.env` via `_render_env.py check-conflicts` (`G-01`): print an explicit `WARNING` for every conflicting flag, and under `--non-interactive` exit `2` before building/starting containers so conflicting flags are never silently ignored.
    - **If `$ENV_FILE` does not exist**:
-     - **Existing `pgdata` volume guard (`G-02`)**: derive the Compose `pgdata` volume name via `POSTGRES_PASSWORD=probe-only docker compose config --format json` (falling back to `${COMPOSE_PROJECT_NAME:-<repo-basename>}_pgdata`) and run `docker volume inspect`. If the volume already exists, refuse with exit `1` without creating `.env` or running `docker compose build`/`up`, and guide the operator to restore their previous `.env`, restore from `backups/`, or explicitly remove the volume (`docker volume rm <vol>`).
+     - **Existing `pgdata` volume guard (`G-02`, `DP-04`)**: derive the Compose project name and `pgdata` volume name via `POSTGRES_PASSWORD=probe-only docker compose config --format json` (falling back to `${COMPOSE_PROJECT_NAME:-<repo-basename>}_pgdata`) and run `docker volume inspect`. If the volume already exists, refuse with exit `1` without creating `.env` or running `docker compose build`/`up`. If existing project containers (`db`/`api`/`worker`/`web`/`eval-hhem`, excluding `db-test`) are present, list `make recover-env` (`scripts/setup-server.sh --recover-env`) as option 1 before restoring `.env`, restoring from `backups/`, or explicitly removing the volume (`docker volume rm <vol>`); always point to `make doctor`.
      - Invoke `python3 "$REPO_ROOT/scripts/_render_env.py" generate --template "$REPO_ROOT/.env.example" --output "$ENV_FILE" ...`:
        - Generates a 32-byte URL-safe password (`secrets.token_urlsafe(32)`) **in-process** (zero argv exposure, `S3`).
        - Writes the identical password into both `POSTGRES_PASSWORD=<pw>` and `DATABASE_URL=postgresql+psycopg://smartrss:<pw>@db:5432/smartrss`.

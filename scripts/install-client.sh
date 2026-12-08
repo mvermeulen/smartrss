@@ -17,6 +17,7 @@ SOURCE_MODE="local"
 FROM_DIST=""
 API_ORIGIN=""
 DO_ROLLBACK=0
+TMP_DOCKER_CID=""
 
 resolve_client_port() {
   local port="4180"
@@ -164,14 +165,30 @@ case "$SOURCE_MODE" in
     COMPOSE_ARGS=(-f "$REPO_ROOT/docker-compose.yml")
     export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-smartrss-client-build-placeholder}"
     docker compose "${COMPOSE_ARGS[@]}" build web
-    docker compose "${COMPOSE_ARGS[@]}" create --no-deps web
-    CID="$(docker compose "${COMPOSE_ARGS[@]}" ps -a -q web | head -n1)"
-    if [[ -z "$CID" ]]; then
-      echo "ERROR: Failed to resolve created web container ID for --from-docker." >&2
+    WEB_IMAGE="$(
+      docker compose "${COMPOSE_ARGS[@]}" config --format json | python3 -c '
+import json, sys
+cfg = json.load(sys.stdin)
+svc = (cfg.get("services") or {}).get("web") or {}
+image = (svc.get("image") or "").strip()
+if not image:
+    proj = (cfg.get("name") or "").strip()
+    if proj:
+        image = f"{proj}-web"
+print(image)
+'
+    )"
+    if [[ -z "$WEB_IMAGE" ]]; then
+      echo "ERROR: Failed to resolve built web image name for --from-docker." >&2
       exit 1
     fi
-    trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-    docker cp "$CID:/usr/share/nginx/html/." "$SHARE_DIR/dist.new/"
+    TMP_DOCKER_CID="$(docker create "$WEB_IMAGE")"
+    if [[ -z "$TMP_DOCKER_CID" ]]; then
+      echo "ERROR: Failed to create temporary container from web image '$WEB_IMAGE' for --from-docker." >&2
+      exit 1
+    fi
+    trap '[[ -n "${TMP_DOCKER_CID:-}" ]] && docker rm "$TMP_DOCKER_CID" >/dev/null 2>&1 || true' EXIT
+    docker cp "$TMP_DOCKER_CID:/usr/share/nginx/html/." - | tar -x -C "$SHARE_DIR/dist.new" --no-same-owner
     ;;
 esac
 
