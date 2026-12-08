@@ -8,6 +8,7 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ### Fixed
 
+- "Mark all in view read" (and `Shift+A`) marked every unread item in the sidebar scope, ignoring the tag, tier and depth filters, the Starred view and the Starred read-state filter. It now marks only the items shown, and the confirmation states how many items and which filters apply. Unread items of unsubscribed feeds, which these views hide, are no longer marked. `Shift+A` is disabled in search and Expired / Archive views. Report: [`BR-01`, `BR-02`](docs/reviews/2026-12-08-v1.0-bulk-read-ignores-filters.md). Clients need `make install-client` and the **Reload** banner to pick this up.
 - `web` kept proxying `/api/` to the old container IP after `api` was recreated (for example `make up` after editing `.env`), so the UI loaded but every API call, including pairing, returned `502` until `docker compose restart web`. nginx now re-resolves `api` through Docker's DNS on each request, so no restart is needed.
 
 ## 1.0.0 — 2026-12-07

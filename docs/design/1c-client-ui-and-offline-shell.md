@@ -554,7 +554,7 @@ A lightweight Vite build plugin (`emitSwManifestPlugin` in `vite.config.ts`) inj
   - Smart Filters with live counts: **Unread** (excludes `unsubscribed` feeds), **Starred** (queries `starred_num === 1` index, includes starred items from `unsubscribed` feeds or `expired` state), **All Active**, **Expired / Archive** (connected FTS query `state=expired`).
   - **Categories** (collapsible folders sorted `sort_order ASC, name ASC`) with unread counts and nested feeds; **Uncategorized** active/paused/muted feeds (health dot + `Paused`/`Muted` pill); collapsible **Unsubscribed** section; **"+ Add Feed"** button (online-only).
 - **Pane 2 — Middle Item List / Sortable Table**:
-  - **Filter & Action Toolbar**: Active scope title + count, quick state pills (`Unread`/`Starred`/`All`/`Expired`), optional `Tier`/`Depth`/`Tag` filters (shown when enriched items exist), and bounded **"Mark Read" Menu** (`Shift+A`: *"Mark all in scope read"*, *"Older than 24 hours"*, *"Older than 7 days"* with confirmation noting `up_to_sync_seq` protection).
+  - **Filter & Action Toolbar**: Active scope title + count, quick state pills (`Unread`/`Starred`/`All`/`Expired`), optional `Tier`/`Depth`/`Tag` filters (shown when enriched items exist), and bounded **"Mark Read" Menu** (`Shift+A`, disabled in search and Expired / Archive views: *"Mark all in view read"*, *"Older than 24 hours"*, *"Older than 7 days"*). **"In view" means the filtered list (`BR-01`, `BR-01-F1`, `BR-01-F2`)**: `App.tsx` builds one shared `listFilterParams` object passed verbatim to both `filterItemsForScope()` (the displayed list) and `resolveBulkReadPlan()` (`frontend/src/reader/bulkReadTarget.ts`, applying `older_than_ts` client-side). Whenever any narrowing filter or view is active (`tag`, `tier`, `depth`, the **Starred** smart view, or the `Starred` read-state filter on a category/feed) — OR when an `Unread`, `All Active`, or `Category` view hides unread items from `unsubscribed` feeds (`hasHiddenUnsubscribedUnread`) — the client enqueues chunked `scope: "items"` mutations (`<= 1,000` IDs per mutation) covering only the displayed unread items so hidden items stay unread and the dialog count matches the list; otherwise it keeps the bounded scoped mutation (`all` / `feed` / `category` with `up_to_sync_seq`). With cluster grouping enabled, collapsed members of a visible cluster that match the active scope and filters are included (so the visible story clears), while items outside the active scope/filters are excluded (use per-cluster `✓ Cluster` / `Shift+M` to mark all peers across feeds/filters). The confirmation dialog (`BR-02`) displays the exact count of unread items that will be marked and names any active filters (e.g., `Unread · #Australia`), disables confirmation when `0` items match, and moves the sync sequence boundary (or hidden-items note) to secondary text.
   - **Sortable Header Bar (`FR-UI-02`)**: Clickable headers toggling asc/desc: **Relevance** *(default: `relevance_tier DESC`, unenriched after tiered, tie-broken `effective_date DESC, id DESC`)*, **Date** (`effective_date`), **Feed** (`feed.title`), **Depth** (`enrichment?.depth_type`).
   - **Item Row**: Unread indicator, Star button (`s`), Relevance tier badge (when present), Title, Feed title (graceful `"Unknown feed"` fallback if dangling mid-pull), relative timestamp, 2-line `lead_excerpt` (or `<SnippetText>` in search mode), depth/tag pills. Uses incremental/virtualized windowing for smooth scrolling across large working sets.
 - **Pane 3 — Reading / Detail Pane**:
@@ -569,7 +569,7 @@ A lightweight Vite build plugin (`emitSwManifestPlugin` in `vite.config.ts`) inj
 | :--- | :--- | :--- | :--- |
 | Mark item read/unread (`m`), restore `expired` → `unread` | **Enabled (Outbox)** | **Enabled (Outbox → immediate push)** | `sync/push` `item_set_state` |
 | Star / unstar item (`s`) | **Enabled (Outbox)** | **Enabled (Outbox → immediate push)** | `sync/push` `item_set_starred` |
-| Bounded bulk mark-read (all / feed / category / older-than-X / items) | **Enabled (Outbox)** | **Enabled (Outbox → immediate push)** | `sync/push` `item_mark_bulk_read` |
+| Bounded bulk mark-read — *"Mark all in view read"* / *"Older than 24h / 7d"* (`all` / `feed` / `category` when unfiltered with no hidden unsubscribed unread items; chunked `items` when narrowed by tag, tier, depth, Starred view, Starred read-state filter, or hidden unsubscribed unread items, `BR-01`/`BR-01-F2`) | **Enabled (Outbox)** | **Enabled (Outbox → immediate push)** | `sync/push` `item_mark_bulk_read` |
 | Feed `status`, `category_id`, `expiration_days_override`, `research_policy.enabled`, `research_policy.fetch_pdfs` | **Enabled (Outbox)** | **Enabled (Outbox → immediate push)** | `sync/push` `feed_set_field` |
 | Search | **Detached Local MiniSearch** | **Connected PostgreSQL FTS** (+ optional local toggle) | Local / `GET /api/v1/search` |
 | Open external article/PDF URL (`o`) | **Enabled** | **Enabled** | `<a target="_blank" rel="noopener noreferrer">` |
@@ -608,7 +608,7 @@ Suppressed while focus is inside `input`, `textarea`, `select`, or `[contentedit
 | `o` / `Enter` | Open selected item's validated external URL in new tab (`noopener,noreferrer`) and mark `read` (if `unread`) |
 | `/` | Focus global Search bar |
 | `r` | Trigger manual sync (when online) |
-| `Shift+A` | Open bounded "Mark current view read" confirmation dialog |
+| `Shift+A` | Open bounded "Mark current view read" confirmation dialog (filtered list when narrowed, `BR-01`/`BR-02`; disabled in search and Expired / Archive views) |
 | `?` | Toggle Keyboard Shortcuts help modal |
 | `Escape` | Close modal/menu or blur Search input |
 
@@ -647,6 +647,8 @@ Cross-checked against [docs/review-checklist.md](../review-checklist.md):
   - `src/sync/reconciliation.ts`
   - `src/sync/outbox.ts`
   - `src/sync/engine.ts`
+  - `src/reader/clusterGrouping.ts` *(added in `1e`)*
+  - `src/reader/bulkReadTarget.ts` *(added per `BR-01`/`BR-02` to gate filtered bulk-read target resolution & confirmation copy)*
 - **Frontend Core Store, Boundary Normalizer & Search Modules (`>= 80%` line & branch coverage)** enforced by `scripts/check-frontend-coverage.mjs`:
   - `src/db/schema.ts`
   - `src/db/clientMeta.ts`

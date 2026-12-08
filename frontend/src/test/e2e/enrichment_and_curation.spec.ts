@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 import {
   bumpInterestProfileInDb,
   pairViaUi,
+  queryDbState,
   resetAndSeed,
   startApiServer,
   startClientRunner,
@@ -114,5 +115,81 @@ test.describe("1d-T15: Enriched Reader, Failed Banner, Tag Filter Offline Reload
 
     await page.getByTestId("nav-settings").click();
     await expect(page.getByTestId("save-interest-profile-btn")).toBeDisabled();
+  });
+
+  test("BR-01/BR-02: filtered bulk mark-read and Shift+A mark only items in view locally and in PostgreSQL", async ({
+    page,
+  }) => {
+    const seed = resetAndSeed({ items: 3, enrichedFixtures: true });
+    const taggedId = seed.item_ids[0]!;
+    const untagged1Id = seed.item_ids[1]!;
+    const untagged2Id = seed.item_ids[2]!;
+
+    await page.goto(RUNNER_ORIGIN);
+    await pairViaUi(page, seed.pairing_code);
+
+    // 1. Tag filter + "Mark all in view read" (reproduces the owner's incident steps)
+    await page.getByTestId(`item-row-${taggedId}`).click();
+    await page.getByTestId("reading-tag-pill-postgresql").click();
+    await expect(page.getByTestId("active-tag-filter-bar")).toContainText("#postgresql");
+    await expect(page.getByTestId(`item-row-${taggedId}`)).toBeVisible();
+    await expect(page.getByTestId(`item-row-${untagged1Id}`)).toHaveCount(0);
+
+    await page.getByTestId("bulk-mark-read-menu-btn").click();
+    await page.getByTestId("bulk-read-all-btn").click();
+
+    // BR-02: dialog shows exact count (1) and active filter (#postgresql)
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Mark 1 unread item in "Unread · #postgresql" as read?');
+    await dialog.getByRole("button", { name: /Mark Read/i }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // Wait for outbox push to drain to PostgreSQL
+    await expect
+      .poll(() => queryDbState().items[taggedId]?.state, { timeout: 10_000 })
+      .toBe("read");
+
+    // Clear tag filter: untagged items remain unread in UI AND in PostgreSQL
+    await page.getByTestId("clear-tag-filter-btn").click();
+    await expect(page.getByTestId(`item-row-${untagged1Id}`)).toHaveAttribute(
+      "data-item-state",
+      "unread",
+    );
+    await expect(page.getByTestId(`item-row-${untagged2Id}`)).toHaveAttribute(
+      "data-item-state",
+      "unread",
+    );
+
+    const dbAfterTag = queryDbState();
+    expect(dbAfterTag.items[taggedId]?.state).toBe("read");
+    expect(dbAfterTag.items[untagged1Id]?.state).toBe("unread");
+    expect(dbAfterTag.items[untagged2Id]?.state).toBe("unread");
+
+    // 2. Starred smart view + Shift+A keyboard shortcut marks only the starred unread item
+    // (seeded item_ids[1] is starred & unread; item_ids[2] is unstarred & unread)
+    await page.getByTestId("smart-filter-starred").click();
+    await expect(page.getByTestId(`item-row-${untagged1Id}`)).toBeVisible();
+    await expect(page.getByTestId(`item-row-${untagged2Id}`)).toHaveCount(0);
+
+    await page.keyboard.press("Shift+A");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Mark 1 unread item in "Starred" as read?');
+    await dialog.getByRole("button", { name: /Mark Read/i }).click();
+    await expect(dialog).toHaveCount(0);
+
+    await expect
+      .poll(() => queryDbState().items[untagged1Id]?.state, { timeout: 10_000 })
+      .toBe("read");
+
+    const dbAfterStarred = queryDbState();
+    expect(dbAfterStarred.items[untagged1Id]?.state).toBe("read");
+    expect(dbAfterStarred.items[untagged2Id]?.state).toBe("unread");
+
+    // 3. Search mode suppresses Shift+A keyboard shortcut
+    await page.getByTestId("global-search-input").fill("Article");
+    await page.getByTestId("global-search-input").blur();
+    await page.keyboard.press("Shift+A");
+    await expect(dialog).toHaveCount(0);
   });
 });
