@@ -1,7 +1,7 @@
 # SmartRSS — Agent Rules & Project Guide
 
 ## Project Status
-> **Current Phase: Phase 1 complete — released as `v1.0` (2026-12-07; latest fix release `v1.0.1`, 2026-12-08; milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g`, `1h`, `1i`, `1k`, `1l` implemented & approved; `1j` and Phase 2 not started). Release history: [CHANGELOG.md](CHANGELOG.md).**
+> **Current Phase: Phase 1 complete — released as `v1.0` (2026-12-07; latest fix release `v1.0.2`, 2026-12-08; milestones `1a`–`1c`, `1d-ops`, `1d`, `1e`, `1f`, `1g`, `1h`, `1i`, `1k`, `1l` implemented & approved; `1j` and Phase 2 not started). Release history: [CHANGELOG.md](CHANGELOG.md).**
 > Do **not** write application code for a milestone until the requirements, architecture, data model, ADRs, and that milestone's component design in `docs/` are marked **`Approved`** / **`Accepted`** by the project owner.
 
 ## Overview
