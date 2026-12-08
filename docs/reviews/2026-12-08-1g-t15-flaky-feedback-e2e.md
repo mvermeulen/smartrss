@@ -5,7 +5,7 @@
 - **Checked against**: [`1g` design](../design/1g-feedback-and-evaluation.md) §8.2 (Feed Notes drawer, `n` shortcut) and [`1c` design](../design/1c-client-ui-and-offline-shell.md) §10.6 (keyboard shortcuts).
 - **Reviewer**: Claude Code (Opus 5.5), at the project owner's request. The reviewer did not change any code.
 - **Finding prefix**: `FT-`
-- **Status**: `Addressed (2026-12-08) — awaiting verification`
+- **Status**: `Verified (2026-12-08)` — `FT-01` and `FT-02` resolved in one pass. **Fix approved by the project owner 2026-12-08.**
 
 ## Summary
 
@@ -140,3 +140,43 @@ useEffect(() => {
   - Frontend: `eslint`, `prettier --check`, `tsc --noEmit` clean; **129 passed** across 16 test files, total core coverage **89.75%** lines / **89.95%** branches; all `CRITICAL_90` and `CORE_80` gates passed.
 - **Isolated `1g-T15` stability loop** (`--repeat-each=20`): **20 / 20 passed** (1.9m).
 - **`make test-e2e`** (exit `0`): **17 / 17 passed** (1.1m).
+
+---
+
+## Verification pass (2026-12-08)
+
+- **Verifier**: Claude Code (Opus 5.5), on `review/1g-t15-flaky-feed-notes-focus` at `9c0f92b`. No code was changed; every revert was restored and the tree is clean.
+- **`make check`**: exit `0`. Backend 577 passed (12 deselected), 89.58% total, all critical modules ≥ 90%. Client runner 32 passed, 94.87%. `eval-hhem` 2 passed, 1 skipped. Frontend 129 passed in 16 files, 89.75% lines / 89.96% branches; both gates passed. The test counts match the resolution notes.
+- **`make test-e2e`**: exit `0`, 17 passed.
+- **Stability:** `playwright test src/test/e2e/feedback_1g.spec.ts --repeat-each=25`: 25 of 25 passed. Before the fix the same test failed 3 of 12 and 5 of 14.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `FT-01` (Minor) | ✅ resolved | The trigger effect now depends on `feedNotesOpenTrigger` only and skips a value it has already handled; a separate `[item?.id]` effect closes the drawer on selection change. Selecting an item, a refreshed `item` / `feed` object, and a remount no longer open the drawer or move focus. |
+| `FT-02` (Minor) | ✅ resolved | The E2E step is unchanged and now asserts that the drawer is closed and focus is not in the note input after the selection, and that `n` opens and focuses it. With the pre-fix `ReadingPane.tsx` restored, the test fails at `feedback_1g.spec.ts:113` on the first run (drawer count), so the failure is now deterministic rather than intermittent. |
+
+**Revert checks (each against the full frontend unit suite, one path at a time).**
+
+| Reverted path | Result |
+| :--- | :--- |
+| `setFeedNotesOpen(false)` in the `[item?.id]` effect | fails `test_ft01_feed_notes_trigger_opens_once_and_item_switch_closes_without_stealing_focus` |
+| handled-trigger check (`trigger === lastHandledFeedNotesTriggerRef.current`) | fails `test_ft01_sync_object_refresh_and_remount_do_not_reopen_or_steal_focus` |
+| handled-trigger check removed and `item, feed` back in the deps (the original bug) | fails both `FT-01` tests |
+| `useRef(feedNotesOpenTrigger ?? 0)` → `useRef(0)` (remount) | fails the sync-refresh / remount test |
+| the `focus()` call | fails both `FT-01` tests |
+| `item, feed` added back to the deps, handled-trigger check kept | suite stays green. Expected: the check alone prevents the replay, so this edit does not bring the bug back. |
+| timer cancel in the `[item?.id]` effect | suite stays green. See observation 1. |
+| `canOpenFeedNotesRef` guard | suite stays green. See observation 2. |
+
+**Docs and drift.** `1g` §8.2 states that the drawer closes on selection change and that `n` is one-shot; `review-checklist.md` has `B8`; `docs/README.md` has one row for this review. No untracked files.
+
+### Observations (no follow-up)
+
+1. The resolution says the first `FT-01` test covers "same-tick trigger → item switch cancelling the pending timer". Removing that cancel leaves the test green. The cancel has no visible effect: when the item changes the drawer closes, the input unmounts, and the timer's `focus()` call does nothing. The line is harmless; the claim that it is tested is not accurate.
+2. The `canOpenFeedNotesRef` guard (pressing `n` when the item has no feed loaded) has no test. `App` already ignores `n` without a selected item, and the drawer renders only when a feed exists, so the worst case is the drawer appearing, unfocused, once the feed arrives.
+
+**Behaviour change to be aware of:** the Feed Notes drawer now closes whenever a different item is selected. Before, it stayed open (and took focus). This is the rule the report asked to be decided, and it is recorded in `1g` §8.2.
+
+**Status:** `Verified (2026-12-08)`. Ready for the project owner's approval decision.
+
+**Owner approval (2026-12-08):** the project owner approved the `FT-01` / `FT-02` fix and its merge to `main`.
