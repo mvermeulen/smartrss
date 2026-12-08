@@ -158,6 +158,46 @@ exit 0
     assert "/tmp" in res_snap.stderr
     assert "dot-directories" in res_snap.stderr
 
+    # 4. DP-06-F1: outside --mode client (e.g. --mode dev), missing node/npm does NOT print
+    #    the client-only --from-docker / --from-dist install hint
+    dev_no_node_bin = tmp_path / "dev-no-node-bin"
+    dev_no_node_bin.mkdir()
+    _make_executable(dev_no_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(dev_no_node_bin / "uv", f"#!{bash_bin}\nexit 0\n")
+    _make_executable(
+        dev_no_node_bin / "docker",
+        f'#!{bash_bin}\nif [[ "$1" == "compose" || "$1" == "info" ]]; then exit 0; fi\nexit 0\n',
+    )
+    res_dev = subprocess.run(
+        [bash_bin, script, "--mode", "dev"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(dev_no_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_dev.returncode == 1
+    assert "--from-docker" not in res_dev.stderr
+    assert "--from-dist" not in res_dev.stderr
+
+    # 5. DP-06-F1: in --mode client, valid Node >= 22 with missing npm still prints the hint
+    only_node_bin = tmp_path / "only-node-bin"
+    only_node_bin.mkdir()
+    _make_executable(only_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(only_node_bin / "systemctl", f"#!{bash_bin}\nexit 0\n")
+    _make_executable(only_node_bin / "node", f"#!{bash_bin}\necho v22.22.1\n")
+    _make_executable(only_node_bin / "sed", f'#!{bash_bin}\nexec "{sed_bin}" "$@"\n')
+    res_no_npm = subprocess.run(
+        [bash_bin, script, "--mode", "client"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(only_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_no_npm.returncode == 1
+    assert "Missing required command 'npm'" in res_no_npm.stderr
+    assert "--from-docker" in res_no_npm.stderr
+    assert "--from-dist" in res_no_npm.stderr
+
 
 def test_e04_install_client_api_origin_flag(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"

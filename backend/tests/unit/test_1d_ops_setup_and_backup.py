@@ -972,7 +972,7 @@ if args[:1] == ["ps"]:
             if tok == "--format" and idx + 1 < len(args):
                 fmt = args[idx + 1]
         if "Label" in fmt:
-            print("db cid-db-1\\napi cid-api-1\\nworker cid-worker-1\\nweb cid-web-1")
+            print("db\\t\\tcid-db-1\\napi\\t\\tcid-api-1\\nworker\\t\\tcid-worker-1\\nweb\\t\\tcid-web-1")
         else:
             print("cid-db-1\\ncid-api-1\\ncid-worker-1\\ncid-web-1")
     raise SystemExit(0)
@@ -1431,6 +1431,714 @@ raise SystemExit(0)
         )
         assert r_mk_up.returncode != 0
         assert "make doctor" in r_mk_up.stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dp04_f1_f2_stale_oneoff_conflict_and_edge_paths(tmp_path: Path) -> None:
+    """DP-04-F1 & DP-04-F2: skip one-off containers, prefer running over stopped, fail on
+    same-service key disagreement (key names only), cross-check DATABASE_URL vs POSTGRES_PASSWORD,
+    remove unverified .env when compose config fails, exclude db-test in both _render_env.py and
+    setup-server.sh guard, derive POSTGRES_PASSWORD from DATABASE_URL, and use a clean env for
+    verification."""
+    import sys
+
+    live_pw = "live-pg-secret-password-111"
+    stale_pw = "stale-pg-secret-password-999"
+    live_key = "sk-live-secret-key-aaa"
+    stale_key = "sk-stale-secret-key-zzz"
+
+    state_dir = tmp_path / "f1-state"
+    state_dir.mkdir()
+    ps_rows_file = state_dir / "ps_rows.txt"
+    inspect_file = state_dir / "inspect.json"
+    cfg_fail_flag = state_dir / "cfg_fail"
+    cfg_env_log = state_dir / "cfg_env_keys.json"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_executable(
+        bin_dir / "docker",
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:2] == ["compose", "version"]:
+    print("Docker Compose version v5.7.2")
+    raise SystemExit(0)
+if args[:1] == ["info"]:
+    print("Server Version: 29.10.0")
+    raise SystemExit(0)
+if args[:2] == ["volume", "inspect"]:
+    print('[{{"Name":"smartrss_pgdata"}}]')
+    raise SystemExit(0)
+if args[:1] == ["ps"]:
+    fmt = ""
+    for idx, tok in enumerate(args):
+        if tok == "--format" and idx + 1 < len(args):
+            fmt = args[idx + 1]
+    rows = Path({str(ps_rows_file)!r}).read_text(encoding="utf-8").splitlines()
+    for row in rows:
+        if not row.strip():
+            continue
+        svc, oneoff, cid = row.split("\\t")
+        if "Label" in fmt:
+            print(f"{{svc}}\\t{{oneoff}}\\t{{cid}}")
+        else:
+            print(cid)
+    raise SystemExit(0)
+if args[:1] == ["inspect"]:
+    print(Path({str(inspect_file)!r}).read_text(encoding="utf-8"))
+    raise SystemExit(0)
+if args[:1] == ["compose"] and "config" in args:
+    env_file = None
+    for idx, tok in enumerate(args):
+        if tok == "--env-file" and idx + 1 < len(args):
+            env_file = Path(args[idx + 1])
+    if env_file is not None:
+        # Record environment variable keys seen by the verification compose config call
+        Path({str(cfg_env_log)!r}).write_text(
+            json.dumps(sorted(os.environ.keys())), encoding="utf-8"
+        )
+        if Path({str(cfg_fail_flag)!r}).exists():
+            sys.stderr.write("compose config failed: invalid syntax\\n")
+            raise SystemExit(1)
+    parsed = {{}}
+    if env_file and env_file.is_file():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            parsed[k.strip()] = v.strip()
+    out = {{
+        "name": "smartrss",
+        "volumes": {{"pgdata": {{"name": "smartrss_pgdata"}}}},
+        "services": {{
+            "db": {{
+                "environment": {{
+                    "POSTGRES_USER": parsed.get("POSTGRES_USER", "smartrss"),
+                    "POSTGRES_PASSWORD": parsed.get("POSTGRES_PASSWORD", ""),
+                    "POSTGRES_DB": parsed.get("POSTGRES_DB", "smartrss"),
+                }}
+            }},
+            "api": {{
+                "environment": {{
+                    "DATABASE_URL": parsed.get("DATABASE_URL", ""),
+                    "ALLOWED_HOSTS": parsed.get("ALLOWED_HOSTS", ""),
+                    "LLM_API_KEY": parsed.get("LLM_API_KEY", ""),
+                }}
+            }},
+        }},
+    }}
+    print(json.dumps(out))
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+    )
+
+    script = str(REPO_ROOT / "scripts" / "setup-server.sh")
+    mod = _load_render_env_module()
+    base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    def _ctr(
+        cid: str,
+        svc: str,
+        env_list: list[str],
+        *,
+        running: bool = True,
+        oneoff: bool = False,
+    ) -> dict[str, Any]:
+        labels = {"com.docker.compose.project": "smartrss", "com.docker.compose.service": svc}
+        if oneoff:
+            labels["com.docker.compose.oneoff"] = "True"
+        return {
+            "Id": cid,
+            "State": {"Running": running, "Status": "running" if running else "exited"},
+            "Config": {"Labels": labels, "Env": env_list},
+        }
+
+    # 1. DP-04-F1(a) + DP-04-F2(b,d): live api + exited one-off api listed AFTER it with stale
+    #    values + running db-test, plus ambient POSTGRES_PASSWORD/ALLOWED_HOSTS in parent env
+    #    -> picks live api, excludes db-test, and passes a clean env to verification.
+    ps_rows_file.write_text(
+        "db\t\tcid-db\napi\t\tcid-api\napi\tTrue\tcid-api-oneoff\ndb-test\t\tcid-dbtest\n",
+        "utf-8",
+    )
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-db",
+                    "db",
+                    [
+                        "POSTGRES_USER=smartrss",
+                        f"POSTGRES_PASSWORD={live_pw}",
+                        "POSTGRES_DB=smartrss",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{live_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=localhost,roswell.lan:8080",
+                        f"LLM_API_KEY={live_key}",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api-oneoff",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{stale_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=stale.invalid:8080",
+                        f"LLM_API_KEY={stale_key}",
+                    ],
+                    running=False,
+                    oneoff=True,
+                ),
+                _ctr(
+                    "cid-dbtest",
+                    "db-test",
+                    [
+                        "POSTGRES_USER=smartrss_test",
+                        f"POSTGRES_PASSWORD={stale_pw}",
+                        "POSTGRES_DB=smartrss_test",
+                    ],
+                    running=True,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out1 = tmp_path / "oneoff.env"
+    poisoned_env = {
+        **base_env,
+        "POSTGRES_PASSWORD": "ambient-poison-password",
+        "ALLOWED_HOSTS": "ambient-poison.invalid",
+    }
+    r1 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out1)],
+        capture_output=True,
+        text=True,
+        env=poisoned_env,
+        check=False,
+    )
+    assert r1.returncode == 0, f"STDOUT:\n{r1.stdout}\nSTDERR:\n{r1.stderr}"
+    assert "db-test" not in r1.stdout
+    parsed1 = mod.parse_env_file(env_out1)
+    assert parsed1["POSTGRES_PASSWORD"] == live_pw
+    assert parsed1["ALLOWED_HOSTS"] == "localhost,roswell.lan:8080"
+    assert parsed1["LLM_API_KEY"] == live_key
+    assert live_pw not in r1.stdout and stale_pw not in r1.stdout
+    seen_env_keys = json.loads(cfg_env_log.read_text(encoding="utf-8"))
+    assert "POSTGRES_PASSWORD" not in seen_env_keys
+    assert "ALLOWED_HOSTS" not in seen_env_keys
+
+    # 2. DP-04-F1(b): running api preferred over stopped non-oneoff api listed after it
+    ps_rows_file.write_text("db\t\tcid-db\napi\t\tcid-api\napi\t\tcid-api-old\n", "utf-8")
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-db",
+                    "db",
+                    [
+                        "POSTGRES_USER=smartrss",
+                        f"POSTGRES_PASSWORD={live_pw}",
+                        "POSTGRES_DB=smartrss",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{live_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=localhost,roswell.lan:8080",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api-old",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{stale_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=stopped-old.invalid",
+                    ],
+                    running=False,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out2 = tmp_path / "prefer-running.env"
+    r2 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out2)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r2.returncode == 0, f"STDOUT:\n{r2.stdout}\nSTDERR:\n{r2.stderr}"
+    assert mod.parse_env_file(env_out2)["ALLOWED_HOSTS"] == "localhost,roswell.lan:8080"
+
+    # 3. DP-04-F1(c): two running containers for same service disagree -> exit 1, key names only
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-db",
+                    "db",
+                    [
+                        "POSTGRES_USER=smartrss",
+                        f"POSTGRES_PASSWORD={live_pw}",
+                        "POSTGRES_DB=smartrss",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api-1",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{live_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=host-a.lan:8080",
+                        f"LLM_API_KEY={live_key}",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api-2",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{live_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=host-b.lan:8080",
+                        f"LLM_API_KEY={stale_key}",
+                    ],
+                    running=True,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out3 = tmp_path / "conflict.env"
+    r3 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out3)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r3.returncode == 1
+    assert not env_out3.exists()
+    assert "api.ALLOWED_HOSTS" in r3.stderr
+    assert "api.LLM_API_KEY" in r3.stderr
+    assert live_key not in r3.stderr and stale_key not in r3.stderr
+    assert "host-a.lan" not in r3.stderr and "host-b.lan" not in r3.stderr
+
+    # 4. DP-04-F1(d): DATABASE_URL password disagrees with POSTGRES_PASSWORD -> exit 1, no secrets
+    ps_rows_file.write_text("db\t\tcid-db\napi\t\tcid-api\n", "utf-8")
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-db",
+                    "db",
+                    [
+                        "POSTGRES_USER=smartrss",
+                        f"POSTGRES_PASSWORD={live_pw}",
+                        "POSTGRES_DB=smartrss",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{stale_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=localhost",
+                    ],
+                    running=True,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out4 = tmp_path / "pw-mismatch.env"
+    r4 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out4)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r4.returncode == 1
+    assert not env_out4.exists()
+    assert "DATABASE_URL" in r4.stderr and "POSTGRES_PASSWORD" in r4.stderr
+    assert live_pw not in r4.stderr and stale_pw not in r4.stderr
+
+    # 5. DP-04-F2(a): compose config exits non-zero -> unverified file removed, exit 1
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-db",
+                    "db",
+                    [
+                        "POSTGRES_USER=smartrss",
+                        f"POSTGRES_PASSWORD={live_pw}",
+                        "POSTGRES_DB=smartrss",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api",
+                    "api",
+                    [f"DATABASE_URL=postgresql+psycopg://smartrss:{live_pw}@db:5432/smartrss"],
+                    running=True,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg_fail_flag.write_text("1", encoding="utf-8")
+    env_out5 = tmp_path / "cfg-fail.env"
+    r5 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out5)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    cfg_fail_flag.unlink()
+    assert r5.returncode == 1
+    assert not env_out5.exists()
+    assert "removed unverified file" in r5.stderr
+
+    # 6. DP-04-F2(b): db-test (and one-off api) excluded in BOTH setup-server.sh guard AND
+    #    _render_env.py recover
+    ps_rows_file.write_text("db-test\t\tcid-dbtest\napi\tTrue\tcid-api-oneoff\n", "utf-8")
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-dbtest",
+                    "db-test",
+                    [
+                        "POSTGRES_USER=smartrss_test",
+                        f"POSTGRES_PASSWORD={stale_pw}",
+                        "POSTGRES_DB=smartrss_test",
+                    ],
+                    running=True,
+                ),
+                _ctr(
+                    "cid-api-oneoff",
+                    "api",
+                    [f"DATABASE_URL=postgresql+psycopg://smartrss:{stale_pw}@db:5432/smartrss"],
+                    running=False,
+                    oneoff=True,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out6 = tmp_path / "dbtest-only.env"
+    r6_guard = subprocess.run(
+        [script, "--non-interactive", "--env-file", str(env_out6), "--skip-pair"],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r6_guard.returncode == 1
+    assert not env_out6.exists()
+    assert "make recover-env" not in r6_guard.stderr
+
+    r6_rec = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out6)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r6_rec.returncode == 1
+    assert not env_out6.exists()
+    assert "No SmartRSS db/api/worker containers found" in r6_rec.stderr
+
+    # 7. DP-04-F2(c): derive POSTGRES_PASSWORD from DATABASE_URL when db container is absent
+    derived_pw = "derived-url-pw-777"
+    ps_rows_file.write_text("api\t\tcid-api\n", "utf-8")
+    inspect_file.write_text(
+        json.dumps(
+            [
+                _ctr(
+                    "cid-api",
+                    "api",
+                    [
+                        f"DATABASE_URL=postgresql+psycopg://smartrss:{derived_pw}@db:5432/smartrss",
+                        "ALLOWED_HOSTS=localhost",
+                    ],
+                    running=True,
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_out7 = tmp_path / "derived-pw.env"
+    r7 = subprocess.run(
+        [script, "--recover-env", "--env-file", str(env_out7)],
+        capture_output=True,
+        text=True,
+        env=base_env,
+        check=False,
+    )
+    assert r7.returncode == 0, f"STDOUT:\n{r7.stdout}\nSTDERR:\n{r7.stderr}"
+    assert mod.parse_env_file(env_out7)["POSTGRES_PASSWORD"] == derived_pw
+    assert derived_pw not in r7.stdout and derived_pw not in r7.stderr
+
+
+def test_dp05_f1_f2_doctor_remaining_paths_and_stale_containers(tmp_path: Path) -> None:
+    """DP-05-F1 & DP-05-F2: cover API unhealthy, API unreachable, .env missing (with & without
+    containers, client absent), placeholder password, db-test exclusion, >7d backup warning,
+    make setup failure hint, and ignoring exited one-off / stopped duplicate containers."""
+    import socket
+    import sys
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    pyproject_text = (REPO_ROOT / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    checkout_ver = next(
+        line.split('"', 2)[1]
+        for line in pyproject_text.splitlines()
+        if line.strip().startswith('version = "')
+    )
+
+    health_state: dict[str, Any] = {
+        "status": "ok",
+        "db": "ok",
+        "schema": "ok",
+        "version": checkout_ver,
+    }
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(health_state).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    # Reserve a definitely-closed port for unreachable API check
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    state_dir = tmp_path / "doc-f1-state"
+    state_dir.mkdir()
+    ps_file = state_dir / "ps.txt"
+    ps_healthy = (
+        "cid-db\tdb\trunning\tUp 2h (healthy)\t\n"
+        "cid-api\tapi\trunning\tUp 2h (healthy)\t\n"
+        "cid-worker\tworker\trunning\tUp 2h\t\n"
+        "cid-web\tweb\trunning\tUp 2h\t\n"
+    )
+    ps_file.write_text(ps_healthy, encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_executable(
+        bin_dir / "docker",
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:2] == ["compose", "version"]:
+    print("Docker Compose version v5.7.2")
+    raise SystemExit(0)
+if args[:1] == ["info"]:
+    print("Server Version: 29.10.0")
+    raise SystemExit(0)
+if args[:1] == ["compose"] and "config" in args:
+    print('{{"name":"smartrss","volumes":{{"pgdata":{{"name":"smartrss_pgdata"}}}}}}')
+    raise SystemExit(0)
+if args[:2] == ["volume", "inspect"]:
+    print('[{{"Name":"smartrss_pgdata"}}]')
+    raise SystemExit(0)
+if args[:1] == ["ps"]:
+    sys.stdout.write(Path({str(ps_file)!r}).read_text(encoding="utf-8"))
+    raise SystemExit(0)
+if args[:1] == ["exec"] and "health" in args:
+    print(json.dumps({{
+        "configured": False,
+        "runtime": "ollama",
+        "model_name": "",
+        "status": "unconfigured",
+        "effective_num_ctx": 8192,
+        "error": None,
+        "embedding": {{
+            "configured": False,
+            "enabled": False,
+            "status": "unconfigured",
+            "model_name": "",
+        }},
+    }}))
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+    )
+    _make_executable(bin_dir / "systemctl", "#!/usr/bin/env bash\nexit 0\n")
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    dump_file = backup_dir / "smartrss-20261201T000000Z.dump"
+    dump_file.write_bytes(b"PGDMP-archive")
+
+    env_file = tmp_path / "good.env"
+    env_file.write_text(
+        f"POSTGRES_USER=smartrss\n"
+        f"POSTGRES_PASSWORD=strong-unique-pass-123\n"
+        f"POSTGRES_DB=smartrss\n"
+        f"LAN_PORT={port}\n"
+        f"ALLOWED_HOSTS=localhost,localhost:{port},127.0.0.1,127.0.0.1:{port}\n"
+        f"CORS_ALLOW_ORIGINS=http://localhost:{port},http://localhost:4180\n"
+        f"WORKER_MODE=daemon\n"
+        f"BACKUP_DIR={backup_dir}\n",
+        encoding="utf-8",
+    )
+    env_file.chmod(0o600)
+
+    absent_client_cfg = tmp_path / "no-client" / "config.env"
+    run_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+    }
+    doctor_script = str(REPO_ROOT / "scripts" / "doctor.sh")
+    live_health_url = f"http://127.0.0.1:{port}/api/v1/health"
+
+    def _run(ef: Path = env_file, hurl: str = live_health_url) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                doctor_script,
+                "--env-file",
+                str(ef),
+                "--client-config",
+                str(absent_client_cfg),
+                "--health-url",
+                hurl,
+            ],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            check=False,
+        )
+
+    def _line(stdout: str, check_name: str) -> str:
+        for ln in stdout.splitlines():
+            if f" {check_name}:" in ln:
+                return ln
+        raise AssertionError(f"Missing {check_name!r} line in:\n{stdout}")
+
+    try:
+        # 1. DP-05-F1(a): API unhealthy (schema behind) -> [FAIL] version: & exit 1
+        health_state.update({"status": "degraded", "db": "ok", "schema": "behind"})
+        r_unhealthy = _run()
+        assert r_unhealthy.returncode == 1
+        ver_ln = _line(r_unhealthy.stdout, "version")
+        assert ver_ln.startswith("[FAIL]") and "schema=behind" in ver_ln
+        health_state.update({"status": "ok", "db": "ok", "schema": "ok"})
+
+        # 2. DP-05-F1(b): API unreachable -> [FAIL] version: & exit 1
+        r_unreach = _run(hurl=f"http://127.0.0.1:{closed_port}/api/v1/health")
+        assert r_unreach.returncode == 1
+        ver_ln2 = _line(r_unreach.stdout, "version")
+        assert ver_ln2.startswith("[FAIL]") and "running API=unreachable" in ver_ln2
+
+        # 3. DP-05-F1(c): .env missing with pgdata + containers present (client absent so env is
+        #    the sole failure) -> [FAIL] env: with make recover-env & exit 1
+        r_missing_env = _run(ef=tmp_path / "missing.env")
+        assert r_missing_env.returncode == 1
+        env_ln = _line(r_missing_env.stdout, "env")
+        assert env_ln.startswith("[FAIL]") and "make recover-env" in env_ln
+
+        # 4. DP-05-F1(d): placeholder password -> [FAIL] env: & exit 1
+        placeholder_env = tmp_path / "placeholder.env"
+        placeholder_env.write_text(
+            f"POSTGRES_PASSWORD=change-me-to-a-strong-password\n"
+            f"LAN_PORT={port}\n"
+            f"WORKER_MODE=daemon\n"
+            f"BACKUP_DIR={backup_dir}\n",
+            encoding="utf-8",
+        )
+        placeholder_env.chmod(0o600)
+        r_ph = _run(ef=placeholder_env)
+        assert r_ph.returncode == 1
+        env_ln_ph = _line(r_ph.stdout, "env")
+        assert env_ln_ph.startswith("[FAIL]") and "placeholder POSTGRES_PASSWORD" in env_ln_ph
+
+        # 5. DP-05-F1(e) & DP-05-F2: db-test, exited one-off containers (both api and eval-hhem),
+        #    and a stopped non-oneoff duplicate api listed AFTER running api are all ignored
+        #    -> exit 0, containers=4, api=running, no db-test/eval-hhem shown
+        ps_file.write_text(
+            ps_healthy
+            + "cid-dbtest\tdb-test\trunning\tUp 1m (healthy)\t\n"
+            + "cid-api-oneoff\tapi\texited\tExited (1) 5m ago\tTrue\n"
+            + "cid-eval-oneoff\teval-hhem\texited\tExited (0) 2m ago\tTrue\n"
+            + "cid-api-stopped\tapi\texited\tExited (0) 1d ago\tFalse\n",
+            encoding="utf-8",
+        )
+        r_stale = _run()
+        assert r_stale.returncode == 0, f"STDOUT:\n{r_stale.stdout}\nSTDERR:\n{r_stale.stderr}"
+        assert "containers=4" in _line(r_stale.stdout, "env")
+        comp_ln = _line(r_stale.stdout, "compose")
+        assert comp_ln.startswith("[OK]") and "api=running" in comp_ln
+        assert "db-test" not in comp_ln
+        assert "eval-hhem" not in comp_ln
+        ps_file.write_text(ps_healthy, encoding="utf-8")
+
+        # 6. DP-05-F1(f): backup older than 7 days -> [WARN] backup: with >7d old
+        old_ts = time.time() - (10 * 86400)
+        os.utime(dump_file, (old_ts, old_ts))
+        r_old_bk = _run()
+        assert r_old_bk.returncode == 0
+        bk_ln = _line(r_old_bk.stdout, "backup")
+        assert bk_ln.startswith("[WARN]") and ">7d old" in bk_ln
+
+        # 7. DP-05-F1(g): make setup / setup-server.sh health-check failure prints `make doctor`
+        r_setup_fail = subprocess.run(
+            [
+                str(REPO_ROOT / "scripts" / "setup-server.sh"),
+                "--non-interactive",
+                "--env-file",
+                str(env_file),
+                "--skip-pair",
+            ],
+            capture_output=True,
+            text=True,
+            env={
+                **run_env,
+                "SETUP_HEALTH_URL": f"http://127.0.0.1:{closed_port}/api/v1/health",
+                "SETUP_HEALTH_TIMEOUT_SECONDS": "0.1",
+            },
+            check=False,
+        )
+        assert r_setup_fail.returncode == 1
+        assert "make doctor" in r_setup_fail.stderr
     finally:
         srv.shutdown()
         srv.server_close()

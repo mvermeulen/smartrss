@@ -773,6 +773,16 @@ def _parse_container_env_list(env_list: list[str] | None) -> dict[str, str]:
     return out
 
 
+def _is_container_running(container: dict[str, Any]) -> bool:
+    state = container.get("State")
+    if isinstance(state, dict):
+        if state.get("Running") is True:
+            return True
+        if str(state.get("Status") or "").strip().lower() == "running":
+            return True
+    return False
+
+
 def _extract_web_host_port(container: dict[str, Any]) -> str | None:
     for container_section in ("HostConfig", "NetworkSettings"):
         sec = container.get(container_section) or {}
@@ -902,19 +912,59 @@ def recover_env_from_containers(
     if not isinstance(inspected, list):
         return 1, None, "ERROR: Unexpected docker inspect payload (expected JSON list)."
 
-    service_envs: dict[str, dict[str, str]] = {}
-    web_host_port: str | None = None
+    template_text = template_path.read_text(encoding="utf-8")
+    template_keys = _template_keys_in_order(template_text)
+    template_key_set = set(template_keys)
+
+    # Group inspected containers by Compose service, skipping one-off (`compose run`) and db-test
+    service_candidates: dict[str, list[dict[str, Any]]] = {}
     for container in inspected:
         if not isinstance(container, dict):
             continue
         cfg = container.get("Config") or {}
         labels = cfg.get("Labels") or {}
+        if str(labels.get("com.docker.compose.oneoff") or "").strip().lower() == "true":
+            continue
         svc = str(labels.get("com.docker.compose.service") or "").strip()
         if svc not in _RECOVER_SERVICES:
             continue
-        service_envs[svc] = _parse_container_env_list(cfg.get("Env"))
+        service_candidates.setdefault(svc, []).append(container)
+
+    service_envs: dict[str, dict[str, str]] = {}
+    web_host_port: str | None = None
+    conflicting_keys: list[str] = []
+
+    for svc, cands in service_candidates.items():
+        running_cands = [c for c in cands if _is_container_running(c)]
+        chosen = running_cands if running_cands else cands
+        merged_env: dict[str, str] = {}
+        seen_ports: set[str] = set()
+        for c in chosen:
+            c_env = _parse_container_env_list((c.get("Config") or {}).get("Env"))
+            for key, val in c_env.items():
+                if key in merged_env and merged_env[key] != val and key in template_key_set:
+                    conflicting_keys.append(f"{svc}.{key}")
+                else:
+                    merged_env[key] = val
+            if svc == "web":
+                hp = _extract_web_host_port(c)
+                if hp:
+                    seen_ports.add(hp)
         if svc == "web":
-            web_host_port = _extract_web_host_port(container)
+            if len(seen_ports) > 1:
+                conflicting_keys.append("web.LAN_PORT")
+            elif seen_ports:
+                web_host_port = next(iter(seen_ports))
+        service_envs[svc] = merged_env
+
+    if conflicting_keys:
+        return (
+            1,
+            None,
+            "ERROR: Multiple containers for the same service disagree on key(s): "
+            + ", ".join(sorted(set(conflicting_keys)))
+            + ".",
+        )
 
     if not any(svc in service_envs for svc in ("db", "api", "worker")):
         return (
@@ -923,8 +973,6 @@ def recover_env_from_containers(
             f"ERROR: No SmartRSS db/api/worker containers found for project '{project}'.",
         )
 
-    template_text = template_path.read_text(encoding="utf-8")
-    template_keys = _template_keys_in_order(template_text)
     recovered: dict[str, str] = {}
     defaulted_keys: list[str] = []
 
@@ -967,6 +1015,17 @@ def recover_env_from_containers(
         )
         if "DATABASE_URL" in defaulted_keys:
             defaulted_keys.remove("DATABASE_URL")
+    else:
+        parsed_db_check = urllib.parse.urlsplit(recovered["DATABASE_URL"])
+        if parsed_db_check.password is not None:
+            url_pw = urllib.parse.unquote(parsed_db_check.password)
+            if url_pw != recovered["POSTGRES_PASSWORD"]:
+                return (
+                    1,
+                    None,
+                    "ERROR: Recovered DATABASE_URL password does not match POSTGRES_PASSWORD "
+                    "across existing containers.",
+                )
 
     if "LAN_PORT" not in recovered and web_host_port:
         recovered["LAN_PORT"] = web_host_port

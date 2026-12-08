@@ -1,9 +1,10 @@
-"""Real-Docker smoke tests for deploy & client-install scripts (DP-01, DP-02, DP-03)."""
+"""Real-Docker smoke tests for deploy & client-install scripts (DP-01, DP-02, DP-02-F1, DP-03)."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import stat
 import subprocess
 import threading
@@ -24,27 +25,78 @@ class _OkHandler(BaseHTTPRequestHandler):
         return
 
 
-def _list_docker_container_ids() -> set[str]:
+def _inspect_image_id(ref: str) -> str | None:
     proc = subprocess.run(
-        ["docker", "ps", "-aq"],
+        ["docker", "image", "inspect", ref, "--format", "{{.Id}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _list_project_and_image_containers(project: str, image_ref: str) -> set[str]:
+    found: set[str] = set()
+    for flt in (f"label=com.docker.compose.project={project}", f"ancestor={image_ref}"):
+        proc = subprocess.run(
+            ["docker", "ps", "-aq", "--no-trunc", "--filter", flt],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for line in proc.stdout.splitlines():
+            if line.strip():
+                found.add(line.strip())
+    return found
+
+
+def _create_sentinel_web_container(project: str, image_ref: str) -> str:
+    proc = subprocess.run(
+        [
+            "docker",
+            "create",
+            "--label",
+            f"com.docker.compose.project={project}",
+            "--label",
+            "com.docker.compose.service=web",
+            image_ref,
+        ],
         capture_output=True,
         text=True,
         check=True,
     )
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    return proc.stdout.strip()
+
+
+def _cleanup_throwaway_project(project: str, image_ref: str, sentinel_cid: str | None) -> None:
+    for cid in _list_project_and_image_containers(project, image_ref):
+        subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+    if sentinel_cid:
+        subprocess.run(["docker", "rm", "-f", sentinel_cid], capture_output=True, check=False)
+    subprocess.run(["docker", "image", "rm", "-f", image_ref], capture_output=True, check=False)
 
 
 async def test_dp02_install_client_from_docker_real_daemon(
     tmp_path: Path, db_engine: object
 ) -> None:
-    """DP-01 / DP-02 / DP-03: run scripts/install-client.sh --from-docker against the real
-    Docker daemon into temporary hidden XDG directories with systemctl stubbed.
+    """DP-01 / DP-02 / DP-02-F1 / DP-03: run scripts/install-client.sh --from-docker against the
+    real Docker daemon using a throwaway COMPOSE_PROJECT_NAME into hidden temporary XDG dirs.
 
-    Verifies that every Docker/Compose command line is accepted by the real daemon, the built
-    web bundle extracts into a dot-directory (snap-Docker safe streaming), no temporary container
-    is leaked, and no pre-existing containers are removed.
+    Verifies:
+    - The production `smartrss-web:latest` image tag (if present) is never rebuilt or retagged.
+    - Every Docker/Compose command line is accepted by the real daemon.
+    - No temporary container from the throwaway image is leaked.
+    - A sentinel `web` container belonging to the throwaway project is never removed (catches
+      `DP-01` against the real daemon without inspecting unrelated host containers).
+    - The throwaway image and sentinel container are cleaned up afterwards.
     """
     del db_engine
+    project = f"smartrss-dp02-{secrets.token_hex(4)}"
+    image_ref = f"{project}-web"
+    prod_web_id_before = _inspect_image_id("smartrss-web:latest")
+
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     systemctl = fake_bin / "systemctl"
@@ -65,14 +117,16 @@ async def test_dp02_install_client_from_docker_real_daemon(
         encoding="utf-8",
     )
 
-    before_cids = _list_docker_container_ids()
+    sentinel_cid: str | None = None
     try:
         env = os.environ.copy()
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
         env["XDG_DATA_HOME"] = str(xdg_data)
         env["XDG_CONFIG_HOME"] = str(xdg_config)
+        env["COMPOSE_PROJECT_NAME"] = project
 
-        proc = await asyncio.to_thread(
+        # 1. Run with zero pre-existing containers in the throwaway project
+        proc1 = await asyncio.to_thread(
             subprocess.run,
             [str(REPO_ROOT / "scripts" / "install-client.sh"), "--from-docker"],
             cwd=REPO_ROOT,
@@ -81,9 +135,9 @@ async def test_dp02_install_client_from_docker_real_daemon(
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, (
-            "install-client.sh --from-docker failed:\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        assert proc1.returncode == 0, (
+            "install-client.sh --from-docker (fresh project) failed:\n"
+            f"STDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}"
         )
 
         dist_dir = xdg_data / "smartrss" / "dist"
@@ -92,13 +146,39 @@ async def test_dp02_install_client_from_docker_real_daemon(
         assert (dist_dir / "manifest.webmanifest").is_file()
         assert (xdg_data / "smartrss" / "smartrss_client_runner.py").is_file()
 
-        after_cids = _list_docker_container_ids()
-        assert before_cids.issubset(after_cids), (
-            f"install-client.sh removed pre-existing container(s): {before_cids - after_cids}"
+        leaked_after_1 = _list_project_and_image_containers(project, image_ref)
+        assert leaked_after_1 == set(), (
+            f"install-client.sh leaked temporary container(s): {leaked_after_1}"
         )
-        assert after_cids == before_cids, (
-            f"install-client.sh leaked temporary container(s): {after_cids - before_cids}"
+
+        # 2. Create a sentinel `web` container in the throwaway project and re-run --from-docker.
+        #    If DP-01 regresses (`compose ps -a -q web` + `rm`), this sentinel gets deleted.
+        sentinel_cid = await asyncio.to_thread(_create_sentinel_web_container, project, image_ref)
+        assert sentinel_cid
+
+        proc2 = await asyncio.to_thread(
+            subprocess.run,
+            [str(REPO_ROOT / "scripts" / "install-client.sh"), "--from-docker"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        assert proc2.returncode == 0, (
+            "install-client.sh --from-docker (with sentinel web container) failed:\n"
+            f"STDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
+        )
+
+        after_2 = _list_project_and_image_containers(project, image_ref)
+        assert after_2 == {sentinel_cid}, (
+            f"Expected only sentinel {sentinel_cid} to remain; found {after_2}"
+        )
+
+        # 3. Verify production `smartrss-web:latest` tag was never touched
+        prod_web_id_after = _inspect_image_id("smartrss-web:latest")
+        assert prod_web_id_after == prod_web_id_before
     finally:
         srv.shutdown()
         srv.server_close()
+        await asyncio.to_thread(_cleanup_throwaway_project, project, image_ref, sentinel_cid)

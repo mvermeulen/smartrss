@@ -376,8 +376,8 @@ PY
     local existing_cids=""
     existing_cids="$(
       docker ps -a --filter "label=com.docker.compose.project=${proj}" \
-        --format '{{.Label "com.docker.compose.service"}} {{.ID}}' 2>/dev/null \
-        | awk '$1 ~ /^(db|api|worker|web|eval-hhem)$/ {print $2}' || true
+        --format $'{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}\t{{.ID}}' 2>/dev/null \
+        | awk -F'\t' '$1 ~ /^(db|api|worker|web|eval-hhem)$/ && tolower($2) != "true" && $3 != "" {print $3}' || true
     )"
     echo "[setup] ERROR: Existing PostgreSQL Docker volume '${pgdata_vol}' detected, but '${ENV_FILE}' is missing." >&2
     echo "[setup]        Generating a fresh POSTGRES_PASSWORD would fail authentication against the existing database." >&2

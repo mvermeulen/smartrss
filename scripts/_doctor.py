@@ -129,7 +129,8 @@ def _query_project_containers(project: str) -> tuple[bool, dict[str, dict[str, s
                 "--filter",
                 f"label=com.docker.compose.project={project}",
                 "--format",
-                '{{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Status}}',
+                '{{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}\t'
+                '{{.Status}}\t{{.Label "com.docker.compose.oneoff"}}',
             ],
             capture_output=True,
             text=True,
@@ -151,7 +152,12 @@ def _query_project_containers(project: str) -> tuple[bool, dict[str, dict[str, s
             parts[2].strip(),
             parts[3].strip(),
         )
-        if not svc or svc == "db-test":
+        oneoff = parts[4].strip().lower() if len(parts) >= 5 else ""
+        if not svc or svc == "db-test" or oneoff == "true":
+            continue
+        existing = services.get(svc)
+        # Prefer a running container over a stopped/exited duplicate (DP-05-F2)
+        if existing is not None and existing["state"] == "running" and state != "running":
             continue
         services[svc] = {"id": cid, "state": state, "status": status}
     return True, services, ""
