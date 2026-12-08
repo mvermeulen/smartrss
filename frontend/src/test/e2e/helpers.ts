@@ -319,10 +319,19 @@ export async function startNginxWebContainer(opts: {
 }): Promise<ManagedProcess> {
   const name = `smartrss-e2e-web-${opts.httpPort}-${Date.now()}`;
   const rawConf = fs.readFileSync(path.join(REPO_ROOT, "deploy", "nginx", "nginx.conf"), "utf-8");
-  const patchedConf = rawConf.replace(
-    "http://api:8000",
-    `http://host.docker.internal:${opts.apiPort}`,
-  );
+  // nginx.conf proxies via a variable (`set $api_upstream ...`) so the name is resolved per request
+  // through Docker's embedded DNS (127.0.0.11). That resolver does not exist on the default bridge
+  // this container runs on and never serves `--add-host` entries, so substitute the bridge
+  // gateway as an IP literal (the address `host.docker.internal:host-gateway` maps to).
+  const hostGatewayIp = execFileSync(
+    "docker",
+    ["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"],
+    { encoding: "utf-8" },
+  ).trim();
+  if (!rawConf.includes("http://api:8000") || !hostGatewayIp) {
+    throw new Error("Cannot patch deploy/nginx/nginx.conf api upstream for the E2E web container");
+  }
+  const patchedConf = rawConf.replace("http://api:8000", `http://${hostGatewayIp}:${opts.apiPort}`);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "smartrss-e2e-nginx-"));
   const confPath = path.join(tmpDir, "default.conf");
   const htmlDir = path.join(tmpDir, "html");
