@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "../../App";
 import { ConfirmDialog } from "../../components/common/ConfirmDialog";
-import { setSyncMeta } from "../../db/clientMeta";
+import { setAuthMeta, setSyncMeta } from "../../db/clientMeta";
 import { SmartRSSDB, type LocalItemRecord } from "../../db/schema";
 import {
   canTriggerBulkRead,
@@ -9,13 +10,15 @@ import {
   formatDepthFilterLabel,
   formatOlderThanLabel,
   formatTierFilterLabel,
+  hasHiddenUnsubscribedUnread,
   isBulkReadNarrowed,
   resolveBulkReadPlan,
 } from "../../reader/bulkReadTarget";
 import { buildGroupedEntries } from "../../reader/clusterGrouping";
+import { filterItemsForScope, type FilterItemsParams } from "../../reader/itemFilter";
 import { enqueueBulkMarkRead } from "../../sync/outbox";
 import type { ItemEnrichmentDTO, SyncClusterDTO } from "../../types/sync";
-import { makeFeed, makeLocalItem } from "../fixtures/syncFactories";
+import { makeCategory, makeFeed, makeLocalItem } from "../fixtures/syncFactories";
 
 function makeEnrichment(overrides: Partial<ItemEnrichmentDTO> = {}): ItemEnrichmentDTO {
   return {
@@ -34,6 +37,8 @@ function makeEnrichment(overrides: Partial<ItemEnrichmentDTO> = {}): ItemEnrichm
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  window.localStorage.removeItem("smartrss_tag_filter");
 });
 
 const EPOCH = "11111111-1111-4111-8111-111111111111";
@@ -41,8 +46,17 @@ const EPOCH = "11111111-1111-4111-8111-111111111111";
 async function createSeededDb(
   items: LocalItemRecord[],
   feedCategoryMap: Map<string, string | null>,
+  unsubscribedFeedIds: ReadonlySet<string> = new Set(),
 ) {
   const db = new SmartRSSDB(`smartrss-br-${Date.now()}-${Math.random()}`);
+  await setAuthMeta(db, {
+    device_id: "99999999-9999-4999-8999-999999999999",
+    device_name: "Test Laptop",
+    platform: "ubuntu",
+    bearer_token: "tok_test_br",
+    api_origin: "http://127.0.0.1:18999",
+    paired_at: "2026-12-08T12:00:00.000Z",
+  });
   await setSyncMeta(db, {
     instance_epoch: EPOCH,
     sync_cursor: 50,
@@ -51,8 +65,26 @@ async function createSeededDb(
     last_server_now: "2026-12-08T14:00:00.000Z",
     clock_drift_ms: 0,
   });
+  const seenCats = new Set<string>();
+  let sortOrder = 0;
   for (const [feedId, categoryId] of feedCategoryMap.entries()) {
-    const feed = makeFeed({ id: feedId, category_id: categoryId });
+    if (categoryId && !seenCats.has(categoryId)) {
+      seenCats.add(categoryId);
+      await db.categories.put(
+        makeCategory({
+          id: categoryId,
+          name: sortOrder === 0 ? "News" : "Tech",
+          sort_order: sortOrder,
+        }),
+      );
+      sortOrder += 1;
+    }
+    const feed = makeFeed({
+      id: feedId,
+      category_id: categoryId,
+      title: `Feed ${feedId.slice(-4)}`,
+      status: unsubscribedFeedIds.has(feedId) ? "unsubscribed" : "active",
+    });
     await db.feeds_base.put(feed);
     await db.feeds.put(feed);
   }
@@ -77,6 +109,7 @@ function makeRichFixtureSet() {
   const itemAusOld = makeLocalItem({
     id: "00000000-0000-4000-8000-000000000001",
     feed_id: feedNews,
+    title: "Australia Policy Deep Dive",
     state: "unread",
     is_starred: false,
     ingest_sync_seq: 10,
@@ -87,6 +120,7 @@ function makeRichFixtureSet() {
   const itemAusRecent = makeLocalItem({
     id: "00000000-0000-4000-8000-000000000002",
     feed_id: feedTech,
+    title: "Australia Paper Report",
     state: "unread",
     is_starred: true,
     ingest_sync_seq: 11,
@@ -97,6 +131,7 @@ function makeRichFixtureSet() {
   const itemOtherOld = makeLocalItem({
     id: "00000000-0000-4000-8000-000000000003",
     feed_id: feedNews,
+    title: "Europe News Brief",
     state: "unread",
     is_starred: true,
     ingest_sync_seq: 12,
@@ -107,6 +142,7 @@ function makeRichFixtureSet() {
   const itemOtherUnenriched = makeLocalItem({
     id: "00000000-0000-4000-8000-000000000004",
     feed_id: feedTech,
+    title: "Unenriched Tech Item",
     state: "unread",
     is_starred: false,
     ingest_sync_seq: 13,
@@ -117,6 +153,7 @@ function makeRichFixtureSet() {
   const itemAlreadyReadStarred = makeLocalItem({
     id: "00000000-0000-4000-8000-000000000005",
     feed_id: feedNews,
+    title: "Already Read Starred",
     state: "read",
     is_starred: true,
     ingest_sync_seq: 14,
@@ -124,6 +161,25 @@ function makeRichFixtureSet() {
     tags: ["Australia"],
     enrichment: makeEnrichment({ relevance_tier: 5, depth_type: "deep-dive" }),
   });
+
+  const items = [
+    itemAusOld,
+    itemAusRecent,
+    itemOtherOld,
+    itemOtherUnenriched,
+    itemAlreadyReadStarred,
+  ];
+
+  const baseFilterParams: FilterItemsParams = {
+    items,
+    scope: { kind: "smart", smart: "unread" },
+    scopeReadFilter: "all",
+    tierFilter: null,
+    depthFilter: null,
+    tagFilter: null,
+    feedCategoryMap,
+    unsubscribedFeedIds: new Set<string>(),
+  };
 
   return {
     feedNews,
@@ -137,7 +193,8 @@ function makeRichFixtureSet() {
     itemOtherOld,
     itemOtherUnenriched,
     itemAlreadyReadStarred,
-    items: [itemAusOld, itemAusRecent, itemOtherOld, itemOtherUnenriched, itemAlreadyReadStarred],
+    items,
+    baseFilterParams,
   };
 }
 
@@ -145,15 +202,8 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
   it("test_br01_tag_filter_uses_items_scope_and_marks_only_tagged_unread", async () => {
     const fx = makeRichFixtureSet();
     const plan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tagFilter: "Australia" },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Australia",
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -190,15 +240,8 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
   it("test_br01_tier_filter_uses_items_scope_and_excludes_lower_or_unenriched", () => {
     const fx = makeRichFixtureSet();
     const plan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tierFilter: 4 },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: 4,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -213,15 +256,8 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
   it("test_br01_depth_filter_uses_items_scope", () => {
     const fx = makeRichFixtureSet();
     const plan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, depthFilter: "deep-dive" },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: "deep-dive",
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -235,18 +271,9 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
 
   it("test_br01_older_than_24h_and_7d_with_filters_apply_cutoff_client_side", () => {
     const fx = makeRichFixtureSet();
-    // Cutoff 24h before 2026-12-08T14:00:00Z -> 2026-12-07T14:00:00Z
-    // itemAusOld (Dec 1) qualifies; itemAusRecent (Dec 8 12:00) does NOT; itemOtherOld (Dec 5) lacks tag
     const plan24h = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tagFilter: "Australia" },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Australia",
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: 24,
       olderThanTs: "2026-12-07T14:00:00.000Z",
       syncCursor: 50,
@@ -260,18 +287,9 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       'Mark 1 unread item older than 24 hours in "Unread · #Australia" as read?',
     );
 
-    // Cutoff 7d before 2026-12-08T14:00:00Z -> 2026-12-01T14:00:00Z
-    // Only itemAusOld (Dec 1 10:00) is < cutoff; itemOtherOld (Dec 5) is newer AND lower tier
     const plan7d = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tierFilter: 4 },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: 4,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: 24 * 7,
       olderThanTs: "2026-12-01T14:00:00.000Z",
       syncCursor: 50,
@@ -287,15 +305,8 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
   it("test_br01_starred_smart_view_uses_items_scope_and_excludes_unstarred", () => {
     const fx = makeRichFixtureSet();
     const plan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "starred" },
+      filterParams: { ...fx.baseFilterParams, scope: { kind: "smart", smart: "starred" } },
       scopeLabel: "Starred",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -311,15 +322,12 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
     const fx = makeRichFixtureSet();
 
     const catPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "category", categoryId: fx.catNews },
+      filterParams: {
+        ...fx.baseFilterParams,
+        scope: { kind: "category", categoryId: fx.catNews },
+        scopeReadFilter: "starred",
+      },
       scopeLabel: "News",
-      scopeReadFilter: "starred",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -331,15 +339,12 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
     expect(catPlan.viewLabel).toBe("News · Starred");
 
     const feedPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "feed", feedId: fx.feedTech },
+      filterParams: {
+        ...fx.baseFilterParams,
+        scope: { kind: "feed", feedId: fx.feedTech },
+        scopeReadFilter: "starred",
+      },
       scopeLabel: "Tech Blog",
-      scopeReadFilter: "starred",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -356,15 +361,8 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
 
     // Unread smart view (even if persisted scopeReadFilter was left on "starred" from a category!)
     const unreadPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, scopeReadFilter: "starred" },
       scopeLabel: "Unread",
-      scopeReadFilter: "starred",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -380,15 +378,12 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
 
     // Category with scopeReadFilter "unread" still maps to scoped category mutation
     const catUnreadPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "category", categoryId: fx.catNews },
+      filterParams: {
+        ...fx.baseFilterParams,
+        scope: { kind: "category", categoryId: fx.catNews },
+        scopeReadFilter: "unread",
+      },
       scopeLabel: "News",
-      scopeReadFilter: "unread",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: 24,
       olderThanTs: "2026-12-07T14:00:00.000Z",
       syncCursor: 50,
@@ -405,15 +400,11 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
 
     // Feed unfiltered maps to scoped feed mutation
     const feedPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "feed", feedId: fx.feedTech },
+      filterParams: {
+        ...fx.baseFilterParams,
+        scope: { kind: "feed", feedId: fx.feedTech },
+      },
       scopeLabel: "Tech Blog",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -429,21 +420,27 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
 
     // Items past syncCursor are excluded from scoped count
     const boundedPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "all" },
+      filterParams: {
+        ...fx.baseFilterParams,
+        scope: { kind: "smart", smart: "all" },
+      },
       scopeLabel: "All Active",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 11,
     });
     expect(boundedPlan.affectedCount).toBe(2);
     expect(boundedPlan.enqueueOptions?.scope).toBe("all");
+
+    // Whitespace-only tagFilter treated consistently by both filterItemsForScope and isBulkReadNarrowed
+    expect(
+      filterItemsForScope({ ...fx.baseFilterParams, tagFilter: "   " }).map((i) => i.id),
+    ).toEqual([
+      fx.itemAusOld.id,
+      fx.itemAusRecent.id,
+      fx.itemOtherOld.id,
+      fx.itemOtherUnenriched.id,
+    ]);
   });
 
   it("test_br01_keyboard_shortcut_and_toolbar_eligibility_guard_and_expired_scope", () => {
@@ -457,7 +454,6 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       }),
     ).toBe(true);
 
-    // Blocked outside reader
     expect(
       canTriggerBulkRead({
         activeView: "settings",
@@ -468,7 +464,6 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       }),
     ).toBe(false);
 
-    // Blocked in search mode (even via Shift+A)
     expect(
       canTriggerBulkRead({
         activeView: "reader",
@@ -479,7 +474,6 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       }),
     ).toBe(false);
 
-    // Blocked in Expired / Archive smart view
     expect(
       canTriggerBulkRead({
         activeView: "reader",
@@ -490,7 +484,6 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       }),
     ).toBe(false);
 
-    // Blocked before bootstrap sets cursor & epoch
     expect(
       canTriggerBulkRead({
         activeView: "reader",
@@ -510,18 +503,10 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
       }),
     ).toBe(false);
 
-    // Defense in depth: resolveBulkReadPlan on expired smart view produces no enqueueOptions
     const fx = makeRichFixtureSet();
     const expiredPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "expired" },
+      filterParams: { ...fx.baseFilterParams, scope: { kind: "smart", smart: "expired" } },
       scopeLabel: "Expired / Archive",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -547,15 +532,17 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
     }
 
     const plan = resolveBulkReadPlan({
-      items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: {
+        items,
+        scope: { kind: "smart", smart: "unread" },
+        scopeReadFilter: "all",
+        tierFilter: null,
+        depthFilter: null,
+        tagFilter: "Australia",
+        feedCategoryMap,
+        unsubscribedFeedIds: new Set(),
+      },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Australia",
-      feedCategoryMap,
-      unsubscribedFeedIds: new Set(),
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 1500,
@@ -634,7 +621,6 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
     ]);
 
     const allItems = [rep, collapsedChild, unmatchedPeer];
-    // Confirm the grouped list holds both matching members (rep + collapsed child)
     const grouped = buildGroupedEntries({
       items: [rep, collapsedChild],
       allItems,
@@ -648,15 +634,17 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
     expect(grouped[0]!.members.map((m) => m.id)).toEqual([rep.id, collapsedChild.id]);
 
     const plan = resolveBulkReadPlan({
-      items: allItems,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: {
+        items: allItems,
+        scope: { kind: "smart", smart: "unread" },
+        scopeReadFilter: "all",
+        tierFilter: null,
+        depthFilter: null,
+        tagFilter: "Australia",
+        feedCategoryMap,
+        unsubscribedFeedIds: new Set(),
+      },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Australia",
-      feedCategoryMap,
-      unsubscribedFeedIds: new Set(),
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -669,11 +657,364 @@ describe("BR-01: Bulk mark-read respects active view and list filters", () => {
   });
 });
 
+describe("BR-01-F2: Hidden unread items from unsubscribed feeds are never marked unseen", () => {
+  it("test_br01_f2_unsubscribed_hidden_unread_items_force_items_scope_and_accurate_count", async () => {
+    const feedActiveNews = "aaaa0000-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const feedUnsubNews = "aaaa0000-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+    const feedActiveTech = "aaaa0000-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+    const catNews = "cccc0000-cccc-4ccc-8ccc-ccccccccccc1";
+    const catTech = "cccc0000-cccc-4ccc-8ccc-ccccccccccc2";
+
+    const feedCategoryMap = new Map<string, string | null>([
+      [feedActiveNews, catNews],
+      [feedUnsubNews, catNews],
+      [feedActiveTech, catTech],
+    ]);
+    const unsubscribedFeedIds = new Set<string>([feedUnsubNews]);
+
+    const activeNewsItem = makeLocalItem({
+      id: "20000000-0000-4000-8000-000000000001",
+      feed_id: feedActiveNews,
+      state: "unread",
+      ingest_sync_seq: 10,
+      published_at: "2026-12-01T10:00:00.000Z",
+    });
+    const unsubNewsUnread = makeLocalItem({
+      id: "20000000-0000-4000-8000-000000000002",
+      feed_id: feedUnsubNews,
+      state: "unread",
+      ingest_sync_seq: 11,
+      published_at: "2026-12-08T12:00:00.000Z",
+    });
+    const activeTechItem = makeLocalItem({
+      id: "20000000-0000-4000-8000-000000000003",
+      feed_id: feedActiveTech,
+      state: "unread",
+      ingest_sync_seq: 12,
+      published_at: "2026-12-02T10:00:00.000Z",
+    });
+    const unsubNewsRead = makeLocalItem({
+      id: "20000000-0000-4000-8000-000000000004",
+      feed_id: feedUnsubNews,
+      state: "read",
+      ingest_sync_seq: 13,
+      published_at: "2026-12-01T08:00:00.000Z",
+    });
+
+    const items = [activeNewsItem, unsubNewsUnread, activeTechItem, unsubNewsRead];
+    const baseFilter: FilterItemsParams = {
+      items,
+      scope: { kind: "smart", smart: "unread" },
+      scopeReadFilter: "all",
+      tierFilter: null,
+      depthFilter: null,
+      tagFilter: null,
+      feedCategoryMap,
+      unsubscribedFeedIds,
+    };
+
+    // 1. Unread smart view hides unsubNewsUnread -> switches to scope: "items" & counts only 2 visible items
+    const unreadPlan = resolveBulkReadPlan({
+      filterParams: baseFilter,
+      scopeLabel: "Unread",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(unreadPlan.isNarrowed).toBe(true);
+    expect(unreadPlan.affectedCount).toBe(2);
+    expect(unreadPlan.message).toBe('Mark 2 unread items in "Unread" as read?');
+    expect(unreadPlan.secondaryMessage).toContain("unsubscribed feeds stay unread");
+    expect(unreadPlan.enqueueOptions).toEqual({
+      scope: "items",
+      itemIds: [activeNewsItem.id, activeTechItem.id],
+      displayLabel: "Mark Unread read",
+    });
+
+    // Verify in fake-indexeddb that unsubNewsUnread stays unread
+    const db = await createSeededDb(items, feedCategoryMap, unsubscribedFeedIds);
+    try {
+      await enqueueBulkMarkRead(db, unreadPlan.enqueueOptions!);
+      expect((await db.items.get(activeNewsItem.id))?.state).toBe("read");
+      expect((await db.items.get(activeTechItem.id))?.state).toBe("read");
+      expect((await db.items.get(unsubNewsUnread.id))?.state).toBe("unread");
+    } finally {
+      db.close();
+      await db.delete();
+    }
+
+    // 2. All Active smart view hides unsubNewsUnread -> also uses scope: "items"
+    const allActivePlan = resolveBulkReadPlan({
+      filterParams: { ...baseFilter, scope: { kind: "smart", smart: "all" } },
+      scopeLabel: "All Active",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(allActivePlan.isNarrowed).toBe(true);
+    expect(allActivePlan.affectedCount).toBe(2);
+    expect(allActivePlan.enqueueOptions?.scope).toBe("items");
+    expect(allActivePlan.enqueueOptions?.itemIds).toEqual([activeNewsItem.id, activeTechItem.id]);
+
+    // 3. News category hides unsubNewsUnread -> uses scope: "items" with ONLY activeNewsItem
+    const catNewsPlan = resolveBulkReadPlan({
+      filterParams: { ...baseFilter, scope: { kind: "category", categoryId: catNews } },
+      scopeLabel: "News",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(catNewsPlan.isNarrowed).toBe(true);
+    expect(catNewsPlan.affectedCount).toBe(1);
+    expect(catNewsPlan.enqueueOptions?.scope).toBe("items");
+    expect(catNewsPlan.enqueueOptions?.itemIds).toEqual([activeNewsItem.id]);
+
+    // 4. Category with ONLY hidden unsubscribed unread items -> 0 affected, null enqueueOptions
+    const catOnlyUnsubPlan = resolveBulkReadPlan({
+      filterParams: {
+        ...baseFilter,
+        items: [unsubNewsUnread, unsubNewsRead],
+        scope: { kind: "category", categoryId: catNews },
+      },
+      scopeLabel: "News",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(catOnlyUnsubPlan.isNarrowed).toBe(true);
+    expect(catOnlyUnsubPlan.affectedCount).toBe(0);
+    expect(catOnlyUnsubPlan.enqueueOptions).toBeNull();
+
+    // 5. Tech category has NO unsubscribed unread items -> keeps scoped scope: "category"
+    const catTechPlan = resolveBulkReadPlan({
+      filterParams: { ...baseFilter, scope: { kind: "category", categoryId: catTech } },
+      scopeLabel: "Tech",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(catTechPlan.isNarrowed).toBe(false);
+    expect(catTechPlan.affectedCount).toBe(1);
+    expect(catTechPlan.enqueueOptions?.scope).toBe("category");
+
+    // 6. Older-than-24h where unsubNewsUnread is NEWER than cutoff -> no hidden match, keeps scope: "all"
+    const oldPlan = resolveBulkReadPlan({
+      filterParams: baseFilter,
+      scopeLabel: "Unread",
+      olderThanHours: 24,
+      olderThanTs: "2026-12-07T14:00:00.000Z",
+      syncCursor: 50,
+    });
+    expect(oldPlan.isNarrowed).toBe(false);
+    expect(oldPlan.affectedCount).toBe(2);
+    expect(oldPlan.enqueueOptions?.scope).toBe("all");
+
+    // 7. Unsubscribed feed with only read items -> keeps scope: "all"
+    const noUnreadUnsubPlan = resolveBulkReadPlan({
+      filterParams: { ...baseFilter, items: [activeNewsItem, unsubNewsRead] },
+      scopeLabel: "Unread",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(noUnreadUnsubPlan.isNarrowed).toBe(false);
+    expect(noUnreadUnsubPlan.enqueueOptions?.scope).toBe("all");
+
+    // 8. Unsubscribed unread item past syncCursor -> excluded from scoped blast radius
+    expect(
+      hasHiddenUnsubscribedUnread({
+        filterParams: baseFilter,
+        olderThanTs: null,
+        syncCursor: 10,
+      }),
+    ).toBe(false);
+
+    // 9. Viewing the unsubscribed feed directly shows its items -> keeps scope: "feed"
+    const unsubFeedPlan = resolveBulkReadPlan({
+      filterParams: { ...baseFilter, scope: { kind: "feed", feedId: feedUnsubNews } },
+      scopeLabel: "Unsub Feed",
+      olderThanHours: null,
+      olderThanTs: null,
+      syncCursor: 50,
+    });
+    expect(unsubFeedPlan.isNarrowed).toBe(false);
+    expect(unsubFeedPlan.affectedCount).toBe(1);
+    expect(unsubFeedPlan.enqueueOptions?.scope).toBe("feed");
+  });
+});
+
+describe("BR-01-F1: Real App.tsx wiring for tier, depth, tag, category Starred, unsubscribed & empty confirm", () => {
+  it("test_br01_f1_app_wiring_tier_depth_tag_category_starred_unsubscribed_and_empty_confirm", async () => {
+    // Keep SyncEngine offline/detached cleanly without hitting the network
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline in unit test"));
+
+    const fx = makeRichFixtureSet();
+    const feedUnsub = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9";
+    const feedCategoryMap = new Map(fx.feedCategoryMap);
+    feedCategoryMap.set(feedUnsub, fx.catNews);
+    const unsubscribedFeedIds = new Set<string>([feedUnsub]);
+
+    const itemUnsubHidden = makeLocalItem({
+      id: "00000000-0000-4000-8000-000000000009",
+      feed_id: feedUnsub,
+      title: "Hidden Unsubscribed Unread",
+      state: "unread",
+      is_starred: false,
+      ingest_sync_seq: 15,
+      published_at: "2026-12-03T10:00:00.000Z",
+      tags: ["Hidden"],
+      enrichment: makeEnrichment({ relevance_tier: 5, depth_type: "deep-dive" }),
+    });
+
+    const db = await createSeededDb(
+      [...fx.items, itemUnsubHidden],
+      feedCategoryMap,
+      unsubscribedFeedIds,
+    );
+
+    try {
+      render(<App db={db} />);
+
+      // Wait for Dexie live queries to populate the Reader list (4 active unread items; unsub hidden)
+      await waitFor(() => {
+        expect(screen.getByTestId(`item-row-${fx.itemAusOld.id}`)).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId(`item-row-${itemUnsubHidden.id}`)).toBeNull();
+
+      // 1. BR-01-F2 in App.tsx: unfiltered Unread excludes hidden unsubscribed item (4, not 5)
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      let dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('Mark 4 unread items in "Unread" as read?');
+      expect(screen.getByTestId("confirm-dialog-secondary").textContent).toContain(
+        "unsubscribed feeds stay unread",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      // 1b. BR-01-F1: Tag chip filter in App.tsx -> dialog shows "Unread · #Australia" (2 items)
+      fireEvent.click(screen.getAllByTestId("item-tag-pill-Australia")[0]!);
+      await waitFor(() => {
+        expect(screen.getByTestId("active-tag-filter-bar")).toHaveTextContent("#Australia");
+      });
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('Mark 2 unread items in "Unread · #Australia" as read?');
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByTestId("clear-tag-filter-btn"));
+
+      // 2. BR-01-F1: Tier filter (T4+) in App.tsx -> marks ONLY itemAusOld & itemAusRecent
+      const tierSelect = screen.getByLabelText("Filter by relevance tier");
+      fireEvent.change(tierSelect, { target: { value: "4" } });
+      await waitFor(() => {
+        expect(screen.queryByTestId(`item-row-${fx.itemOtherOld.id}`)).toBeNull();
+      });
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('Mark 2 unread items in "Unread · T4+" as read?');
+      fireEvent.click(screen.getByRole("button", { name: "Mark Read" }));
+
+      await waitFor(async () => {
+        const rows = await db.outbox.toArray();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.payload).toMatchObject({
+          type: "item_mark_bulk_read",
+          scope: "items",
+          item_ids: [fx.itemAusOld.id, fx.itemAusRecent.id],
+        });
+      });
+      // Non-T4+ and hidden unsubscribed items remain unread
+      expect((await db.items.get(fx.itemOtherOld.id))?.state).toBe("unread");
+      expect((await db.items.get(fx.itemOtherUnenriched.id))?.state).toBe("unread");
+      expect((await db.items.get(itemUnsubHidden.id))?.state).toBe("unread");
+
+      // 3. Zero-match confirmDisabled wired in App.tsx (0 T4+ unread items remain now!)
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('No unread items in "Unread · T4+" to mark as read.');
+      expect(screen.getByRole("button", { name: "Mark Read" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+      // Reset tier filter
+      fireEvent.change(tierSelect, { target: { value: "" } });
+      await waitFor(() => {
+        expect(screen.getByTestId(`item-row-${fx.itemOtherOld.id}`)).toBeInTheDocument();
+      });
+
+      // 4. BR-01-F1: Depth filter (news-brief) in App.tsx -> dialog shows 1 item ("Unread · News Brief")
+      const depthSelect = screen.getByLabelText("Filter by depth");
+      fireEvent.change(depthSelect, { target: { value: "news-brief" } });
+      await waitFor(() => {
+        expect(screen.queryByTestId(`item-row-${fx.itemOtherUnenriched.id}`)).toBeNull();
+      });
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('Mark 1 unread item in "Unread · News Brief" as read?');
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+      // Reset depth filter
+      fireEvent.change(depthSelect, { target: { value: "" } });
+
+      // 5. BR-01-F1: Category + Starred read-state filter in App.tsx -> marks ONLY starred unread in News
+      // Seed one extra unstarred unread item in News so News has 1 starred + 1 unstarred unread
+      const extraNewsUnstarred = makeLocalItem({
+        id: "00000000-0000-4000-8000-000000000010",
+        feed_id: fx.feedNews,
+        title: "Unstarred News Item",
+        state: "unread",
+        is_starred: false,
+        ingest_sync_seq: 16,
+      });
+      await db.items_base.put(extraNewsUnstarred);
+      await db.items.put(extraNewsUnstarred);
+
+      fireEvent.click(screen.getByRole("button", { name: /^News\b/ }));
+      const readStateSelect = await screen.findByTestId("scope-read-filter-select");
+      fireEvent.change(readStateSelect, { target: { value: "starred" } });
+      await waitFor(() => {
+        expect(screen.queryByTestId(`item-row-${extraNewsUnstarred.id}`)).toBeNull();
+      });
+
+      fireEvent.click(screen.getByTestId("bulk-mark-read-menu-btn"));
+      fireEvent.click(screen.getByTestId("bulk-read-all-btn"));
+      dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain('Mark 1 unread item in "News · Starred" as read?');
+      fireEvent.click(screen.getByRole("button", { name: "Mark Read" }));
+
+      await waitFor(async () => {
+        const rows = await db.outbox.toArray();
+        expect(rows).toHaveLength(2);
+        expect(rows[1]!.payload).toMatchObject({
+          type: "item_mark_bulk_read",
+          scope: "items",
+          item_ids: [fx.itemOtherOld.id],
+        });
+      });
+      expect((await db.items.get(extraNewsUnstarred.id))?.state).toBe("unread");
+      expect((await db.items.get(itemUnsubHidden.id))?.state).toBe("unread");
+
+      // 6. BR-01-F1: Shift+A suppressed in Search mode in App.tsx (canBulkRead guard)
+      const searchInput = screen.getByTestId("global-search-input");
+      fireEvent.change(searchInput, { target: { value: "News" } });
+      fireEvent.blur(searchInput);
+      fireEvent.keyDown(window, { key: "A", shiftKey: true });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      cleanup();
+      db.close();
+      await db.delete();
+    }
+  });
+});
+
 describe("BR-02: Confirmation dialog shows exact item count, active filters, and secondary sync text", () => {
   it("test_br02_confirmation_copy_and_dialog_rendering_for_filtered_unfiltered_and_empty_views", () => {
     const fx = makeRichFixtureSet();
 
-    // Formatting helpers
     expect(formatTierFilterLabel(5)).toBe("T5 Must");
     expect(formatTierFilterLabel(4)).toBe("T4+");
     expect(formatDepthFilterLabel("deep-dive")).toBe("Deep Dive");
@@ -701,17 +1042,14 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
       }),
     ).toEqual(["T4+", "Deep Dive", "#Australia"]);
 
-    // 1. Filtered view: count + active filter name in primary message, no sync seq in primary
     const filteredPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: {
+        ...fx.baseFilterParams,
+        tierFilter: 4,
+        depthFilter: "deep-dive",
+        tagFilter: "Australia",
+      },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: 4,
-      depthFilter: "deep-dive",
-      tagFilter: "Australia",
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -748,17 +1086,9 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
     fireEvent.click(confirmBtn);
     expect(onConfirm).toHaveBeenCalledTimes(1);
 
-    // 2. Unfiltered view: exact count in primary message, sync sequence moved to secondary text
     const unfilteredPlan = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: fx.baseFilterParams,
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -767,17 +1097,9 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
     expect(unfilteredPlan.message).not.toContain("#50");
     expect(unfilteredPlan.secondaryMessage).toContain("sync #50");
 
-    // 3. Zero matching items (filtered & unfiltered): disabled Mark Read button, enqueueOptions null
     const emptyFiltered = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tagFilter: "Nonexistent" },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Nonexistent",
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: 50,
@@ -789,15 +1111,8 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
     );
 
     const emptyFilteredOld = resolveBulkReadPlan({
-      items: fx.items,
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, tagFilter: "Nonexistent" },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: "Nonexistent",
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: 24,
       olderThanTs: "2026-12-07T14:00:00.000Z",
       syncCursor: 50,
@@ -807,15 +1122,8 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
     );
 
     const emptyUnfiltered = resolveBulkReadPlan({
-      items: [fx.itemAlreadyReadStarred],
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, items: [fx.itemAlreadyReadStarred] },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: null,
       olderThanTs: null,
       syncCursor: null,
@@ -826,15 +1134,8 @@ describe("BR-02: Confirmation dialog shows exact item count, active filters, and
     expect(emptyUnfiltered.secondaryMessage).toContain("sync #0");
 
     const emptyUnfilteredOld = resolveBulkReadPlan({
-      items: [fx.itemAlreadyReadStarred],
-      scope: { kind: "smart", smart: "unread" },
+      filterParams: { ...fx.baseFilterParams, items: [fx.itemAlreadyReadStarred] },
       scopeLabel: "Unread",
-      scopeReadFilter: "all",
-      tierFilter: null,
-      depthFilter: null,
-      tagFilter: null,
-      feedCategoryMap: fx.feedCategoryMap,
-      unsubscribedFeedIds: fx.unsubscribedFeedIds,
       olderThanHours: 24,
       olderThanTs: "2026-12-07T14:00:00.000Z",
       syncCursor: 50,

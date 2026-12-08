@@ -1,15 +1,15 @@
 /**
  * Pure bulk mark-read target resolution, keyboard/toolbar eligibility, and confirmation
- * copy (BR-01, BR-02).
+ * copy (BR-01, BR-02, BR-01-F1, BR-01-F2).
  *
  * Single source of truth shared between `ConfirmDialog` and `executeConfirmedBulkRead`,
- * so the confirmation count/filters and the enqueued mutation can never diverge.
+ * taking the exact `FilterItemsParams` object used to build the displayed list so the
+ * displayed list, confirmation count/filters, and enqueued mutation can never diverge.
  */
 
-import type { LocalItemRecord } from "../db/schema";
 import type { BulkReadEnqueueOptions } from "../sync/outbox";
 import type { AppView, ReaderScope, ScopeReadFilter } from "../types/ui";
-import { filterItemsForScope } from "./itemFilter";
+import { filterItemsForScope, type FilterItemsParams } from "./itemFilter";
 
 const DEPTH_FILTER_LABELS: Readonly<Record<string, string>> = {
   "deep-dive": "Deep Dive",
@@ -85,6 +85,38 @@ export function isBulkReadNarrowed(params: {
   return false;
 }
 
+/**
+ * Returns true when an Unread, All Active, or Category scope contains unread items
+ * from unsubscribed feeds that `filterItemsForScope` hides from view (BR-01-F2).
+ * Sending a scoped `all` / `category` wire mutation would mark those hidden items
+ * read unseen, so the caller falls back to explicit `scope: "items"`.
+ */
+export function hasHiddenUnsubscribedUnread(params: {
+  filterParams: FilterItemsParams;
+  olderThanTs: string | null;
+  syncCursor: number | null;
+}): boolean {
+  const { filterParams, olderThanTs, syncCursor } = params;
+  const { items, scope, feedCategoryMap, unsubscribedFeedIds } = filterParams;
+  if (unsubscribedFeedIds.size === 0) return false;
+  const hidesUnsubscribed =
+    scope.kind === "category" ||
+    (scope.kind === "smart" && (scope.smart === "unread" || scope.smart === "all"));
+  if (!hidesUnsubscribed) return false;
+
+  for (const item of items) {
+    if (item.state !== "unread") continue;
+    if (!unsubscribedFeedIds.has(item.feed_id)) continue;
+    if (syncCursor !== null && item.ingest_sync_seq > syncCursor) continue;
+    if (scope.kind === "category" && feedCategoryMap.get(item.feed_id) !== scope.categoryId) {
+      continue;
+    }
+    if (olderThanTs && !(item.effective_date < olderThanTs)) continue;
+    return true;
+  }
+  return false;
+}
+
 export function collectActiveFilterLabels(params: {
   scope: ReaderScope;
   scopeReadFilter: ScopeReadFilter;
@@ -110,15 +142,9 @@ export function collectActiveFilterLabels(params: {
 }
 
 export interface ResolveBulkReadPlanParams {
-  items: readonly LocalItemRecord[];
-  scope: ReaderScope;
+  /** Shared filter object passed verbatim to both `filterItemsForScope` and bulk-read resolution (BR-01-F1). */
+  filterParams: FilterItemsParams;
   scopeLabel: string;
-  scopeReadFilter: ScopeReadFilter;
-  tierFilter: number | null;
-  depthFilter: string | null;
-  tagFilter: string | null;
-  feedCategoryMap: ReadonlyMap<string, string | null>;
-  unsubscribedFeedIds: ReadonlySet<string>;
   olderThanHours: number | null;
   olderThanTs: string | null;
   syncCursor: number | null;
@@ -137,7 +163,7 @@ export interface BulkReadPlan {
 
 /**
  * Resolve both the confirmation dialog copy (BR-02) and the exact `enqueueBulkMarkRead`
- * payload (BR-01) from the current view state.
+ * payload (BR-01, BR-01-F2) from the shared `FilterItemsParams` that builds the displayed list.
  *
  * Cluster grouping rule: `filterItemsForScope` yields every item matching the active
  * scope and filters, including collapsed members of visible clusters (which are included
@@ -146,20 +172,9 @@ export interface BulkReadPlan {
  * feeds/filters).
  */
 export function resolveBulkReadPlan(params: ResolveBulkReadPlanParams): BulkReadPlan {
-  const {
-    items,
-    scope,
-    scopeLabel,
-    scopeReadFilter,
-    tierFilter,
-    depthFilter,
-    tagFilter,
-    feedCategoryMap,
-    unsubscribedFeedIds,
-    olderThanHours,
-    olderThanTs,
-    syncCursor,
-  } = params;
+  const { filterParams, scopeLabel, olderThanHours, olderThanTs, syncCursor } = params;
+  const { items, scope, scopeReadFilter, tierFilter, depthFilter, tagFilter, feedCategoryMap } =
+    filterParams;
 
   const activeFilterLabels = collectActiveFilterLabels({
     scope,
@@ -191,25 +206,24 @@ export function resolveBulkReadPlan(params: ResolveBulkReadPlanParams): BulkRead
     };
   }
 
-  const isNarrowed = isBulkReadNarrowed({
+  const narrowedByFilters = isBulkReadNarrowed({
     scope,
     scopeReadFilter,
     tierFilter,
     depthFilter,
     tagFilter,
   });
+  const narrowedByHiddenUnsubscribed =
+    !narrowedByFilters &&
+    hasHiddenUnsubscribedUnread({
+      filterParams,
+      olderThanTs,
+      syncCursor,
+    });
+  const isNarrowed = narrowedByFilters || narrowedByHiddenUnsubscribed;
 
   if (isNarrowed) {
-    const filtered = filterItemsForScope({
-      items,
-      scope,
-      scopeReadFilter,
-      tierFilter,
-      depthFilter,
-      tagFilter,
-      feedCategoryMap,
-      unsubscribedFeedIds,
-    });
+    const filtered = filterItemsForScope(filterParams);
 
     const matchingIds: string[] = [];
     for (const item of filtered) {
@@ -235,6 +249,10 @@ export function resolveBulkReadPlan(params: ResolveBulkReadPlanParams): BulkRead
     }
 
     const noun = affectedCount === 1 ? "item" : "items";
+    const secondaryMessage = narrowedByHiddenUnsubscribed
+      ? `Only the ${affectedCount} unread ${noun} currently in view will be marked read; hidden items from unsubscribed feeds stay unread.`
+      : `Only the ${affectedCount} matching ${noun} in this filtered view will be marked read; items outside the view stay unread.`;
+
     return {
       isNarrowed: true,
       viewLabel,
@@ -244,7 +262,7 @@ export function resolveBulkReadPlan(params: ResolveBulkReadPlanParams): BulkRead
       message: ageLabel
         ? `Mark ${affectedCount} unread ${noun} older than ${ageLabel} in "${viewLabel}" as read?`
         : `Mark ${affectedCount} unread ${noun} in "${viewLabel}" as read?`,
-      secondaryMessage: `Only the ${affectedCount} matching ${noun} in this filtered view will be marked read; items outside the view stay unread.`,
+      secondaryMessage,
       enqueueOptions: {
         scope: "items",
         itemIds: matchingIds,
@@ -253,8 +271,9 @@ export function resolveBulkReadPlan(params: ResolveBulkReadPlanParams): BulkRead
     };
   }
 
-  // Unfiltered scope: preserve bounded scoped wire mutation (`all` / `feed` / `category`)
-  // so `up_to_sync_seq` protection and the 20,000-item server path remain unchanged.
+  // Unfiltered scope with no hidden unsubscribed unread items: preserve bounded scoped
+  // wire mutation (`all` / `feed` / `category`) so `up_to_sync_seq` protection and the
+  // 20,000-item server path remain unchanged.
   let affectedCount = 0;
   for (const item of items) {
     if (item.state !== "unread") continue;

@@ -29,6 +29,8 @@ export function filterItemsForScope({
   feedCategoryMap,
   unsubscribedFeedIds,
 }: FilterItemsParams): LocalItemRecord[] {
+  const normalizedTag = tagFilter?.trim().toLowerCase() || null;
+
   return items.filter((item) => {
     const isUnsub = unsubscribedFeedIds.has(item.feed_id);
     if (scope.kind === "smart") {
@@ -56,7 +58,7 @@ export function filterItemsForScope({
     if (depthFilter && getEffectiveDepthType(item) !== depthFilter) {
       return false;
     }
-    if (tagFilter && !(item.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase())) {
+    if (normalizedTag && !(item.tags ?? []).some((t) => t.toLowerCase() === normalizedTag)) {
       return false;
     }
     return true;

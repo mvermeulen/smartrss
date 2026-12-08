@@ -18,6 +18,7 @@ import {
   attachVersionChangeHandler,
   getDefaultDb,
   type AuthMeta,
+  type SmartRSSDB,
   type SyncCursorMeta,
 } from "./db/schema";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -28,7 +29,7 @@ import {
   flattenVisibleItemIds,
   isItemEnriched,
 } from "./reader/clusterGrouping";
-import { filterItemsForScope } from "./reader/itemFilter";
+import { filterItemsForScope, type FilterItemsParams } from "./reader/itemFilter";
 import { LocalSearchIndex } from "./search/localSearch";
 import { NegationOnlyQueryError } from "./search/queryParser";
 import { safeExternalHref } from "./security/urlSafety";
@@ -62,8 +63,8 @@ import type {
 } from "./types/sync";
 import type { AppView, ReaderScope, SortDir, SortKey, ThemeMode, UiPrefs } from "./types/ui";
 
-export function App() {
-  const db = useMemo(() => getDefaultDb(), []);
+export function App({ db: dbProp }: { db?: SmartRSSDB } = {}) {
+  const db = useMemo(() => dbProp ?? getDefaultDb(), [dbProp]);
   const searchIndexRef = useRef<LocalSearchIndex | null>(null);
   if (!searchIndexRef.current) {
     searchIndexRef.current = new LocalSearchIndex();
@@ -477,6 +478,31 @@ export function App() {
     useLocalSearch,
   ]);
 
+  // Shared filter inputs passed verbatim to both the displayed list (`filterItemsForScope`)
+  // and bulk mark-read (`resolveBulkReadPlan`) so they can never drift (BR-01-F1).
+  const listFilterParams = useMemo<FilterItemsParams>(
+    () => ({
+      items,
+      scope,
+      scopeReadFilter: uiPrefs.scope_read_filter,
+      tierFilter,
+      depthFilter,
+      tagFilter,
+      feedCategoryMap,
+      unsubscribedFeedIds,
+    }),
+    [
+      depthFilter,
+      feedCategoryMap,
+      items,
+      scope,
+      tagFilter,
+      tierFilter,
+      uiPrefs.scope_read_filter,
+      unsubscribedFeedIds,
+    ],
+  );
+
   // Build sorted, filtered item list entries
   const listEntries: DisplayListEntry[] = useMemo(() => {
     if (isSearchActive || isExpiredArchiveView) {
@@ -500,16 +526,7 @@ export function App() {
       });
     }
 
-    const filtered = filterItemsForScope({
-      items,
-      scope,
-      scopeReadFilter: uiPrefs.scope_read_filter,
-      tierFilter,
-      depthFilter,
-      tagFilter,
-      feedCategoryMap,
-      unsubscribedFeedIds,
-    });
+    const filtered = filterItemsForScope(listFilterParams);
 
     const groupedEntries = buildGroupedEntries({
       items: filtered,
@@ -530,22 +547,16 @@ export function App() {
   }, [
     archiveResults,
     clustersById,
-    depthFilter,
-    feedCategoryMap,
     feedsById,
     isExpiredArchiveView,
     isSearchActive,
     items,
     itemsById,
+    listFilterParams,
     outboxRows,
-    scope,
     sortDir,
     sortKey,
-    tagFilter,
-    tierFilter,
     uiPrefs.groupClusters,
-    uiPrefs.scope_read_filter,
-    unsubscribedFeedIds,
   ]);
 
   const visibleNavItemIds = useMemo(() => {
@@ -783,32 +794,13 @@ export function App() {
   const bulkReadPlan = useMemo(() => {
     if (!bulkConfirm) return null;
     return resolveBulkReadPlan({
-      items,
-      scope,
+      filterParams: listFilterParams,
       scopeLabel,
-      scopeReadFilter: uiPrefs.scope_read_filter,
-      tierFilter,
-      depthFilter,
-      tagFilter,
-      feedCategoryMap,
-      unsubscribedFeedIds,
       olderThanHours: bulkConfirm.olderThanHours,
       olderThanTs: bulkConfirm.olderThanTs,
       syncCursor: syncMeta.sync_cursor,
     });
-  }, [
-    bulkConfirm,
-    depthFilter,
-    feedCategoryMap,
-    items,
-    scope,
-    scopeLabel,
-    syncMeta.sync_cursor,
-    tagFilter,
-    tierFilter,
-    uiPrefs.scope_read_filter,
-    unsubscribedFeedIds,
-  ]);
+  }, [bulkConfirm, listFilterParams, scopeLabel, syncMeta.sync_cursor]);
 
   const executeConfirmedBulkRead = useCallback(async () => {
     if (!bulkReadPlan || !bulkReadPlan.enqueueOptions) {
