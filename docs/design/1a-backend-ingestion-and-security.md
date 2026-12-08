@@ -152,6 +152,7 @@ smartrss/
 
 ### 4.2 Nginx Reverse Proxy (`deploy/nginx/nginx.conf`)
 - Proxies `/api/` → `http://api:8000` with:
+  - `resolver 127.0.0.11 valid=10s ipv6=off;` + `set $api_upstream http://api:8000;` + `proxy_pass $api_upstream;` *(re-resolves `api` through Docker's embedded DNS per request; a literal `proxy_pass http://api:8000` is resolved once at startup and returns `502` against the stale container IP after `api` is recreated)*
   - `proxy_set_header Host $http_host;` *(critical: preserves client `Host` header verbatim so FastAPI's `Host` allow-list catches DNS rebinding)*
   - `proxy_set_header X-Forwarded-For $remote_addr;`
   - `proxy_set_header X-Forwarded-Proto $scheme;`
