@@ -328,10 +328,16 @@ export async function startNginxWebContainer(opts: {
     ["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"],
     { encoding: "utf-8" },
   ).trim();
-  if (!rawConf.includes("http://api:8000") || !hostGatewayIp) {
+  // Patch the directive itself: the URL also appears in a comment above it, and a plain
+  // first-match replace patched only that comment, leaving the container proxying to `api`.
+  const upstreamDirective = "set $api_upstream http://api:8000;";
+  if (!rawConf.includes(upstreamDirective) || !hostGatewayIp) {
     throw new Error("Cannot patch deploy/nginx/nginx.conf api upstream for the E2E web container");
   }
-  const patchedConf = rawConf.replace("http://api:8000", `http://${hostGatewayIp}:${opts.apiPort}`);
+  const patchedConf = rawConf.replace(
+    upstreamDirective,
+    `set $api_upstream http://${hostGatewayIp}:${opts.apiPort};`,
+  );
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "smartrss-e2e-nginx-"));
   const confPath = path.join(tmpDir, "default.conf");
   const htmlDir = path.join(tmpDir, "html");

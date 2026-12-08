@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "smartrss"
-version = "1.0.0"
+version = "1.0.1"
 description = "SmartRSS self-hosted single-user RSS reader backend"
 license = "MIT"
 requires-python = ">=3.12,<3.14"

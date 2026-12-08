@@ -1,15 +1,23 @@
 # Changelog
 
-Notable changes to SmartRSS, newest first. Versions are git tags (`vMAJOR.MINOR`); the backend (`smartrss.__version__`, reported by `/api/v1/health`) and the frontend package carry the matching `MAJOR.MINOR.0`.
+Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR` for a feature release and `vMAJOR.MINOR.PATCH` for a fix release. The backend (`smartrss.__version__`, reported by `/api/v1/health`) and the frontend package carry the matching `MAJOR.MINOR.PATCH`.
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
-## Unreleased
+## 1.0.1 — 2026-12-08
+
+Fix release for 1.0. No database migration and no configuration change.
 
 ### Fixed
 
 - "Mark all in view read" (and `Shift+A`) marked every unread item in the sidebar scope, ignoring the tag, tier and depth filters, the Starred view and the Starred read-state filter. It now marks only the items shown, and the confirmation states how many items and which filters apply. Unread items of unsubscribed feeds, which these views hide, are no longer marked. `Shift+A` is disabled in search and Expired / Archive views. Report: [`BR-01`, `BR-02`](docs/reviews/2026-12-08-v1.0-bulk-read-ignores-filters.md). Clients need `make install-client` and the **Reload** banner to pick this up.
 - `web` kept proxying `/api/` to the old container IP after `api` was recreated (for example `make up` after editing `.env`), so the UI loaded but every API call, including pairing, returned `502` until `docker compose restart web`. nginx now re-resolves `api` through Docker's DNS on each request, so no restart is needed.
+
+### Upgrading from 1.0
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.1`), then `make up`. `/api/v1/health` then reports `"version": "1.0.1"`.
+3. On each client machine: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then click **Reload** on the "A new version of SmartRSS is ready." banner. The bulk mark-read fix is in the client, so a client that is not updated keeps the bug.
 
 ## 1.0.0 — 2026-12-07
 
