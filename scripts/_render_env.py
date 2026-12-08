@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -724,6 +725,452 @@ def cmd_render_unit(args: argparse.Namespace) -> int:
     return 0
 
 
+_RECOVER_SERVICES = ("db", "api", "worker", "web", "eval-hhem")
+_DB_PRIORITY_KEYS = frozenset({"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"})
+
+
+def resolve_compose_project_name(
+    repo_root: Path,
+    *,
+    explicit_project: str | None = None,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Resolve the Compose project name without requiring an existing .env."""
+    if explicit_project and explicit_project.strip():
+        return explicit_project.strip()
+    env_proj = os.environ.get("COMPOSE_PROJECT_NAME", "").strip()
+    if env_proj:
+        return env_proj
+    compose_file = repo_root / "docker-compose.yml"
+    if compose_file.is_file():
+        probe_env = {**os.environ, "POSTGRES_PASSWORD": "probe-only"}
+        try:
+            proc = run_cmd(
+                ["docker", "compose", "-f", str(compose_file), "config", "--format", "json"],
+                capture_output=True,
+                text=True,
+                env=probe_env,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                name = str(data.get("name") or "").strip()
+                if name:
+                    return name
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return re.sub(r"[^a-z0-9_-]", "", repo_root.name.lower()) or "smartrss"
+
+
+def _parse_container_env_list(env_list: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in env_list or []:
+        if not isinstance(entry, str) or "=" not in entry:
+            continue
+        key, val = entry.split("=", 1)
+        if key:
+            out[key] = val
+    return out
+
+
+def _is_container_running(container: dict[str, Any]) -> bool:
+    state = container.get("State")
+    if isinstance(state, dict):
+        if state.get("Running") is True:
+            return True
+        if str(state.get("Status") or "").strip().lower() == "running":
+            return True
+    return False
+
+
+def _extract_web_host_port(container: dict[str, Any]) -> str | None:
+    for container_section in ("HostConfig", "NetworkSettings"):
+        sec = container.get(container_section) or {}
+        bindings = (
+            sec.get("PortBindings") if container_section == "HostConfig" else sec.get("Ports")
+        )
+        if not isinstance(bindings, dict):
+            continue
+        entries = bindings.get("80/tcp")
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict):
+                    port = str(item.get("HostPort") or "").strip()
+                    if port.isdigit():
+                        return port
+    return None
+
+
+def _template_keys_in_order(template_text: str) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for line in template_text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key = line.split("=", 1)[0].strip()
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+    return keys
+
+
+def render_recovered_env(template_text: str, recovered_values: dict[str, str]) -> str:
+    """Substitute recovered key values into .env.example while preserving comments/layout."""
+    out_lines: list[str] = []
+    seen_keys: set[str] = set()
+    for line in template_text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key = line.split("=", 1)[0].strip()
+            if key in recovered_values:
+                val = recovered_values[key]
+                if "\n" in val or "\r" in val:
+                    raise ValueError(f"Recovered value for {key} contains newline characters")
+                out_lines.append(f"{key}={val}")
+                seen_keys.add(key)
+                continue
+        out_lines.append(line)
+    for key, val in recovered_values.items():
+        if key not in seen_keys:
+            if "\n" in val or "\r" in val:
+                raise ValueError(f"Recovered value for {key} contains newline characters")
+            out_lines.append(f"{key}={val}")
+    return "\n".join(out_lines) + "\n"
+
+
+def recover_env_from_containers(
+    *,
+    template_path: Path,
+    output_path: Path,
+    repo_root: Path,
+    explicit_project: str | None = None,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> tuple[int, dict[str, Any] | None, str | None]:
+    """Recover a missing .env from existing Compose project containers (DP-04).
+
+    Never overwrites an existing output_path and never includes secret values in stdout/stderr
+    or the returned metadata dict.
+    """
+    if output_path.exists():
+        return (
+            1,
+            None,
+            f"ERROR: {output_path} already exists; refusing to overwrite. "
+            "Move or back it up first if you want to recover from existing containers.",
+        )
+
+    project = resolve_compose_project_name(
+        repo_root, explicit_project=explicit_project, run_cmd=run_cmd
+    )
+
+    ps_proc = run_cmd(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--format",
+            "{{.ID}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ps_proc.returncode != 0:
+        return (
+            1,
+            None,
+            f"ERROR: Failed to list containers for project '{project}': {ps_proc.stderr.strip()}",
+        )
+
+    cids = [line.strip() for line in (ps_proc.stdout or "").splitlines() if line.strip()]
+    if not cids:
+        return (
+            1,
+            None,
+            f"ERROR: No existing Docker containers found for Compose project '{project}'.",
+        )
+
+    insp_proc = run_cmd(
+        ["docker", "inspect", *cids],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if insp_proc.returncode != 0 or not insp_proc.stdout:
+        return (
+            1,
+            None,
+            f"ERROR: Failed to inspect containers for project '{project}': "
+            f"{insp_proc.stderr.strip()}",
+        )
+
+    try:
+        inspected = json.loads(insp_proc.stdout)
+    except json.JSONDecodeError as exc:
+        return 1, None, f"ERROR: Failed to parse docker inspect JSON: {exc}"
+
+    if not isinstance(inspected, list):
+        return 1, None, "ERROR: Unexpected docker inspect payload (expected JSON list)."
+
+    template_text = template_path.read_text(encoding="utf-8")
+    template_keys = _template_keys_in_order(template_text)
+    template_key_set = set(template_keys)
+
+    # Group inspected containers by Compose service, skipping one-off (`compose run`) and db-test
+    service_candidates: dict[str, list[dict[str, Any]]] = {}
+    for container in inspected:
+        if not isinstance(container, dict):
+            continue
+        cfg = container.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        if str(labels.get("com.docker.compose.oneoff") or "").strip().lower() == "true":
+            continue
+        svc = str(labels.get("com.docker.compose.service") or "").strip()
+        if svc not in _RECOVER_SERVICES:
+            continue
+        service_candidates.setdefault(svc, []).append(container)
+
+    service_envs: dict[str, dict[str, str]] = {}
+    web_host_port: str | None = None
+    conflicting_keys: list[str] = []
+
+    for svc, cands in service_candidates.items():
+        running_cands = [c for c in cands if _is_container_running(c)]
+        chosen = running_cands if running_cands else cands
+        merged_env: dict[str, str] = {}
+        seen_ports: set[str] = set()
+        for c in chosen:
+            c_env = _parse_container_env_list((c.get("Config") or {}).get("Env"))
+            for key, val in c_env.items():
+                if key in merged_env and merged_env[key] != val and key in template_key_set:
+                    conflicting_keys.append(f"{svc}.{key}")
+                else:
+                    merged_env[key] = val
+            if svc == "web":
+                hp = _extract_web_host_port(c)
+                if hp:
+                    seen_ports.add(hp)
+        if svc == "web":
+            if len(seen_ports) > 1:
+                conflicting_keys.append("web.LAN_PORT")
+            elif seen_ports:
+                web_host_port = next(iter(seen_ports))
+        service_envs[svc] = merged_env
+
+    if conflicting_keys:
+        return (
+            1,
+            None,
+            "ERROR: Multiple containers for the same service disagree on key(s): "
+            + ", ".join(sorted(set(conflicting_keys)))
+            + ".",
+        )
+
+    if not any(svc in service_envs for svc in ("db", "api", "worker")):
+        return (
+            1,
+            None,
+            f"ERROR: No SmartRSS db/api/worker containers found for project '{project}'.",
+        )
+
+    recovered: dict[str, str] = {}
+    defaulted_keys: list[str] = []
+
+    for key in template_keys:
+        order = (
+            ("db", "api", "worker")
+            if key in _DB_PRIORITY_KEYS
+            else ("api", "worker", "eval-hhem", "db")
+        )
+        found = False
+        for svc in order:
+            svc_map = service_envs.get(svc)
+            if svc_map is not None and key in svc_map:
+                recovered[key] = svc_map[key]
+                found = True
+                break
+        if not found:
+            defaulted_keys.append(key)
+
+    # Derive missing POSTGRES_PASSWORD from DATABASE_URL if only api/worker was inspected
+    if not recovered.get("POSTGRES_PASSWORD") and recovered.get("DATABASE_URL"):
+        parsed_db = urllib.parse.urlsplit(recovered["DATABASE_URL"])
+        if parsed_db.password:
+            recovered["POSTGRES_PASSWORD"] = urllib.parse.unquote(parsed_db.password)
+            if "POSTGRES_PASSWORD" in defaulted_keys:
+                defaulted_keys.remove("POSTGRES_PASSWORD")
+
+    if not recovered.get("POSTGRES_PASSWORD"):
+        return (
+            1,
+            None,
+            "ERROR: Could not recover POSTGRES_PASSWORD from existing project containers.",
+        )
+
+    if "DATABASE_URL" not in recovered:
+        pg_user = recovered.get("POSTGRES_USER") or "smartrss"
+        pg_db = recovered.get("POSTGRES_DB") or "smartrss"
+        recovered["DATABASE_URL"] = (
+            f"postgresql+psycopg://{pg_user}:{recovered['POSTGRES_PASSWORD']}@db:5432/{pg_db}"
+        )
+        if "DATABASE_URL" in defaulted_keys:
+            defaulted_keys.remove("DATABASE_URL")
+    else:
+        parsed_db_check = urllib.parse.urlsplit(recovered["DATABASE_URL"])
+        if parsed_db_check.password is not None:
+            url_pw = urllib.parse.unquote(parsed_db_check.password)
+            if url_pw != recovered["POSTGRES_PASSWORD"]:
+                return (
+                    1,
+                    None,
+                    "ERROR: Recovered DATABASE_URL password does not match POSTGRES_PASSWORD "
+                    "across existing containers.",
+                )
+
+    if "LAN_PORT" not in recovered and web_host_port:
+        recovered["LAN_PORT"] = web_host_port
+        if "LAN_PORT" in defaulted_keys:
+            defaulted_keys.remove("LAN_PORT")
+
+    if "WORKER_MODE" not in recovered:
+        recovered["WORKER_MODE"] = "daemon" if "worker" in service_envs else "cron"
+        if "WORKER_MODE" in defaulted_keys:
+            defaulted_keys.remove("WORKER_MODE")
+
+    if "COMPOSE_PROFILES" not in recovered:
+        recovered["COMPOSE_PROFILES"] = "daemon" if recovered["WORKER_MODE"] == "daemon" else ""
+        if "COMPOSE_PROFILES" in defaulted_keys:
+            defaulted_keys.remove("COMPOSE_PROFILES")
+
+    try:
+        content = render_recovered_env(template_text, recovered)
+    except ValueError as exc:
+        return 1, None, f"ERROR: {exc}"
+
+    created = write_env_atomically_no_overwrite(output_path, content)
+    if not created:
+        return (
+            1,
+            None,
+            f"ERROR: {output_path} was created concurrently; refusing to overwrite.",
+        )
+
+    # Verify with `docker compose config --format json` against inspected containers
+    compose_cmd = [
+        "docker",
+        "compose",
+        "--env-file",
+        str(output_path),
+        "-f",
+        str(repo_root / "docker-compose.yml"),
+    ]
+    if "worker" in service_envs:
+        compose_cmd.extend(["--profile", "daemon"])
+    if "eval-hhem" in service_envs:
+        compose_cmd.extend(["--profile", "eval"])
+    compose_cmd.extend(["config", "--format", "json"])
+
+    # Pass a clean env so ambient shell vars cannot mask the recovered .env
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        in {
+            "PATH",
+            "HOME",
+            "USER",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "COMPOSE_PROJECT_NAME",
+        }
+    }
+    cfg_proc = run_cmd(
+        compose_cmd,
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    )
+    if cfg_proc.returncode != 0 or not cfg_proc.stdout:
+        with contextlib.suppress(FileNotFoundError):
+            output_path.unlink()
+        return (
+            1,
+            None,
+            "ERROR: Verification via 'docker compose config' failed after writing recovered .env; "
+            f"removed unverified file ({cfg_proc.stderr.strip()}).",
+        )
+
+    try:
+        resolved_cfg = json.loads(cfg_proc.stdout)
+    except json.JSONDecodeError as exc:
+        with contextlib.suppress(FileNotFoundError):
+            output_path.unlink()
+        return (
+            1,
+            None,
+            "ERROR: Could not parse 'docker compose config' JSON; "
+            f"removed unverified file ({exc}).",
+        )
+
+    resolved_services = resolved_cfg.get("services") or {}
+    verified_services: list[str] = []
+    mismatched_keys: list[str] = []
+    for svc in ("db", "api", "worker", "eval-hhem"):
+        if svc not in service_envs or svc not in resolved_services:
+            continue
+        verified_services.append(svc)
+        cfg_env = resolved_services[svc].get("environment") or {}
+        ctr_env = service_envs[svc]
+        for key, cfg_val in cfg_env.items():
+            if key == "TZ" or cfg_val is None:
+                continue
+            expected_str = str(cfg_val)
+            actual_str = ctr_env.get(key)
+            if actual_str is not None and actual_str != expected_str:
+                mismatched_keys.append(f"{svc}.{key}")
+
+    if mismatched_keys:
+        with contextlib.suppress(FileNotFoundError):
+            output_path.unlink()
+        return (
+            1,
+            None,
+            "ERROR: Recovered .env did not match running containers under 'docker compose config' "
+            f"for key(s): {', '.join(sorted(mismatched_keys))}; removed unverified file.",
+        )
+
+    st_mode = stat.S_IMODE(output_path.stat().st_mode)
+    return (
+        0,
+        {
+            "project": project,
+            "output": str(output_path),
+            "mode_octal": f"{st_mode:04o}",
+            "recovered_services": sorted(service_envs.keys()),
+            "verified_services": verified_services,
+            "recovered_key_count": len(recovered),
+            "defaulted_keys": sorted(defaulted_keys),
+        },
+        None,
+    )
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    rc, meta, err = recover_env_from_containers(
+        template_path=Path(args.template),
+        output_path=Path(args.output),
+        repo_root=Path(args.repo_root),
+        explicit_project=args.project or None,
+    )
+    if err:
+        print(err, file=sys.stderr)
+        return rc
+    print(json.dumps(meta))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SmartRSS secret-safe .env helper (1d-ops)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -774,6 +1221,13 @@ def main(argv: list[str] | None = None) -> int:
     p_unit.add_argument("--output", required=True)
     p_unit.add_argument("--repo-root", required=True)
     p_unit.set_defaults(func=cmd_render_unit)
+
+    p_rec = sub.add_parser("recover")
+    p_rec.add_argument("--template", required=True)
+    p_rec.add_argument("--output", required=True)
+    p_rec.add_argument("--repo-root", required=True)
+    p_rec.add_argument("--project", default="")
+    p_rec.set_defaults(func=cmd_recover)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

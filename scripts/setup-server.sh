@@ -21,6 +21,7 @@ DEVICE_PLATFORM="ubuntu"
 INSTALL_WORKER_TIMER=""
 INSTALL_WHISPER_SERVICE=0
 SKIP_PAIR=0
+RECOVER_ENV=0
 ENV_FILE="$REPO_ROOT/.env"
 LAN_HOSTS=()
 
@@ -44,6 +45,7 @@ Options:
   --no-worker-timer              Skip systemd user timer installation in cron mode
   --install-whisper-service      Install/enable host systemd user unit for whisper-server
   --skip-pair                    Skip generating a pairing code
+  --recover-env                  Recover a missing .env (mode 0600) from existing project containers
   --env-file <path>              Target .env path (default: <repo>/.env)
   -h, --help                     Show this help message
 EOF
@@ -115,6 +117,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_PAIR=1
       shift
       ;;
+    --recover-env)
+      RECOVER_ENV=1
+      shift
+      ;;
     --env-file)
       [[ $# -ge 2 ]] || { echo "ERROR: --env-file requires a path" >&2; exit 2; }
       ENV_FILE="$2"
@@ -179,6 +185,40 @@ fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "ERROR: Missing required command 'python3'. Install: sudo apt install python3" >&2
   exit 1
+fi
+
+# 2b. Optional .env recovery from existing Compose containers (DP-04)
+if [[ "$RECOVER_ENV" -eq 1 ]]; then
+  rec_json="$(
+    python3 "$RENDER_HELPER" recover \
+      --template "$REPO_ROOT/.env.example" \
+      --output "$ENV_FILE" \
+      --repo-root "$REPO_ROOT"
+  )"
+  python3 - "$rec_json" <<'PY'
+import json, sys
+meta = json.loads(sys.argv[1])
+svcs = ", ".join(meta.get("recovered_services") or [])
+verified = ", ".join(meta.get("verified_services") or [])
+count = meta.get("recovered_key_count", 0)
+mode = meta.get("mode_octal", "0600")
+out = meta.get("output", ".env")
+defaulted = meta.get("defaulted_keys") or []
+print(f"[setup] Recovered mode-{mode} {out} from existing container(s): {svcs} ({count} settings).")
+if verified:
+    print(f"[setup] Verified resolved environment via 'docker compose config' for: {verified}.")
+print(
+    "[setup] Note: Recovered .env pins every setting to the containers' current effective values "
+    "(including keys that previously relied on Compose defaults)."
+)
+if defaulted:
+    print(
+        "[setup] Note: Keys not present in containers were left at .env.example defaults: "
+        + ", ".join(defaulted)
+    )
+print("[setup] Next: run 'make doctor' to inspect deployment status, then 'make backup && make up'.")
+PY
+  exit 0
 fi
 
 detect_primary_ipv4() {
@@ -297,8 +337,9 @@ PY
 }
 
 check_existing_pgdata_volume() {
-  # Guard against generating a new POSTGRES_PASSWORD over an existing initialized pgdata volume (G-02)
+  # Guard against generating a new POSTGRES_PASSWORD over an existing initialized pgdata volume (G-02, DP-04)
   local pgdata_vol=""
+  local proj=""
   local cfg_json=""
   cfg_json="$(cd "$REPO_ROOT" && POSTGRES_PASSWORD=probe-only docker compose config --format json 2>/dev/null || true)"
   if [[ -n "$cfg_json" ]]; then
@@ -315,19 +356,45 @@ except Exception:
     pass
 PY
 )"
+    proj="$(python3 - "$cfg_json" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+    print(data.get("name") or "")
+except Exception:
+    pass
+PY
+)"
+  fi
+  if [[ -z "$proj" ]]; then
+    proj="${COMPOSE_PROJECT_NAME:-$(basename "$REPO_ROOT" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')}"
   fi
   if [[ -z "$pgdata_vol" ]]; then
-    local proj
-    proj="${COMPOSE_PROJECT_NAME:-$(basename "$REPO_ROOT" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')}"
     pgdata_vol="${proj}_pgdata"
   fi
   if docker volume inspect "$pgdata_vol" >/dev/null 2>&1; then
+    local existing_cids=""
+    existing_cids="$(
+      docker ps -a --filter "label=com.docker.compose.project=${proj}" \
+        --format $'{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}\t{{.ID}}' 2>/dev/null \
+        | awk -F'\t' '$1 ~ /^(db|api|worker|web|eval-hhem)$/ && tolower($2) != "true" && $3 != "" {print $3}' || true
+    )"
     echo "[setup] ERROR: Existing PostgreSQL Docker volume '${pgdata_vol}' detected, but '${ENV_FILE}' is missing." >&2
     echo "[setup]        Generating a fresh POSTGRES_PASSWORD would fail authentication against the existing database." >&2
-    echo "[setup]        To proceed safely, choose one of:" >&2
-    echo "[setup]          1. Restore your previous .env (or recreate ${ENV_FILE} with the original POSTGRES_PASSWORD)." >&2
-    echo "[setup]          2. Restore from backups/ after removing the old volume." >&2
-    echo "[setup]          3. Explicitly start fresh (DESTROYS ALL DATA): docker volume rm ${pgdata_vol}" >&2
+    if [[ -n "$existing_cids" ]]; then
+      echo "[setup]        Existing containers for project '${proj}' were found; you can recover .env from them." >&2
+      echo "[setup]        To proceed safely, choose one of:" >&2
+      echo "[setup]          1. Recover .env from existing containers: make recover-env (or scripts/setup-server.sh --recover-env)" >&2
+      echo "[setup]          2. Restore your previous .env (or recreate ${ENV_FILE} with the original POSTGRES_PASSWORD)." >&2
+      echo "[setup]          3. Restore from backups/ after removing the old volume." >&2
+      echo "[setup]          4. Explicitly start fresh (DESTROYS ALL DATA): docker volume rm ${pgdata_vol}" >&2
+    else
+      echo "[setup]        To proceed safely, choose one of:" >&2
+      echo "[setup]          1. Restore your previous .env (or recreate ${ENV_FILE} with the original POSTGRES_PASSWORD)." >&2
+      echo "[setup]          2. Restore from backups/ after removing the old volume." >&2
+      echo "[setup]          3. Explicitly start fresh (DESTROYS ALL DATA): docker volume rm ${pgdata_vol}" >&2
+    fi
+    echo "[setup]        Run 'make doctor' for a full deployment status summary." >&2
     exit 1
   fi
 }
@@ -510,6 +577,7 @@ sys.exit(1)
 PY
 then
   echo "[setup] Inspect container logs with: docker compose logs --tail=30 api web" >&2
+  echo "[setup] Run 'make doctor' for a full deployment status summary." >&2
   exit 1
 fi
 echo "[setup] Health check passed."

@@ -369,15 +369,204 @@ def test_v07_runner_main_signal_shutdown_inprocess(
     assert signal.SIGINT in registered
 
 
-def test_v09_install_client_from_docker_outside_smartrss_dir(tmp_path: Path) -> None:
-    """V-09: install-client.sh --from-docker works regardless of checkout directory name."""
-    import os
+def _write_strict_docker_stub(
+    path: Path,
+    *,
+    docker_log: Path,
+    project_name: str,
+    explicit_web_image: str | None = None,
+    live_web_cid: str = "live-web-container-999",
+    created_cid: str = "tmp-created-web-cid-456",
+) -> None:
+    """Write a strict Python `docker` stub enforcing real subcommand flag allow-lists (DP-01..03).
+
+    - Rejects unknown flags (e.g. `compose create --no-deps`) with `unknown flag: <arg>` and exit 1.
+    - Reports an existing live `web` container (`live_web_cid`) for `compose ps`.
+    - Rejects direct `docker cp` writes into hidden dot-directories (simulating snap confinement).
+    - Streams a real tar archive to stdout when `docker cp <cid>:<path> -` is called.
+    """
+    import stat
+
+    cfg_payload = json.dumps(
+        {
+            "name": project_name,
+            "services": {
+                "web": ({"image": explicit_web_image} if explicit_web_image else {"build": {}})
+            },
+        }
+    )
+    stub = f"""#!{sys.executable}
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+LOG_PATH = Path({str(docker_log)!r})
+CFG_JSON = {cfg_payload!r}
+LIVE_WEB_CID = {live_web_cid!r}
+CREATED_CID = {created_cid!r}
+
+COMPOSE_ALLOWED_FLAGS = {{
+    "build": {{
+        "--no-cache": False,
+        "--pull": False,
+        "--quiet": False,
+        "-q": False,
+        "--progress": True,
+    }},
+    "config": {{
+        "--format": True,
+        "--images": False,
+        "--services": False,
+        "--quiet": False,
+        "-q": False,
+    }},
+    "create": {{
+        "--build": False,
+        "--dry-run": False,
+        "--force-recreate": False,
+        "--no-build": False,
+        "--no-recreate": False,
+        "--pull": True,
+        "--quiet-pull": False,
+        "--remove-orphans": False,
+        "--scale": True,
+    }},
+    "ps": {{
+        "-a": False,
+        "--all": False,
+        "-q": False,
+        "--quiet": False,
+        "--status": True,
+        "--services": False,
+        "--format": True,
+    }},
+    "images": {{
+        "-q": False,
+        "--quiet": False,
+        "--format": True,
+        "--dry-run": False,
+    }},
+}}
+
+
+def fail_unknown(flag: str) -> int:
+    sys.stderr.write(f"unknown flag: {{flag}}\\n")
+    return 1
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    with LOG_PATH.open("a", encoding="utf-8") as fh:
+        fh.write("docker " + " ".join(args) + "\\n")
+
+    if not args:
+        return 1
+
+    cmd = args[0]
+    rest = args[1:]
+
+    if cmd == "compose":
+        # Consume top-level compose flags (-f/--file, -p/--project-name, --profile, --env-file)
+        i = 0
+        top_value_flags = {{"-f", "--file", "-p", "--project-name", "--profile", "--env-file"}}
+        while i < len(rest) and rest[i].startswith("-"):
+            tok = rest[i]
+            if tok in top_value_flags:
+                i += 2
+            elif any(tok.startswith(f + "=") for f in top_value_flags):
+                i += 1
+            else:
+                return fail_unknown(tok)
+        if i >= len(rest):
+            return 1
+        subcmd = rest[i]
+        subargs = rest[i + 1 :]
+        if subcmd not in COMPOSE_ALLOWED_FLAGS:
+            sys.stderr.write(f"unknown compose subcommand: {{subcmd}}\\n")
+            return 1
+        allowed = COMPOSE_ALLOWED_FLAGS[subcmd]
+        j = 0
+        while j < len(subargs):
+            tok = subargs[j]
+            if tok.startswith("-"):
+                flag_name = tok.split("=", 1)[0]
+                if flag_name not in allowed:
+                    return fail_unknown(flag_name)
+                if allowed[flag_name] and "=" not in tok:
+                    j += 2
+                    continue
+            j += 1
+
+        if subcmd == "build":
+            return 0
+        if subcmd == "config":
+            sys.stdout.write(CFG_JSON + "\\n")
+            return 0
+        if subcmd == "ps":
+            sys.stdout.write(LIVE_WEB_CID + "\\n")
+            return 0
+        if subcmd == "create":
+            return 0
+        return 0
+
+    if cmd == "create":
+        for tok in rest:
+            if tok.startswith("-") and tok not in ("--name",):
+                return fail_unknown(tok)
+        sys.stdout.write(CREATED_CID + "\\n")
+        return 0
+
+    if cmd == "cp":
+        if len(rest) != 2:
+            sys.stderr.write("docker cp requires SRC and DEST\\n")
+            return 1
+        src, dest = rest
+        if not src.startswith(f"{{CREATED_CID}}:"):
+            sys.stderr.write(f"No such container: {{src}}\\n")
+            return 1
+        if dest == "-":
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                payload = b"<html>from-docker</html>\\n"
+                info = tarfile.TarInfo(name="./index.html")
+                info.size = len(payload)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(payload))
+            sys.stdout.buffer.write(buf.getvalue())
+            return 0
+        # Simulate snap Docker confinement: refuse writes into hidden dot-directories
+        if any(part.startswith(".") and part not in (".", "..") for part in Path(dest).parts):
+            sys.stderr.write(f"open {{dest}}: permission denied\\n")
+            return 1
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        (Path(dest) / "index.html").write_text("<html>from-docker</html>\\n", encoding="utf-8")
+        return 0
+
+    if cmd == "rm":
+        for tok in rest:
+            if tok.startswith("-") and tok not in ("-f", "--force", "-v", "--volumes"):
+                return fail_unknown(tok)
+        return 0
+
+    sys.stderr.write(f"unknown docker command: {{cmd}}\\n")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+    path.write_text(stub, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _setup_alt_checkout(tmp_path: Path, name: str = "smartrss-custom-checkout") -> Path:
     import shutil
     import stat
-    import subprocess
 
     repo_root = Path(__file__).resolve().parents[2]
-    alt_checkout = tmp_path / "smartrss-custom-checkout"
+    alt_checkout = tmp_path / name
     (alt_checkout / "scripts").mkdir(parents=True)
     (alt_checkout / "client-runner").mkdir(parents=True)
     (alt_checkout / "deploy" / "systemd").mkdir(parents=True)
@@ -404,53 +593,54 @@ def test_v09_install_client_from_docker_outside_smartrss_dir(tmp_path: Path) -> 
         alt_checkout / "deploy" / "desktop" / "smartrss.desktop",
     )
 
-    # Stub check-prereqs.sh to succeed
     prereqs = alt_checkout / "scripts" / "check-prereqs.sh"
     prereqs.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     prereqs.chmod(prereqs.stat().st_mode | stat.S_IXUSR)
+    return alt_checkout
 
+
+def test_v09_install_client_from_docker_outside_smartrss_dir(
+    tmp_path: Path, live_server: runner.SmartRSSClientServer
+) -> None:
+    """V-09 / DP-01 / DP-02 / DP-03: install-client.sh --from-docker works from any checkout
+    directory name, uses only valid Docker/Compose flags, never touches a running live web
+    container, and extracts via `docker cp ... - | tar` (snap-Docker safe)."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    alt_checkout = _setup_alt_checkout(tmp_path, "smartrss-custom-checkout")
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     docker_log = tmp_path / "docker.log"
 
-    # Stub docker recording all commands and simulating compose build/create/ps/cp/rm
-    fake_docker = fake_bin / "docker"
-    fake_docker.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-echo "docker $*" >> "{docker_log}"
-if [[ "$1" == "compose" ]]; then
-  for arg in "$@"; do
-    if [[ "$arg" == "-q" ]]; then
-      echo "cid-alt-web-123"
-      exit 0
-    fi
-  done
-  exit 0
-fi
-if [[ "$1" == "cp" ]]; then
-  dest="$3"
-  mkdir -p "$dest"
-  echo "<html>from-docker</html>" > "$dest/index.html"
-  exit 0
-fi
-if [[ "$1" == "rm" ]]; then
-  exit 0
-fi
-exit 1
-""",
-        encoding="utf-8",
+    _write_strict_docker_stub(
+        fake_bin / "docker",
+        docker_log=docker_log,
+        project_name="smartrss-custom-checkout",
+        live_web_cid="live-web-container-999",
+        created_cid="tmp-created-web-cid-456",
     )
-    fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
 
     fake_systemctl = fake_bin / "systemctl"
     fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     fake_systemctl.chmod(fake_systemctl.stat().st_mode | stat.S_IXUSR)
 
+    # Use a hidden dot-directory under tmp_path to exercise snap-Docker confinement (DP-03)
+    xdg_data = tmp_path / ".local-data"
+    xdg_config = tmp_path / ".local-config"
+    (xdg_config / "smartrss-client").mkdir(parents=True)
+    (xdg_config / "smartrss-client" / "config.env").write_text(
+        f"SMARTRSS_CLIENT_PORT={live_server.server_port}\n"
+        "SMARTRSS_API_ORIGIN=http://localhost:8080\n",
+        encoding="utf-8",
+    )
+
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
-    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-config")
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
 
     bash_bin = shutil.which("bash") or "/bin/bash"
     res = subprocess.run(  # noqa: S603
@@ -466,13 +656,77 @@ exit 1
 
     calls = docker_log.read_text(encoding="utf-8").splitlines()
     assert any("compose" in c and "build web" in c for c in calls)
-    assert any("compose" in c and "create --no-deps web" in c for c in calls)
-    assert any("compose" in c and "ps -a -q web" in c for c in calls)
-    assert any(c.startswith("docker cp cid-alt-web-123:/usr/share/nginx/html/.") for c in calls)
-    assert any(c == "docker rm -f cid-alt-web-123" for c in calls)
+    assert any("compose" in c and "config --format json" in c for c in calls)
+    # DP-02: never issues invalid `compose create --no-deps`
+    assert not any("compose" in c and "create" in c for c in calls)
+    # DP-01: never resolves by `compose ps` and never removes the live `web` container
+    assert not any("compose" in c and "ps" in c for c in calls)
+    assert not any("live-web-container-999" in c for c in calls)
+    assert any(c == "docker create smartrss-custom-checkout-web" for c in calls)
+    # DP-03: streams tar archive via stdout (`-`) instead of direct path write
+    assert any(c == "docker cp tmp-created-web-cid-456:/usr/share/nginx/html/. -" for c in calls)
+    # DP-01: removes ONLY the temporary container created by `docker create` (without `-f`)
+    assert [c for c in calls if c.startswith("docker rm ")] == ["docker rm tmp-created-web-cid-456"]
     assert not any("smartrss-web:latest" in c for c in calls)
-    installed_index = tmp_path / "xdg-data" / "smartrss" / "dist" / "index.html"
+
+    installed_index = xdg_data / "smartrss" / "dist" / "index.html"
     assert installed_index.read_text(encoding="utf-8").strip() == "<html>from-docker</html>"
+
+
+def test_dp01_install_client_from_docker_honors_explicit_web_image(
+    tmp_path: Path, live_server: runner.SmartRSSClientServer
+) -> None:
+    """DP-01: when services.web.image is explicitly configured in Compose, create uses it."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    alt_checkout = _setup_alt_checkout(tmp_path, "smartrss-explicit-img")
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    docker_log = tmp_path / "docker.log"
+
+    _write_strict_docker_stub(
+        fake_bin / "docker",
+        docker_log=docker_log,
+        project_name="smartrss-explicit-img",
+        explicit_web_image="smartrss-web:local",
+        live_web_cid="live-web-running-777",
+        created_cid="tmp-explicit-cid-888",
+    )
+
+    fake_systemctl = fake_bin / "systemctl"
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_systemctl.chmod(fake_systemctl.stat().st_mode | stat.S_IXUSR)
+
+    xdg_data = tmp_path / ".data"
+    xdg_config = tmp_path / ".config"
+    (xdg_config / "smartrss-client").mkdir(parents=True)
+    (xdg_config / "smartrss-client" / "config.env").write_text(
+        f"SMARTRSS_CLIENT_PORT={live_server.server_port}\n"
+        "SMARTRSS_API_ORIGIN=http://localhost:8080\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    res = subprocess.run(  # noqa: S603
+        [bash_bin, str(alt_checkout / "scripts" / "install-client.sh"), "--from-docker"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"STDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+    calls = docker_log.read_text(encoding="utf-8").splitlines()
+    assert "docker create smartrss-web:local" in calls
+    assert not any("live-web-running-777" in c for c in calls)
+    assert [c for c in calls if c.startswith("docker rm ")] == ["docker rm tmp-explicit-cid-888"]
 
 
 def test_v10_sw_origin_tag_sets_global_variable(live_server: runner.SmartRSSClientServer) -> None:

@@ -68,7 +68,7 @@ exit 0
     assert "docker info" in res_fail.stderr
     assert "usermod -aG docker" in res_fail.stderr
 
-    # With daemon access -> succeeds
+    # With daemon access -> succeeds without snap note
     flag_file.write_text("ok", encoding="utf-8")
     res_ok = subprocess.run(
         [script, "--mode", "server"],
@@ -78,6 +78,125 @@ exit 0
         check=False,
     )
     assert res_ok.returncode == 0, res_ok.stderr
+    assert "snap" not in res_ok.stderr.lower()
+
+
+def test_dp06_check_prereqs_client_node_hints_and_snap_docker_note(tmp_path: Path) -> None:
+    """DP-06: client mode suggests --from-docker and --from-dist when Node/npm are missing or
+    too old, and check_docker emits a NOTE when docker resolves under a snap path."""
+    import shutil
+
+    script = str(REPO_ROOT / "scripts" / "check-prereqs.sh")
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    python3_path = shutil.which("python3")
+    assert python3_path is not None
+
+    # 1. Client mode with missing node & npm -> fails with --from-docker and --from-dist hints
+    no_node_bin = tmp_path / "no-node-bin"
+    no_node_bin.mkdir()
+    _make_executable(no_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(no_node_bin / "systemctl", f"#!{bash_bin}\nexit 0\n")
+    res_missing = subprocess.run(
+        [bash_bin, script, "--mode", "client"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(no_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_missing.returncode == 1, res_missing.stderr
+    assert "--from-docker" in res_missing.stderr
+    assert "--from-dist" in res_missing.stderr
+
+    # 2. Client mode with Node < 22 -> also prints --from-docker and --from-dist hints
+    old_node_bin = tmp_path / "old-node-bin"
+    old_node_bin.mkdir()
+    sed_bin = shutil.which("sed") or "/usr/bin/sed"
+    _make_executable(old_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(old_node_bin / "systemctl", f"#!{bash_bin}\nexit 0\n")
+    _make_executable(old_node_bin / "node", f"#!{bash_bin}\necho v20.11.0\n")
+    _make_executable(old_node_bin / "npm", f"#!{bash_bin}\necho 10.0.0\n")
+    _make_executable(old_node_bin / "sed", f'#!{bash_bin}\nexec "{sed_bin}" "$@"\n')
+    res_old = subprocess.run(
+        [bash_bin, script, "--mode", "client"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(old_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_old.returncode == 1
+    assert "Node.js >= 22 required" in res_old.stderr
+    assert "--from-docker" in res_old.stderr
+    assert "--from-dist" in res_old.stderr
+
+    # 3. Snap-packaged docker emits an informational NOTE while still passing
+    snap_bin = tmp_path / "snap" / "bin"
+    snap_bin.mkdir(parents=True)
+    _make_executable(
+        snap_bin / "docker",
+        """#!/usr/bin/env bash
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+  echo "Docker Compose version v5.7.2"
+  exit 0
+fi
+if [[ "$1" == "info" ]]; then
+  echo "Server Version: 29.10.0"
+  exit 0
+fi
+exit 0
+""",
+    )
+    res_snap = subprocess.run(
+        [script, "--mode", "server"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{snap_bin}:{os.environ.get('PATH', '')}"},
+        check=False,
+    )
+    assert res_snap.returncode == 0, res_snap.stderr
+    assert "NOTE:" in res_snap.stderr
+    assert "snap" in res_snap.stderr.lower()
+    assert "/tmp" in res_snap.stderr
+    assert "dot-directories" in res_snap.stderr
+
+    # 4. DP-06-F1: outside --mode client (e.g. --mode dev), missing node/npm does NOT print
+    #    the client-only --from-docker / --from-dist install hint
+    dev_no_node_bin = tmp_path / "dev-no-node-bin"
+    dev_no_node_bin.mkdir()
+    _make_executable(dev_no_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(dev_no_node_bin / "uv", f"#!{bash_bin}\nexit 0\n")
+    _make_executable(
+        dev_no_node_bin / "docker",
+        f'#!{bash_bin}\nif [[ "$1" == "compose" || "$1" == "info" ]]; then exit 0; fi\nexit 0\n',
+    )
+    res_dev = subprocess.run(
+        [bash_bin, script, "--mode", "dev"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(dev_no_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_dev.returncode == 1
+    assert "--from-docker" not in res_dev.stderr
+    assert "--from-dist" not in res_dev.stderr
+
+    # 5. DP-06-F1: in --mode client, valid Node >= 22 with missing npm still prints the hint
+    only_node_bin = tmp_path / "only-node-bin"
+    only_node_bin.mkdir()
+    _make_executable(only_node_bin / "python3", f'#!{bash_bin}\nexec "{python3_path}" "$@"\n')
+    _make_executable(only_node_bin / "systemctl", f"#!{bash_bin}\nexit 0\n")
+    _make_executable(only_node_bin / "node", f"#!{bash_bin}\necho v22.22.1\n")
+    _make_executable(only_node_bin / "sed", f'#!{bash_bin}\nexec "{sed_bin}" "$@"\n')
+    res_no_npm = subprocess.run(
+        [bash_bin, script, "--mode", "client"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(only_node_bin), "HOME": str(tmp_path)},
+        check=False,
+    )
+    assert res_no_npm.returncode == 1
+    assert "Missing required command 'npm'" in res_no_npm.stderr
+    assert "--from-docker" in res_no_npm.stderr
+    assert "--from-dist" in res_no_npm.stderr
 
 
 def test_e04_install_client_api_origin_flag(tmp_path: Path) -> None:

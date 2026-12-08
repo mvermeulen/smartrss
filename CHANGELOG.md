@@ -4,6 +4,18 @@ Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
+## Unreleased
+
+### Fixed
+
+- `make install-client INSTALL_CLIENT_ARGS="--from-docker"` no longer issues invalid `docker compose create --no-deps web`, never resolves or removes a live `web` container (uses `docker create` / `docker rm` on an owned temporary container), and streams files via `docker cp … - | tar -x` so snap-packaged Docker works cleanly. Report: [`DP-01`–`DP-03`](docs/reviews/2026-12-08-v1.0.2-deploy-and-client-install-scripts.md).
+- `scripts/check-prereqs.sh` now suggests `--from-docker` and `--from-dist` when Node/npm are missing or `< 22` in `--mode client`, and emits a `NOTE:` when `docker` resolves under `/snap/` (`DP-06`).
+
+### Added
+
+- `make recover-env` (`scripts/setup-server.sh --recover-env`) to rebuild a verified, mode-`0600` `.env` from existing Compose containers without printing secrets if `.env` is lost beside a running stack (`DP-04`).
+- `make doctor` (`scripts/doctor.sh`), a read-only server-host deployment status summary checking checkout vs. running API version, `.env`/`pgdata`/containers, Compose and `systemd` units, `smartrss llm health`, client `ALLOWED_HOSTS`/`CORS_ALLOW_ORIGINS` alignment, and newest backup age (`DP-05`).
+
 ## 1.0.2 — 2026-12-08
 
 Fix release for 1.0. No database migration and no configuration change.

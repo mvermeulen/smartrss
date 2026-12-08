@@ -25,6 +25,8 @@ Non-interactive / flag-driven example:
 make setup SETUP_ARGS="--non-interactive --worker-mode cron --install-worker-timer --lan-host 192.168.1.50 --opml ./feeds.opml"
 ```
 
+- **Deployment status check (`make doctor`, server host)**: Run `make doctor` (wrapping [`scripts/doctor.sh`](scripts/doctor.sh)) on the server host at any time for a read-only, secret-free summary of checkout vs. running API version (flagging pending upgrades), `.env` permissions / `pgdata` / container state, Compose and user `systemd` services, `smartrss llm health`, localhost client `ALLOWED_HOSTS`/`CORS_ALLOW_ORIGINS` alignment, and newest backup age. Exits non-zero if anything needs attention (it is a server-host tool; on a client-only laptop, server checks report failures).
+- **Upgrading & checkout hygiene**: Upgrade an existing checkout in place (`git pull && make backup && make up`, then `make doctor`). Both `.env` and the default `BACKUP_DIR=./backups` are **untracked** inside the repo checkout and will be lost if you delete and re-clone the directory — consider setting `BACKUP_DIR` outside the repo (e.g., `/var/backups/smartrss`) and configuring `BACKUP_RSYNC_TARGET`. If `.env` is accidentally lost while your containers and `pgdata` volume still exist, run `make recover-env` (`scripts/setup-server.sh --recover-env`) to rebuild a verified mode-`0600` `.env` from the existing containers before running `make backup && make up`.
 - **LAN IP changes**: Assign a router DHCP reservation for the server. If the server's LAN IP changes later, edit `ALLOWED_HOSTS` and `CORS_ALLOW_ORIGINS` in your existing `.env` and restart with `make up`.
 - **Upgrading from pre-`1d-ops` builds**: `api` and `worker` now share the single local image tag `smartrss-backend:local`. You can remove legacy duplicate image tags after upgrading with `docker image rm smartrss-api smartrss-worker`.
 
@@ -298,7 +300,7 @@ The full runbook is [`1l` §8.3](docs/design/1l-model-evaluation.md).
 ## Backups & Restore Runbook
 
 ### Automated Nightly Backups
-- Run manually: `make backup`
+- Run manually: `make backup` (default `BACKUP_DIR=./backups` lives inside the repo checkout and is untracked — set `BACKUP_DIR` outside the checkout and/or configure `BACKUP_RSYNC_TARGET` so deleting/replacing the checkout never loses backups)
 - Install the example `systemd` units in `deploy/systemd/` (`smartrss-backup.service` + `smartrss-backup.timer`) or add a host cron entry:
   ```cron
   15 3 * * * cd /opt/smartrss && /usr/bin/make backup >> /var/log/smartrss-backup.log 2>&1
@@ -354,7 +356,7 @@ For full detached offline reading, Service Worker reload survival, and `navigato
    ```bash
    make install-client API_ORIGIN=http://<server-lan-ip>:8080
    ```
-   *(Additional flags such as `--from-docker` can be passed via `INSTALL_CLIENT_ARGS="--from-docker"`.)*
+   *(On hosts without Node.js 22+, pass `INSTALL_CLIENT_ARGS="--from-docker"` to extract the bundle from the built `web` image — snap-Docker safe via `docker cp … - | tar` — or `INSTALL_CLIENT_ARGS="--from-dist <dir>"` for a pre-built bundle.)*
    - Installs into `~/.local/share/smartrss/` (using an atomic `mv` directory swap preserving `dist.prev` for rollback), `~/.config/smartrss-client/config.env`, `~/.config/systemd/user/smartrss-client.service`, and `~/.local/share/applications/smartrss.desktop`.
    - Ensure the server's `.env` includes `<server-lan-ip>:8080` in `ALLOWED_HOSTS` and `http://localhost:4180` in `CORS_ALLOW_ORIGINS`.
    - **After an update**, an already-open app keeps running the previous version until you click **Reload** on the **"A new version of SmartRSS is ready."** banner (Service Worker updates are user-gated, `U-14`); a plain browser reload does not switch versions. If no banner appears, close every SmartRSS tab and window and reopen `http://localhost:4180`. Pairing and offline data are kept.
