@@ -4,6 +4,12 @@ Notable changes to SmartRSS, newest first. Versions are git tags (`vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
+## Unreleased
+
+### Fixed
+
+- "Mark all in view read" (and `Shift+A`) marked every unread item in the sidebar scope, ignoring the tag, tier and depth filters, the Starred view and the Starred read-state filter. It now marks only the items shown, and the confirmation states how many items and which filters apply. Unread items of unsubscribed feeds, which these views hide, are no longer marked. `Shift+A` is disabled in search and Expired / Archive views. Report: [`BR-01`, `BR-02`](docs/reviews/2026-12-08-v1.0-bulk-read-ignores-filters.md). Clients need `make install-client` and the **Reload** banner to pick this up.
+
 ## 1.0.0 — 2026-12-07
 
 Phase 1 (Ubuntu server and local-first laptop client) is complete: every Phase 1 milestone with approved requirements is implemented and approved. Milestone `1j` (automatic transcription and whole-episode summaries) was only noted in the requirements and is not part of 1.0.
