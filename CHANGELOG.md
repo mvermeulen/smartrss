@@ -8,11 +8,11 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ### Fixed
 
-- Mini-research for arXiv feed items (and other paper hosts) now reliably selects and fetches the paper PDF instead of wasting source slots on login-only `/auth/show-endorsers/` pages or the paper's self-referential DOI abstract. Report: [`AR-01`–`AR-03`](docs/reviews/2026-12-11-v1.0.3-arxiv-research-link-selection.md):
-  - Restricted Tier-A paper scoring to recognized paper URL patterns on `arxiv.org`, `openreview.net`, `aclanthology.org`, `biorxiv.org`, `medrxiv.org`, `papers.ssrn.com`, and `doi.org`, dropping non-paper navigation pages on those hosts.
+- Mini-research for arXiv feed items (and other paper/repository hosts) now reliably selects and fetches the paper PDF (or `/html/` full text when PDFs are disabled) instead of wasting source slots on login-only `/auth/show-endorsers/` pages, Hugging Face docs/org links, or the paper's self-referential DOI abstract. Report: [`AR-01`–`AR-03`](docs/reviews/2026-12-11-v1.0.3-arxiv-research-link-selection.md):
+  - Restricted Tier-A paper scoring to recognized paper URL patterns on `arxiv.org`, `openreview.net`, `aclanthology.org`, `biorxiv.org`, `medrxiv.org`, `papers.ssrn.com`, and `doi.org`, and Tier-B repository scoring to concrete repository paths on `github.com`, `gitlab.com`, `codeberg.org`, and `huggingface.co`, dropping non-paper/non-repo navigation and docs pages on those hosts.
   - Ranked an item's own paper PDF (hop 0) first ahead of outbound links when PDFs are allowed, and broke equal-score ties in favor of PDF targets before URL order.
-  - Rewrote arXiv-issued DOIs (`doi.org/10.48550/arXiv.<id>`) to the canonical arXiv paper URL, added post-fetch self-duplicate detection (final URL and normalized body hash) recorded as `skipped_guardrail` without consuming a source slot, and pruned obsolete `research_sources` rows on forced re-fetches ("Dig Deeper") once a new `ok` source succeeds.
-  - Deduplicated versioned and unversioned links to the same arXiv paper ID (keeping the item's own version or unversioned URL).
+  - Rewrote arXiv-issued DOIs (`doi.org/10.48550/arXiv.<id>`) to the canonical arXiv paper URL, added post-fetch self-duplicate detection (final URL and normalized body hash, covering hops 1 and 2) recorded as `skipped_guardrail` without consuming a source slot, and pruned obsolete `research_sources` rows on forced re-fetches ("Dig Deeper") once a new `ok` source succeeds (preserving prior `ok` rows on total failure).
+  - Deduplicated versioned and unversioned links to the same arXiv paper ID and content variant (`pdf` / `html` / `abs`), keeping the item's own version or unversioned URL while keeping arXiv `/html/` full-text renderings available when PDF fetching is disabled.
 
 ### Changed
 

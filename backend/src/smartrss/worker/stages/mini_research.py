@@ -37,6 +37,7 @@ from smartrss.domain.research import (
     ExtractedLink,
     ResearchCandidate,
     TriggerReason,
+    classify_arxiv_url_variant,
     compute_per_item_deadline_seconds,
     compute_research_sources_fingerprint,
     compute_source_wall_timeout_seconds,
@@ -487,11 +488,6 @@ async def _rebuild_item_and_peer_fts(
         )
 
 
-def _is_arxiv_pdf_path(url: str) -> bool:
-    path_lower = (urlsplit(url).path or "").lower()
-    return path_lower.startswith("/pdf/") or path_lower.endswith(".pdf")
-
-
 def _safe_canonicalize(url: str) -> str:
     try:
         return canonicalize_url(url)
@@ -508,7 +504,8 @@ def _is_self_duplicate_url(
     final_canon = _safe_canonicalize(final_url)
     if final_canon in item_self_urls:
         return True, final_canon
-    if item_arxiv_id is not None and not _is_arxiv_pdf_path(final_url):
+    # AR-03-F2: arXiv-ID self-duplicate rule applies strictly to /abs/ (never /html/ full text).
+    if item_arxiv_id is not None and classify_arxiv_url_variant(final_url) == "abs":
         final_arxiv = extract_arxiv_paper_id(final_url)
         if final_arxiv is not None and final_arxiv[0] == item_arxiv_id:
             return True, final_canon
@@ -1097,14 +1094,15 @@ async def run_mini_research(
         item_raw_summary = item_row.raw_summary
         feed_id = feed_row.id
 
-        # AR-02: Snapshot item identity & normalized body hash for post-fetch self-dup checks
+        # AR-02 / AR-03-F2: Snapshot item identity & normalized body hash for post-fetch self-dup.
+        # Only set item_arxiv_id when the item itself is an arXiv /abs/ page.
         item_self_urls = frozenset({item_canonical_url, _safe_canonicalize(item_raw_url)})
         item_arxiv_info = extract_arxiv_paper_id(item_raw_url) or extract_arxiv_paper_id(
             item_canonical_url
         )
         item_arxiv_id = (
             item_arxiv_info[0]
-            if (item_arxiv_info is not None and not _is_arxiv_pdf_path(item_raw_url))
+            if (item_arxiv_info is not None and classify_arxiv_url_variant(item_raw_url) == "abs")
             else None
         )
         item_body_hash: str | None = None
