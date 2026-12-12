@@ -443,19 +443,64 @@ def compute_overflow_retry_research_budget(
     )
 
 
+def _allocate_research_excerpt_budgets(
+    demands: Sequence[int],
+    available_budget: int,
+) -> list[int]:
+    """Share available_budget across sources by need (water-filling, AR-02, 1f §7.3).
+
+    Shorter sources receive at most their own demand and pass unused tokens evenly
+    to longer sources so the total allocated excerpt budget stays <= available_budget.
+    """
+    n = len(demands)
+    if n == 0 or available_budget <= 0:
+        return [0] * n
+
+    allocations = [0] * n
+    remaining_indices = list(range(n))
+    remaining_budget = available_budget
+
+    while remaining_indices and remaining_budget > 0:
+        fair_share = remaining_budget // len(remaining_indices)
+        if fair_share == 0:
+            for idx in remaining_indices[:remaining_budget]:
+                allocations[idx] += 1
+            remaining_budget = 0
+            break
+
+        satisfied = [
+            idx for idx in remaining_indices if demands[idx] <= allocations[idx] + fair_share
+        ]
+        if not satisfied:
+            rem = remaining_budget % len(remaining_indices)
+            for pos, idx in enumerate(remaining_indices):
+                allocations[idx] += fair_share + (1 if pos < rem else 0)
+            remaining_budget = 0
+            break
+
+        for idx in satisfied:
+            grant = max(0, demands[idx] - allocations[idx])
+            allocations[idx] += grant
+            remaining_budget -= grant
+        remaining_indices = [idx for idx in remaining_indices if idx not in satisfied]
+
+    return allocations
+
+
 def _format_research_sources_block(
     sources: Sequence[ResearchSourcePromptInput],
     *,
     research_budget: int,
     research_tag: str,
 ) -> tuple[str, int, bool]:
-    """Format fenced research source excerpts divided evenly across research_budget (1f §7.3)."""
+    """Format fenced research source excerpts sharing research_budget by need (1f §7.3, AR-02)."""
     if not sources or research_budget <= 0:
         return "None provided.", 0, False
 
-    per_source_budget = max(64, research_budget // len(sources))
-    parts: list[str] = []
-    any_truncated = False
+    headers: list[str] = []
+    excerpts: list[str] = []
+    demands: list[int] = []
+    overhead_tokens = 0
     for idx, src in enumerate(sources, start=1):
         header_lines = [f"[Source {idx}]"]
         if src.title and src.title.strip():
@@ -465,9 +510,20 @@ def _format_research_sources_block(
         if src.page_count is not None:
             header_lines.append(f"Pages: {src.page_count}")
         header_text = "\n".join(header_lines)
-        header_tokens = estimate_tokens(header_text)
-        excerpt_budget = max(32, per_source_budget - header_tokens - 16)
-        bounded_excerpt, trunc = truncate_head_tail_to_tokens(src.excerpt.strip(), excerpt_budget)
+        headers.append(header_text)
+        clean_excerpt = src.excerpt.strip()
+        excerpts.append(clean_excerpt)
+        demands.append(estimate_tokens(clean_excerpt))
+        overhead_tokens += estimate_tokens(f"{header_text}\nExcerpt:\n") + 16
+
+    separator_tokens = max(0, len(sources) - 1) * 4
+    available_excerpt_budget = max(0, research_budget - overhead_tokens - separator_tokens)
+    allocations = _allocate_research_excerpt_budgets(demands, available_excerpt_budget)
+
+    parts: list[str] = []
+    any_truncated = False
+    for header_text, clean_excerpt, alloc in zip(headers, excerpts, allocations, strict=True):
+        bounded_excerpt, trunc = truncate_head_tail_to_tokens(clean_excerpt, alloc)
         any_truncated = any_truncated or trunc
         parts.append(f"{header_text}\nExcerpt:\n{bounded_excerpt}")
 

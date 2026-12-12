@@ -1,0 +1,157 @@
+{
+  "item_raw_url": "https://arxiv.org/abs/2612.15599",
+  "item_canonical_url": "https://arxiv.org/abs/2612.15599",
+  "description": "Recorded 30-link set matching a real arXiv abstract page (cs.AI) as harvested by extract_content.",
+  "links": [
+    {
+      "url": "https://doi.org/10.48550/arXiv.2612.15599",
+      "anchor_text": "https://doi.org/10.48550/arXiv.2612.15599",
+      "context_snippet": "Related DOI: https://doi.org/10.48550/arXiv.2612.15599 arXiv-issued DOI via DataCite paper"
+    },
+    {
+      "url": "https://arxiv.org/auth/show-endorsers/2612.15599",
+      "anchor_text": "Which authors of this paper are endorsers?",
+      "context_snippet": "Which authors of this paper are endorsers?"
+    },
+    {
+      "url": "https://arxiv.org/pdf/2612.15599",
+      "anchor_text": "View PDF",
+      "context_snippet": "Access Paper: View PDF"
+    },
+    {
+      "url": "https://arxiv.org/html/2612.15599v1",
+      "anchor_text": "HTML (experimental)",
+      "context_snippet": "Access Paper: HTML (experimental) paper"
+    },
+    {
+      "url": "https://arxiv.org/abs/2612.15599v1",
+      "anchor_text": "[v1]",
+      "context_snippet": "Submission history [v1] Thu, 10 Dec 2026"
+    },
+    {
+      "url": "https://arxiv.org/src/2612.15599",
+      "anchor_text": "TeX Source",
+      "context_snippet": "Download TeX Source"
+    },
+    {
+      "url": "https://arxiv.org/format/2612.15599",
+      "anchor_text": "Other Formats",
+      "context_snippet": "Other Formats"
+    },
+    {
+      "url": "https://arxiv.org/audio/2612.15599",
+      "anchor_text": "Audio",
+      "context_snippet": "Audio reading"
+    },
+    {
+      "url": "https://arxiv.org/list/cs.AI/2026-12",
+      "anchor_text": "2026-12",
+      "context_snippet": "Current browse context: cs.AI 2026-12"
+    },
+    {
+      "url": "https://arxiv.org/list/cs.AI/new",
+      "anchor_text": "new",
+      "context_snippet": "Current browse context: cs.AI new"
+    },
+    {
+      "url": "https://arxiv.org/list/cs.AI/recent",
+      "anchor_text": "recent",
+      "context_snippet": "Current browse context: cs.AI recent"
+    },
+    {
+      "url": "https://arxiv.org/prevnext?id=2612.15599&function=prev&context=cs.AI",
+      "anchor_text": "prev",
+      "context_snippet": "Browse context prev"
+    },
+    {
+      "url": "https://arxiv.org/prevnext?id=2612.15599&function=next&context=cs.AI",
+      "anchor_text": "next",
+      "context_snippet": "Browse context next"
+    },
+    {
+      "url": "https://arxiv.org/show-email/abcdef12/2612.15599",
+      "anchor_text": "view email",
+      "context_snippet": "From: Jane Doe [view email]"
+    },
+    {
+      "url": "https://arxiv.org/tb/2612.15599",
+      "anchor_text": "Trackbacks",
+      "context_snippet": "References & Citations Trackbacks"
+    },
+    {
+      "url": "https://arxiv.org/ct?url=https%3A%2F%2Fexample.org&v=1234",
+      "anchor_text": "Export BibTeX Citation",
+      "context_snippet": "Export BibTeX Citation"
+    },
+    {
+      "url": "https://arxiv.org/help/license",
+      "anchor_text": "view license",
+      "context_snippet": "view license"
+    },
+    {
+      "url": "https://arxiv.org/help/arxiv_identifier",
+      "anchor_text": "arXiv identifier",
+      "context_snippet": "What is an arXiv identifier"
+    },
+    {
+      "url": "https://arxiv.org/help/api/index",
+      "anchor_text": "arXiv API",
+      "context_snippet": "arXiv API documentation"
+    },
+    {
+      "url": "https://arxiv.org/help/endorsement",
+      "anchor_text": "endorsement",
+      "context_snippet": "About endorsement"
+    },
+    {
+      "url": "https://arxiv.org/search/cs?searchtype=author&query=Doe%2C+J",
+      "anchor_text": "Jane Doe",
+      "context_snippet": "Authors: Jane Doe"
+    },
+    {
+      "url": "https://arxiv.org/search/cs?searchtype=author&query=Smith%2C+A",
+      "anchor_text": "Alex Smith",
+      "context_snippet": "Authors: Alex Smith"
+    },
+    {
+      "url": "https://arxiv.org/a/doe_j_1.html",
+      "anchor_text": "Author identifier",
+      "context_snippet": "Author identifier"
+    },
+    {
+      "url": "https://arxiv.org/abs/2612.15599",
+      "anchor_text": "arXiv:2612.15599",
+      "context_snippet": "arXiv:2612.15599 [cs.AI]"
+    },
+    {
+      "url": "https://huggingface.co/docs/hub/spaces",
+      "anchor_text": "Hugging Face Spaces",
+      "context_snippet": "Demos Hugging Face Spaces"
+    },
+    {
+      "url": "https://huggingface.co/huggingface",
+      "anchor_text": "Hugging Face",
+      "context_snippet": "Hugging Face"
+    },
+    {
+      "url": "https://creativecommons.org/licenses/by/4.0/",
+      "anchor_text": "CC BY 4.0",
+      "context_snippet": "License: CC BY 4.0"
+    },
+    {
+      "url": "https://scholar.google.com/scholar_lookup?arxiv_id=2612.15599",
+      "anchor_text": "Google Scholar",
+      "context_snippet": "References & Citations Google Scholar"
+    },
+    {
+      "url": "https://www.semanticscholar.org/search?q=2612.15599",
+      "anchor_text": "Semantic Scholar",
+      "context_snippet": "References & Citations Semantic Scholar"
+    },
+    {
+      "url": "https://ui.adsabs.harvard.edu/abs/arXiv:2612.15599",
+      "anchor_text": "NASA ADS",
+      "context_snippet": "References & Citations NASA ADS"
+    }
+  ]
+}

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -123,6 +125,7 @@ async def _seed_feed_and_item(
     research_policy: dict[str, Any] | None = None,
     extracted_links: list[dict[str, str]] | None = None,
     raw_summary: str | None = "<p>Article summary text.</p>",
+    extracted_text: str | None = None,
     item_state: str = "unread",
     feed_status: str = "active",
 ) -> tuple[uuid.UUID, uuid.UUID]:
@@ -149,7 +152,11 @@ async def _seed_feed_and_item(
             title="Primary Source Test Item",
             fetched_at=now,
             raw_summary=raw_summary,
-            extracted_text="Substantive article body discussing the paper release. " * 10,
+            extracted_text=(
+                extracted_text
+                if extracted_text is not None
+                else "Substantive article body discussing the paper release. " * 10
+            ),
             extracted_links=extracted_links or [],
             extraction_status="ok",
             state=item_state,
@@ -1398,3 +1405,666 @@ async def test_z03_f1_hop2_slot_count_excludes_policy_blocked_pdf(
     assert hop2_rows[0].fetch_status == "ok"
     assert hop2_rows[0].source_type == "arxiv"
     assert "2510.88888" in hop2_rows[0].source_url
+
+
+# ---------------------------------------------------------------------------
+# AR-01 / AR-02 / AR-03: arXiv PDF selection, post-fetch self-dup, Dig Deeper cleanup
+# ---------------------------------------------------------------------------
+
+_ARXIV_FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "research" / "arxiv_abs_links.json"
+)
+
+
+async def test_ar01_arxiv_item_with_30_abstract_links_fetches_ok_pdf_source(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """AR-01: arXiv item with real 30-link abstract page ends with an ok PDF source."""
+    fixture = json.loads(_ARXIV_FIXTURE_PATH.read_text(encoding="utf-8"))
+    pdf_bytes = _make_sample_pdf(
+        "Integrative experiment design achieves state-of-the-art sample efficiency "
+        "in NeurIPS 2026. " * 8,
+        title="Integrative Experiment Design",
+    )
+    requested_urls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == "https://arxiv.org/pdf/2612.15599.pdf":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/pdf"},
+                stream=_BytesStream(pdf_bytes),
+            )
+        if "huggingface.co" in url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>HF Spaces</title></head><body><main><article>"
+                    b"<p>Documentation for Hugging Face Spaces hosting interactive ML demos "
+                    b"with hardware accelerators and custom Docker containers.</p>"
+                    b"</article></main></body></html>"
+                ),
+            )
+        raise AssertionError(f"Unexpected fetch URL (should never fetch endorsers/DOI): {url}")
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_sources_per_item = 2
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        fid, iid = await _seed_feed_and_item(
+            s,
+            feed_url="https://rss.arxiv.org/rss/cs.AI",
+            item_url=fixture["item_raw_url"],
+            guid="ar01-2612-15599",
+            research_policy={"enabled": True, "fetch_pdfs": True, "guidance": "", "max_hops": 1},
+            extracted_links=fixture["links"],
+        )
+        await enqueue_or_merge_research_job(
+            s, item_id=iid, feed_id=fid, trigger_reason="feed_policy"
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        job = await claim_next_job(s, worker_id="w-ar01", job_types=("mini_research",))
+        await s.commit()
+    assert job is not None
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0, per_host_min_intervals={"arxiv.org": 0.0})
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=job,
+            worker_id="w-ar01",
+            claimed_attempt=job.attempts,
+            queue_wait_ms=0,
+        )
+
+    assert out.metric_status == "ok"
+    assert out.sources_ok >= 1
+    assert "https://arxiv.org/pdf/2612.15599.pdf" in requested_urls
+    assert not any("show-endorsers" in u or "doi.org" in u or "v1.pdf" in u for u in requested_urls)
+
+    async with session_factory() as s:
+        rows = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid)))
+            .scalars()
+            .all()
+        )
+    pdf_rows = [r for r in rows if r.canonical_source_url == "https://arxiv.org/pdf/2612.15599.pdf"]
+    assert len(pdf_rows) == 1
+    assert pdf_rows[0].fetch_status == "ok"
+    assert pdf_rows[0].source_type == "arxiv"
+    assert pdf_rows[0].extracted_excerpt is not None
+    assert "Integrative experiment design" in pdf_rows[0].extracted_excerpt
+
+
+async def test_ar02_doi_redirect_to_item_url_skipped_and_next_candidate_fetched(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """AR-02: Publisher DOI redirecting to item's own URL is skipped_guardrail and frees slot."""
+    item_url = "https://journal.example.org/articles/quantum-42"
+    repo_url = "https://github.com/lab/quantum-42-code"
+    requested_urls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == "https://doi.org/10.1145/quantum-42":
+            return httpx.Response(302, headers={"Location": item_url})
+        if url == item_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>Quantum 42</title></head><body><main><article>"
+                    b"<p>Original article text already fetched by extract_content.</p>"
+                    b"</article></main></body></html>"
+                ),
+            )
+        if url == repo_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>quantum-42-code</title></head><body><main><article>"
+                    b"<p>Official reference implementation and benchmark harness demonstrating "
+                    b"4.2x lower error rate across 1,000 simulated logical qubits.</p>"
+                    b"</article></main></body></html>"
+                ),
+            )
+        raise AssertionError(f"Unexpected fetch URL: {url}")
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_sources_per_item = 1
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        fid, iid = await _seed_feed_and_item(
+            s,
+            feed_url="https://journal.example.org/rss",
+            item_url=item_url,
+            guid="ar02-doi-redirect",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_links=[
+                {
+                    "url": "https://doi.org/10.1145/quantum-42",
+                    "anchor_text": "paper DOI",
+                    "context_snippet": "Cite this paper",
+                },
+                {
+                    "url": repo_url,
+                    "anchor_text": "source code repository",
+                    "context_snippet": "Official benchmark implementation",
+                },
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s, item_id=iid, feed_id=fid, trigger_reason="feed_policy"
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        job = await claim_next_job(s, worker_id="w-ar02-redir", job_types=("mini_research",))
+        await s.commit()
+    assert job is not None
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0)
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=job,
+            worker_id="w-ar02-redir",
+            claimed_attempt=job.attempts,
+            queue_wait_ms=0,
+        )
+
+    assert out.metric_status == "ok"
+    assert out.sources_ok == 1
+    assert out.sources_skipped == 1
+    assert repo_url in requested_urls
+
+    async with session_factory() as s:
+        rows = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid)))
+            .scalars()
+            .all()
+        )
+    by_url = {r.canonical_source_url: r for r in rows}
+    assert by_url["https://doi.org/10.1145/quantum-42"].fetch_status == "skipped_guardrail"
+    assert by_url["https://doi.org/10.1145/quantum-42"].extracted_excerpt is None
+    doi_err = by_url["https://doi.org/10.1145/quantum-42"].error_message or ""
+    assert "Duplicate of item page" in doi_err
+    assert by_url[repo_url].fetch_status == "ok"
+    assert by_url[repo_url].extracted_excerpt is not None
+    assert "4.2x lower error rate" in by_url[repo_url].extracted_excerpt
+
+    # Also verify arXiv versioned abstract redirect (e.g. publisher DOI -> arxiv.org/abs/<id>v1)
+    # is caught as a self-duplicate on an unversioned arXiv item, and resolved URL deduplicates
+    # against a subsequent direct link to the same destination.
+    arxiv_item_url = "https://arxiv.org/abs/2612.77777"
+    pub_doi_to_arxiv = "https://doi.org/10.1145/redirects-to-arxiv-v1"
+    other_doi = "https://doi.org/10.1145/other-paper"
+    other_target = "https://github.com/org/other-paper-code"
+
+    async def arxiv_redir_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == pub_doi_to_arxiv:
+            return httpx.Response(302, headers={"Location": "https://arxiv.org/abs/2612.77777v1"})
+        if url == "https://arxiv.org/abs/2612.77777v1":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(b"<html><body><p>Versioned abstract.</p></body></html>"),
+            )
+        if url == other_doi:
+            return httpx.Response(302, headers={"Location": other_target})
+        if url == other_target:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>Other Repo</title></head><body><main><article>"
+                    b"<p>Independent companion repository with full reproduction benchmarks "
+                    b"and dataset preprocessing scripts.</p></article></main></body></html>"
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_sources_per_item = 2
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        fid2, iid2 = await _seed_feed_and_item(
+            s,
+            feed_url="https://rss.arxiv.org/rss/cs.AI#redir",
+            item_url=arxiv_item_url,
+            guid="ar02-arxiv-v1-redir",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_links=[
+                {"url": pub_doi_to_arxiv, "anchor_text": "paper DOI"},
+                {"url": other_doi, "anchor_text": "companion paper DOI"},
+                {"url": other_target, "anchor_text": "source code repository"},
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s, item_id=iid2, feed_id=fid2, trigger_reason="feed_policy"
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        job2 = await claim_next_job(s, worker_id="w-ar02-v1", job_types=("mini_research",))
+        await s.commit()
+    assert job2 is not None
+
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(arxiv_redir_handler)) as hc2:
+        out2 = await run_mini_research(
+            session_factory,
+            hc2,
+            limiter,
+            job=job2,
+            worker_id="w-ar02-v1",
+            claimed_attempt=job2.attempts,
+            queue_wait_ms=0,
+        )
+
+    assert out2.metric_status == "ok"
+    assert out2.sources_ok == 1
+    assert out2.sources_skipped == 1
+    async with session_factory() as s:
+        rows2 = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid2)))
+            .scalars()
+            .all()
+        )
+    by_url2 = {r.canonical_source_url: r for r in rows2}
+    assert by_url2[pub_doi_to_arxiv].fetch_status == "skipped_guardrail"
+    assert by_url2[other_doi].fetch_status == "ok"
+    assert other_target not in by_url2  # already visited via other_doi's final_url
+
+
+async def test_ar02_same_body_hash_mirror_and_cache_hit_skipped_and_next_fetched(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """AR-02: Different URL with identical normalized body (live HTML & cache hit) frees slot."""
+    shared_body = (
+        "We analyze hierarchical cache-oblivious B-trees on NVMe arrays and demonstrate "
+        "predictable p99 tail latencies under mixed read-write workloads across 64 cores."
+    )
+    mirror_url = "https://doi.org/10.1145/mirror-copy"
+    plain_mirror_url = "https://doi.org/10.1145/plain-copy"
+    cached_mirror_url = "https://doi.org/10.1145/cached-copy"
+    real_repo_url = "https://github.com/sys/nvme-btree"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == mirror_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    f"<html><head><title>Mirror</title></head><body><main><article>"
+                    f"<p>{shared_body}</p></article></main></body></html>".encode()
+                ),
+            )
+        if url == plain_mirror_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+                stream=_BytesStream(f"   {shared_body}\n\n".encode()),
+            )
+        if url == real_repo_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>nvme-btree</title></head><body><main><article>"
+                    b"<p>Rust source code and io_uring benchmark suite showing 1.8M IOPS "
+                    b"sustained throughput on PCIe Gen5 SSDs.</p></article></main></body></html>"
+                ),
+            )
+        raise AssertionError(f"Unexpected fetch URL: {url}")
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_sources_per_item = 1
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        # Seed another item that cached `cached_mirror_url` with identical body text
+        _fid0, iid0 = await _seed_feed_and_item(
+            s,
+            feed_url="https://other.example.org/rss",
+            item_url="https://other.example.org/post-0",
+            guid="ar02-cache-donor",
+            extracted_text="Completely different donor article body.",
+        )
+        now = datetime.now(UTC)
+        with bypass_sync_guard():
+            s.add(
+                ResearchSource(
+                    id=uuid.uuid4(),
+                    item_id=iid0,
+                    entry_id=None,
+                    source_url=cached_mirror_url,
+                    canonical_source_url=cached_mirror_url,
+                    source_type="html",
+                    title="Cached Mirror",
+                    trigger_reason="feed_policy",
+                    fetch_status="ok",
+                    hop_depth=1,
+                    extracted_excerpt=shared_body,
+                    content_fetched_at=now,
+                    fetched_at=now,
+                )
+            )
+            await s.commit()
+
+        fid, iid = await _seed_feed_and_item(
+            s,
+            feed_url="https://sys.example.org/rss",
+            item_url="https://sys.example.org/nvme-paper",
+            guid="ar02-body-hash",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_text=shared_body,
+            extracted_links=[
+                {"url": cached_mirror_url, "anchor_text": "paper DOI cached"},
+                {"url": mirror_url, "anchor_text": "paper DOI html"},
+                {"url": plain_mirror_url, "anchor_text": "paper technical report"},
+                {"url": real_repo_url, "anchor_text": "source code repository"},
+            ],
+        )
+        await enqueue_or_merge_research_job(
+            s, item_id=iid, feed_id=fid, trigger_reason="feed_policy"
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        job = await claim_next_job(s, worker_id="w-ar02-hash", job_types=("mini_research",))
+        await s.commit()
+    assert job is not None
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0)
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        out = await run_mini_research(
+            session_factory,
+            http_client,
+            limiter,
+            job=job,
+            worker_id="w-ar02-hash",
+            claimed_attempt=job.attempts,
+            queue_wait_ms=0,
+        )
+
+    assert out.metric_status == "ok"
+    assert out.sources_ok == 1
+    assert out.sources_skipped == 3
+
+    async with session_factory() as s:
+        rows = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid)))
+            .scalars()
+            .all()
+        )
+    by_url = {r.canonical_source_url: r for r in rows}
+    for dup_url in (cached_mirror_url, mirror_url, plain_mirror_url):
+        assert by_url[dup_url].fetch_status == "skipped_guardrail"
+        assert by_url[dup_url].extracted_excerpt is None
+        assert "Duplicate of item content" in (by_url[dup_url].error_message or "")
+    assert by_url[real_repo_url].fetch_status == "ok"
+
+
+async def test_ar02_dig_deeper_replaces_stale_doi_endorsers_and_downgrades_old_dup(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """AR-02 owner note: Dig Deeper removes stale DOI/endorsers rows & downgrades old ok dup."""
+    fixture = json.loads(_ARXIV_FIXTURE_PATH.read_text(encoding="utf-8"))
+    pdf_bytes = _make_sample_pdf(
+        "Complete empirical findings from the full NeurIPS 2026 arXiv PDF paper. " * 8,
+        title="Full NeurIPS Paper",
+    )
+
+    pub_item_url = "https://pub.example.org/papers/999"
+    pub_doi_url = "https://doi.org/10.1145/pub-999"
+    pub_repo_url = "https://github.com/pub/code-999"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://arxiv.org/pdf/2612.15599.pdf":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/pdf"},
+                stream=_BytesStream(pdf_bytes),
+            )
+        if "huggingface.co" in url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>HF</title></head><body><main><article>"
+                    b"<p>Hugging Face documentation page for Spaces demos.</p>"
+                    b"</article></main></body></html>"
+                ),
+            )
+        if url == pub_doi_url:
+            return httpx.Response(302, headers={"Location": pub_item_url})
+        if url == pub_item_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>Pub 999</title></head><body><main><article>"
+                    b"<p>Publisher page itself.</p></article></main></body></html>"
+                ),
+            )
+        if url == pub_repo_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                stream=_BytesStream(
+                    b"<html><head><title>code-999</title></head><body><main><article>"
+                    b"<p>Repository with reproducible training scripts and evaluation logs.</p>"
+                    b"</article></main></body></html>"
+                ),
+            )
+        raise AssertionError(f"Unexpected fetch URL: {url}")
+
+    async def public_dns(_host: str, _port: int) -> list[ipaddress.IPv4Address]:
+        return [ipaddress.IPv4Address("93.184.216.34")]
+
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        settings_row = await s.get(AppSettings, 1)
+        assert settings_row is not None
+        settings_row.research_max_sources_per_item = 2
+        await sync_log.record(
+            s,
+            [
+                SyncEvent(
+                    "app_settings", uuid.UUID("00000000-0000-0000-0000-000000000001"), "upsert"
+                )
+            ],
+        )
+        # 1. Existing arXiv item with stale v1.0.3 DOI (ok) + endorsers (skipped_guardrail) rows
+        fid1, iid1 = await _seed_feed_and_item(
+            s,
+            feed_url="https://rss.arxiv.org/rss/cs.AI#cleanup",
+            item_url=fixture["item_raw_url"],
+            guid="ar02-cleanup-arxiv",
+            research_policy={"enabled": True, "fetch_pdfs": True, "guidance": "", "max_hops": 1},
+            extracted_links=fixture["links"],
+        )
+        # 2. Existing publisher item with stale ok publisher DOI that redirects to itself
+        fid2, iid2 = await _seed_feed_and_item(
+            s,
+            feed_url="https://pub.example.org/rss",
+            item_url=pub_item_url,
+            guid="ar02-cleanup-pub",
+            research_policy={"enabled": True, "fetch_pdfs": False, "guidance": "", "max_hops": 1},
+            extracted_links=[
+                {"url": pub_doi_url, "anchor_text": "paper DOI"},
+                {"url": pub_repo_url, "anchor_text": "source code repository"},
+            ],
+        )
+        with bypass_sync_guard():
+            s.add_all(
+                [
+                    ResearchSource(
+                        id=uuid.uuid4(),
+                        item_id=iid1,
+                        entry_id=None,
+                        source_url="https://doi.org/10.48550/arXiv.2612.15599",
+                        canonical_source_url="https://doi.org/10.48550/arXiv.2612.15599",
+                        source_type="html",
+                        title="Stale DOI Abstract",
+                        trigger_reason="feed_policy",
+                        fetch_status="ok",
+                        hop_depth=1,
+                        extracted_excerpt="Old duplicated abstract excerpt.",
+                        content_fetched_at=now,
+                        fetched_at=now,
+                    ),
+                    ResearchSource(
+                        id=uuid.uuid4(),
+                        item_id=iid1,
+                        entry_id=None,
+                        source_url="https://arxiv.org/auth/show-endorsers/2612.15599",
+                        canonical_source_url="https://arxiv.org/auth/show-endorsers/2612.15599",
+                        source_type="arxiv",
+                        title="Which authors of this paper are endorsers?",
+                        trigger_reason="feed_policy",
+                        fetch_status="skipped_guardrail",
+                        hop_depth=1,
+                        error_message="Access restricted (HTTP 401)",
+                        fetched_at=now,
+                    ),
+                    ResearchSource(
+                        id=uuid.uuid4(),
+                        item_id=iid2,
+                        entry_id=None,
+                        source_url=pub_doi_url,
+                        canonical_source_url=pub_doi_url,
+                        source_type="html",
+                        title="Stale Self-Redirecting Publisher DOI",
+                        trigger_reason="feed_policy",
+                        fetch_status="ok",
+                        hop_depth=1,
+                        extracted_excerpt="Old self-redirect abstract.",
+                        content_fetched_at=now,
+                        fetched_at=now,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        await enqueue_or_merge_research_job(
+            s,
+            item_id=iid1,
+            feed_id=fid1,
+            trigger_reason="user_request",
+            force_refetch=True,
+            include_pdfs_override=True,
+            priority=10,
+        )
+        await enqueue_or_merge_research_job(
+            s,
+            item_id=iid2,
+            feed_id=fid2,
+            trigger_reason="user_request",
+            force_refetch=True,
+            include_pdfs_override=False,
+            priority=10,
+        )
+        await s.commit()
+
+    policy = SSRFPolicy(resolver=public_dns)
+    limiter = DomainRateLimiter(min_interval_seconds=0.0, per_host_min_intervals={"arxiv.org": 0.0})
+    async with SafeHttpClient(policy, transport=httpx.MockTransport(handler)) as http_client:
+        for worker_tag in ("w-ar02-clean1", "w-ar02-clean2"):
+            async with session_factory() as s:
+                job = await claim_next_job(s, worker_id=worker_tag, job_types=("mini_research",))
+                await s.commit()
+            assert job is not None
+            await run_mini_research(
+                session_factory,
+                http_client,
+                limiter,
+                job=job,
+                worker_id=worker_tag,
+                claimed_attempt=job.attempts,
+                queue_wait_ms=0,
+            )
+
+    async with session_factory() as s:
+        rows1 = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid1)))
+            .scalars()
+            .all()
+        )
+        rows2 = (
+            (await s.execute(sa.select(ResearchSource).where(ResearchSource.item_id == iid2)))
+            .scalars()
+            .all()
+        )
+
+    urls1 = {r.canonical_source_url for r in rows1}
+    assert "https://arxiv.org/pdf/2612.15599.pdf" in urls1
+    assert "https://doi.org/10.48550/arXiv.2612.15599" not in urls1
+    assert "https://arxiv.org/auth/show-endorsers/2612.15599" not in urls1
+    assert all(
+        r.fetch_status == "ok"
+        for r in rows1
+        if r.canonical_source_url == "https://arxiv.org/pdf/2612.15599.pdf"
+    )
+
+    by_url2 = {r.canonical_source_url: r for r in rows2}
+    assert by_url2[pub_doi_url].fetch_status == "skipped_guardrail"
+    assert by_url2[pub_doi_url].extracted_excerpt is None
+    assert by_url2[pub_repo_url].fetch_status == "ok"

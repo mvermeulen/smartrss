@@ -4,6 +4,20 @@ Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR`
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
+## Unreleased
+
+### Fixed
+
+- Mini-research for arXiv feed items (and other paper hosts) now reliably selects and fetches the paper PDF instead of wasting source slots on login-only `/auth/show-endorsers/` pages or the paper's self-referential DOI abstract. Report: [`AR-01`–`AR-03`](docs/reviews/2026-12-11-v1.0.3-arxiv-research-link-selection.md):
+  - Restricted Tier-A paper scoring to recognized paper URL patterns on `arxiv.org`, `openreview.net`, `aclanthology.org`, `biorxiv.org`, `medrxiv.org`, `papers.ssrn.com`, and `doi.org`, dropping non-paper navigation pages on those hosts.
+  - Ranked an item's own paper PDF (hop 0) first ahead of outbound links when PDFs are allowed, and broke equal-score ties in favor of PDF targets before URL order.
+  - Rewrote arXiv-issued DOIs (`doi.org/10.48550/arXiv.<id>`) to the canonical arXiv paper URL, added post-fetch self-duplicate detection (final URL and normalized body hash) recorded as `skipped_guardrail` without consuming a source slot, and pruned obsolete `research_sources` rows on forced re-fetches ("Dig Deeper") once a new `ok` source succeeds.
+  - Deduplicated versioned and unversioned links to the same arXiv paper ID (keeping the item's own version or unversioned URL).
+
+### Changed
+
+- Research token budgets in enrichment prompts (`_format_research_sources_block`) are now shared by need (water-filling) rather than split evenly, so unused tokens from short sources are redistributed to longer sources such as PDFs while staying within `research_budget` (`AR-02`).
+
 ## 1.0.3 — 2026-12-08
 
 Fix release for 1.0: deploy and client-install scripts. No database migration, no configuration change, and no change to the application itself apart from the version number.
