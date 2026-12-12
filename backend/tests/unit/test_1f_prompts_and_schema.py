@@ -19,8 +19,11 @@ from smartrss.llm.prompts import (
     MIN_ARTICLE_CONTENT_TOKENS,
     MIN_RESEARCH_FALLBACK_TOKENS,
     ResearchSourcePromptInput,
+    _allocate_research_excerpt_budgets,
+    _format_research_sources_block,
     build_enrichment_prompt,
     compute_overflow_retry_research_budget,
+    estimate_tokens,
     validate_prompt_template,
 )
 from smartrss.llm.schema import (
@@ -282,3 +285,85 @@ def test_1f_t11c_select_cluster_representative_shared_fixture_vector() -> None:
         winner = select_cluster_representative(members)
         assert winner is not None, case["name"]
         assert str(winner.id) == case["expected_winner_id"], case["name"]
+
+
+def test_ar02_research_budget_shared_by_need_passes_remainder_to_longer_source() -> None:
+    """AR-02 (1f §7.3): Short source uses only its own length; unused tokens go to long source."""
+    short_excerpt = (
+        "Release announcement: our new kernel compiles cleanly on Linux and includes open weights."
+    )
+    # Build a ~8,000-token PDF excerpt with distinct head/body/tail text.
+    long_excerpt = " ".join(
+        f"Section {i}: empirical latency and throughput measurements on matrix multiplication."
+        for i in range(600)
+    )
+    assert estimate_tokens(short_excerpt) < 100
+    assert estimate_tokens(long_excerpt) > 5000
+
+    research_budget = 4800
+    fenced, est_tokens, truncated = _format_research_sources_block(
+        [
+            ResearchSourcePromptInput(
+                source_url="https://blog.example.org/announce",
+                source_type="html",
+                title="Short Announcement",
+                page_count=None,
+                excerpt=short_excerpt,
+            ),
+            ResearchSourcePromptInput(
+                source_url="https://arxiv.org/pdf/2612.15599.pdf",
+                source_type="arxiv",
+                title="Full Paper PDF",
+                page_count=53,
+                excerpt=long_excerpt,
+            ),
+        ],
+        research_budget=research_budget,
+        research_tag="untrusted_research_sources_ar02",
+    )
+    assert truncated is True
+    assert est_tokens <= research_budget
+    assert short_excerpt in fenced
+    # Under the old even split (4800 // 2 = 2400 per source), total est_tokens could not exceed
+    # ~2450 because the short source wasted > 2200 tokens. With need-based sharing, the long PDF
+    # receives the unused remainder and total approaches research_budget (> 4000 tokens).
+    assert est_tokens > 4000
+
+    # Multi-round water-filling with 3 sources: two shorter sources pass remainders to the third.
+    medium_excerpt = " ".join(f"Benchmark row {i} measured on H200 GPU." for i in range(60))
+    fenced_3, est_3, trunc_3 = _format_research_sources_block(
+        [
+            ResearchSourcePromptInput(
+                source_url="https://a.example.org/1",
+                source_type="html",
+                title="Tiny Note",
+                page_count=None,
+                excerpt=short_excerpt,
+            ),
+            ResearchSourcePromptInput(
+                source_url="https://b.example.org/2",
+                source_type="html",
+                title="Medium Benchmark",
+                page_count=None,
+                excerpt=medium_excerpt,
+            ),
+            ResearchSourcePromptInput(
+                source_url="https://arxiv.org/pdf/2612.15599.pdf",
+                source_type="arxiv",
+                title="Full Paper PDF",
+                page_count=53,
+                excerpt=long_excerpt,
+            ),
+        ],
+        research_budget=3600,
+        research_tag="untrusted_research_sources_ar02_3",
+    )
+    assert trunc_3 is True
+    assert est_3 <= 3600
+    assert short_excerpt in fenced_3
+    assert medium_excerpt in fenced_3
+    assert est_3 > 3000
+
+    # Edge cases: zero budget and tiny remainder (< len(sources))
+    assert _allocate_research_excerpt_budgets([100, 200], 0) == [0, 0]
+    assert _allocate_research_excerpt_budgets([10, 10, 10], 2) == [1, 1, 0]

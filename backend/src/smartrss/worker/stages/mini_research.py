@@ -37,6 +37,7 @@ from smartrss.domain.research import (
     ExtractedLink,
     ResearchCandidate,
     TriggerReason,
+    classify_arxiv_url_variant,
     compute_per_item_deadline_seconds,
     compute_research_sources_fingerprint,
     compute_source_wall_timeout_seconds,
@@ -44,10 +45,12 @@ from smartrss.domain.research import (
     discover_entry_candidates,
     discover_hop2_candidate,
     effective_max_hops_for,
+    extract_arxiv_paper_id,
     extract_links_from_summary_html,
     sanitize_research_error,
     should_auto_research_async,
 )
+from smartrss.domain.url_canon import canonicalize_url, compute_body_hash
 from smartrss.extract.client import extract_html_isolated, extract_pdf_isolated
 from smartrss.jobs.queue import (
     DEFAULT_ENRICH_MAX_ATTEMPTS,
@@ -78,6 +81,7 @@ RESEARCH_TRANSIENT_MAX_ATTEMPTS = 2
 MAX_HTML_EXCERPT_CHARS = 32_000
 MAX_SOURCE_TITLE_CHARS = 500
 MIN_HOP2_REMAINING_SECONDS = 5.0
+MAX_SELF_DUPLICATE_FALLBACKS = 4
 
 ALLOWED_RESEARCH_MEDIA_TYPES: frozenset[str] = frozenset(
     {
@@ -137,6 +141,8 @@ class _FetchedSourceOutcome:
     error_message: str | None = None
     preserved_content_fetched_at: datetime | None = None
     is_transient_failure: bool = False
+    is_self_duplicate: bool = False
+    resolved_canonical_url: str | None = None
     harvested_links: tuple[dict[str, str], ...] = ()
 
 
@@ -482,6 +488,30 @@ async def _rebuild_item_and_peer_fts(
         )
 
 
+def _safe_canonicalize(url: str) -> str:
+    try:
+        return canonicalize_url(url)
+    except Exception:
+        return url
+
+
+def _is_self_duplicate_url(
+    final_url: str,
+    *,
+    item_self_urls: frozenset[str],
+    item_arxiv_id: str | None,
+) -> tuple[bool, str]:
+    final_canon = _safe_canonicalize(final_url)
+    if final_canon in item_self_urls:
+        return True, final_canon
+    # AR-03-F2: arXiv-ID self-duplicate rule applies strictly to /abs/ (never /html/ full text).
+    if item_arxiv_id is not None and classify_arxiv_url_variant(final_url) == "abs":
+        final_arxiv = extract_arxiv_paper_id(final_url)
+        if final_arxiv is not None and final_arxiv[0] == item_arxiv_id:
+            return True, final_canon
+    return False, final_canon
+
+
 async def _fetch_single_candidate(
     *,
     cand: ResearchCandidate,
@@ -498,6 +528,9 @@ async def _fetch_single_candidate(
     force_refetch: bool,
     http_client: SafeHttpClient,
     rate_limiter: DomainRateLimiter,
+    item_self_urls: frozenset[str] = frozenset(),
+    item_arxiv_id: str | None = None,
+    item_body_hash: str | None = None,
 ) -> _FetchedSourceOutcome:
     # 1. Policy block for PDF targets when fetch_pdfs is disabled
     if cand.is_pdf_target and not effective_fetch_pdfs:
@@ -515,8 +548,24 @@ async def _fetch_single_candidate(
             ),
         )
 
-    # 2. Non-self-renewing 7-day cross-item cache hit (Q-3, F-10)
+    # 2. Non-self-renewing 7-day cross-item cache hit (Q-3, F-10, AR-02 self-dup check)
     if cached is not None and not force_refetch:
+        if (
+            item_body_hash is not None
+            and cached.extracted_excerpt
+            and compute_body_hash(cached.extracted_excerpt) == item_body_hash
+        ):
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cached.source_type,
+                title=cached.title or (cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None),
+                trigger_reason=trigger_reason,
+                fetch_status="skipped_guardrail",
+                hop_depth=cand.hop_depth,
+                error_message="Duplicate of item content",
+                is_self_duplicate=True,
+            )
         return _FetchedSourceOutcome(
             source_url=cand.source_url,
             canonical_source_url=cand.canonical_source_url,
@@ -668,6 +717,27 @@ async def _fetch_single_candidate(
     )
     remaining_parse_timeout = max(2.0, source_wall_budget_s - elapsed_fetch)
 
+    # 3b. AR-02: Post-fetch final-URL self-duplicate check (covers publisher DOIs & redirects)
+    is_dup_url, final_canon = _is_self_duplicate_url(
+        fetch_result.final_url,
+        item_self_urls=item_self_urls,
+        item_arxiv_id=item_arxiv_id,
+    )
+    if media_type not in PDF_MEDIA_TYPES and is_dup_url:
+        return _FetchedSourceOutcome(
+            source_url=cand.source_url,
+            canonical_source_url=cand.canonical_source_url,
+            source_type=cand.source_type,
+            title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+            trigger_reason=trigger_reason,
+            fetch_status="skipped_guardrail",
+            hop_depth=cand.hop_depth,
+            content_bytes=content_bytes,
+            error_message="Duplicate of item page (resolved to item URL)",
+            is_self_duplicate=True,
+            resolved_canonical_url=final_canon,
+        )
+
     # 4. PDF extraction in isolated subprocess (S1, S5, F-01)
     if media_type in PDF_MEDIA_TYPES:
         if not effective_fetch_pdfs:
@@ -705,6 +775,7 @@ async def _fetch_single_candidate(
                 truncated=pdf_res.truncated,
                 page_count=pdf_res.page_count,
                 content_bytes=content_bytes,
+                resolved_canonical_url=final_canon,
             )
         return _FetchedSourceOutcome(
             source_url=cand.source_url,
@@ -720,6 +791,7 @@ async def _fetch_single_candidate(
             content_bytes=content_bytes,
             truncated=pdf_res.truncated,
             error_message=sanitize_research_error(pdf_res.error or "PDF extraction failed"),
+            resolved_canonical_url=final_canon,
         )
 
     # 5. Plain text
@@ -741,6 +813,21 @@ async def _fetch_single_candidate(
                 hop_depth=cand.hop_depth,
                 content_bytes=content_bytes,
                 error_message="Empty text/plain response",
+                resolved_canonical_url=final_canon,
+            )
+        if item_body_hash is not None and compute_body_hash(excerpt) == item_body_hash:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=cand.anchor_text[:MAX_SOURCE_TITLE_CHARS] or None,
+                trigger_reason=trigger_reason,
+                fetch_status="skipped_guardrail",
+                hop_depth=cand.hop_depth,
+                content_bytes=content_bytes,
+                error_message="Duplicate of item content",
+                is_self_duplicate=True,
+                resolved_canonical_url=final_canon,
             )
         return _FetchedSourceOutcome(
             source_url=cand.source_url,
@@ -753,6 +840,7 @@ async def _fetch_single_candidate(
             extracted_excerpt=excerpt,
             truncated=truncated,
             content_bytes=content_bytes,
+            resolved_canonical_url=final_canon,
         )
 
     # 6. HTML extraction in isolated subprocess (E1: Content-Location + charset forwarded)
@@ -770,6 +858,20 @@ async def _fetch_single_candidate(
     del body_bytes
     if html_res.ok and html_res.text:
         excerpt, truncated = _clean_plain_excerpt(html_res.text)
+        if item_body_hash is not None and compute_body_hash(excerpt) == item_body_hash:
+            return _FetchedSourceOutcome(
+                source_url=cand.source_url,
+                canonical_source_url=cand.canonical_source_url,
+                source_type=cand.source_type,
+                title=(html_res.title or cand.anchor_text or None),
+                trigger_reason=trigger_reason,
+                fetch_status="skipped_guardrail",
+                hop_depth=cand.hop_depth,
+                content_bytes=content_bytes,
+                error_message="Duplicate of item content",
+                is_self_duplicate=True,
+                resolved_canonical_url=final_canon,
+            )
         return _FetchedSourceOutcome(
             source_url=cand.source_url,
             canonical_source_url=cand.canonical_source_url,
@@ -781,6 +883,7 @@ async def _fetch_single_candidate(
             extracted_excerpt=excerpt,
             truncated=truncated,
             content_bytes=content_bytes,
+            resolved_canonical_url=final_canon,
             harvested_links=html_res.links,
         )
     return _FetchedSourceOutcome(
@@ -793,6 +896,7 @@ async def _fetch_single_candidate(
         hop_depth=cand.hop_depth,
         content_bytes=content_bytes,
         error_message=sanitize_research_error(html_res.error or "No main HTML content extracted"),
+        resolved_canonical_url=final_canon,
     )
 
 
@@ -990,6 +1094,22 @@ async def run_mini_research(
         item_raw_summary = item_row.raw_summary
         feed_id = feed_row.id
 
+        # AR-02 / AR-03-F2: Snapshot item identity & normalized body hash for post-fetch self-dup.
+        # Only set item_arxiv_id when the item itself is an arXiv /abs/ page.
+        item_self_urls = frozenset({item_canonical_url, _safe_canonicalize(item_raw_url)})
+        item_arxiv_info = extract_arxiv_paper_id(item_raw_url) or extract_arxiv_paper_id(
+            item_canonical_url
+        )
+        item_arxiv_id = (
+            item_arxiv_info[0]
+            if (item_arxiv_info is not None and classify_arxiv_url_variant(item_raw_url) == "abs")
+            else None
+        )
+        item_body_hash: str | None = None
+        if item_row.extraction_status == "ok" and item_row.extracted_text:
+            cleaned_item_text, _ = _clean_plain_excerpt(item_row.extracted_text)
+            item_body_hash = compute_body_hash(cleaned_item_text)
+
         # Check existing fresh ok rows scoped strictly to item-level or this entry_id (HD-01)
         cache_cutoff = sa.func.now() - sa.func.make_interval(0, 0, 0, RESEARCH_CACHE_DAYS)
         existing_fresh_urls: set[str] = set()
@@ -1039,6 +1159,7 @@ async def run_mini_research(
                 ]
             )
 
+        candidate_pool_limit = max_sources + MAX_SELF_DUPLICATE_FALLBACKS
         summary_links: list[ExtractedLink] = []
         if entry_id is not None:
             candidates = discover_entry_candidates(
@@ -1046,7 +1167,7 @@ async def run_mini_research(
                 item_canonical_url=item_canonical_url,
                 feed_research_policy=rp,
                 effective_fetch_pdfs=effective_fetch_pdfs,
-                max_sources=max_sources,
+                max_sources=candidate_pool_limit,
             )
         else:
             # Parse raw_summary links off the event loop (L3, F-12)
@@ -1061,7 +1182,7 @@ async def run_mini_research(
                 feed_research_policy=rp,
                 effective_fetch_pdfs=effective_fetch_pdfs,
                 effective_max_hops=effective_max_hops,
-                max_sources=max_sources,
+                max_sources=candidate_pool_limit,
                 trigger_reason=trigger_reason,
             )
 
@@ -1162,7 +1283,7 @@ async def run_mini_research(
                                 feed_research_policy=rp,
                                 effective_fetch_pdfs=effective_fetch_pdfs,
                                 effective_max_hops=effective_max_hops,
-                                max_sources=max_sources,
+                                max_sources=candidate_pool_limit,
                                 trigger_reason=trigger_reason,
                             )
                 except (SafeHttpError, TimeoutError, httpx.HTTPError, OSError):
@@ -1170,20 +1291,22 @@ async def run_mini_research(
 
     outcomes: list[_FetchedSourceOutcome] = []
     cache_hits = 0
-    fetched_outcomes_count = 0
+    consumed_slots = len(existing_fresh_urls)
     visited_urls: set[str] = {item_canonical_url, *existing_fresh_urls}
 
     for cand in candidates:
         if cand.canonical_source_url in existing_fresh_urls:
             continue
+        is_policy_blocked_pdf = cand.is_pdf_target and not effective_fetch_pdfs
+        if not is_policy_blocked_pdf and consumed_slots >= max_sources:
+            continue
+        if cand.hop_depth > 0 and cand.canonical_source_url in visited_urls:
+            continue
         remaining = deadline_mono - time.monotonic()
         if remaining < 2.0:
             break
         visited_urls.add(cand.canonical_source_url)
-        is_policy_blocked_pdf = cand.is_pdf_target and not effective_fetch_pdfs
         cached_snap = cache_by_url.get(cand.canonical_source_url)
-        if cached_snap is not None and not force_refetch and not is_policy_blocked_pdf:
-            cache_hits += 1
         html_wall_s = compute_source_wall_timeout_seconds(
             stall_timeout_seconds=timeout_seconds,
             is_pdf=False,
@@ -1209,10 +1332,22 @@ async def run_mini_research(
             force_refetch=force_refetch,
             http_client=http_client,
             rate_limiter=rate_limiter,
+            item_self_urls=item_self_urls,
+            item_arxiv_id=item_arxiv_id,
+            item_body_hash=item_body_hash,
         )
+        if outcome.resolved_canonical_url:
+            visited_urls.add(outcome.resolved_canonical_url)
+        if (
+            cached_snap is not None
+            and not force_refetch
+            and not is_policy_blocked_pdf
+            and outcome.fetch_status == "ok"
+        ):
+            cache_hits += 1
         outcomes.append(outcome)
-        if not is_policy_blocked_pdf:
-            fetched_outcomes_count += 1
+        if not is_policy_blocked_pdf and not outcome.is_self_duplicate:
+            consumed_slots += 1
         if outcome.fetch_status != "ok":
             logger.info(
                 "mini_research_candidate_non_ok",
@@ -1226,8 +1361,8 @@ async def run_mini_research(
             )
 
     # Hop-2 follow-up (at most 1 Tier-A paper/PDF/arXiv target from a succeeded hop-1 HTML page)
-    # Z-03: Policy-blocked PDF records do not consume fetch slots.
-    total_sources_after = len(existing_fresh_urls) + fetched_outcomes_count
+    # Z-03 & AR-02: Policy-blocked PDFs and self-duplicates do not consume fetch slots.
+    total_sources_after = consumed_slots
     if (
         effective_max_hops == 2
         and total_sources_after < max_sources
@@ -1276,6 +1411,9 @@ async def run_mini_research(
                             force_refetch=force_refetch,
                             http_client=http_client,
                             rate_limiter=rate_limiter,
+                            item_self_urls=item_self_urls,
+                            item_arxiv_id=item_arxiv_id,
+                            item_body_hash=item_body_hash,
                         )
                         outcomes.append(hop2_out)
                     break
@@ -1476,9 +1614,15 @@ async def run_mini_research(
                 "fetched_at": db_now,
                 "updated_at": db_now,
             }
-            upsert_where = sa.or_(
-                ins_stmt.excluded.fetch_status == "ok",
-                ResearchSource.fetch_status != "ok",
+            # Z-01: failed/blocked re-fetches never overwrite an existing 'ok' row,
+            # except confirmed AR-02 self-duplicates which must be downgraded out of 'ok'.
+            upsert_where = (
+                None
+                if out.is_self_duplicate
+                else sa.or_(
+                    ins_stmt.excluded.fetch_status == "ok",
+                    ResearchSource.fetch_status != "ok",
+                )
             )
             # HD-01: PG16 partial unique indexes require explicit index_where matching the index
             if entry_id is None:
@@ -1522,6 +1666,42 @@ async def run_mini_research(
                         "reason": out.error_message,
                     },
                 )
+
+        # AR-02 / Dig Deeper cleanup: on force_refetch, remove obsolete research_sources rows no
+        # longer in the current selection (always removing obsolete non-ok rows, and removing
+        # obsolete ok rows only when this run persisted >= 1 new ok source so Z-01 still holds).
+        if (
+            force_refetch
+            and cur_research_enabled
+            and not needs_rerun
+            and (entry_id is None or entry_still_exists)
+        ):
+            keep_urls = sorted({o.canonical_source_url for o in outcomes_to_persist})
+            any_new_ok = any(o.fetch_status == "ok" for o in outcomes_to_persist)
+            del_preds: list[Any] = [ResearchSource.item_id == item_id]
+            if keep_urls:
+                del_preds.append(~ResearchSource.canonical_source_url.in_(keep_urls))
+            if not any_new_ok:
+                del_preds.append(ResearchSource.fetch_status != "ok")
+            if entry_id is None:
+                del_stmt = (
+                    sa.delete(ResearchSource)
+                    .where(ResearchSource.entry_id.is_(None), *del_preds)
+                    .returning(ResearchSource.id)
+                )
+            else:
+                del_stmt = (
+                    sa.delete(ResearchSource)
+                    .where(ResearchSource.entry_id == entry_id, *del_preds)
+                    .returning(ResearchSource.id)
+                )
+            _del_res, del_evs = await execute_synced(
+                session,
+                del_stmt,
+                lambda res: [SyncEvent("item", item_id, "upsert")] if res.scalars().all() else [],
+            )
+            if del_evs:
+                rows_written = True
 
         # Rebuild search_vector for item + locked inherited peers (D7, F-06)
         if rows_written:

@@ -6,16 +6,17 @@ import asyncio
 import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from typing import Any, Literal
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from smartrss.domain.fts_text import MAX_HTML_PARSE_CHARS
 from smartrss.domain.url_canon import canonicalize_url
 
 SourceType = Literal["pdf", "arxiv", "html", "repo", "other"]
 TriggerReason = Literal["feed_policy", "heuristic", "user_request"]
+ArxivVariant = Literal["pdf", "html", "abs"]
 
 MIN_CANDIDATE_SCORE = 30
 USER_REQUEST_MIN_CANDIDATE_SCORE = 15
@@ -28,11 +29,140 @@ _ARXIV_ID_RE = re.compile(
     r"^/(?:abs|html|pdf)/([a-z\-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v(\d+))?(?:\.pdf)?/?$",
     re.IGNORECASE,
 )
+_ARXIV_DOI_RE = re.compile(
+    r"^/10\.48550/arxiv\.([a-z\-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v(\d+))?/?$",
+    re.IGNORECASE,
+)
+_DOI_PATH_RE = re.compile(r"^/10\.\d{4,9}/\S+$")
+_BIORXIV_PAPER_RE = re.compile(
+    r"^/content/(?:10\.\d{4,9}/[^\s/?#]+|early/\d{4}/\d{2}/\d{2}/[^\s/?#]+)$",
+    re.IGNORECASE,
+)
 _HF_PAPER_RE = re.compile(r"^/papers/(\d{4}\.\d{4,5})(?:v(\d+))?/?$", re.IGNORECASE)
 _ACL_PAPER_RE = re.compile(r"^/([A-Z]\d{2}-\d{4}|\d{4}\.[a-z0-9\-]+\.\d+)/?$", re.IGNORECASE)
 _GITHUB_REPO_RE = re.compile(
     r"^/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:/(?:tree|blob|releases)/.*|/?)$"
 )
+_HF_DATASET_OR_SPACE_REPO_RE = re.compile(
+    r"^/(?:datasets|spaces)/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)"
+    r"(?:/(?:tree|blob|viewer|resolve)/.*|/?)$",
+    re.IGNORECASE,
+)
+_HF_MODEL_REPO_RE = re.compile(
+    r"^/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:/(?:tree|blob|resolve)/.*|/?)$"
+)
+_GITLAB_REPO_RE = re.compile(
+    r"^/([A-Za-z0-9_.\-]+)(?:/[A-Za-z0-9_.\-]+)+(?:/-/(?:tree|blob|releases)/.*|/?)$"
+)
+_CODEBERG_REPO_RE = re.compile(
+    r"^/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:/(?:src|releases)/.*|/?)$"
+)
+_REPO_HOST_RESERVED_NAV_SEGMENTS: dict[str, frozenset[str]] = {
+    "github.com": frozenset(
+        {
+            "about",
+            "apps",
+            "collections",
+            "customer-stories",
+            "enterprise",
+            "explore",
+            "features",
+            "issues",
+            "login",
+            "marketplace",
+            "notifications",
+            "orgs",
+            "pricing",
+            "pulls",
+            "readme",
+            "resources",
+            "security",
+            "settings",
+            "signup",
+            "site",
+            "solutions",
+            "sponsors",
+            "topics",
+        }
+    ),
+    "huggingface.co": frozenset(
+        {
+            "about",
+            "brand",
+            "chat",
+            "collections",
+            "course",
+            "datasets",
+            "docs",
+            "enterprise",
+            "evaluate-metric",
+            "hardware",
+            "inference-endpoints",
+            "join",
+            "languages",
+            "learn",
+            "login",
+            "models",
+            "organizations",
+            "papers",
+            "posts",
+            "pricing",
+            "privacy",
+            "security",
+            "settings",
+            "signup",
+            "spaces",
+            "support",
+            "tasks",
+            "terms-of-service",
+        }
+    ),
+    "gitlab.com": frozenset(
+        {
+            "about",
+            "admin",
+            "company",
+            "customers",
+            "dashboard",
+            "explore",
+            "features",
+            "groups",
+            "help",
+            "login",
+            "pricing",
+            "privacy",
+            "projects",
+            "search",
+            "signin",
+            "signup",
+            "snippets",
+            "solutions",
+            "terms",
+            "topics",
+            "users",
+        }
+    ),
+    "codeberg.org": frozenset(
+        {
+            "about",
+            "admin",
+            "api",
+            "assets",
+            "attachments",
+            "avatars",
+            "explore",
+            "issues",
+            "login",
+            "milestones",
+            "notifications",
+            "org",
+            "pulls",
+            "repo",
+            "signup",
+            "user",
+        }
+    ),
+}
 
 _TIER_A_PAPER_HOSTS: frozenset[str] = frozenset(
     {
@@ -46,6 +176,7 @@ _TIER_A_PAPER_HOSTS: frozenset[str] = frozenset(
         "www.medrxiv.org",
         "papers.ssrn.com",
         "doi.org",
+        "dx.doi.org",
     }
 )
 _REPO_HOSTS: frozenset[str] = frozenset(
@@ -374,6 +505,167 @@ def extract_links_from_summary_html(
     return deduped
 
 
+def extract_arxiv_paper_id(url: str) -> tuple[str, int | None] | None:
+    """Return (lowercased_paper_id, version_or_none) if url identifies an arXiv paper."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    if host in ("arxiv.org", "export.arxiv.org"):
+        m = _ARXIV_ID_RE.match(path)
+        if m:
+            return m.group(1).lower(), (int(m.group(2)) if m.group(2) else None)
+    elif host == "huggingface.co":
+        m = _HF_PAPER_RE.match(path)
+        if m:
+            return m.group(1).lower(), (int(m.group(2)) if m.group(2) else None)
+    elif host in ("doi.org", "dx.doi.org"):
+        m = _ARXIV_DOI_RE.match(unquote(path))
+        if m:
+            return m.group(1).lower(), (int(m.group(2)) if m.group(2) else None)
+    return None
+
+
+def is_recognized_paper_url(url: str) -> bool:
+    """Return True iff url is a direct PDF or matches an allow-listed paper path (AR-01)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    path_lower = path.lower()
+
+    if path_lower.endswith(".pdf"):
+        return True
+    if host in ("arxiv.org", "export.arxiv.org"):
+        return bool(_ARXIV_ID_RE.match(path))
+    if host == "huggingface.co":
+        return bool(_HF_PAPER_RE.match(path))
+    if host == "openreview.net":
+        qs = parse_qs(parts.query)
+        paper_ids = qs.get("id")
+        return path_lower.rstrip("/") in ("/forum", "/pdf", "/attachment") and bool(
+            paper_ids and paper_ids[0]
+        )
+    if host == "aclanthology.org":
+        return bool(_ACL_PAPER_RE.match(path))
+    if host in ("biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org"):
+        return bool(_BIORXIV_PAPER_RE.match(path))
+    if host == "papers.ssrn.com":
+        qs_lower = {k.lower(): v for k, v in parse_qs(parts.query).items()}
+        has_id = bool(
+            (qs_lower.get("abstract_id") and qs_lower["abstract_id"][0])
+            or (qs_lower.get("abstractid") and qs_lower["abstractid"][0])
+        )
+        return path_lower.rstrip("/") in ("/sol3/papers.cfm", "/sol3/delivery.cfm") and has_id
+    if host in ("doi.org", "dx.doi.org"):
+        unquoted_path = unquote(path)
+        return bool(_ARXIV_DOI_RE.match(unquoted_path) or _DOI_PATH_RE.match(unquoted_path))
+    return False
+
+
+def is_recognized_repo_url(url: str) -> bool:
+    """Return True iff url matches a concrete repository path on a _REPO_HOSTS host (AR-01-F1)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+    path_lower = path.lower()
+    reserved = _REPO_HOST_RESERVED_NAV_SEGMENTS.get(host, frozenset())
+
+    if host == "github.com":
+        m = _GITHUB_REPO_RE.match(path)
+        return bool(m and m.group(1).lower() not in reserved)
+    if host == "huggingface.co":
+        if _HF_DATASET_OR_SPACE_REPO_RE.match(path):
+            return True
+        m = _HF_MODEL_REPO_RE.match(path)
+        return bool(m and m.group(1).lower() not in reserved and m.group(1).lower() != "blog")
+    if host == "gitlab.com":
+        if "/-/" in path_lower and not any(
+            seg in path_lower for seg in ("/-/tree/", "/-/blob/", "/-/releases")
+        ):
+            return False
+        m = _GITLAB_REPO_RE.match(path)
+        return bool(m and m.group(1).lower() not in reserved and m.group(1).lower() != "blog")
+    if host == "codeberg.org":
+        m = _CODEBERG_REPO_RE.match(path)
+        return bool(m and m.group(1).lower() not in reserved)
+    return False
+
+
+def _is_repo_host_nav_url(url: str) -> bool:
+    """Return True if url is a non-repo docs/org/index/nav page on _REPO_HOSTS (AR-01-F1)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host not in _REPO_HOSTS:
+        return False
+    if is_recognized_repo_url(url) or is_recognized_paper_url(url):
+        return False
+    segs = [s for s in (parts.path or "").split("/") if s]
+    if len(segs) < 2:
+        return True
+    reserved = _REPO_HOST_RESERVED_NAV_SEGMENTS.get(host, frozenset())
+    return segs[0].lower() in reserved
+
+
+def _is_non_paper_page_on_paper_host(url: str) -> bool:
+    """Return True if url is on a Tier-A paper host but does not match a paper path (AR-01)."""
+    host = (urlsplit(url).hostname or "").lower()
+    return host in _TIER_A_PAPER_HOSTS and not is_recognized_paper_url(url)
+
+
+def classify_arxiv_url_variant(url: str) -> ArxivVariant:
+    """Classify an arXiv paper URL as 'pdf', 'html' (full text), or 'abs' (AR-03-F2)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path_lower = (parts.path or "").lower()
+    if path_lower.startswith("/pdf/") or path_lower.endswith(".pdf"):
+        return "pdf"
+    if host in ("arxiv.org", "export.arxiv.org") and path_lower.startswith("/html/"):
+        return "html"
+    return "abs"
+
+
+def _candidate_dedupe_key(eff_url: str, canon_url: str, *, is_pdf: bool) -> str:
+    """Deduplicate arXiv candidates by version-agnostic paper ID & variant (AR-03, AR-03-F2)."""
+    arxiv_info = extract_arxiv_paper_id(eff_url)
+    if arxiv_info is not None:
+        paper_id, _ver = arxiv_info
+        variant: ArxivVariant = "pdf" if is_pdf else classify_arxiv_url_variant(eff_url)
+        return f"arxiv:{paper_id}:{variant}"
+    return canon_url
+
+
+def _prefer_arxiv_candidate(
+    existing: ResearchCandidate, incoming: ResearchCandidate
+) -> ResearchCandidate:
+    """Merge duplicate arXiv candidates: keep hop-0 item version, else unversioned (AR-03)."""
+    merged_score = max(existing.score, incoming.score)
+    if existing.hop_depth == 0:
+        return replace(existing, score=merged_score)
+
+    ex_info = extract_arxiv_paper_id(existing.source_url)
+    in_info = extract_arxiv_paper_id(incoming.source_url)
+    ex_ver = ex_info[1] if ex_info is not None else None
+    in_ver = in_info[1] if in_info is not None else None
+
+    if ex_ver is None and in_ver is not None:
+        return replace(existing, score=merged_score)
+    if in_ver is None and ex_ver is not None:
+        return replace(incoming, score=merged_score)
+    if ex_ver is not None and in_ver is not None and in_ver != ex_ver:
+        winner = incoming if in_ver > ex_ver else existing
+        return replace(winner, score=merged_score)
+    winner = incoming if incoming.score > existing.score else existing
+    return replace(winner, score=merged_score)
+
+
+def _collect_visited_arxiv_keys(urls: Iterable[str]) -> set[tuple[str, ArxivVariant]]:
+    keys: set[tuple[str, ArxivVariant]] = set()
+    for url in urls:
+        info = extract_arxiv_paper_id(url)
+        if info is not None:
+            keys.add((info[0], classify_arxiv_url_variant(url)))
+    return keys
+
+
 def rewrite_primary_source_url(
     url: str,
     *,
@@ -389,7 +681,7 @@ def rewrite_primary_source_url(
     path = parts.path or "/"
     path_lower = path.lower()
 
-    # 1. arXiv (/abs/, /html/, /pdf/)
+    # 1. arXiv (/abs/, /html/, /pdf/) — non-paper arXiv pages stay "html" (AR-01)
     if host in ("arxiv.org", "export.arxiv.org"):
         m = _ARXIV_ID_RE.match(path)
         if m:
@@ -402,7 +694,17 @@ def rewrite_primary_source_url(
             return cleaned, "arxiv", False
         if path_lower.endswith(".pdf"):
             return cleaned, "arxiv", True
-        return cleaned, "arxiv", False
+        return cleaned, "html", False
+
+    # 1b. arXiv-issued DOI (doi.org/10.48550/arXiv.<id>) -> canonical arXiv URL (AR-02)
+    if host in ("doi.org", "dx.doi.org"):
+        m = _ARXIV_DOI_RE.match(unquote(path))
+        if m:
+            paper_id = m.group(1)
+            ver = f"v{m.group(2)}" if m.group(2) else ""
+            if allow_pdf_rewrite:
+                return f"https://arxiv.org/pdf/{paper_id}{ver}.pdf", "arxiv", True
+            return f"https://arxiv.org/abs/{paper_id}{ver}", "arxiv", False
 
     # 2. HuggingFace papers -> arXiv PDF
     if host == "huggingface.co":
@@ -442,13 +744,11 @@ def rewrite_primary_source_url(
     if path_lower.endswith(".pdf"):
         return cleaned, "pdf", True
 
-    # 6. Repositories & technical specs
+    # 6. Repositories & technical specs (concrete repo paths only, never host-only, AR-01-F1)
     if host in _REPO_HOSTS:
-        if host == "github.com":
-            if _GITHUB_REPO_RE.match(path):
-                return cleaned, "repo", False
-            return cleaned, "html", False
-        return cleaned, "repo", False
+        if is_recognized_repo_url(cleaned):
+            return cleaned, "repo", False
+        return cleaned, "html", False
 
     if host in _SPEC_HOSTS and (path_lower.startswith("/doc/rfc") or path_lower.startswith("/tr/")):
         return cleaned, "repo", False
@@ -549,6 +849,15 @@ def _score_candidate(
     ):
         return -100
 
+    # Drop non-paper pages on paper hosts & non-repo nav/docs pages on repo hosts (AR-01, AR-01-F1)
+    if hop_depth > 0 and (
+        _is_non_paper_page_on_paper_host(effective_url)
+        or _is_non_paper_page_on_paper_host(original_url)
+        or _is_repo_host_nav_url(effective_url)
+        or _is_repo_host_nav_url(original_url)
+    ):
+        return -100
+
     # Drop same-site nav/profile/tag links on outbound hops
     if (
         hop_depth > 0
@@ -561,13 +870,12 @@ def _score_candidate(
     score = 0
     has_positive_content_signal = False
 
-    # Tier A (+80)
+    # Tier A (+80): recognized paper URLs only, never host-only (AR-01)
     is_tier_a = (
         is_pdf_target
         or source_type in ("pdf", "arxiv")
-        or host in _TIER_A_PAPER_HOSTS
-        or orig_host in _TIER_A_PAPER_HOSTS
-        or (orig_host == "huggingface.co" and path_lower.startswith("/papers/"))
+        or is_recognized_paper_url(effective_url)
+        or is_recognized_paper_url(original_url)
     )
     if is_tier_a:
         score += 80
@@ -646,7 +954,8 @@ def discover_candidates(
     item_host = (urlsplit(item_raw_url).hostname or "").lower() or None
 
     visited: set[str] = set(visited_canonical_urls)
-    candidates_by_canon: dict[str, ResearchCandidate] = {}
+    visited_arxiv_keys = _collect_visited_arxiv_keys(visited)
+    candidates_by_key: dict[str, ResearchCandidate] = {}
 
     min_score = (
         USER_REQUEST_MIN_CANDIDATE_SCORE
@@ -655,20 +964,24 @@ def discover_candidates(
     )
     pdf_only_mode = trigger_reason == "feed_policy" and feed_fetch_pdfs and not feed_enabled
 
-    # Hop 0: Direct item URL (only if it is a Tier-A paper/PDF/arXiv target or rewrites to PDF)
+    # Hop 0: Direct item URL (only if recognized paper URL / PDF / arXiv target)
     rewritten_item_url, item_src_type, item_is_pdf = rewrite_primary_source_url(
         item_raw_url, allow_pdf_rewrite=effective_fetch_pdfs
     )
-    if (
-        item_is_pdf
-        or item_src_type == "arxiv"
-        or (urlsplit(item_raw_url).hostname or "").lower() in _TIER_A_PAPER_HOSTS
-    ):
+    if item_is_pdf or item_src_type == "arxiv" or is_recognized_paper_url(item_raw_url):
         try:
             canon_direct = canonicalize_url(rewritten_item_url)
         except Exception:
             canon_direct = rewritten_item_url
-        if canon_direct not in visited:
+        direct_arxiv = extract_arxiv_paper_id(rewritten_item_url)
+        direct_variant: ArxivVariant = (
+            "pdf" if item_is_pdf else classify_arxiv_url_variant(rewritten_item_url)
+        )
+        direct_visited = canon_direct in visited or (
+            direct_arxiv is not None and (direct_arxiv[0], direct_variant) in visited_arxiv_keys
+        )
+        # Never re-emit the item's own non-PDF HTML page as a research source (AR-02)
+        if not direct_visited and (item_is_pdf or canon_direct != item_canonical_url):
             direct_score = _score_candidate(
                 effective_url=rewritten_item_url,
                 original_url=item_raw_url,
@@ -683,7 +996,10 @@ def discover_candidates(
             if direct_score >= min_score and (
                 not pdf_only_mode or item_src_type in ("pdf", "arxiv") or item_is_pdf
             ):
-                candidates_by_canon[canon_direct] = ResearchCandidate(
+                direct_key = _candidate_dedupe_key(
+                    rewritten_item_url, canon_direct, is_pdf=item_is_pdf
+                )
+                candidates_by_key[direct_key] = ResearchCandidate(
                     source_url=rewritten_item_url,
                     canonical_source_url=canon_direct,
                     source_type=item_src_type,
@@ -695,6 +1011,13 @@ def discover_candidates(
     # Hop 1: Outbound links harvested from extracted HTML + raw_summary fallback
     if effective_max_hops >= 1:
         visited.add(item_canonical_url)
+        item_arxiv = extract_arxiv_paper_id(item_raw_url) or extract_arxiv_paper_id(
+            item_canonical_url
+        )
+        if item_arxiv is not None:
+            item_variant = classify_arxiv_url_variant(item_raw_url)
+            if item_variant != "pdf":
+                visited_arxiv_keys.add((item_arxiv[0], item_variant))
         all_links = [*_coerce_extracted_links(extracted_links), *summary_links]
         for link in all_links:
             cleaned = sanitize_external_url(link.url, base_url=item_raw_url)
@@ -707,7 +1030,13 @@ def discover_candidates(
                 canon = canonicalize_url(eff_url)
             except Exception:
                 canon = eff_url
-            if canon in visited or canon == item_canonical_url:
+            cand_arxiv = extract_arxiv_paper_id(eff_url)
+            cand_variant: ArxivVariant = "pdf" if is_pdf else classify_arxiv_url_variant(eff_url)
+            if (
+                canon in visited
+                or canon == item_canonical_url
+                or (cand_arxiv is not None and (cand_arxiv[0], cand_variant) in visited_arxiv_keys)
+            ):
                 continue
             if pdf_only_mode and src_type not in ("pdf", "arxiv") and not is_pdf:
                 continue
@@ -724,7 +1053,8 @@ def discover_candidates(
             )
             if score < min_score:
                 continue
-            existing = candidates_by_canon.get(canon)
+            dedupe_key = _candidate_dedupe_key(eff_url, canon, is_pdf=is_pdf)
+            existing = candidates_by_key.get(dedupe_key)
             cand = ResearchCandidate(
                 source_url=eff_url,
                 canonical_source_url=canon,
@@ -735,13 +1065,27 @@ def discover_candidates(
                 anchor_text=link.anchor_text,
                 context_snippet=link.context_snippet,
             )
-            if existing is None or cand.score > existing.score:
-                candidates_by_canon[canon] = cand
+            if existing is None:
+                candidates_by_key[dedupe_key] = cand
+            elif cand_arxiv is not None:
+                candidates_by_key[dedupe_key] = _prefer_arxiv_candidate(existing, cand)
+            elif existing.hop_depth == 0:
+                candidates_by_key[dedupe_key] = replace(
+                    existing, score=max(existing.score, cand.score)
+                )
+            elif cand.score > existing.score:
+                candidates_by_key[dedupe_key] = cand
 
-    ranked = sorted(
-        candidates_by_canon.values(),
-        key=lambda c: (-c.score, c.hop_depth, c.canonical_source_url),
-    )
+    def _rank_key(c: ResearchCandidate) -> tuple[int, int, int, int, str]:
+        return (
+            0 if (effective_fetch_pdfs and c.hop_depth == 0 and c.is_pdf_target) else 1,
+            -c.score,
+            0 if (effective_fetch_pdfs and c.is_pdf_target) else 1,
+            c.hop_depth,
+            c.canonical_source_url,
+        )
+
+    ranked = sorted(candidates_by_key.values(), key=_rank_key)
     limit = max(0, max_sources)
     if effective_fetch_pdfs or limit == 0:
         return ranked[:limit]
@@ -750,7 +1094,7 @@ def discover_candidates(
     fetchable = [c for c in ranked if not c.is_pdf_target][:limit]
     blocked_pdfs = [c for c in ranked if c.is_pdf_target][:1]
     combined = [*fetchable, *blocked_pdfs]
-    combined.sort(key=lambda c: (-c.score, c.hop_depth, c.canonical_source_url))
+    combined.sort(key=_rank_key)
     return combined
 
 
@@ -777,9 +1121,10 @@ def discover_entry_candidates(
 
     visited: set[str] = set(visited_canonical_urls)
     visited.add(item_canonical_url)
+    visited_arxiv_keys = _collect_visited_arxiv_keys(visited)
 
     ordered: list[ResearchCandidate] = []
-    seen_canon: set[str] = set()
+    seen_pos_by_key: dict[str, int] = {}
 
     for idx, raw_link in enumerate(entry_links):
         if not isinstance(raw_link, Mapping):
@@ -790,7 +1135,11 @@ def discover_entry_candidates(
         cleaned = sanitize_external_url(raw_url)
         if cleaned is None:
             continue
-        if _is_outbound_noise_url(cleaned):
+        if (
+            _is_outbound_noise_url(cleaned)
+            or _is_non_paper_page_on_paper_host(cleaned)
+            or _is_repo_host_nav_url(cleaned)
+        ):
             continue
 
         eff_url, src_type, is_pdf = rewrite_primary_source_url(
@@ -807,23 +1156,32 @@ def discover_entry_candidates(
             canon = canonicalize_url(eff_url)
         except Exception:
             canon = eff_url
-        if canon in visited or canon in seen_canon:
+        cand_arxiv = extract_arxiv_paper_id(eff_url)
+        cand_variant: ArxivVariant = "pdf" if is_pdf else classify_arxiv_url_variant(eff_url)
+        if canon in visited or (
+            cand_arxiv is not None and (cand_arxiv[0], cand_variant) in visited_arxiv_keys
+        ):
             continue
-        seen_canon.add(canon)
+        dedupe_key = _candidate_dedupe_key(eff_url, canon, is_pdf=is_pdf)
 
         anchor = str(raw_link.get("anchor") or raw_link.get("anchor_text") or "").strip()[:160]
-        ordered.append(
-            ResearchCandidate(
-                source_url=eff_url,
-                canonical_source_url=canon,
-                source_type=src_type,
-                score=max(1, 100 - idx),
-                hop_depth=1,
-                is_pdf_target=is_pdf,
-                anchor_text=anchor,
-                context_snippet="",
-            )
+        cand = ResearchCandidate(
+            source_url=eff_url,
+            canonical_source_url=canon,
+            source_type=src_type,
+            score=max(1, 100 - idx),
+            hop_depth=1,
+            is_pdf_target=is_pdf,
+            anchor_text=anchor,
+            context_snippet="",
         )
+        existing_pos = seen_pos_by_key.get(dedupe_key)
+        if existing_pos is not None:
+            if cand_arxiv is not None:
+                ordered[existing_pos] = _prefer_arxiv_candidate(ordered[existing_pos], cand)
+            continue
+        seen_pos_by_key[dedupe_key] = len(ordered)
+        ordered.append(cand)
 
     if effective_fetch_pdfs:
         return ordered[:limit]
@@ -845,8 +1203,9 @@ def discover_hop2_candidate(
     guidance_tokens = _tokenize_guidance(str(rp.get("guidance") or ""))
     hop1_host = (urlsplit(hop1_url).hostname or "").lower() or None
     visited = set(visited_canonical_urls)
+    visited_arxiv_keys = _collect_visited_arxiv_keys(visited)
 
-    best: list[ResearchCandidate] = []
+    best_by_key: dict[str, ResearchCandidate] = {}
     for link in _coerce_extracted_links(hop1_links):
         cleaned = sanitize_external_url(link.url, base_url=hop1_url)
         if cleaned is None:
@@ -860,7 +1219,11 @@ def discover_hop2_candidate(
             canon = canonicalize_url(eff_url)
         except Exception:
             canon = eff_url
-        if canon in visited:
+        cand_arxiv = extract_arxiv_paper_id(eff_url)
+        cand_variant: ArxivVariant = "pdf" if is_pdf else classify_arxiv_url_variant(eff_url)
+        if canon in visited or (
+            cand_arxiv is not None and (cand_arxiv[0], cand_variant) in visited_arxiv_keys
+        ):
             continue
         score = _score_candidate(
             effective_url=eff_url,
@@ -874,22 +1237,31 @@ def discover_hop2_candidate(
             hop_depth=2,
         )
         if score >= HOP2_MIN_SCORE:
-            best.append(
-                ResearchCandidate(
-                    source_url=eff_url,
-                    canonical_source_url=canon,
-                    source_type=src_type,
-                    score=score,
-                    hop_depth=2,
-                    is_pdf_target=is_pdf,
-                    anchor_text=link.anchor_text,
-                    context_snippet=link.context_snippet,
-                )
+            dedupe_key = _candidate_dedupe_key(eff_url, canon, is_pdf=is_pdf)
+            cand = ResearchCandidate(
+                source_url=eff_url,
+                canonical_source_url=canon,
+                source_type=src_type,
+                score=score,
+                hop_depth=2,
+                is_pdf_target=is_pdf,
+                anchor_text=link.anchor_text,
+                context_snippet=link.context_snippet,
             )
+            existing = best_by_key.get(dedupe_key)
+            if existing is None:
+                best_by_key[dedupe_key] = cand
+            elif cand_arxiv is not None:
+                best_by_key[dedupe_key] = _prefer_arxiv_candidate(existing, cand)
+            elif cand.score > existing.score:
+                best_by_key[dedupe_key] = cand
 
-    if not best:
+    if not best_by_key:
         return None
-    best.sort(key=lambda c: (-c.score, c.canonical_source_url))
+    best = sorted(
+        best_by_key.values(),
+        key=lambda c: (-c.score, c.canonical_source_url),
+    )
     return best[0]
 
 

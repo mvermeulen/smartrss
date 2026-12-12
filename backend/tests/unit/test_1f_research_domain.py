@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from hypothesis import given
 from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 
 from smartrss.domain.research import (
     ExtractedLink,
+    _score_candidate,
     compute_per_item_deadline_seconds,
     compute_research_sources_fingerprint,
     discover_candidates,
+    discover_entry_candidates,
     discover_hop2_candidate,
     effective_max_hops_for,
+    extract_arxiv_paper_id,
     extract_links_from_summary_html,
+    is_recognized_paper_url,
+    is_recognized_repo_url,
     rewrite_primary_source_url,
     sanitize_external_url,
     sanitize_research_error,
     should_auto_research,
+)
+
+ARXIV_ABS_FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "research" / "arxiv_abs_links.json"
 )
 
 
@@ -421,7 +433,7 @@ def test_1f_t06_domain_edge_cases_hop0_nav_links_rewrites_and_sanitization() -> 
         "https://arxiv.org/list/cs.AI/recent", allow_pdf_rewrite=True
     ) == (
         "https://arxiv.org/list/cs.AI/recent",
-        "arxiv",
+        "html",
         False,
     )
     assert rewrite_primary_source_url(
@@ -520,3 +532,565 @@ def test_1f_t06_domain_edge_cases_hop0_nav_links_rewrites_and_sanitization() -> 
     assert sanitize_research_error("   \x00\t  ") is None
     long_msg = sanitize_research_error("x" * 700)
     assert long_msg is not None and len(long_msg) == 500
+
+
+# ---------------------------------------------------------------------------
+# AR-01, AR-02, AR-03 regressions (v1.0.3 arXiv research link selection)
+# ---------------------------------------------------------------------------
+
+
+def test_ar01_arxiv_30_link_fixture_picks_pdf_first_for_feed_policy_and_user_request() -> None:
+    """AR-01/AR-01-F1/AR-02/AR-03: 30-link arXiv fixture yields ONLY canonical PDF."""
+    fixture = json.loads(ARXIV_ABS_FIXTURE_PATH.read_text(encoding="utf-8"))
+    links = fixture["links"]
+    assert len(links) == 30
+
+    for trigger in ("feed_policy", "user_request"):
+        for max_sources in (2, 6):
+            cands = discover_candidates(
+                item_raw_url=fixture["item_raw_url"],
+                item_canonical_url=fixture["item_canonical_url"],
+                extracted_links=links,
+                feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+                effective_fetch_pdfs=True,
+                effective_max_hops=1,
+                max_sources=max_sources,
+                trigger_reason=trigger,
+            )
+            assert len(cands) == 1
+            assert cands[0].source_url == "https://arxiv.org/pdf/2612.15599.pdf"
+            assert cands[0].hop_depth == 0
+            assert cands[0].is_pdf_target is True
+
+
+def test_ar01_f1_repo_hosts_require_repo_paths_and_drop_docs_org_index_nav() -> None:
+    """AR-01-F1: Repo hosts score as Tier B only for concrete repo paths, never docs/org/index."""
+    good_repos = [
+        "https://github.com/org/fast-inference",
+        "https://github.com/org/fast-inference/releases/tag/v1.0",
+        "https://huggingface.co/meta-llama/Llama-3.3-70B",
+        "https://huggingface.co/datasets/allenai/dolma",
+        "https://huggingface.co/spaces/gradio/demo-app",
+        "https://gitlab.com/org/project",
+        "https://gitlab.com/group/subgroup/project",
+        "https://gitlab.com/org/project/-/releases/v1.0",
+        "https://codeberg.org/acme/fast-kernel",
+        "https://codeberg.org/acme/fast-kernel/releases/tag/v1.0",
+    ]
+    for url in good_repos:
+        assert is_recognized_repo_url(url) is True, url
+        assert rewrite_primary_source_url(url, allow_pdf_rewrite=True) == (url, "repo", False), url
+
+    non_repo_nav_urls = [
+        "https://huggingface.co/docs/hub/spaces",
+        "https://huggingface.co/huggingface",
+        "https://huggingface.co/spaces",
+        "https://huggingface.co/models",
+        "https://huggingface.co/datasets",
+        "https://huggingface.co/datasets/allenai",
+        "https://huggingface.co/pricing",
+        "https://huggingface.co/login",
+        "https://gitlab.com/explore",
+        "https://gitlab.com/org",
+        "https://gitlab.com/help/user/index",
+        "https://gitlab.com/pricing",
+        "https://codeberg.org/explore/repos",
+        "https://codeberg.org/acme",
+        "https://codeberg.org/org/create",
+        "https://codeberg.org/about",
+        "https://github.com/org",
+        "https://github.com/features/copilot",
+        "https://github.com/pricing",
+    ]
+    for url in non_repo_nav_urls:
+        assert is_recognized_repo_url(url) is False, url
+        assert rewrite_primary_source_url(url, allow_pdf_rewrite=True) == (url, "html", False), url
+
+    # Non-repo nav/docs/org pages on repo hosts are dropped even with primary-source cues.
+    cands_bad = discover_candidates(
+        item_raw_url="https://blog.example.org/post",
+        item_canonical_url="https://blog.example.org/post",
+        extracted_links=[
+            {"url": u, "anchor_text": "source code repository paper"} for u in non_repo_nav_urls
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=10,
+        trigger_reason="feed_policy",
+    )
+    assert cands_bad == []
+
+    # discover_entry_candidates also drops non-repo nav/docs/org pages on repo hosts.
+    assert (
+        discover_entry_candidates(
+            [{"url": u, "anchor": "repo"} for u in non_repo_nav_urls],
+            item_canonical_url="https://digest.example.org/issue-1",
+            effective_fetch_pdfs=True,
+            max_sources=5,
+        )
+        == []
+    )
+
+    # GitLab issue URL is plain html (not repo), and HF blog post remains plain html (not dropped).
+    assert is_recognized_repo_url("https://example.org/owner/repo") is False
+    assert is_recognized_repo_url("https://gitlab.com/org/project/-/issues/42") is False
+    assert rewrite_primary_source_url(
+        "https://gitlab.com/org/project/-/issues/42", allow_pdf_rewrite=True
+    ) == ("https://gitlab.com/org/project/-/issues/42", "html", False)
+    assert is_recognized_repo_url("https://huggingface.co/blog/deepseek-r1") is False
+    cands_blog = discover_candidates(
+        item_raw_url="https://news.example.org/story",
+        item_canonical_url="https://news.example.org/story",
+        extracted_links=[
+            {"url": "https://huggingface.co/blog/deepseek-r1", "anchor_text": "official blog"}
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert len(cands_blog) == 1
+    assert cands_blog[0].source_type == "html"
+    assert cands_blog[0].source_url == "https://huggingface.co/blog/deepseek-r1"
+
+
+def test_ar01_non_paper_pages_on_arxiv_and_other_paper_hosts_dropped() -> None:
+    """AR-01: Non-paper pages on arXiv and all other Tier-A paper hosts are never candidates."""
+    non_paper_arxiv_links = [
+        "https://arxiv.org/auth/show-endorsers/2612.15599",
+        "https://arxiv.org/list/cs.AI/recent",
+        "https://arxiv.org/list/cs.AI/2026-12",
+        "https://arxiv.org/prevnext?id=2612.15599&function=prev&context=cs.AI",
+        "https://arxiv.org/show-email/abcdef12/2612.15599",
+        "https://arxiv.org/src/2612.15599",
+        "https://arxiv.org/audio/2612.15599",
+        "https://arxiv.org/format/2612.15599",
+    ]
+    non_paper_other_hosts = [
+        "https://openreview.net/group?id=ICLR.cc/2026",
+        "https://openreview.net/profile?id=~Jane_Doe1",
+        "https://aclanthology.org/venues/acl/",
+        "https://aclanthology.org/people/j/jane-doe/",
+        "https://www.biorxiv.org/collection/neuroscience",
+        "https://medrxiv.org/about",
+        "https://papers.ssrn.com/sol3/DisplayJournalBrowse.cfm",
+        "https://doi.org/the-identifier/what-is-a-doi/",
+    ]
+    all_bad = [*non_paper_arxiv_links, *non_paper_other_hosts]
+
+    # Even with strong primary-source cue text and an external item host, every non-paper page
+    # on a paper host is dropped.
+    cands = discover_candidates(
+        item_raw_url="https://blog.example.org/review",
+        item_canonical_url="https://blog.example.org/review",
+        extracted_links=[
+            {
+                "url": u,
+                "anchor_text": "Which authors of this paper are endorsers?",
+                "context_snippet": "paper preprint pdf",
+            }
+            for u in all_bad
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=10,
+        trigger_reason="feed_policy",
+    )
+    assert cands == []
+
+    # Hop 0 must not emit a non-paper page on a paper host even when canonical_url differs
+    # and guidance matches (trigger_reason='user_request' relaxes min_score to 15).
+    assert (
+        discover_candidates(
+            item_raw_url="https://openreview.net/group?id=ICLR.cc/2026",
+            item_canonical_url="https://iclr.cc/virtual/2026",
+            feed_research_policy={
+                "enabled": True,
+                "fetch_pdfs": True,
+                "max_hops": 1,
+                "guidance": "iclr",
+            },
+            effective_fetch_pdfs=True,
+            effective_max_hops=1,
+            max_sources=2,
+            trigger_reason="user_request",
+        )
+        == []
+    )
+
+    # _score_candidate at hop 0 must NOT award Tier A (+80) to non-paper URLs on paper hosts.
+    assert (
+        _score_candidate(
+            effective_url="https://arxiv.org/list/cs.AI/recent",
+            original_url="https://arxiv.org/list/cs.AI/recent",
+            source_type="html",
+            is_pdf_target=False,
+            item_host="arxiv.org",
+            anchor_text="",
+            context_snippet="",
+            guidance_tokens=frozenset(),
+            hop_depth=0,
+        )
+        == 0
+    )
+
+    # Entry candidates and Hop-2 also reject non-paper pages on paper hosts.
+    assert (
+        discover_entry_candidates(
+            [{"url": u, "anchor": "paper"} for u in all_bad],
+            item_canonical_url="https://digest.example.org/issue-1",
+            effective_fetch_pdfs=True,
+            max_sources=5,
+        )
+        == []
+    )
+    assert (
+        discover_hop2_candidate(
+            hop1_url="https://project.example.org/landing",
+            hop1_links=[{"url": u, "anchor_text": "paper"} for u in all_bad],
+            effective_fetch_pdfs=True,
+        )
+        is None
+    )
+
+    # Legitimate paper URLs on each paper host remain recognized as Tier A.
+    good_paper_urls = [
+        "https://arxiv.org/abs/2612.15599",
+        "https://openreview.net/forum?id=abc123XYZ",
+        "https://aclanthology.org/2024.acl-long.123/",
+        "https://www.biorxiv.org/content/10.1101/2026.01.15.575123v1",
+        "https://medrxiv.org/content/10.1101/2026.02.01.26300001v1",
+        "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=4567890",
+        "https://doi.org/10.1145/3544548.3581234",
+    ]
+    for url in good_paper_urls:
+        assert is_recognized_paper_url(url) is True, url
+    for url in all_bad:
+        assert is_recognized_paper_url(url) is False, url
+
+
+def test_ar01_own_paper_pdf_ranks_ahead_of_higher_scoring_outbound_links() -> None:
+    """AR-01: Item's own paper PDF (hop 0) outranks outbound links even with lower raw score."""
+    cands = discover_candidates(
+        item_raw_url="https://arxiv.org/abs/2612.15599",
+        item_canonical_url="https://arxiv.org/abs/2612.15599",
+        extracted_links=[
+            {
+                "url": "https://doi.org/10.1145/3544548.3581234",
+                "anchor_text": "Published conference paper",
+                "context_snippet": "Full technical report benchmark",
+            },
+            {
+                "url": "https://openreview.net/forum?id=abc123",
+                "anchor_text": "OpenReview paper",
+                "context_snippet": "paper reviews",
+            },
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert len(cands) == 2
+    assert cands[0].source_url == "https://arxiv.org/pdf/2612.15599.pdf"
+    assert cands[0].hop_depth == 0
+    assert cands[0].is_pdf_target is True
+
+    # OpenReview forum at hop 0 + same PDF link at hop 1 keeps hop 0; duplicate non-arXiv hop-1
+    # link with higher score replaces lower-scored duplicate.
+    cands_or = discover_candidates(
+        item_raw_url="https://openreview.net/forum?id=abc123",
+        item_canonical_url="https://openreview.net/forum?id=abc123",
+        extracted_links=[
+            {"url": "https://openreview.net/pdf?id=abc123", "anchor_text": "Download PDF"},
+            {"url": "https://github.com/org/repo", "anchor_text": "code"},
+            {"url": "https://github.com/org/repo", "anchor_text": "official source code paper"},
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert cands_or[0].source_url == "https://openreview.net/pdf?id=abc123"
+    assert cands_or[0].hop_depth == 0
+    assert cands_or[1].score == 95
+
+
+def test_ar01_pdf_wins_equal_score_tie_and_preserves_z03_when_pdfs_disabled() -> None:
+    """AR-01: Equal-score ties favor is_pdf_target when PDFs allowed; Z-03 intact when blocked."""
+    # Both score 80 (Tier A) + 25 (cue) + 15 (external) = 120.
+    # Non-PDF URL sorts alphabetically BEFORE PDF URL ("a" < "z").
+    links = [
+        {
+            "url": "https://doi.org/10.1145/1000000.1000001",
+            "anchor_text": "paper",
+            "context_snippet": "",
+        },
+        {
+            "url": "https://z-lab.example.org/full-paper.pdf",
+            "anchor_text": "paper",
+            "context_snippet": "",
+        },
+        {
+            "url": "https://github.com/org/impl",
+            "anchor_text": "source code repository",
+            "context_snippet": "",
+        },
+    ]
+    cands_pdf_allowed = discover_candidates(
+        item_raw_url="https://blog.example.org/post",
+        item_canonical_url="https://blog.example.org/post",
+        extracted_links=links,
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert cands_pdf_allowed[0].source_url == "https://z-lab.example.org/full-paper.pdf"
+    assert cands_pdf_allowed[0].is_pdf_target is True
+    assert cands_pdf_allowed[0].score == cands_pdf_allowed[1].score
+
+    # With PDFs NOT allowed: Z-03 holds (at most 1 blocked PDF, consuming 0 fetchable slots).
+    cands_pdf_blocked = discover_candidates(
+        item_raw_url="https://blog.example.org/post",
+        item_canonical_url="https://blog.example.org/post",
+        extracted_links=[
+            *links,
+            {
+                "url": "https://z-lab.example.org/appendix.pdf",
+                "anchor_text": "paper",
+                "context_snippet": "",
+            },
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    blocked = [c for c in cands_pdf_blocked if c.is_pdf_target]
+    fetchable = [c for c in cands_pdf_blocked if not c.is_pdf_target]
+    assert len(blocked) == 1
+    assert len(fetchable) == 2
+
+
+def test_ar02_arxiv_doi_rewrite_new_legacy_versioned_and_self_hop0_skip() -> None:
+    """AR-02: arXiv DOIs (new-style, legacy, versioned, percent-encoded) rewrite to arXiv URLs."""
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.48550/arXiv.2612.15599", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/2612.15599.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.48550/arXiv.2612.15599", allow_pdf_rewrite=False
+    ) == ("https://arxiv.org/abs/2612.15599", "arxiv", False)
+    assert rewrite_primary_source_url(
+        "https://dx.doi.org/10.48550/arxiv.2612.15599v2", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/2612.15599v2.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.48550/arXiv.hep-th/9901001", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/hep-th/9901001.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.48550/arXiv.math.GT/0309136v1", allow_pdf_rewrite=True
+    ) == ("https://arxiv.org/pdf/math.GT/0309136v1.pdf", "arxiv", True)
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.48550/arXiv.math.GT%2F0309136v1", allow_pdf_rewrite=False
+    ) == ("https://arxiv.org/abs/math.GT/0309136v1", "arxiv", False)
+
+    # Non-arXiv publisher DOIs remain HTML (not rewritten to arXiv) and recognized as Tier A.
+    assert rewrite_primary_source_url(
+        "https://doi.org/10.1145/3544548.3581234", allow_pdf_rewrite=True
+    ) == ("https://doi.org/10.1145/3544548.3581234", "html", False)
+
+    # When PDFs are disabled on an arXiv abstract item, neither Hop 0 nor the arXiv DOI re-emits
+    # the item's own abstract page.
+    cands_no_pdf = discover_candidates(
+        item_raw_url="https://arxiv.org/abs/2612.15599",
+        item_canonical_url="https://arxiv.org/abs/2612.15599",
+        extracted_links=[
+            {
+                "url": "https://doi.org/10.48550/arXiv.2612.15599",
+                "anchor_text": "paper DOI",
+                "context_snippet": "",
+            },
+            {
+                "url": "https://arxiv.org/abs/2612.15599v1",
+                "anchor_text": "[v1]",
+                "context_snippet": "",
+            },
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert cands_no_pdf == []
+
+
+def test_ar03_arxiv_versioned_and_unversioned_dedup_and_distinct_papers() -> None:
+    """AR-03: <id>, <id>v1, <id>v2 collapse to 1 candidate; two distinct papers stay 2."""
+    # External post linking unversioned, v1, v2, HF mirror, and arXiv DOI for one paper
+    cands_one = discover_candidates(
+        item_raw_url="https://blog.example.org/roundup",
+        item_canonical_url="https://blog.example.org/roundup",
+        extracted_links=[
+            {"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "paper v1"},
+            {"url": "https://arxiv.org/pdf/2612.15599v2", "anchor_text": "paper v2"},
+            {"url": "https://arxiv.org/abs/2612.15599", "anchor_text": "arXiv link"},
+            {"url": "https://huggingface.co/papers/2612.15599v1", "anchor_text": "HF paper"},
+            {"url": "https://doi.org/10.48550/arXiv.2612.15599", "anchor_text": "DOI"},
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=4,
+        trigger_reason="feed_policy",
+    )
+    assert len(cands_one) == 1
+    assert cands_one[0].source_url == "https://arxiv.org/pdf/2612.15599.pdf"
+
+    # When item itself points to v2, keep v2 despite unversioned / v1 outbound links.
+    cands_item_v2 = discover_candidates(
+        item_raw_url="https://arxiv.org/abs/2612.15599v2",
+        item_canonical_url="https://arxiv.org/abs/2612.15599v2",
+        extracted_links=[
+            {"url": "https://arxiv.org/pdf/2612.15599", "anchor_text": "View PDF"},
+            {"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "HTML"},
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    assert len(cands_item_v2) == 1
+    assert cands_item_v2[0].source_url == "https://arxiv.org/pdf/2612.15599v2.pdf"
+    assert cands_item_v2[0].hop_depth == 0
+
+    # Two distinct papers still yield two candidates.
+    cands_two = discover_candidates(
+        item_raw_url="https://blog.example.org/roundup",
+        item_canonical_url="https://blog.example.org/roundup",
+        extracted_links=[
+            {"url": "https://arxiv.org/abs/2612.15599v1", "anchor_text": "paper 1"},
+            {"url": "https://arxiv.org/pdf/2612.15599", "anchor_text": "paper 1 pdf"},
+            {"url": "https://arxiv.org/abs/2501.00001v2", "anchor_text": "paper 2"},
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": True, "max_hops": 1},
+        effective_fetch_pdfs=True,
+        effective_max_hops=1,
+        max_sources=4,
+        trigger_reason="feed_policy",
+    )
+    assert len(cands_two) == 2
+    assert {c.source_url for c in cands_two} == {
+        "https://arxiv.org/pdf/2612.15599.pdf",
+        "https://arxiv.org/pdf/2501.00001v2.pdf",
+    }
+
+    # Entry candidates and hop-2 visited check also deduplicate across arXiv versions.
+    entry_cands = discover_entry_candidates(
+        [
+            {"url": "https://arxiv.org/abs/2612.15599v1", "anchor": "v1"},
+            {"url": "https://arxiv.org/pdf/2612.15599", "anchor": "unversioned"},
+            {"url": "https://arxiv.org/abs/2501.00001", "anchor": "other"},
+        ],
+        item_canonical_url="https://digest.example.org/issue-1",
+        effective_fetch_pdfs=True,
+        max_sources=3,
+    )
+    assert [c.source_url for c in entry_cands] == [
+        "https://arxiv.org/pdf/2612.15599.pdf",
+        "https://arxiv.org/pdf/2501.00001.pdf",
+    ]
+
+    assert extract_arxiv_paper_id("https://huggingface.co/papers/2612.15599v2") == (
+        "2612.15599",
+        2,
+    )
+    assert extract_arxiv_paper_id("https://doi.org/10.48550/arXiv.2612.15599v1") == (
+        "2612.15599",
+        1,
+    )
+    assert (
+        discover_hop2_candidate(
+            hop1_url="https://project.example.org/landing",
+            hop1_links=[
+                {"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "paper"},
+                {"url": "https://arxiv.org/pdf/2612.15599", "anchor_text": "pdf"},
+                {"url": "https://z.example.org/same.pdf", "anchor_text": "link"},
+                {"url": "https://z.example.org/same.pdf", "anchor_text": "paper pdf"},
+            ],
+            effective_fetch_pdfs=True,
+        )
+        is not None
+    )
+    assert (
+        discover_hop2_candidate(
+            hop1_url="https://project.example.org/landing",
+            hop1_links=[{"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "paper"}],
+            effective_fetch_pdfs=True,
+            visited_canonical_urls={"https://arxiv.org/pdf/2612.15599.pdf"},
+        )
+        is None
+    )
+
+
+def test_ar03_f1_hop2_dedupes_versioned_and_unversioned_arxiv_links() -> None:
+    """AR-03-F1: Hop-2 links to <id>v1, <id>v2 (higher score) and <id> merge to unversioned."""
+    hop2 = discover_hop2_candidate(
+        hop1_url="https://project.example.org/landing",
+        hop1_links=[
+            {"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "paper"},
+            {"url": "https://arxiv.org/pdf/2612.15599v2", "anchor_text": "paper"},
+            {"url": "https://arxiv.org/abs/2612.15599", "anchor_text": "[link]"},
+        ],
+        effective_fetch_pdfs=True,
+    )
+    assert hop2 is not None
+    assert hop2.source_url == "https://arxiv.org/pdf/2612.15599.pdf"
+    assert hop2.score == 120
+
+
+def test_ar03_f2_pdfs_off_keeps_arxiv_html_full_text_separate_from_abs() -> None:
+    """AR-03-F2: With fetch_pdfs=False, arXiv /html/ full text is kept separate from /abs/."""
+    fixture = json.loads(ARXIV_ABS_FIXTURE_PATH.read_text(encoding="utf-8"))
+    cands = discover_candidates(
+        item_raw_url=fixture["item_raw_url"],
+        item_canonical_url=fixture["item_canonical_url"],
+        extracted_links=fixture["links"],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=2,
+        trigger_reason="feed_policy",
+    )
+    fetchable = [c for c in cands if not c.is_pdf_target]
+    blocked = [c for c in cands if c.is_pdf_target]
+    assert [c.source_url for c in fetchable] == ["https://arxiv.org/html/2612.15599v1"]
+    assert fetchable[0].source_type == "arxiv"
+    assert [c.source_url for c in blocked] == ["https://arxiv.org/pdf/2612.15599.pdf"]
+
+    # Versioned & unversioned /html/ links still deduplicate to one /html/ candidate, separate
+    # from /abs/.
+    cands_html_versions = discover_candidates(
+        item_raw_url="https://arxiv.org/abs/2612.15599",
+        item_canonical_url="https://arxiv.org/abs/2612.15599",
+        extracted_links=[
+            {"url": "https://arxiv.org/html/2612.15599v1", "anchor_text": "HTML v1 paper"},
+            {"url": "https://arxiv.org/html/2612.15599v2", "anchor_text": "HTML v2 paper"},
+            {"url": "https://arxiv.org/html/2612.15599", "anchor_text": "HTML"},
+            {"url": "https://arxiv.org/abs/2612.15599v1", "anchor_text": "[v1]"},
+        ],
+        feed_research_policy={"enabled": True, "fetch_pdfs": False, "max_hops": 1},
+        effective_fetch_pdfs=False,
+        effective_max_hops=1,
+        max_sources=4,
+        trigger_reason="feed_policy",
+    )
+    assert [c.source_url for c in cands_html_versions] == ["https://arxiv.org/html/2612.15599"]
