@@ -39,6 +39,7 @@ Earlier releases to copy: `v1.0.1` (`569d4a5`), `v1.0.2` (`671e66f`), `v1.0.3` (
      2. `git pull` (or check out the tag), then `make up`, and the expected `/api/v1/health` version;
      3. `make doctor`;
      4. the client step (`make install-client API_ORIGIN=…`, then **Reload** on the banner) whenever the frontend changed. Say if it is optional.
+     5. the check in the UI: open **System Health**. Its header should read `Client vX.Y.Z (<build-hash>) · Server vX.Y.Z` with no amber **Version mismatch** badge. If System Health was already open during the upgrade, click **Refresh** or switch away and back to the tab. A `(checked …)` / `(last seen …)` suffix means the shown server version is not fresh. On the server host, `docker compose exec api smartrss --version` prints the same version ([client-server-version-display.md](../../../docs/design/client-server-version-display.md)).
 6. **Update the release-status lines:**
    - the `Current Phase` line in `AGENTS.md` (the latest release);
    - the status line at the top of the root `README.md`;
@@ -60,4 +61,5 @@ Earlier releases to copy: `v1.0.1` (`569d4a5`), `v1.0.2` (`671e66f`), `v1.0.3` (
 11. **Report to the owner:**
     - the tag, the release URL and the merge commit;
     - the upgrade steps for the deployments (`loveland` runs from this checkout; it keeps running the old build until `make up`).
+    - if the owner asks you to upgrade a deployment, confirm the result with the System Health version line (the UI check in the upgrade steps above) and `smartrss --version`, not just `/api/v1/health`.
     - Don't upgrade a deployment unless the owner asks.
