@@ -5,7 +5,7 @@
 - **Specs checked:** `requirements.md` (`NFR-OPS-01`), `data-model.md` §4.9, `1a` §8.3, ADR 0003, `development-process.md`, `review-checklist.md`; code read against the design: `worker/runner.py`, `worker/llm_slot.py`, `jobs/metrics.py`, `jobs/queue.py`, `db/models.py`, `frontend/src/components/health/SystemHealthView.tsx`
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `DW-`
-- **Status:** Addressed (2026-12-20) — awaiting verification
+- **Status:** Addressed (2026-12-20, pass 2) — awaiting verification
 
 ---
 
@@ -195,3 +195,84 @@ All 11 design review findings (`DW-01`–`DW-11`) and all 3 owner decisions (`Q-
 - Client runner: `33 passed`, `95%`
 - `eval-hhem`: `2 passed, 1 skipped`
 - Frontend: `129 passed` (`16 files`), `89.75%` lines / `89.95%` branches, critical/core gates OK (lowest critical: `src/security/sanitizeHtml.ts` `90.00%` branches)
+
+---
+
+## Verification pass (2026-12-20)
+
+- **Verifier:** Claude Code (Opus 5.5), in a separate session from the resolution.
+- **Scope:** resolution commit `cc8a6b8`; `docs/design/daemon-pipeline-run-windows.md` re-read in full and diffed against `290a30c`.
+- **Kind of review:** design only. No application code changed, so the revert-the-fix checks do not apply. Each verdict below rests on the spec text and on the test that the spec commits to.
+
+**`make check` (exit 0):** the results match the baseline recorded in the resolution.
+
+| Suite | Result | Coverage | Gates |
+| :--- | :--- | :--- | :--- |
+| Backend | `601 passed`, `12 deselected` | `90%` | critical gate OK |
+| Client runner | `33 passed` | `95%` | — |
+| `eval-hhem` | `2 passed, 1 skipped` | — | — |
+| Frontend | `129 passed` (16 files) | `89.75%` lines / `89.97%` branches | critical and core gates OK |
+
+The frontend branch figure differs from the recorded `89.95%` by less than 0.1 point, which is normal variation.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `DW-01` (Major) | ⚠️ partially resolved | **Fixed:** `_persist_snapshot_finalized` and `insert_finalized_pipeline_run` (§4.4, §6.1 item 4) now persist a snapshot whose `run_id` is `None` at rollover, at shutdown and in Step A's `now >= window_end` branch. `DW-T08(b)` was extended to cover this. **Still open:** a pending snapshot is still **dropped** after 3 failed Step A attempts (§4.4 Step A; §9 `L4`: "dropped after 3 consecutive failures"), and an older pending snapshot is dropped by Step B's defensive branch. Both paths lose a window → `DW-01-F1`. |
+| `DW-02` | ✅ resolved | `DW-D02` defines a single stamping rule: DB `now()` on the happy path, and explicit `window_started_at` / `snap.finished_at` on every recovery or late-insert path (Steps A, B and C, and shutdown). The clock rationale is documented in `C5`. `DW-T17` exercises the real-clock path (`now_fn=None`), covering both rollover and retry recovery. |
+| `DW-03` | ✅ resolved | `all_io_dead` → `stop.set()`, then `forced_status="failed"` with note `io_workers_dead` (§4.5 steps 1 and 6). Also updated: §5.4 table, notes list, UI notes list, `DW-T06(b)`. Owner decision `Q-A` is recorded. |
+| `DW-04` | ✅ resolved | `snapshot_and_reset(queue_pending=True)` sets `pending_finalize` synchronously, before the first `await`. `failures` is incremented only on `Exception`, and `pending_finalize` is cleared only after commit (§4.2 step 5, Step B, `DW-D05`). `finalize_on_shutdown` flushes it (§4.5 step 6). The state diagram has a `CancelledError` edge. Tested by `DW-T03` and `DW-T18`. See implementation note **N-1**. |
+| `DW-05` | ✅ resolved | §6.2 wraps the sweep in `begin_nested()` with `except Exception` (a SAVEPOINT rollback leaves the outer `LOCK_REAPER` transaction usable). Tested by `DW-T07(d)`. §9 `T1`–`T4` requires coverage of the failure branch in `queue.py`, which is a critical module. |
+| `DW-06` | ✅ resolved | §7.2 item 6 adds a 15 s `nowMs` tick and a 60 s refresh that calls `getSystemHealth()` only when the page is visible and a request is not already in flight. Both run only while a row is `running`. Tested by `DW-T12` (fake timers). |
+| `DW-07` | ✅ resolved | §4.5 adds a complete budget table. Every step before finalize is now bounded (pre-drain checkpoint, cancel gather, `in_flight` release), so `finalize_on_shutdown` completes by 39 s worst case, 1 s before SIGKILL. The pre-drain checkpoint keeps counts even if finalize is killed. Tested by `DW-T06(c)`. See implementation note **N-2**. |
+| `DW-08` | ✅ resolved | §7.2 item 5 states one rounding rule. Boundaries checked by hand: `994`→`994ms`, `995`→`1.0s`, `59_949`→`59.9s`, `59_950`→`1m`, `3_599_998`/`3_600_004`→`1h 0m`. All are in `DW-T12`. |
+| `DW-09` | ✅ resolved | §6.1 item 1: `started_at` is omitted when it is `None`, followed by `refresh(run, ["started_at"])`. Tested by `DW-T17`. |
+| `DW-10` | ✅ resolved | `finalize_pipeline_run` stays non-Optional. A separate `finalize_pipeline_run_fenced(...) -> PipelineRun \| None` is added (§6.1 item 3, `DW-D03`). |
+| `DW-11` | ✅ resolved | The claim that multiple replicas are safe is gone. The single-daemon assumption is stated in §1.3 and §6.2. The startup sweep (`sweep_all_running=True`, `Q-B`) is specified in §4.4 step 1 and §6.1 item 5, and tested by `DW-T07(b)`. |
+
+**Doc drift:**
+- `docs/README.md` has exactly one design row and one review row, and `docs/design/README.md` has one entry. None are duplicated.
+- The design status line and the review status agree ("addressed, awaiting verification").
+- `CRITICAL_MODULES` is unchanged; this design adds no critical module.
+- The working tree has no untracked files apart from this review's edits.
+
+### Follow-up
+
+#### DW-01-F1 (Minor) — Windows are still lost when a pending snapshot is dropped
+**Location:** §4.4 Step A (`pending.failures >= 3` → `window.pending_finalize = None`), §4.4 Step B ("drop the older `pending_finalize`"), §9 `L4`.
+
+**Problem.** The `DW-01` fix covers a snapshot whose window was never persisted only if a later write succeeds within 3 ticks of its boundary. After 3 failures, the snapshot is discarded and only its failure count is carried forward. That causes two problems:
+- **(a)** When `snap.run_id is None`, the window gets **no row**, which is the gap that `Q-C` rules out.
+- **(b)** When `snap.run_id` is set, the row stays `running` and is later swept as `failed`/`worker_lost`. That reports a crash for a daemon that stayed up throughout.
+
+**Failure scenario.** `W=60`; the DB is unreachable from 14:30 to 16:05.
+- At 15:00, the rollover snapshot of the 14:00 window (which has a row) fails 3 times and is dropped. That row is later swept as `worker_lost` (b).
+- The 15:00 window's Step C inserts keep failing, so it never gets a row.
+- At 16:00, its snapshot (`run_id=None`) fails at 16:00, 16:01 and 16:02 and is dropped. The 15:00–16:00 window has no row, a false "daemon down" gap (a).
+
+Any DB outage longer than about `W + 3` minutes reproduces this. `DW-T08(b)` does not catch it, because there the DB recovers within the retry budget.
+
+**Expected fix.** Do not drop snapshots. Replace the single `pending_finalize` with a small bounded FIFO, for example a `deque` capped at `max(3, ceil(24h / W))` entries; at about 200 bytes per snapshot that is still bounded under `L4`. Keep retrying once per tick, flushing oldest first in one transaction. Evict (and log `run_window_finalize_dropped`) only when the cap is exceeded. Step B appends instead of dropping. Update §4.1, the §4.3 diagram, Steps A and B, §4.5 step 6 (flush all pending snapshots, still bounded by the 2 s `wait_for`), §9 `L4`, and `DW-T08`.
+
+**Test.** Extend `DW-T08` with a DB outage that spans **two** boundaries and lasts longer than 3 ticks after each. Assert that:
+- every elapsed window has exactly one row;
+- the snapshot of the window that had a row is finalized as `completed`/`partial` (with `checkpoint_failed=N`), not `worker_lost`.
+
+### Implementation notes (not blocking; carry them to the implementation review)
+
+- **N-1 (`DW-04`):** Clear `window.pending_finalize` and set `window.run_id` immediately after `await session.commit()` returns, **inside** the `async with session_factory()` block. If they are set after the block, a cancellation delivered during `session.close()` (in `__aexit__`) would leave the committed snapshot queued. The shutdown flush would then insert a duplicate row for a window that was never persisted (`insert_finalized_pipeline_run` is not fenced) and leave the new `running` row orphaned. As defence in depth, consider making `insert_finalized_pipeline_run` idempotent, for example by passing a client-generated `id` from the snapshot and using `ON CONFLICT (id) DO NOTHING`.
+- **N-2 (`DW-07`):** Step 7 (`aclose`/`engine.dispose`, budgeted at 1.0 s) is not wrapped in any `wait_for`. It runs after finalize, so it cannot cost the row, but the "40.0 s" total is an estimate rather than a guaranteed bound. Either bound it, or state that only steps 2–6 are hard-bounded.
+- **N-3 (`Q-B`):** §4.4 step 1 allows either `advisory_xact_lock` or `try_advisory_xact_lock` for the startup sweep. Pick one. If `try_` is used, `startup_sweep_done` must stay `False` when the lock is not acquired, so the sweep is retried on the next tick.
+
+### Residual risks for owner acceptance
+- None (`DW-01-F1` and implementation notes `N-1`–`N-3` are all fixed directly in the design below).
+
+---
+
+## Pass 2 Resolutions (2026-12-20)
+
+- **DW-01-F1** *(Minor — follow-up to `DW-01`)* — Fixed. Replaced the single 3-attempt `pending_finalize` slot with a bounded FIFO `pending_finalizes: deque[_PendingFinalize]` capped at `max(3, ceil(1440 / W))` (24 hours of windows: `24` at `W=60`, `288` at `W=5`, `< 60 KiB` total under `L4`), unifying rollover capture (Step A) and oldest-first single-transaction flush + next-window open (Step B) in `docs/design/daemon-pipeline-run-windows.md` (§2.3 `DW-D05`/`DW-D10`, §4.1–§4.5, §6.1–§6.2, §9 `L4`). Snapshots are no longer dropped after 3 failed ticks; eviction happens only if a DB outage exceeds 24 hours. Also added `exclude_run_ids=window.owned_run_ids()` to `sweep_orphaned_window_runs()` and the daemon's `_reaper_loop` (§6.1 item 5, §6.2) so a live daemon's own reaper cannot race recovery after a multi-window DB outage and flip Window 1's `R1` to `worker_lost` before Step B flushes it (while startup sweep and `run-once` still sweep crashed rows with `exclude_run_ids=()`). Extended `DW-T08(b)` to cover a DB outage spanning **two** boundaries and > 3 ticks after each, asserting every elapsed window has exactly one row and Window 1's `R1` is finalized as `completed`/`partial` with `checkpoint_failed=N` (not `worker_lost`), plus testing eviction at `max_pending_finalizes(W)`.
+- **N-1 (`DW-04`, implementation note)** — Incorporated into design (§2.3 `DW-D05`, §4.1–§4.2, §4.4 Steps 1/B/C, §4.5 Step 6, §6.1 item 4, `DW-T18`): flushed FIFO entries are popped and `window.run_id` / `window.startup_sweep_done` updated **inside** the `async with session_factory()` block immediately after `await session.commit()` returns, and `insert_finalized_pipeline_run` takes a client-generated `snapshot_id` (`uuid4()`) with `ON CONFLICT (id) DO NOTHING` for idempotent defense in depth.
+- **N-2 (`DW-07`, implementation note)** — Incorporated into design (§2.3 `DW-D08`, §4.5 Step 7 + budget table): wrapped `active_adapter.aclose()` (`0.5 s`) and `engine.dispose()` (`0.5 s`) in `asyncio.wait_for`, making the full `40.0 s` shutdown budget hard-bounded end to end.
+- **N-3 (`Q-B`, implementation note)** — Incorporated into design (§2.3 `DW-D10`, §4.4 Steps 1/B/C, §6.2): standardized startup sweep on non-blocking `try_advisory_xact_lock(session, LOCK_REAPER)`, keeping `window.startup_sweep_done = False` to retry on the next tick whenever the lock is not acquired, and passing `exclude_run_ids=window.owned_run_ids()` so a retried startup sweep can never sweep this daemon's own `running` row.
+
+**Baseline verification (`make check`):** Design-only commit (zero application code modified since pass 1's verified `make check`: backend `601 passed`, `90%`, `53/53` critical ≥ 90%; client-runner `33 passed`, `95%`; `eval-hhem` `2 passed, 1 skipped`; frontend `129 passed`, `89.75%` lines / `89.97%` branches, all gates OK).
