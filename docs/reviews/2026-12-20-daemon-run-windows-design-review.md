@@ -5,7 +5,7 @@
 - **Specs checked:** `requirements.md` (`NFR-OPS-01`), `data-model.md` §4.9, `1a` §8.3, ADR 0003, `development-process.md`, `review-checklist.md`; code read against the design: `worker/runner.py`, `worker/llm_slot.py`, `jobs/metrics.py`, `jobs/queue.py`, `db/models.py`, `frontend/src/components/health/SystemHealthView.tsx`
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `DW-`
-- **Status:** Addressed (2026-12-20, pass 2) — awaiting verification
+- **Status:** Verified (2026-12-20) — all `DW-01`–`DW-11`, follow-up `DW-01-F1` and notes `N-1`–`N-3` resolved over 2 passes; design **Approved** by project owner 2026-12-20
 
 ---
 
@@ -276,3 +276,44 @@ Any DB outage longer than about `W + 3` minutes reproduces this. `DW-T08(b)` doe
 - **N-3 (`Q-B`, implementation note)** — Incorporated into design (§2.3 `DW-D10`, §4.4 Steps 1/B/C, §6.2): standardized startup sweep on non-blocking `try_advisory_xact_lock(session, LOCK_REAPER)`, keeping `window.startup_sweep_done = False` to retry on the next tick whenever the lock is not acquired, and passing `exclude_run_ids=window.owned_run_ids()` so a retried startup sweep can never sweep this daemon's own `running` row.
 
 **Baseline verification (`make check`):** Design-only commit (zero application code modified since pass 1's verified `make check`: backend `601 passed`, `90%`, `53/53` critical ≥ 90%; client-runner `33 passed`, `95%`; `eval-hhem` `2 passed, 1 skipped`; frontend `129 passed`, `89.75%` lines / `89.97%` branches, all gates OK).
+
+---
+
+## Verification pass 2 (2026-12-20)
+
+- **Verifier:** Claude Code (Opus 5.5).
+- **Scope:** resolution commit `2828634`; the `docs/design/daemon-pipeline-run-windows.md` diff against `cc8a6b8`, re-read in full in the affected sections (§2.3, §4.1–§4.5, §6.1–§6.2, §9, §10).
+- **Kind of review:** design only. There is no application code to revert, so each verdict rests on the spec text, the tests it commits to, and the PostgreSQL checks below.
+
+**`make check` (exit 0):** identical to pass 1.
+
+| Suite | Result | Coverage | Gates |
+| :--- | :--- | :--- | :--- |
+| Backend | `601 passed`, `12 deselected` | `90%` | critical gate OK |
+| Client runner | `33 passed` | `95%` | — |
+| `eval-hhem` | `2 passed, 1 skipped` | — | — |
+| Frontend | `129 passed` (16 files) | `89.75%` lines / `89.95%` branches | critical and core gates OK |
+
+**PostgreSQL checks, run after `make check` finished.** One scratch script run against the shared test database (`db-test`, via SQLAlchemy and psycopg); it was deleted afterwards.
+- `NOT (x = ANY(CAST(:ids AS uuid[])))` returns `True` for an empty list, `False` when `x` is in the list, and `True` when it is not. So `exclude_run_ids=()` sweeps everything, and listing a daemon's own IDs protects them.
+- `make_interval(mins => CAST(:m AS int))` with `65` returns `01:05:00`.
+
+| Item | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `DW-01-F1` (Minor) | ✅ resolved | The single 3-attempt slot is replaced by a bounded FIFO, `pending_finalizes: deque`, capped at `max_pending_finalizes(W) = max(3, ceil(1440/W))` (§4.1). Snapshots are never dropped on failure: Step B's error path only increments `failures`. Eviction happens only at the 24 h cap, with a warning (§4.2 step 5, §9 `L4`). Step B flushes the whole queue oldest first, together with opening the next window, in one transaction (§4.4 Step B). The shutdown flush covers the whole queue (§4.5 step 6). **Sub-path (b), the false `worker_lost`:** the daemon's own reaper and its startup sweep now pass `exclude_run_ids=window.owned_run_ids()` (the current row plus every queued row), while `run-once` still passes `()` (§6.1 item 5, §6.2). I checked the bind semantics on PG (above). `DW-T08(b)` now models an outage that spans two boundaries and lasts more than 3 ticks after each, with a concurrent reaper pass. It asserts exactly one row per window, `R1` not `worker_lost`, and eviction at the cap. A design-wide search found no leftover references to the old single slot or the 3-attempt drop (`pending_finalize`, `MAX_FINALIZE_ATTEMPTS`, `DroppedPending`, `RetryPending`). |
+| `N-1` | ✅ incorporated | Queue entries are popped and `run_id` / `startup_sweep_done` are set inside the `async with` block immediately after `commit()` (§4.2 step 5, §4.4 steps 1/B/C, §4.5 step 6). `insert_finalized_pipeline_run` takes `run_id=snap.snapshot_id` and uses `ON CONFLICT (id) DO NOTHING` (§6.1 item 4). Covered by `DW-T18`. Only the window-loop task appends to or pops from the queue, so nothing can interleave between `to_flush` and the pop. |
+| `N-2` | ✅ incorporated | `aclose()` and `engine.dispose()` are each wrapped in a 0.5 s `wait_for` (§4.5 step 7). The budget table is now hard-bounded end to end, and finalize completes by 39 s. |
+| `N-3` | ✅ incorporated | The startup sweep uses `try_advisory_xact_lock` only. `startup_sweep_done` becomes `True` only when the lock was taken and the sweep succeeded; otherwise it is retried on the next Step B or Step C tick, with the daemon's own IDs excluded (§4.4, §6.2). |
+
+**Doc drift:**
+- The review is listed once in `docs/README.md` and the design once in `docs/design/README.md`.
+- The design header still reads *In Design Review*, which is correct: only the owner can approve it.
+- The working tree has no untracked files apart from this pass's edits.
+
+**Non-blocking observations for the implementation review:**
+- **(i)** Step C's `else` branch retries the startup sweep in the same transaction as the checkpoint. If the sweep fails, the `SAVEPOINT` keeps the checkpoint intact. The implementation should still log the failure and leave `startup_sweep_done=False`.
+- **(ii)** `finalize_on_shutdown` flushes up to `max_pending_finalizes(W)` entries (288 at `W=5`) in one transaction bounded by 2 s. If that times out, the whole flush rolls back, and the next startup sweep closes the current row as `worker_lost`. That is acceptable, because it only happens after a DB outage long enough to fill the queue, but `DW-T06` or `DW-T08` should log it and cover it.
+
+**Result:** every finding (`DW-01`–`DW-11`), the follow-up `DW-01-F1` and the notes `N-1`–`N-3` are resolved. No residual risks need owner acceptance. **The design is ready for the project owner's approval decision.**
+
+**Owner decision (2026-12-20):** The project owner approved the daemon pipeline run windows design (`docs/design/daemon-pipeline-run-windows.md`). Implementation may start; implementation notes (i)–(ii) from verification pass 2 carry to the implementation review.
