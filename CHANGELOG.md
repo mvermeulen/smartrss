@@ -6,6 +6,10 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ## Unreleased
 
+## 1.0.4 — 2026-12-21
+
+Fix release for 1.0: System Health run history in daemon mode, and arXiv mini-research source selection. No database migration and no required configuration change (the new `WORKER_RUN_WINDOW_MINUTES` defaults to `60`). The browser app changed (System Health panel), so clients should be reinstalled.
+
 ### Added
 
 - **Daemon pipeline run windows** — continuous daemon mode (`WORKER_MODE=daemon`, `smartrss worker run`) now populates the System Health run history by writing one aligned UTC `pipeline_runs` row per window (`trigger='scheduler_window'`, default 60 minutes, configurable via `WORKER_RUN_WINDOW_MINUTES` for divisors of `1440` in `[5, 1440]`). No database migration is required. Design: [`daemon-pipeline-run-windows.md`](docs/design/daemon-pipeline-run-windows.md); reviews: [`DW-01`–`DW-11`](docs/reviews/2026-12-20-daemon-run-windows-design-review.md), [`RW-01`–`RW-04`](docs/reviews/2026-12-20-daemon-run-windows-implementation-review.md):
@@ -27,6 +31,14 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 - System Health's **Recent Pipeline Runs** table (renamed from "Recent Pipeline / Cron Runs") now displays human-friendly trigger labels (`daemon window`, `cron`, `manual`), rounded human-readable durations (including live-ticking `<elapsed> so far` with 15 s ticks and 60 s visibility-gated health refreshes while a run is active), `—` for empty stage lists, and subtle `run.notes` sub-lines under Status (`llm_breaker_open`, `schema_behind`, `worker_shutdown`, `io_workers_dead`, `worker_lost`, `checkpoint_failed=N`). Clients need `make install-client` and **Reload** on the update banner to pick up the UI changes.
 - Research token budgets in enrichment prompts (`_format_research_sources_block`) are now shared by need (water-filling) rather than split evenly, so unused tokens from short sources are redistributed to longer sources such as PDFs while staying within `research_budget` (`AR-02`).
+
+### Upgrading from 1.0.3
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.4`), then `make up`. `/api/v1/health` then reports `"version": "1.0.4"`. On a daemon deployment, System Health → **Recent Pipeline Runs** shows a `daemon window` row marked `running` within a minute of the worker starting.
+3. `make doctor` on the server should print only `[OK]` lines.
+4. Clients: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then **Reload** on the update banner, to get the new System Health panel.
+5. Optional: arXiv items researched before this release keep their old sources. Use **Dig Deeper** on an item to refetch its sources with the new selection; it also removes the obsolete DOI and endorsers-page rows.
 
 ## 1.0.3 — 2026-12-08
 
