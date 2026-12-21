@@ -42,6 +42,7 @@ Follow [docs/development-process.md](docs/development-process.md) on every chang
 - **Keep docs synchronized**: Update affected docs (`docs/design/*`, `docs/data-model.md`, `docs/architecture.md`, `docs/README.md`) in the **same commit** as code changes; add an ADR in `docs/decisions/` for significant architectural or trade-off decisions.
 - **Verify locally before finishing**: Run `make check` (linters, type checks, unit/integration tests, coverage gates) before reporting any task complete.
 - **Prove regression tests**: A fix is not done until its regression test is shown to **fail with the fix reverted** (separately for **each** fixed path) and the fixed lines appear covered in the coverage report; record that evidence in the review resolution or commit message.
+- **Client/server compatibility**: Any client `X.Y.*` must work with any server `X.Y.*`. Flag changes that break this (client-facing API/sync contract, stricter validation, migrations, breaking config) under `### Requires minor release` in `CHANGELOG.md` `## Unreleased` ([development-process.md §4.4](docs/development-process.md#44-versioning--clientserver-compatibility)).
 - **Merging milestones**: One PR per milestone branch; merge with a **merge commit** (never squash or rebase, because review docs cite commit hashes), then delete the branch ([development-process.md §1](docs/development-process.md#1-core-development-workflow)).
 
 ## Roles & Review Gates

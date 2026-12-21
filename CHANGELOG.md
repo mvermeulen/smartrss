@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR` for a feature release and `vMAJOR.MINOR.PATCH` for a fix release. The backend (`smartrss.__version__`, reported by `/api/v1/health`) and the frontend package carry the matching `MAJOR.MINOR.PATCH`.
+Notable changes to SmartRSS, newest first. Versions are git tags: `vMAJOR.MINOR` for a feature release and `vMAJOR.MINOR.PATCH` for a fix release. The backend (`smartrss.__version__`, reported by `/api/v1/health`) and the frontend package carry the matching `MAJOR.MINOR.PATCH`. Any client `X.Y.*` works with any server `X.Y.*`. A change that breaks that goes under a `### Requires minor release` heading in `## Unreleased` ([development-process.md §4.4](docs/development-process.md#44-versioning--clientserver-compatibility)).
 
 Each milestone has a component design in [`docs/design/`](docs/design/README.md) and recorded design and implementation reviews in [`docs/reviews/`](docs/reviews/).
 
