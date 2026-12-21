@@ -13,7 +13,7 @@ Skills are discovered automatically and loaded on demand based on their `name` a
 
 ## Roles
 
-**Antigravity** is the SmartRSS designer/implementer and uses the skills in this directory. **Claude Code** is the reviewer; its reviewer skills live in [`.claude/skills/`](../../.claude/skills/). See [`docs/development-process.md` §7](../../docs/development-process.md#7-review-gates).
+**Antigravity** is the SmartRSS designer/implementer and uses the skills in this directory. **Claude Code** is the reviewer; its reviewer skills live in [`.claude/skills/`](../../.claude/skills/). Claude Code also cuts releases (`.claude/skills/create-release`); Antigravity keeps `CHANGELOG.md` `## Unreleased` current but does not version, tag, or publish releases. See [`docs/development-process.md` §7](../../docs/development-process.md#7-review-gates).
 
 ## Available Skills
 

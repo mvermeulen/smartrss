@@ -46,10 +46,11 @@ Follow [docs/development-process.md](docs/development-process.md) on every chang
 
 ## Roles & Review Gates
 Details, templates, and severity scale: [development-process.md §7](docs/development-process.md#7-review-gates); shared checklist: [docs/review-checklist.md](docs/review-checklist.md).
-- **Roles**: **Antigravity** is the designer/implementer (skills: `.agents/skills/prepare-for-review`, `.agents/skills/address-review-findings`). **Claude Code** is the reviewer (skills: `.claude/skills/design-review`, `implementation-review`, `verify-review-resolution`). The reviewer does not fix findings unless the project owner asks; the implementer does not mark its own fixes `Verified`.
+- **Roles**: **Antigravity** is the designer/implementer (skills: `.agents/skills/prepare-for-review`, `.agents/skills/address-review-findings`). **Claude Code** is the reviewer and release manager (skills: `.claude/skills/design-review`, `implementation-review`, `verify-review-resolution`, `create-release`). The reviewer does not fix findings unless the project owner asks; the implementer does not mark its own fixes `Verified`.
 - **Two recorded reviews per milestone** in `docs/reviews/`: a **design review** before the design is `Approved`, and an **implementation review** before the milestone is `Implementation Approved`.
 - **Blockers and Majors must be resolved** (or explicitly accepted by the project owner as residual risks) before approval.
 - **Separate verification pass**: After the implementer marks a review `Addressed`, the reviewer re-checks every finding in a fresh session: fix present, regression test exercises the fix and fails without it, docs synced, `make check` green. Only then is it `Verified`.
+- **Releases**: Claude Code cuts releases at the owner's request (skill: `.claude/skills/create-release`); the owner picks the version and approves before tagging. Antigravity keeps `CHANGELOG.md` `## Unreleased` current with each change but does not version, tag, or publish.
 - **Only the project owner approves**: Agents may set review status to `Addressed`/`Verified` but never set a design or implementation to `Approved`/`Implementation Approved` unless the owner says so.
 - **Sequencing**: Do not write code for milestone N+1 until milestone N is `Implementation Approved` (designing N+1 in parallel is fine).
 
