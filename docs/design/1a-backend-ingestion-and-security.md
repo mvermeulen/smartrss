@@ -176,6 +176,7 @@ smartrss/
 | `COMPOSE_PROFILES` | `daemon` | Starts the continuous `worker` service. Set to empty for `WORKER_MODE=cron` so `docker compose up` does not start (and crash-loop) the daemon. |
 | `WORKER_IO_CONCURRENCY` | `4` | Concurrent I/O jobs (`poll_feed`, `extract_content`) per worker process. |
 | `WORKER_POLL_INTERVAL_SECONDS` | `30` | Scheduler tick interval in daemon mode. |
+| `WORKER_RUN_WINDOW_MINUTES` | `60` | Aligned UTC `pipeline_runs` (`trigger='scheduler_window'`) window length in daemon mode; must divide `1440` in `[5, 1440]` (`5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440`). Also sets the orphan-sweep age threshold (`W + 5` min) in daemon and `run-once`. |
 | `DEFAULT_POLL_INTERVAL_MINUTES` | `60` | Initial seed value only for `app_settings.default_poll_interval_minutes` during first migration; DB is authoritative thereafter. |
 | `DEFAULT_BACKFILL_CAP` | `10` | Initial seed value only for `app_settings.backfill_cap` during first migration; DB is authoritative thereafter. |
 | `DEFAULT_EXPIRATION_DAYS` | `30` | Initial seed value only for `app_settings.default_expiration_days` (`0` = never expire) during first migration; DB is authoritative thereafter. |
@@ -418,14 +419,15 @@ Fixed 64-bit integer constants with strict connection-pool safety:
 - **Daemon Mode (`smartrss worker run`)**:
   - Runs an async supervisor managing:
     1. Scheduler task (every `WORKER_POLL_INTERVAL_SECONDS` under `LOCK_SCHEDULER` xact lock): dispatches due `poll_feed` jobs (`next_fetch_at <= now()`), hourly `expire_items`, and daily `retention_cleanup` (whenever `app_settings.last_retention_cleanup_at` is `NULL` or `> 24h` old).
-    2. Reaper task (every 60s under `LOCK_REAPER` xact lock): reclaims stale leases.
-    3. `WORKER_IO_CONCURRENCY` (default `4`) I/O worker tasks claiming `['poll_feed', 'extract_content', 'expire_items', 'retention_cleanup']`.
+    2. Reaper task (every 60s under `LOCK_REAPER` xact lock): reclaims stale leases and (isolated inside a `SAVEPOINT`, `DW-05`) sweeps orphaned `scheduler_window` rows older than `WORKER_RUN_WINDOW_MINUTES + 5` min (`exclude_run_ids=window.owned_run_ids()`).
+    3. Run-window telemetry task (`_run_window_loop`, per [`daemon-pipeline-run-windows.md`](daemon-pipeline-run-windows.md)): runs a non-blocking single-daemon startup sweep (`sweep_all_running=True`, `Q-B`), opens an aligned UTC `scheduler_window` row in `pipeline_runs`, checkpoints counters/stages/notes every 60 s (fenced on `status='running'`), rolls over atomically in place with a 24 h bounded FIFO retry queue and idempotent unpersisted-window insertion (`DW-01-F1`), and finalizes cleanly on shutdown (`partial`/`worker_shutdown` on `SIGTERM`/`SIGINT`; `failed`/`io_workers_dead` on `all_io_dead`, `Q-A`) within `stop_grace_period: 40s`.
+    4. `WORKER_IO_CONCURRENCY` (default `4`) I/O worker tasks claiming `['poll_feed', 'extract_content', 'mini_research', 'fetch_audio', 'expire_items', 'retention_cleanup']` (feeding shared in-process window counters & stages).
   - Handles `SIGTERM`/`SIGINT` gracefully (aligned with `worker`'s `stop_grace_period: 40s`): stops claiming new jobs, waits up to **30s** for in-flight jobs to finish, and for any still-running jobs when the grace window expires, cancels their tasks and releases their DB rows back to `status = 'queued', locked_by = NULL, locked_at = NULL, lease_expires_at = NULL, run_after = now(), attempts = GREATEST(attempts - 1, 0)` (using the full lease fence `WHERE id = :id AND status = 'running' AND locked_by = :worker_id AND attempts = :claimed_attempt`, per §8.1) so work resumes immediately on restart instead of waiting for lease expiry.
 - **One-Shot Batch Mode (`smartrss worker run-once`)**:
   - CLI options: `--stage all|poll|extract|expire|maintenance` (default `all`), `--feed <uuid>` (optional single-feed filter), `--force-poll` (ignore `next_fetch_at`), `--max-duration <seconds>` (default **`1800`** = 30 minutes), `--json` (machine-readable summary for cron logs).
   - Workflow:
     1. Acquires `LOCK_RUN_ONCE` on a dedicated `AsyncConnection` (if already held, exits `0` with `{"status": "skipped_locked"}`).
-    2. **Always runs the stale-lease reaper (`reap_stale_leases`) first** so any leases orphaned by a previously killed `run-once` invocation are reclaimed immediately.
+    2. **Always runs the stale-lease reaper (`reap_stale_leases`) first** so any leases orphaned by a previously killed `run-once` invocation (and any orphaned `scheduler_window` rows older than `WORKER_RUN_WINDOW_MINUTES + 5` min when switching from daemon to cron mode, `DW-Q3`) are reclaimed immediately.
     3. Creates a `pipeline_runs` row (`trigger='cron_cli'`, `stages=[...]`, `status='running'`).
     4. Dispatches due jobs for the requested stages (tagging them with `run_id`). When `--stage all` is selected, also dispatches `retention_cleanup` if `app_settings.last_retention_cleanup_at IS NULL OR last_retention_cleanup_at < now() - interval '24 hours'`; when `--stage maintenance` is selected, dispatches `retention_cleanup` unconditionally.
     5. Runs the I/O worker pool until no **ready or running** jobs matching the requested stages remain — specifically counting only `status = 'running'` OR (`status = 'queued' AND run_after <= now()`) — or `--max-duration` expires. Backed-off retry jobs with `run_after > now()` are **not** awaited; they are counted and reported as `jobs_deferred` so cron invocations never hang holding `LOCK_RUN_ONCE`.
@@ -558,7 +560,7 @@ All routes except `/health` and `/auth/pair` require `Authorization: Bearer <tok
 | `POST /api/v1/feeds/{id}/poll` | Trigger immediate poll | Enqueues `poll_feed` at priority `10` with `bump_existing=True` (bumping any already-queued backed-off job to `priority=10, run_after=now()`). |
 | `GET /api/v1/items` | Paginated item inspection (`1a` verification) | Filters: `feed_id`, `state`, `is_starred`, `limit` (max 100), `offset`. |
 | `GET /api/v1/items/{id}` | Single item detail | |
-| `GET /api/v1/system/health` | System health summary | DB status, queue counts by status/type, dead-letter count, last 10 `pipeline_runs`, `instance_epoch`. |
+| `GET /api/v1/system/health` | System health summary | DB status, queue counts by status/type, dead-letter count, last 10 `pipeline_runs` (`ORDER BY started_at DESC, id DESC`, including live `running` daemon windows), `instance_epoch`. |
 | `GET /api/v1/system/metrics?window=24h\|7d\|30d` | Pipeline timing metrics | Exact SQL `percentile_cont(0.5/0.95)`, `avg`, `max`, failure rate, and `not_modified_count` (`outcome = 'not_modified'`) per `job_type`, plus per-feed cost rollup. |
 | `GET /api/v1/system/jobs/dead-letter` | List `failed` jobs | Paginated with `last_error`, `attempts`, `payload`. |
 | `POST /api/v1/system/jobs/{id}/retry` | Requeue a dead-letter job | Resets `status='queued'`, `attempts=0`, `run_after=now()`. Catches `uq_jobs_active_dedupe` conflict if an active job with the same `(job_type, dedupe_key)` already exists and returns `409 Conflict` (with `active_job_id`). |

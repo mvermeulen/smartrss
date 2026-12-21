@@ -1,6 +1,6 @@
 # Component Design: Daemon Pipeline Run Windows
 
-> **Status:** **Approved** *(2026-12-20 by the project owner; design review [`DW-01`–`DW-11`, follow-up `DW-01-F1`, notes `N-1`–`N-3`](../reviews/2026-12-20-daemon-run-windows-design-review.md) Verified 2026-12-20 over 2 passes; owner decisions `DW-Q1`–`DW-Q4` & `Q-A`–`Q-C` recorded 2026-12-20 — implementation may start)*
+> **Status:** **In Implementation Review** *(Implemented 2026-12-20 on branch `milestone/daemon-run-windows`; design **Approved** 2026-12-20 by the project owner after design review [`DW-01`–`DW-11`, follow-up `DW-01-F1`, notes `N-1`–`N-3`](../reviews/2026-12-20-daemon-run-windows-design-review.md) was Verified over 2 passes)*
 > **Requirements Covered:** `NFR-OPS-01` — batch/scheduled run history (`pipeline_runs`) in the System Health & Pipeline Performance Metrics view ([docs/requirements.md](../requirements.md) §5)
 > **Amends (upon approval, in the implementation commit):** [`1a-backend-ingestion-and-security.md`](1a-backend-ingestion-and-security.md) §4.3, §8.3, §10.1; [`1c-client-ui-and-offline-shell.md`](1c-client-ui-and-offline-shell.md) System Health panel; [data-model.md](../data-model.md) §4.9 (`pipeline_runs.trigger` and attribution semantics)
 > **Related ADRs:** [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md) (job queue & worker execution modes). No new ADR is needed: this design populates the `scheduler_window` trigger value already reserved by migration `0001`.
@@ -524,6 +524,7 @@ Extract pure formatting helpers in `frontend/src/components/health/pipelineRunFo
 | `backend/src/smartrss/jobs/queue.py` | Add `ReapResult.orphaned_runs_swept`, `reap_stale_leases(..., run_window_minutes=None)`, invoke `sweep_orphaned_window_runs()` inside `async with session.begin_nested():` in `LOCK_REAPER` tx (`DW-05`) |
 | `backend/src/smartrss/worker/llm_slot.py` | Add `LLMCircuitBreaker.on_open` hook; extend `LLMCountersLike`; add `counters`, `stages_seen`, `notes` params to `run_llm_daemon_loop`; thread `counters` into all 6 prod executors; exclude `shadow_enrich_item` from `stages_seen` and `counters`; mark `llm_breaker_open` on open breakers |
 | `backend/src/smartrss/worker/runner.py` | Add `floor_to_window`, `next_window_end`, `_WindowSnapshot`, `_PendingFinalize`, `_DaemonRunWindow`, `_run_window_loop`, `_persist_snapshot_finalized`, `_counter_finalize_kwargs`; startup sweep (`Q-B`); wire I/O + LLM counters/stages/notes; fix `all_io_dead` (`stop.set()` + `failed`/`io_workers_dead`, `Q-A`); pre-drain checkpoint + bounded cancel gather + bounded `in_flight` release + bounded `finalize_on_shutdown` (`DW-07`); fix `run_worker_once` fatal-path `finalize_pipeline_run` + `RunOnceSummary`; pass `run_window_minutes` to reaper |
+| `backend/src/smartrss/cli.py` | Bound `engine.dispose()` to `0.5 s` in `worker_run` shutdown teardown (`N-2`) |
 | `backend/src/smartrss/api/routes/system.py` | Add secondary `PipelineRun.id.desc()` tie-breaker on `recent_runs` query |
 | `frontend/src/components/health/pipelineRunFormat.ts` | New pure helpers: `formatPipelineRunTrigger`, `formatDurationMs`, `formatPipelineRunDuration` |
 | `frontend/src/components/health/SystemHealthView.tsx` | Title `"Recent Pipeline Runs"`, `"Duration"` header, trigger/duration/empty-stages formatting, subtle `run.notes` rendering, 15 s elapsed tick + 60 s visibility-gated health refresh while a row is `running` (`DW-06`) |
@@ -532,7 +533,7 @@ Extract pure formatting helpers in `frontend/src/components/health/pipelineRunFo
 | `docs/design/1a-backend-ingestion-and-security.md` | Amend §4.3 (env table), §8.3 (daemon run-window task, startup sweep & savepoint-isolated reaper orphan sweep in daemon + `run-once`), §10.1 (`GET /api/v1/system/health` description) |
 | `docs/design/1c-client-ui-and-offline-shell.md` | Amend System Health "Recent Pipeline Runs" panel description |
 | `docs/data-model.md` | Amend §4.9 (`pipeline_runs.trigger` meanings, `audio_fetched`/`audio_transcribed`/`total_audio_gpu_ms` column list sync, and boundary-spanning attribution rule) |
-| `backend/tests/unit/test_daemon_run_windows.py` | Unit tests `DW-T01`, `DW-T02`, `DW-T03` |
+| `backend/tests/unit/test_daemon_run_windows_unit.py` | Unit tests `DW-T01`, `DW-T02`, `DW-T03` |
 | `backend/tests/integration/test_daemon_run_windows.py` | Real-PostgreSQL integration tests `DW-T04`–`DW-T11`, `DW-T14`–`DW-T18` |
 | `frontend/src/test/unit/pipeline_runs_health.test.tsx` | Frontend unit tests `DW-T12` (incl. fake-timer live tick & 60 s visibility-gated refresh + rounding boundaries) |
 | `frontend/src/test/e2e/security_and_health.spec.ts` | Assert `"daemon window"` label and `"Recent Pipeline Runs"` heading (`DW-T13`) |

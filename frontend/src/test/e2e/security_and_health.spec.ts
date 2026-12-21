@@ -158,8 +158,10 @@ test.describe("1c-T12 & 1c-T13: Hostile XSS/mXSS + CSP Proof & System Health / M
     await page.getByTestId("metrics-window-30d").click();
     await expect(page.getByTestId("stage-metrics-table")).toContainText("poll_feed");
 
-    // Verify per-feed cost table and pipeline runs history table
+    // Verify per-feed cost table and pipeline runs history table (DW-T13)
     await expect(page.getByTestId("feed-cost-table")).toBeVisible();
+    await expect(page.getByText("Recent Pipeline Runs")).toBeVisible();
+    await expect(page.getByTestId("pipeline-runs-table")).toContainText("daemon window");
     await expect(page.getByTestId("pipeline-runs-table")).toContainText("partial");
 
     // Verify Feed Health table sorts broken before degraded before healthy

@@ -15,9 +15,11 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from smartrss.config import get_settings
 from smartrss.db.models import Job, StageMetric
 from smartrss.domain.backoff import compute_job_retry_delay
 from smartrss.jobs.locks import LOCK_REAPER, try_advisory_xact_lock
+from smartrss.jobs.metrics import ORPHAN_WINDOW_GRACE_MINUTES, sweep_orphaned_window_runs
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,7 @@ class ReapResult:
     dead_lettered_cluster_items: tuple[uuid.UUID, ...] = ()
     dead_lettered_research_items: tuple[uuid.UUID, ...] = ()
     dead_lettered_audio_items: tuple[tuple[uuid.UUID, str], ...] = ()
+    orphaned_runs_swept: int = 0
 
 
 def _requeue_priority_expr() -> Any:
@@ -1105,10 +1108,18 @@ async def reap_stale_leases(
     ) = None,
     on_enrich_dead_letter: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
     on_audio_dead_letter: Callable[[uuid.UUID, str, str], Awaitable[None]] | None = None,
+    run_window_minutes: int | None = None,
+    exclude_window_run_ids: Sequence[uuid.UUID] = (),
 ) -> ReapResult:
     """Reclaim expired running leases under LOCK_REAPER and invoke stage dead-letter hooks."""
     requeued = 0
     dead_lettered = 0
+    orphaned_runs_swept = 0
+    effective_window_minutes = (
+        run_window_minutes
+        if run_window_minutes is not None
+        else get_settings().worker_run_window_minutes
+    )
     dead_poll_feeds: list[uuid.UUID] = []
     dead_extract_items: list[uuid.UUID] = []
     dead_cluster_items: list[tuple[uuid.UUID, dict[str, Any]]] = []
@@ -1186,6 +1197,18 @@ async def reap_stale_leases(
                     job.job_type in ("fetch_audio", "transcribe_audio") and job.item_id is not None
                 ):
                     dead_audio_items.append((job.item_id, job.job_type))
+
+        try:
+            async with session.begin_nested():
+                orphaned_runs_swept = await sweep_orphaned_window_runs(
+                    session,
+                    window_minutes=effective_window_minutes,
+                    grace_minutes=ORPHAN_WINDOW_GRACE_MINUTES,
+                    exclude_run_ids=exclude_window_run_ids,
+                )
+        except Exception:
+            logger.exception("Orphaned daemon run-window sweep failed; lease reaping preserved")
+            orphaned_runs_swept = 0
 
         await session.commit()
 
@@ -1312,6 +1335,7 @@ async def reap_stale_leases(
         dead_lettered_cluster_items=tuple(iid for iid, _ in dead_cluster_items),
         dead_lettered_research_items=tuple(iid for iid, _ in dead_research_items),
         dead_lettered_audio_items=tuple(dead_audio_items),
+        orphaned_runs_swept=orphaned_runs_swept,
     )
 
 

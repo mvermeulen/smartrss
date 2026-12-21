@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
 import type { StorageEstimateInfo } from "../../db/clientMeta";
 import type { SyncCursorMeta } from "../../db/schema";
@@ -11,6 +11,10 @@ import type {
 } from "../../types/api";
 import type { StoragePersistenceStatus } from "../../types/ui";
 import { describeDeferredPoll, formatRelativePollTime } from "../feeds/feedSchedule";
+import { formatPipelineRunDuration, formatPipelineRunTrigger } from "./pipelineRunFormat";
+
+const RUNNING_DURATION_TICK_MS = 15_000;
+const RUNNING_HEALTH_REFRESH_MS = 60_000;
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return "—";
@@ -42,6 +46,8 @@ export function SystemHealthView({
   const [deadLetters, setDeadLetters] = useState<DeadLetterListResponse | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const healthRefreshInFlightRef = useRef(false);
 
   const loadAll = useCallback(async () => {
     if (!apiClient || !isOnline) return;
@@ -57,6 +63,7 @@ export function SystemHealthView({
       setMetrics(m);
       setFeedHealth(fh);
       setDeadLetters(dl);
+      setNowMs(Date.now());
     } catch (err) {
       setActionMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -67,6 +74,49 @@ export function SystemHealthView({
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const hasRunningRun = Boolean(health?.recent_runs.some((r) => r.status === "running"));
+
+  // DW-06: Tick elapsed "so far" display every 15s while a running row is visible
+  useEffect(() => {
+    if (!hasRunningRun) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, RUNNING_DURATION_TICK_MS);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [hasRunningRun]);
+
+  // DW-06: Lightweight visibility-gated health refresh every 60s while a row is running
+  useEffect(() => {
+    if (!hasRunningRun || !isOnline || !apiClient) return;
+    let cancelled = false;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden" || healthRefreshInFlightRef.current) {
+        return;
+      }
+      healthRefreshInFlightRef.current = true;
+      void apiClient
+        .getSystemHealth()
+        .then((h) => {
+          if (!cancelled) {
+            setHealth(h);
+            setNowMs(Date.now());
+          }
+        })
+        .catch(() => {
+          // Best-effort background refresh; manual Refresh surfaces errors
+        })
+        .finally(() => {
+          healthRefreshInFlightRef.current = false;
+        });
+    }, RUNNING_HEALTH_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [hasRunningRun, isOnline, apiClient]);
 
   const handleRetryJob = async (jobId: number) => {
     if (!apiClient || !isOnline) return;
@@ -678,7 +728,7 @@ export function SystemHealthView({
         {/* Recent Pipeline Runs */}
         {health && (
           <div className="rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900">
-            <h2 className="text-sm font-semibold">Recent Pipeline / Cron Runs</h2>
+            <h2 className="text-sm font-semibold">Recent Pipeline Runs</h2>
             <div className="mt-2 overflow-x-auto">
               <table data-testid="pipeline-runs-table" className="w-full text-left">
                 <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
@@ -687,7 +737,7 @@ export function SystemHealthView({
                     <th className="py-1.5 pr-3">Stages</th>
                     <th className="py-1.5 pr-3">Status</th>
                     <th className="py-1.5 pr-3">Started</th>
-                    <th className="py-1.5 pr-3">Duration (ms)</th>
+                    <th className="py-1.5 pr-3">Duration</th>
                     <th className="py-1.5 pr-3">Feeds (304)</th>
                     <th className="py-1.5 pr-3">Ingested / Extracted / Clustered / Enriched</th>
                     <th className="py-1.5">Failed</th>
@@ -701,24 +751,44 @@ export function SystemHealthView({
                       </td>
                     </tr>
                   ) : (
-                    health.recent_runs.map((run) => (
-                      <tr key={run.id}>
-                        <td className="py-1.5 pr-3 font-mono">{run.trigger}</td>
-                        <td className="py-1.5 pr-3 font-mono">{run.stages.join(", ")}</td>
-                        <td className="py-1.5 pr-3 capitalize">{run.status}</td>
-                        <td className="py-1.5 pr-3">{new Date(run.started_at).toLocaleString()}</td>
-                        <td className="py-1.5 pr-3">{run.duration_ms ?? "—"}</td>
-                        <td className="py-1.5 pr-3">
-                          {run.feeds_polled ?? 0}
-                          {(run.feeds_not_modified ?? 0) > 0 ? ` (${run.feeds_not_modified})` : ""}
-                        </td>
-                        <td className="py-1.5 pr-3">
-                          {run.items_polled} / {run.items_extracted} / {run.items_clustered} /{" "}
-                          {run.items_enriched}
-                        </td>
-                        <td className="py-1.5">{run.jobs_failed}</td>
-                      </tr>
-                    ))
+                    health.recent_runs.map((run) => {
+                      const duration = formatPipelineRunDuration(run, nowMs);
+                      return (
+                        <tr key={run.id}>
+                          <td className="py-1.5 pr-3 font-mono" title={run.trigger}>
+                            {formatPipelineRunTrigger(run.trigger)}
+                          </td>
+                          <td className="py-1.5 pr-3 font-mono">
+                            {run.stages.length > 0 ? run.stages.join(", ") : "—"}
+                          </td>
+                          <td className="py-1.5 pr-3" title={run.notes ?? undefined}>
+                            <div className="capitalize">{run.status}</div>
+                            {run.notes && (
+                              <div className="max-w-xs truncate font-mono text-[11px] text-slate-500">
+                                {run.notes}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {new Date(run.started_at).toLocaleString()}
+                          </td>
+                          <td className="py-1.5 pr-3" title={duration.title}>
+                            {duration.text}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {run.feeds_polled ?? 0}
+                            {(run.feeds_not_modified ?? 0) > 0
+                              ? ` (${run.feeds_not_modified})`
+                              : ""}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {run.items_polled} / {run.items_extracted} / {run.items_clustered} /{" "}
+                            {run.items_enriched}
+                          </td>
+                          <td className="py-1.5">{run.jobs_failed}</td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

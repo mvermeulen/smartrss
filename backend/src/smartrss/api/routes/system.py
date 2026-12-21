@@ -88,7 +88,9 @@ async def system_health(
     recent_runs = (
         (
             await session.execute(
-                sa.select(PipelineRun).order_by(PipelineRun.started_at.desc()).limit(10)
+                sa.select(PipelineRun)
+                .order_by(PipelineRun.started_at.desc(), PipelineRun.id.desc())
+                .limit(10)
             )
         )
         .scalars()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import signal
 import sys
@@ -310,7 +311,10 @@ def worker_run() -> None:
                     settings=cfg,
                 )
             finally:
-                await engine.dispose()
+                try:
+                    await asyncio.wait_for(engine.dispose(), timeout=0.5)
+                except TimeoutError:
+                    logging.getLogger(__name__).warning("Timed out disposing DB engine on shutdown")
 
     asyncio.run(_run())
 
