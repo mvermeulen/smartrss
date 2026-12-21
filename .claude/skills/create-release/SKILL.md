@@ -18,6 +18,7 @@ Earlier releases to copy: `v1.0.1` (`569d4a5`), `v1.0.2` (`671e66f`), `v1.0.3` (
    - Start from an up-to-date `main` with a clean tree (`git fetch`, `git status`). If the tree has someone else's uncommitted changes, for example Antigravity's `CHANGELOG.md` edits, ask the owner before you fold them into the release.
 2. **Version.**
    - A fix release (`vX.Y.Z+1`) is the default when the changes are fixes, plus small additions that need no migration and no change to the client API.
+   - If `## Unreleased` has a `### Requires minor release` section, a fix release is ruled out ([development-process.md §4.4](../../../docs/development-process.md#44-versioning--clientserver-compatibility): any client `X.Y.*` must work with any server `X.Y.*`). Also scan the commits for unflagged contract changes (API routes/schemas, `sync/`, `frontend/src/api`, Dexie schema, migrations) and raise them with the owner.
    - A feature release (`vX.Y+1`) is for a new milestone or capability, a migration, or a breaking change in configuration.
    - Recommend a version, but the **owner decides**.
 3. **Branch.** Create `release/vX.Y.Z` from `main`.

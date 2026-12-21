@@ -142,6 +142,18 @@ Whenever a code change alters any of the following, update the corresponding doc
 ### 4.3 Architecture Decision Records (ADRs)
 Create a new ADR in `docs/decisions/NNNN-short-title.md` (and update `docs/decisions/README.md`) whenever introducing/swapping a core dependency, protocol, security/network boundary, or data/sync invariant. Mark replaced ADRs `Superseded by NNNN` rather than deleting them.
 
+### 4.4 Versioning & Client/Server Compatibility
+Client and server share one version (`MAJOR.MINOR.PATCH`). The rule is: **any client `X.Y.*` works with any server `X.Y.*`**. The UI flags a client/server difference in `MAJOR.MINOR` only ([client-server-version-display.md](design/client-server-version-display.md)), so a patch release must not break a mismatched pair.
+
+A change **requires a minor release** (`vX.Y+1`) if it does any of the following:
+- adds, removes, or renames an endpoint the client calls, or changes the shape or meaning of a request or response field the client sends or reads (new optional fields that both old and new peers ignore safely are fine);
+- changes the sync protocol: bootstrap/pull/push payloads, mutation types, watermark/epoch semantics, conflict rules;
+- tightens server validation so that requests an older client sends are rejected;
+- needs a Dexie schema version bump that depends on new server data, or an Alembic migration;
+- makes a breaking change to configuration (`.env`, Level-1/Level-2 settings).
+
+**Flagging it:** the implementer records each such change in `CHANGELOG.md` under `## Unreleased` as a `### Requires minor release` bullet saying which rule above applies. A change that touches the client/server contract **without** breaking compatibility should state that in its design or commit (for example "additive, old clients ignore the field"). Reviewers check the classification, and the release manager (`create-release`) treats any `Requires minor release` bullet as ruling out a fix release.
+
 ---
 
 ## 5. Evolving `AGENTS.md` & Project Skills Based on Feedback
@@ -162,6 +174,7 @@ Before marking any implementation task complete (or committing), verify:
 - [ ] Affected docs (`docs/requirements.md`, `docs/architecture.md`, `docs/data-model.md`, `docs/design/*`, `docs/decisions/*`, `docs/README.md`) are updated in the same commit.
 - [ ] Any new convention, guardrail, or lesson learned from user feedback is reflected in `AGENTS.md`, `docs/development-process.md`, or `.agents/skills/`.
 - [ ] Each regression test has recorded "fails with the fix reverted" evidence, for **each** fixed path (§2.3).
+- [ ] Client/server contract changes are classified per §4.4, and any that break `X.Y.*` compatibility are flagged under `### Requires minor release` in `CHANGELOG.md` `## Unreleased`.
 - [ ] Status changes appear in the doc header **and** the `docs/README.md` index, with no stale or duplicate rows.
 - [ ] For milestone completion: implementation review exists, is `Verified`, and residual risks are owner-accepted (§7).
 
