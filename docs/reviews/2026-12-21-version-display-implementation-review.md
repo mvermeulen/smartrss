@@ -5,7 +5,7 @@
 - **Specs checked:** the approved design (§1–§8, `VD-D01`–`VD-D08`, `VD-T01`–`VD-T10`, notes `N-1`/`N-2`), the [design review](2026-12-21-version-display-design-review.md), `development-process.md` §2.3/§4.4, `review-checklist.md`, and the `1c` and `1a` §10.2 amendments.
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `VI-`
-- **Status:** Addressed (2026-12-21, pass 2) — awaiting verification
+- **Status:** Verified (2026-12-21) — `VI-01`–`VI-06` and follow-up `VI-02-F1` resolved over 2 verification passes; implementation **Approved** by project owner 2026-12-21
 
 ---
 
@@ -205,3 +205,22 @@ None besides `VI-02-F1`. The owner may accept `VI-02-F1` as a residual test gap 
   - Added `test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors` in `frontend/src/test/unit/version_display.test.tsx`, testing all four multi-exit single-cycle combinations: (1) first session cycle after pairing hitting push `422` (`sync_error`), (2) first session cycle hitting pull `500` (`sync_error`), (3) first session cycle hitting an unexpected error in `tryRunLockedCycle` `catch`, and (4) `detached` recovery probe (`probeServerReachability` sets `observedHealthThisCycle = true`) followed by push `422`, asserting `healthCalls === 1` (and `devicesCalls === 0` for cases 1–3) and `server_version === "1.1.0"` in each case.
   - Evidence: removed only `if (this.observedHealthThisCycle) { return; }` from `observeHealthVersionOnce()` (`frontend/src/sync/engine.ts:806-808`) → `test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors` failed (`AssertionError: expected 2 to be 1`); restored → passed. Fixed lines covered (`engine.ts` `97.23%` lines / `91.16%` branches).
 - **`make check` (pass 2)**: exited `0` — backend `633 passed, 12 deselected`, `TOTAL 90%`, all critical gates `>= 90%`; `client-runner` `33 passed` (`95%`); `eval-hhem` `2 passed, 1 skipped`; frontend `18` files / `154 passed`, all `CRITICAL_90` and `CORE_80` gates passed (`version.ts` `100.00%`/`100.00%`, `probe.ts` `98.93%`/`95.16%`, `engine.ts` `97.23%`/`91.16%`, `clientMeta.ts` `100.00%`/`95.06%`).
+
+---
+
+## Verification pass 2 (2026-12-21)
+
+- **Verifier:** Claude Code (Opus 5.5)
+- **Scope:** `9e5292d` (`VI-02-F1`). It is test-only: `version_display.test.tsx` +164 lines, plus review and index docs. No production code changed since pass 1 (`b8091a3`).
+- **`make check`:** exit `0`.
+  - Backend: `633 passed, 12 deselected`, `TOTAL 90%`, all critical modules ≥ 90%.
+  - Frontend: **154 passed** (153 + the new test). All gates pass; `engine.ts` 97.23% / 91.16%. The 0.06-point branch difference from pass 1 is run-to-run variation, with no code change.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `VI-02-F1` | ✅ resolved | `test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors` covers four cases: first cycle + push `422`, first cycle + pull `sync_error`, first cycle + `tryRunLockedCycle` `catch`, and detached-recovery probe + push `422`. **Revert:** only `if (this.observedHealthThisCycle) { return; }` removed from `observeHealthVersionOnce` → the test **fails** (`expected 2 to be 1`). Restored → passes; `diff -q` clean. |
+| `VI-02` | ✅ resolved | All four fixed paths are now revert-proven: (a) through `VI-02-F1`, (b)–(d) in pass 1. |
+
+**Result:** every finding, `VI-01`–`VI-06` plus `VI-02-F1`, is resolved. There are no residual risks. The milestone is ready for the owner's implementation-approval decision.
+
+**Owner decision (2026-12-21):** the project owner **approved** the implementation (`Implementation Approved`).
