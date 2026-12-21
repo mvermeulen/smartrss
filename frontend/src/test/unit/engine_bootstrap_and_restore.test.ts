@@ -628,6 +628,7 @@ describe("1c-T05 & 1c-T06 streaming bootstrap, restore, locks, origin guard & pr
     expect(await probeServerReachability("http://smartrss.lan:8080", okFetch)).toEqual({
       status: "reachable",
       healthOk: true,
+      healthVersion: { kind: "version", value: "0.1.0" },
     });
 
     // 4. Genuinely offline: both fail -> detached

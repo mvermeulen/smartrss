@@ -111,7 +111,8 @@ smartrss/
 │       │   └── client.ts                  # Typed fetch client (Bearer auth, strict CORS-safe headers, timeouts covering body reads, typed errors)
 │       ├── sync/
 │       │   ├── lock.ts                    # withSyncLock(): navigator.locks + non-reentrant fenced IndexedDB lease lock fallback (U-05, V-03)
-│       │   ├── probe.ts                   # /api/v1/health reachability + no-cors & ALLOWED_HOSTS misconfiguration detector (U-17, U-17-F1)
+│       │   ├── probe.ts                   # /api/v1/health reachability + bounded streaming version reader + no-cors & ALLOWED_HOSTS detector (U-17, U-17-F1, VD-D02)
+│       │   ├── version.ts                 # Build-time client version/hash, server version sanitizer, MAJOR.MINOR comparator & relative age (VD-D01–VD-D04)
 │       │   ├── reconciliation.ts          # Pure base ⊕ outbox recompute, pull apply, eviction, epoch_mismatch/cursor_ahead rewrite, clock drift (U-01, U-10)
 │       │   ├── outbox.ts                  # Optimistic enqueue (incl. target_absent U-12), O(n) FIFO chunking, skew-safe bisection (U-04), 48h replay journal, fresh-ID re-pair (U-11)
 │       │   └── engine.ts                  # Lock-serialized coordinator, BroadcastChannel + pre-release dirty re-check (U-09), streaming bootstrap (U-06), push/pull loop
@@ -243,7 +244,7 @@ Database name: `smartrss_v1`.
 
 | Table | Primary Key | Indexes | Stored Shape & Purpose |
 | :--- | :--- | :--- | :--- |
-| **`client_meta`** | `key` | *(none)* | Singleton rows: `'auth'` (`{device_id, device_name, platform, bearer_token, api_origin, paired_at}`), `'sync'` (`{instance_epoch, sync_cursor, active_gen, last_sync_at, last_server_now, clock_drift_ms}`), `'sync_lock'` (`{owner_tab_id, fencing_token, acquired_at, expires_at}` for fenced insecure-context lease lock fallback, `U-05`/`U-05-F1`), `'app_settings'` (`SyncAppSettingsDTO`), `'interest_profile'` (`{version, profile_markdown} \| null`), `'ui_prefs'` (`{theme, default_sort, density, auto_mark_read_on_select}`). |
+| **`client_meta`** | `key` | *(none)* | Singleton rows: `'auth'` (`{device_id, device_name, platform, bearer_token, api_origin, paired_at}`), `'sync'` (`{instance_epoch, sync_cursor, active_gen, last_sync_at, last_server_now, clock_drift_ms}`), `'sync_lock'` (`{owner_tab_id, fencing_token, acquired_at, expires_at}` for fenced insecure-context lease lock fallback, `U-05`/`U-05-F1`), `'app_settings'` (`SyncAppSettingsDTO`), `'interest_profile'` (`{version, profile_markdown} \| null`), `'ui_prefs'` (`{theme, default_sort, density, auto_mark_read_on_select}`), `'server_version'` (`{version, observed_at, api_origin, last_attempt_ok, last_attempt_at}`, local-only server version cache updated atomically via `applyHealthVersionResult()`). |
 | **`categories`** | `id` | `sort_order, name` | Mirrors `SyncCategoryDTO` (`id, name, sort_order, updated_at`). Removed locally on `delete` tombstone. |
 | **`feeds_base`** | `id` | *(none)* | Authoritative server-confirmed `SyncFeedDTO` records (`U-01`). |
 | **`feeds`** | `id` | `category_id, status, health_state, title` | Derived display `SyncFeedDTO` (`feeds_base ⊕ outbox`). |
@@ -470,7 +471,7 @@ When `GET /api/v1/sync/pull` returns `resync_required: true`:
 ## 7. Service Worker & Offline App Shell (`frontend/src/sw/`)
 
 ### 7.1 Coherent Cache-First Precache & Fetch Routing (`U-14`, `U-08`)
-A lightweight Vite build plugin (`emitSwManifestPlugin` in `vite.config.ts`) injects the exact emitted static asset manifest (`["/", "/index.html", "/manifest.webmanifest", "/icons/...", "/assets/index-<hash>.js", "/assets/index-<hash>.css", ...]`) and `BUILD_HASH` into `dist/sw.js`. When served by `smartrss_client_runner.py`, the appended `// smartrss-origin-tag:<tag>` comment ensures any `SMARTRSS_API_ORIGIN` change triggers a SW reinstall (`U-08`).
+`vite.config.ts` injects `__SMARTRSS_APP_VERSION__` (from `frontend/package.json`) in serve and build (`__SMARTRSS_BUILD_HASH__ = "dev"` in serve) and its `smartrssSwManifestPlugin()` sorts bundle entries deterministically in `generateBundle()`, computes the 12-char SHA-256 `BUILD_HASH`, injects the exact emitted static asset manifest (`["/", "/index.html", "/manifest.webmanifest", "/icons/...", "/assets/main-<hash>.js", "/assets/main-<hash>.css", ...]`) into `dist/sw.js`, and replaces `__SMARTRSS_BUILD_HASH__` across both `dist/sw.js` and all application JS chunks (failing the build if either target is missed, [`client-server-version-display.md`](client-server-version-display.md) `VD-D01`). When served by `smartrss_client_runner.py`, the appended `// smartrss-origin-tag:<tag>` comment ensures any `SMARTRSS_API_ORIGIN` change triggers a SW reinstall (`U-08`).
 
 | Request Match | Strategy | Rationale |
 | :--- | :--- | :--- |
@@ -581,6 +582,8 @@ A lightweight Vite build plugin (`emitSwManifestPlugin` in `vite.config.ts`) inj
 - **Optimistic Concurrency for `curation_instructions` (`409 Conflict`)**: Sends `expected_config_version: feed.config_version` whenever `curation_instructions` changed; on `409`, preserves user draft, fetches latest `GET /api/v1/feeds/{id}`, and shows `ConflictDiffDialog` (*"Overwrite with my draft"* vs *"Reload server version"*).
 
 ### 10.4 System Health, Feed Health & Pipeline Metrics UI (`NFR-OPS-01`, `FR-FEED-03`)
+The header displays a compact version line directly beneath the title (`Client v<version> (<12-char-hash>) · Server v<version>`, [`client-server-version-display.md`](client-server-version-display.md)): an inline amber `Version mismatch` badge + tooltip appears only when `MAJOR.MINOR` differs (patch-only differences stay clean), and the server side degrades cleanly to `(last seen <rel>)` when the most recent `/api/v1/health` attempt failed, `(checked <rel>)` when `>= 5 min` old, or `Server —` when never observed or mismatched in `api_origin`. Version observation refreshes via bounded streaming `GET /api/v1/health` (`<= 8 KiB`) independently of `isOnline` on view mount, manual **Refresh**, `visibilitychange` (visible), and the 60 s running-row tick, plus in `SyncEngine` on first session cycle, `sync_error`/`auth_revoked`, and reachability recovery.
+
 When online, fetches `GET /api/v1/system/health`, `GET /api/v1/system/metrics?window=24h|7d|30d`, `GET /api/v1/feeds/health`, and `GET /api/v1/system/jobs/dead-letter` (when detached, displays local client storage/outbox diagnostics plus an online-only notice):
 1. **Overview Cards**: DB health, `instance_epoch`, Server `current_seq` vs Local `sync_cursor`, Dead-letter count, Storage persistence (`granted`/`denied`/`unsupported`) & quota estimate, Local Dexie counts (items, pending outbox, 48h replay journal, quarantined), and Job Queue matrix (`job_type` × `queued`/`running`/`done`/`failed`).
 2. **Pipeline Performance Metrics** (`window`: `24h` | `7d` | `30d`):

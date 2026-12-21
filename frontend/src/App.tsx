@@ -13,11 +13,17 @@ import { ItemList, type DisplayListEntry } from "./components/reader/ItemList";
 import { ReadingPane } from "./components/reader/ReadingPane";
 import { Sidebar } from "./components/reader/Sidebar";
 import { SettingsDevicesView } from "./components/settings/SettingsDevicesView";
-import { DEFAULT_SYNC_META, DEFAULT_UI_PREFS, setUiPrefs } from "./db/clientMeta";
+import {
+  applyHealthVersionResult,
+  DEFAULT_SYNC_META,
+  DEFAULT_UI_PREFS,
+  setUiPrefs,
+} from "./db/clientMeta";
 import {
   attachVersionChangeHandler,
   getDefaultDb,
   type AuthMeta,
+  type ServerVersionMeta,
   type SmartRSSDB,
   type SyncCursorMeta,
 } from "./db/schema";
@@ -35,6 +41,7 @@ import { NegationOnlyQueryError } from "./search/queryParser";
 import { safeExternalHref } from "./security/urlSafety";
 import { registerServiceWorker } from "./sw/register";
 import { SyncEngine, type SyncEngineSnapshot } from "./sync/engine";
+import type { HealthVersionResult } from "./sync/probe";
 import {
   dismissFailedMutation,
   enqueueBulkMarkRead,
@@ -130,6 +137,7 @@ export function App({ db: dbProp }: { db?: SmartRSSDB } = {}) {
   const settingsRow = useLiveQuery(() => db.client_meta.get("app_settings"), [db]);
   const interestProfileRow = useLiveQuery(() => db.client_meta.get("interest_profile"), [db]);
   const uiPrefsRow = useLiveQuery(() => db.client_meta.get("ui_prefs"), [db]);
+  const serverVersionRow = useLiveQuery(() => db.client_meta.get("server_version"), [db]);
 
   const authMeta = (authRow?.value as AuthMeta | null | undefined) ?? null;
   const syncMeta: SyncCursorMeta =
@@ -141,6 +149,8 @@ export function App({ db: dbProp }: { db?: SmartRSSDB } = {}) {
     ...DEFAULT_UI_PREFS,
     ...((uiPrefsRow?.value as Partial<UiPrefs> | undefined) ?? {}),
   };
+  const serverVersionMeta =
+    (serverVersionRow?.value as ServerVersionMeta | null | undefined) ?? null;
 
   const rawCategories = useLiveQuery(() => db.categories.orderBy("sort_order").toArray(), [db]);
   const rawFeeds = useLiveQuery(() => db.feeds.orderBy("title").toArray(), [db]);
@@ -227,6 +237,16 @@ export function App({ db: dbProp }: { db?: SmartRSSDB } = {}) {
 
   const engine = engineRef.current;
   const [engineSnap, setEngineSnap] = useState<SyncEngineSnapshot>(() => engine.getSnapshot());
+
+  // Single origin value shared by SystemHealthView's apiOrigin and onHealthVersionResult (N-2).
+  const healthApiOrigin = authMeta?.api_origin ?? engineSnap.runtimeConfig.api_origin;
+  const handleHealthVersionResult = useCallback(
+    (result: HealthVersionResult, attemptStartedAtMs: number) =>
+      applyHealthVersionResult(db, healthApiOrigin, result, Date.now(), attemptStartedAtMs).catch(
+        () => undefined,
+      ),
+    [db, healthApiOrigin],
+  );
 
   useEffect(() => {
     const unsub = engine.subscribe(setEngineSnap);
@@ -1131,6 +1151,9 @@ export function App({ db: dbProp }: { db?: SmartRSSDB } = {}) {
             journal: journalCount,
             quarantined: failedRows.length,
           }}
+          serverVersionMeta={serverVersionMeta}
+          apiOrigin={healthApiOrigin}
+          onHealthVersionResult={handleHealthVersionResult}
         />
       )}
 

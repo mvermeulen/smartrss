@@ -6,6 +6,15 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ## Unreleased
 
+### Added
+
+- **Client & server version display** — the System Health header now shows the running client bundle version + 12-char build hash alongside the server version observed from `/api/v1/health` (e.g., `Client v1.0.4 (a1b2c3d4e5f6) · Server v1.0.4`), with an inline amber `Version mismatch` badge + tooltip when `MAJOR.MINOR` differs (patch differences stay clean). Server version is persisted locally in Dexie `client_meta["server_version"]` (zero DB migration, zero Dexie schema bump), refreshed independently of sync state (including `sync_error`, `auth_revoked`, `visibilitychange`, manual **Refresh**, and the 60 s running-row tick), and annotated with `(last seen <rel>)` when the latest check failed or `(checked <rel>)` after 5 minutes. Design: [`client-server-version-display.md`](docs/design/client-server-version-display.md); design review: [`VR-01`–`VR-09`](docs/reviews/2026-12-21-version-display-design-review.md).
+- **`smartrss --version` / `-V` CLI flag** — prints `smartrss.__version__` eagerly and exits `0` without requiring `.env` or a database connection.
+
+### Changed
+
+- Frontend Vite production builds now sort emitted bundle entries deterministically before computing the 12-char `__SMARTRSS_BUILD_HASH__` and inject that shared hash into both `dist/sw.js` and application JS chunks (failing loudly if either injection misses). Because bundle ordering is now deterministic, upgrading triggers one normal Service Worker cache-name change (`"A new version of SmartRSS is ready"` → **Reload**).
+
 ## 1.0.4 — 2026-12-21
 
 Fix release for 1.0: System Health run history in daemon mode, and arXiv mini-research source selection. No database migration and no required configuration change (the new `WORKER_RUN_WINDOW_MINUTES` defaults to `60`). The browser app changed (System Health panel), so clients should be reinstalled.

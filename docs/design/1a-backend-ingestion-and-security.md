@@ -567,6 +567,7 @@ All routes except `/health` and `/auth/pair` require `Authorization: Bearer <tok
 | `POST /api/v1/system/jobs/{id}/dismiss` | Delete a dead-letter job | Removes acknowledged failure from dead-letter queue. |
 
 ### 10.2 CLI Entrypoint (`smartrss`)
+- `smartrss --version` / `smartrss -V` *(prints `smartrss.__version__` eagerly and exits `0` without requiring `.env` or a database connection; [`client-server-version-display.md`](client-server-version-display.md) `VD-Q4`)*
 - `smartrss pair create --name <name> [--platform ubuntu|android|web]`
 - `smartrss devices list` / `smartrss devices revoke <device_id>`
 - `smartrss worker run` (continuous daemon; refuses to start if `WORKER_MODE=cron`)

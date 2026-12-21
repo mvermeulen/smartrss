@@ -21,6 +21,7 @@ from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smartrss import __version__
 from smartrss.audio.cache import evict_audio_cache, get_audio_cache_stats
 from smartrss.audio.transcriber import TranscriberAdapter
 from smartrss.audio.transcript_store import try_parse_and_persist_publisher_transcript
@@ -105,6 +106,28 @@ from smartrss.worker.stages.extract_content import repair_duplicate_extracted_bo
 from smartrss.worker.stages.fetch_audio import enqueue_or_merge_audio_job
 
 app = typer.Typer(name="smartrss", no_args_is_help=True)
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit(code=0)
+
+
+@app.callback()
+def _root_callback(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Print the SmartRSS version and exit.",
+    ),
+) -> None:
+    """SmartRSS server administration and worker CLI."""
+
+
 pair_app = typer.Typer(help="Device pairing commands", no_args_is_help=True)
 devices_app = typer.Typer(help="Device management commands", no_args_is_help=True)
 worker_app = typer.Typer(help="Background worker commands", no_args_is_help=True)

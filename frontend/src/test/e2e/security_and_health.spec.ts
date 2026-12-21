@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 import {
@@ -8,6 +11,8 @@ import {
   startClientRunner,
   type ManagedProcess,
 } from "./helpers.ts";
+
+const FRONTEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 const API_PORT = 18102;
 const RUNNER_PORT = 14182;
@@ -149,6 +154,21 @@ test.describe("1c-T12 & 1c-T13: Hostile XSS/mXSS + CSP Proof & System Health / M
     await page.getByTestId("nav-health").click();
     await expect(page.getByTestId("system-health-view")).toBeVisible();
 
+    // VD-T07: Verify Client + Server version display in System Health header with no mismatch badge
+    const pkg = JSON.parse(fs.readFileSync(path.join(FRONTEND_DIR, "package.json"), "utf-8")) as {
+      version: string;
+    };
+    const healthResp = await page.request.get(`${API_ORIGIN}/api/v1/health`);
+    expect(healthResp.ok()).toBe(true);
+    const healthBody = (await healthResp.json()) as { version: string };
+    await expect(page.getByTestId("system-health-versions")).toBeVisible();
+    const clientVersionText = await page.getByTestId("client-version").textContent();
+    expect(clientVersionText).toMatch(
+      new RegExp(`^Client v${pkg.version.replaceAll(".", "\\.")} \\([0-9a-f]{12}\\)$`),
+    );
+    await expect(page.getByTestId("server-version")).toHaveText(`Server v${healthBody.version}`);
+    await expect(page.getByTestId("version-mismatch-indicator")).toHaveCount(0);
+
     // Verify stage metrics table across 24h, 7d, 30d windows
     await expect(page.getByTestId("stage-metrics-table")).toContainText("poll_feed");
     await expect(page.getByTestId("stage-metrics-table")).toContainText("extract_content");
@@ -191,5 +211,41 @@ test.describe("1c-T12 & 1c-T13: Hostile XSS/mXSS + CSP Proof & System Health / M
     const dbState = queryDbState();
     expect(dbState.jobs[String(retryId)]?.status).toBe("queued");
     expect(dbState.jobs[String(dismissId)]).toBeUndefined();
+  });
+
+  test("VD-T08: built dist/sw.js and dist/assets/main-*.js share the exact 12-char build hash and embed package version with zero leftover placeholders", () => {
+    const distDir = path.join(FRONTEND_DIR, "dist");
+    const pkg = JSON.parse(fs.readFileSync(path.join(FRONTEND_DIR, "package.json"), "utf-8")) as {
+      version: string;
+    };
+
+    const swCode = fs.readFileSync(path.join(distDir, "sw.js"), "utf-8");
+    expect(swCode).not.toContain("__SMARTRSS_BUILD_HASH__");
+    expect(swCode).not.toContain("__SMARTRSS_APP_VERSION__");
+
+    const swHashMatch = swCode.match(/["']([0-9a-f]{12})["']/);
+    expect(swHashMatch).not.toBeNull();
+    const swHash = swHashMatch![1]!;
+
+    const assetsDir = path.join(distDir, "assets");
+    const jsAssets = fs
+      .readdirSync(assetsDir)
+      .filter((f) => f.endsWith(".js"))
+      .sort();
+    const mainBundle = jsAssets.find((f) => f.startsWith("main-"));
+    expect(mainBundle).toBeDefined();
+
+    let combinedAssetsCode = "";
+    for (const file of jsAssets) {
+      const code = fs.readFileSync(path.join(assetsDir, file), "utf-8");
+      expect(code).not.toContain("__SMARTRSS_BUILD_HASH__");
+      expect(code).not.toContain("__SMARTRSS_APP_VERSION__");
+      combinedAssetsCode += code;
+    }
+
+    const mainCode = fs.readFileSync(path.join(assetsDir, mainBundle!), "utf-8");
+    expect(mainCode).toContain(swHash);
+    expect(mainCode).toContain(pkg.version);
+    expect(combinedAssetsCode).toContain(swHash);
   });
 });
