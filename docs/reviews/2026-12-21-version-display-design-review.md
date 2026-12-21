@@ -5,7 +5,7 @@
 - **Specs checked:** `requirements.md` (`NFR-OPS-01`), `development-process.md` §4.4, `review-checklist.md`, ADR 0005, ADR 0006, `1c` (connection state machine, System Health). Code read against the design: `frontend/vite.config.ts`, `vitest.config.ts`, `src/sync/probe.ts`, `src/sync/engine.ts`, `src/sync/outbox.ts`, `src/db/schema.ts`, `src/db/clientMeta.ts`, `src/App.tsx`, `src/components/health/SystemHealthView.tsx`, `scripts/check-frontend-coverage.mjs`, `backend/src/smartrss/cli.py`, `api/routes/health.py`, `Makefile` (`up`).
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `VR-`
-- **Status:** Addressed (2026-12-21) — awaiting verification (and owner confirmation of Question 1)
+- **Status:** Verified (2026-12-21) — all `VR-01`–`VR-09` resolved (1 pass); non-blocking notes `N-1`, `N-2` for implementation; owner question 1 answered (`VD-Q5` confirmed); design **Approved** by project owner 2026-12-21
 
 ---
 
@@ -183,3 +183,46 @@ All nine findings (`VR-01`–`VR-09`) have been addressed in [`docs/design/clien
 - **VR-09** — Fixed. Routed every persistence path (`executeSingleCycle`, `sync_error`/`auth_revoked` transition, `classifyNetworkFailure`, `SystemHealthView`) through one shared `applyHealthVersionResult(db, apiOrigin, result, nowMs)` helper (`VD-D03`, §4.4).
 
 **Owner confirmation requested:** Question 1 (`VD-Q5` in design §2.1) — confirm refreshing `/api/v1/health` whenever reachable regardless of sync state, with `(last seen …)` when the last check failed and `(checked …)` when the last successful check is `>= 5 min` old.
+
+---
+
+## Verification pass (2026-12-21)
+
+- **Verifier:** Claude Code (Opus 5.5)
+- **Scope:** `2a3460c` on `design/version-display` (resolution commit), compared with `31d77c8`.
+- **`make check`:** not run. The branch changes only docs (`git diff 9d523e1 HEAD --stat`: 6 Markdown files, no code), so there is nothing new to test, coverage-gate, or revert-prove. Revert proofs apply to the implementation review.
+
+| Finding | Verdict | Evidence |
+| :--- | :--- | :--- |
+| `VR-01` (Major) | ✅ resolved | **Engine:** in `sync_error`, the engine does a health-only observation every cycle (§4.4 `else if (… \|\| connectionState === "sync_error")`). It also does one immediately on entering `sync_error` / `auth_revoked` from push, pull, or the startup `catch`. The 60 s poll does run in `sync_error` (`engine.ts:257-262`), so "once per cycle" really happens. **View:** `refreshServerVersion()` is independent of `isOnline`, and Refresh stays enabled when `apiOrigin` is known. The "(last seen …)" label now depends on `last_attempt_ok`, not `isOnline`. **Docs:** the inaccurate 503 → `classifyNetworkFailure` claim is removed. **Tests planned:** `VD-T03`(d) (422 → `sync_error` → `/health` `1.1.0`, with a required revert-proof) and `VD-T04`(f) (view in `sync_error`). The `VR-01` failure scenario no longer reproduces on paper. |
+| `VR-02` | ✅ resolved | Refreshes on `visibilitychange` → visible and on the existing DW-06 tick (that tick is gated on `isOnline && hasRunningRun`, and in daemon mode a `scheduler_window` row is almost always `running`). A "(checked …)" qualifier appears at ≥ 5 min (`STALE_VERSION_AGE_MS`), with a local 60 s `nowMs` tick. Test planned: `VD-T04`(g). |
+| `VR-03` | ✅ resolved | Tagged `HealthVersionResult`. The classification table (§4.3) maps timeout, abort, oversize, non-200/503, invalid JSON and transport errors to `unreadable` (preserve the value, set `last_attempt_ok: false`). Only valid JSON without a usable `version` maps to `no_version` (clear). Test planned: `VD-T03`(b)/(c). |
+| `VR-04` | ✅ resolved | The one-shot is health-only (`observeHealthVersionOnly`) and makes no `/devices` request. The full probe stays limited to `detached` / `misconfigured` / `classifyNetworkFailure`. `VD-T03`(a2) checks that push and pull still run when `/health` stalls. Residual: a stalled `/health` adds up to `timeoutMs` (3 s) of latency to that cycle, which is acceptable. |
+| `VR-05` | ✅ resolved | The skill is removed from the header "Amends" list and from the §6 file list. The post-approval release-manager follow-up is noted in §6. |
+| `VR-06` | ✅ resolved | No `.text()` fallback; `body === null` maps to `unreadable`. `VD-T02` uses real `Response` / `ReadableStream` fixtures. |
+| `VR-07` | ✅ resolved | The one-time `CACHE_NAME` change is noted in §1.3, `VD-D01`, and the planned `CHANGELOG.md` entry (§6). |
+| `VR-08` | ✅ resolved | `VD-T08` is pinned to `security_and_health.spec.ts` under `make test-e2e`. Verified: `Makefile:89` `test-e2e: db-test-up frontend-build`, so `dist/` is rebuilt. |
+| `VR-09` | ✅ resolved | Every writer (engine paths, `classifyNetworkFailure`, `SystemHealthView`) goes through one `applyHealthVersionResult` helper. |
+
+**Owner question 1:** answered 2026-12-21. The owner **confirmed** the proposed freshness policy, recorded as `VD-Q5` in design §2.1:
+- re-check `/health` whenever the server is reachable, whatever the sync state;
+- show "(last seen …)" when the last check failed;
+- show "(checked …)" when the last good check is ≥ 5 min old.
+
+### Non-blocking notes (apply during implementation; the implementation review will check them)
+- **`N-1` — `applyHealthVersionResult`'s `unreadable` branch is an unguarded read-modify-write (`C1`).** It does `getServerVersionMeta` and then `setServerVersionMeta` outside a transaction, and there are now two independent writers (the leader tab's engine, and `SystemHealthView` in any tab). Interleaving during a server restart:
+  1. the view's request fails (`unreadable`) and reads the old `{1.0.4}` meta;
+  2. the engine then writes the fresh `{1.1.0, last_attempt_ok: true}`;
+  3. the view writes back `{1.0.4, last_attempt_ok: false}`.
+
+  The header then shows the old version as "last seen" until the next refresh. The impact is low and it heals itself, but the fix is cheap: do the read and write inside one `db.transaction("rw", db.client_meta, …)`. Optionally, ignore a result whose attempt started before the stored `last_attempt_at`. Add a unit test that interleaves the two writers with a deferred promise.
+- **`N-2` — §4.5 `App.tsx` uses an undefined name.** `onHealthVersionResult` calls `applyHealthVersionResult(db, effectiveOrigin, …)`, but the `apiOrigin` it passes is `authMeta?.api_origin ?? engineSnap.runtimeConfig.api_origin`. Use that same expression (one `const`) for both, so the written `api_origin` always matches the origin filter used on read.
+
+### Drift checks
+- `docs/README.md` has exactly one design row and one review row. The `docs/design/README.md`, root `README.md` and `AGENTS.md` status lines all say *In Design Review*, which is consistent.
+- No stray untracked files.
+- `CRITICAL_90` additions (`src/sync/version.ts`, `src/sync/probe.ts`) are planned for the implementation commit and are not yet present, which is expected at the design stage.
+
+**Result:** Verified. The design is ready for the owner's approval decision.
+
+**Owner decision (2026-12-21):** the project owner **approved** the design. Implementation may start; notes `N-1` and `N-2` apply.
