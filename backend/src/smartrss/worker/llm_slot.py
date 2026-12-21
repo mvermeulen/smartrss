@@ -113,6 +113,8 @@ class LLMCountersLike(Protocol):
     items_clustered: int
     items_enriched: int
     total_llm_ms: int
+    audio_transcribed: int
+    total_audio_gpu_ms: int
     jobs_failed: int
 
 
@@ -129,6 +131,7 @@ class LLMCircuitBreaker:
     last_client_error_sig: tuple[int, str] | None = None
     last_client_error_item_id: uuid.UUID | None = None
     last_server_error_item_id: uuid.UUID | None = None
+    on_open: Callable[[], None] | None = None
 
     def current_backoff_seconds(self) -> int:
         idx = min(max(0, self.consecutive_failures - 1), len(BREAKER_BACKOFF_SECONDS) - 1)
@@ -165,6 +168,8 @@ class LLMCircuitBreaker:
         self.consecutive_failures += 1
         delay = self.current_backoff_seconds()
         self.next_probe_mono = now + delay
+        if self.on_open is not None:
+            self.on_open()
         return delay
 
     def check_client_error_escalation(
@@ -1409,6 +1414,9 @@ async def run_llm_daemon_loop(
     lease_seconds: int = DEFAULT_LLM_LEASE_SECONDS,
     schema_checker: SchemaVersionChecker | None = None,
     before_claim_hook: Callable[[], Awaitable[None]] | None = None,
+    counters: LLMCountersLike | None = None,
+    stages_seen: set[str] | None = None,
+    notes: set[str] | None = None,
 ) -> None:
     """Dedicated single-concurrency daemon loop for cluster/enrich/transcribe jobs (1i §5.5)."""
     cfg = settings or get_settings()
@@ -1424,6 +1432,10 @@ async def run_llm_daemon_loop(
     pending_unload_model: str | None = None
     loaded_shadow_model: str | None = None
 
+    def _note_if_llm_breaker_open() -> None:
+        if notes is not None and (chat_breaker.is_open or slot_embed_breaker.is_open):
+            notes.add("llm_breaker_open")
+
     try:
         while not stop.is_set():
             try:
@@ -1432,6 +1444,8 @@ async def run_llm_daemon_loop(
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
                     continue
+
+                _note_if_llm_breaker_open()
 
                 if not embed_outage_cleared:
                     # X-11: Clear stale worker-owned embed outage marker when embeddings disabled
@@ -1505,6 +1519,8 @@ async def run_llm_daemon_loop(
                             reason=t_health.status, error=err_msg
                         )
                         await record_worker_transcriber_outage(session_factory, error=err_msg)
+
+                _note_if_llm_breaker_open()
 
                 # 2. Per-stage gate & claim-filter computation (job_type_max_priorities, J-04, L9)
                 async with session_factory() as session:
@@ -1618,6 +1634,9 @@ async def run_llm_daemon_loop(
 
                     if in_flight is not None:
                         in_flight[worker_id] = (job.id, job.attempts)
+                    if stages_seen is not None and job.job_type != SHADOW_ENRICH_JOB_TYPE:
+                        stages_seen.add(job.job_type)
+                    keep_in_flight = False
                     try:
                         try:
                             # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so
@@ -1660,6 +1679,7 @@ async def run_llm_daemon_loop(
                                 embed_breaker=slot_embed_breaker,
                                 chat_breaker=chat_breaker,
                                 settings=cfg,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                                 effective_llm_config=dispatch_eff_cfg,
@@ -1671,6 +1691,7 @@ async def run_llm_daemon_loop(
                                 job=job,
                                 worker_id=worker_id,
                                 breaker=chat_breaker,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                                 effective_llm_config=dispatch_eff_cfg,
@@ -1682,6 +1703,7 @@ async def run_llm_daemon_loop(
                                 job=job,
                                 worker_id=worker_id,
                                 breaker=chat_breaker,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                                 effective_llm_config=dispatch_eff_cfg,
@@ -1694,6 +1716,7 @@ async def run_llm_daemon_loop(
                                 worker_id=worker_id,
                                 transcriber_breaker=slot_transcriber_breaker,
                                 settings=cfg,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                             )
@@ -1704,6 +1727,7 @@ async def run_llm_daemon_loop(
                                 job=job,
                                 worker_id=worker_id,
                                 embed_breaker=slot_embed_breaker,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                             )
@@ -1733,23 +1757,28 @@ async def run_llm_daemon_loop(
                                 breaker=chat_breaker,
                                 embed_breaker_open=slot_embed_breaker.is_open,
                                 settings=cfg,
+                                counters=counters,
                                 heartbeat_interval=heartbeat_interval_seconds,
                                 lease_seconds=lease_seconds,
                                 effective_llm_config=dispatch_eff_cfg,
                             )
+                        _note_if_llm_breaker_open()
                     except asyncio.CancelledError:
                         # Only cancellation releases a dispatched job without consuming an
                         # attempt; errors escaping a stage executor stay running so the lease
-                        # reaper counts the attempt (MI-03-F3, H-08).
+                        # reaper counts the attempt (MI-03-F3, H-08). Keep in_flight intact if
+                        # release fails or is interrupted so shutdown fallback releases it (RW-02).
+                        keep_in_flight = True
                         await _release_claimed_job(
                             session_factory,
                             job_id=job.id,
                             worker_id=worker_id,
                             claimed_attempt=job.attempts,
                         )
+                        keep_in_flight = False
                         raise
                     finally:
-                        if in_flight is not None:
+                        if in_flight is not None and not keep_in_flight:
                             in_flight.pop(worker_id, None)
             except asyncio.CancelledError:
                 raise

@@ -1,6 +1,6 @@
 # Component Design: Daemon Pipeline Run Windows
 
-> **Status:** **Approved** *(2026-12-20 by the project owner; design review [`DW-01`–`DW-11`, follow-up `DW-01-F1`, notes `N-1`–`N-3`](../reviews/2026-12-20-daemon-run-windows-design-review.md) Verified 2026-12-20 over 2 passes; owner decisions `DW-Q1`–`DW-Q4` & `Q-A`–`Q-C` recorded 2026-12-20 — implementation may start)*
+> **Status:** **Implemented & Approved** *(implementation **Approved** by the project owner 2026-12-21 after implementation review [`RW-01`–`RW-04`, follow-up `RW-01-F1`](../reviews/2026-12-20-daemon-run-windows-implementation-review.md) was Verified over 2 passes; implemented 2026-12-20 on branch `milestone/daemon-run-windows`; design **Approved** 2026-12-20 by the project owner after design review [`DW-01`–`DW-11`, follow-up `DW-01-F1`, notes `N-1`–`N-3`](../reviews/2026-12-20-daemon-run-windows-design-review.md) was Verified over 2 passes)*
 > **Requirements Covered:** `NFR-OPS-01` — batch/scheduled run history (`pipeline_runs`) in the System Health & Pipeline Performance Metrics view ([docs/requirements.md](../requirements.md) §5)
 > **Amends (upon approval, in the implementation commit):** [`1a-backend-ingestion-and-security.md`](1a-backend-ingestion-and-security.md) §4.3, §8.3, §10.1; [`1c-client-ui-and-offline-shell.md`](1c-client-ui-and-offline-shell.md) System Health panel; [data-model.md](../data-model.md) §4.9 (`pipeline_runs.trigger` and attribution semantics)
 > **Related ADRs:** [ADR 0003](../decisions/0003-postgres-backed-job-queue-and-async-llm-pipeline.md) (job queue & worker execution modes). No new ADR is needed: this design populates the `scheduler_window` trigger value already reserved by migration `0001`.
@@ -252,9 +252,12 @@ Now trace `_run_window_loop`:
      - Call `locked = await try_advisory_xact_lock(session, LOCK_REAPER)` (`N-3`). If `locked`, run `sweep_orphaned_window_runs(session, sweep_all_running=True, exclude_run_ids=window.owned_run_ids())` inside `begin_nested()` (`Q-B`, `DW-05`). *(If `not locked`, skip the sweep for now and keep `startup_sweep_done = False` so it retries on the next tick without blocking startup; `exclude_run_ids=window.owned_run_ids()` guarantees a retried startup sweep can never sweep this daemon's own row.)*
      - Insert the daemon's initial `running` row (`trigger='scheduler_window'`, `stages=[]`, `started_at=start_ts if custom_clock else None` so PostgreSQL `server_default=now()` assigns `started_at`, `DW-02`, `DW-09`), `await session.commit()`, and **immediately inside the `async with` block** (`N-1`) set `window.run_id = run.id` and (only if `locked` and the sweep succeeded) `window.startup_sweep_done = True`.
      - If that fails, log `run_window_init_failed` and leave `window.run_id = None`, `window.startup_sweep_done = False` so `_run_window_loop` completes both on the first healthy tick (`L1`).
-2. **Loop guard (`D8`, `L1`)**:
+2. **Loop guard (`D8`, `L1`, `RW-01`)**:
    - The **entire** iteration body (including `checker.check(resolved_engine)`) is wrapped in `try / except asyncio.CancelledError: raise / except Exception: logger.exception(...)` followed by a bounded `stop.wait()` sleep, so a DB or telemetry blip can never kill `_run_window_loop`.
-   - If `schema_res.is_behind`, wait on `stop.wait()` for `min(checkpoint_interval, max(idle_poll_seconds, 0.2))` and `continue` (zero writes to `pipeline_runs` while behind).
+   - Track `window.schema_behind_since` (initialized to `start_ts` when `startup_schema.is_behind`, or set to `get_now()` the first time `schema_res.is_behind` turns `True` in the loop). While `schema_res.is_behind`, wait on `stop.wait()` for `min(checkpoint_interval, max(idle_poll_seconds, 0.2))` and `continue` (zero writes to `pipeline_runs` while behind).
+   - **Invariant (`RW-01`):** *A `scheduler_window` row covers only time during which the daemon was able to process jobs.* When `schema_res.is_behind` clears (`window.schema_behind_since` transitions from set to `None`) at `now`:
+     - If no row has been opened yet and no work occurred (`window.run_id is None and not window.stages_seen and not window.has_nonzero_counters()`): reset `window.window_started_at = now` and `window.window_end = next_window_end(now, W)` in place (carrying any accumulated `checkpoint_failures` forward) and persist nothing for the waiting period—leaving a clear downtime gap until the schema reached head.
+     - If a window was already open/active when `schema_behind` occurred at runtime: add `"schema_behind"` to `window.notes` (making its status `partial`, never `completed`), and if `now >= window.window_end`, snapshot and finalize it with `finished_at = min(window.window_end, max(window.window_started_at, behind_since))` (and `is_happy_path = False` so DB `now()` is never substituted) before opening the new window at `now`.
 3. **Sleep calculation (`DW-D01`)**:
    - Compute `now = now_fn()`.
    - When `now < window.window_end` and `not window.pending_finalizes` and `window.run_id is not None`:
@@ -380,13 +383,13 @@ Wiring inside `run_llm_daemon_loop`:
 
 | Condition at finalize | `status` | Required note |
 | :--- | :--- | :--- |
-| Window ended normally, `jobs_failed == 0`, `"llm_breaker_open"` not in `notes` | `completed` | *(none, or `checkpoint_failed=N` if recovered)* |
-| `jobs_failed > 0`, OR `"llm_breaker_open"` in `notes`, OR clean stop (`SIGTERM`/`SIGINT`) | `partial` | `llm_breaker_open` / `worker_shutdown` as applicable |
+| Window ended normally, `jobs_failed == 0`, `"llm_breaker_open"` and `"schema_behind"` not in `notes` | `completed` | *(none, or `checkpoint_failed=N` if recovered)* |
+| `jobs_failed > 0`, OR `"llm_breaker_open"` / `"schema_behind"` in `notes`, OR clean stop (`SIGTERM`/`SIGINT`) | `partial` | `llm_breaker_open` / `schema_behind` / `worker_shutdown` as applicable |
 | Abnormal supervisor crash (`all_io_dead`, `Q-A`, `DW-03`) | `failed` | `io_workers_dead` |
 | Orphaned by `SIGKILL`/OOM/power loss and closed by startup or reaper sweeper (§6.2, `Q-B`) | `failed` | `worker_lost` |
 
-- **Idle windows (`DW-Q2`)**: A window with zero jobs and no outages is written as `completed` with zero counters and `stages = []`.
-- **`notes` formatting**: Collect non-empty entries from `notes` (`"llm_breaker_open"`, `"worker_shutdown"`, `"io_workers_dead"`, `"worker_lost"`) plus `f"checkpoint_failed={checkpoint_failures}"` when `checkpoint_failures > 0`; sort alphabetically and join with `"; "`. Store `NULL` when empty.
+- **Idle windows (`DW-Q2`)**: A window with zero jobs and no outages is written as `completed` with zero counters and `stages = []`. Time spent waiting on `schema_behind` before a row is opened is **not** persisted as an idle window (`RW-01`); a runtime `schema_behind` pause on an already-open window marks it `partial` with note `schema_behind` and caps `finished_at` at `behind_since` on rollover.
+- **`notes` formatting**: Collect non-empty entries from `notes` (`"llm_breaker_open"`, `"schema_behind"`, `"worker_shutdown"`, `"io_workers_dead"`, `"worker_lost"`) plus `f"checkpoint_failed={checkpoint_failures}"` when `checkpoint_failures > 0`; sort alphabetically and join with `"; "`. Store `NULL` when empty.
 - A transient checkpoint or rollover failure that later recovers records `checkpoint_failed=N` in `notes` for operator visibility while leaving `status = 'completed'` if no jobs failed and no breaker/shutdown/crash occurred.
 
 ### 5.5 Shared Counter Helper & `run_worker_once` Fatal-Path Fix
@@ -524,6 +527,7 @@ Extract pure formatting helpers in `frontend/src/components/health/pipelineRunFo
 | `backend/src/smartrss/jobs/queue.py` | Add `ReapResult.orphaned_runs_swept`, `reap_stale_leases(..., run_window_minutes=None)`, invoke `sweep_orphaned_window_runs()` inside `async with session.begin_nested():` in `LOCK_REAPER` tx (`DW-05`) |
 | `backend/src/smartrss/worker/llm_slot.py` | Add `LLMCircuitBreaker.on_open` hook; extend `LLMCountersLike`; add `counters`, `stages_seen`, `notes` params to `run_llm_daemon_loop`; thread `counters` into all 6 prod executors; exclude `shadow_enrich_item` from `stages_seen` and `counters`; mark `llm_breaker_open` on open breakers |
 | `backend/src/smartrss/worker/runner.py` | Add `floor_to_window`, `next_window_end`, `_WindowSnapshot`, `_PendingFinalize`, `_DaemonRunWindow`, `_run_window_loop`, `_persist_snapshot_finalized`, `_counter_finalize_kwargs`; startup sweep (`Q-B`); wire I/O + LLM counters/stages/notes; fix `all_io_dead` (`stop.set()` + `failed`/`io_workers_dead`, `Q-A`); pre-drain checkpoint + bounded cancel gather + bounded `in_flight` release + bounded `finalize_on_shutdown` (`DW-07`); fix `run_worker_once` fatal-path `finalize_pipeline_run` + `RunOnceSummary`; pass `run_window_minutes` to reaper |
+| `backend/src/smartrss/cli.py` | Bound `engine.dispose()` to `0.5 s` in `worker_run` shutdown teardown (`N-2`) |
 | `backend/src/smartrss/api/routes/system.py` | Add secondary `PipelineRun.id.desc()` tie-breaker on `recent_runs` query |
 | `frontend/src/components/health/pipelineRunFormat.ts` | New pure helpers: `formatPipelineRunTrigger`, `formatDurationMs`, `formatPipelineRunDuration` |
 | `frontend/src/components/health/SystemHealthView.tsx` | Title `"Recent Pipeline Runs"`, `"Duration"` header, trigger/duration/empty-stages formatting, subtle `run.notes` rendering, 15 s elapsed tick + 60 s visibility-gated health refresh while a row is `running` (`DW-06`) |
@@ -532,7 +536,7 @@ Extract pure formatting helpers in `frontend/src/components/health/pipelineRunFo
 | `docs/design/1a-backend-ingestion-and-security.md` | Amend §4.3 (env table), §8.3 (daemon run-window task, startup sweep & savepoint-isolated reaper orphan sweep in daemon + `run-once`), §10.1 (`GET /api/v1/system/health` description) |
 | `docs/design/1c-client-ui-and-offline-shell.md` | Amend System Health "Recent Pipeline Runs" panel description |
 | `docs/data-model.md` | Amend §4.9 (`pipeline_runs.trigger` meanings, `audio_fetched`/`audio_transcribed`/`total_audio_gpu_ms` column list sync, and boundary-spanning attribution rule) |
-| `backend/tests/unit/test_daemon_run_windows.py` | Unit tests `DW-T01`, `DW-T02`, `DW-T03` |
+| `backend/tests/unit/test_daemon_run_windows_unit.py` | Unit tests `DW-T01`, `DW-T02`, `DW-T03` |
 | `backend/tests/integration/test_daemon_run_windows.py` | Real-PostgreSQL integration tests `DW-T04`–`DW-T11`, `DW-T14`–`DW-T18` |
 | `frontend/src/test/unit/pipeline_runs_health.test.tsx` | Frontend unit tests `DW-T12` (incl. fake-timer live tick & 60 s visibility-gated refresh + rounding boundaries) |
 | `frontend/src/test/e2e/security_and_health.spec.ts` | Assert `"daemon window"` label and `"Recent Pipeline Runs"` heading (`DW-T13`) |

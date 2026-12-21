@@ -14,6 +14,10 @@ from smartrss.domain.fts_text import validate_fts_language
 
 _KEEP_ALIVE_RE = re.compile(r"^(?:-1|0|[0-9]+|(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+)$")
 
+ALLOWED_RUN_WINDOW_MINUTES: frozenset[int] = frozenset(
+    {5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440}
+)
+
 
 def _split_csv(value: str | list[str]) -> list[str]:
     if isinstance(value, list):
@@ -58,6 +62,7 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: int = Field(
         default=30, alias="WORKER_POLL_INTERVAL_SECONDS", ge=1, le=3600
     )
+    worker_run_window_minutes: int = Field(default=60, alias="WORKER_RUN_WINDOW_MINUTES")
 
     # Initial seed defaults used only in Alembic migration 0001
     default_poll_interval_minutes: int = Field(
@@ -142,6 +147,17 @@ class Settings(BaseSettings):
     synclog_strict_guard: bool = Field(default=False, alias="SYNCLOG_STRICT_GUARD")
     fts_language: str = Field(default="english", alias="FTS_LANGUAGE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    @field_validator("worker_run_window_minutes")
+    @classmethod
+    def _validate_worker_run_window_minutes(cls, value: int) -> int:
+        if value not in ALLOWED_RUN_WINDOW_MINUTES:
+            allowed = ", ".join(str(v) for v in sorted(ALLOWED_RUN_WINDOW_MINUTES))
+            raise ValueError(
+                f"WORKER_RUN_WINDOW_MINUTES must be a divisor of 1440 in [5, 1440] "
+                f"({allowed}); got {value}"
+            )
+        return value
 
     @field_validator("fts_language")
     @classmethod
