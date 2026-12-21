@@ -211,6 +211,9 @@ Beyond spec conformance, reviewers walk the recurring failure-class checklist in
 | :--- | :--- | :--- |
 | Designer / implementer | **Antigravity** | [`.agents/skills/prepare-for-review`](../.agents/skills/prepare-for-review/SKILL.md), [`.agents/skills/address-review-findings`](../.agents/skills/address-review-findings/SKILL.md) |
 | Reviewer / verifier | **Claude Code** | [`.claude/skills/design-review`](../.claude/skills/design-review/SKILL.md), [`.claude/skills/implementation-review`](../.claude/skills/implementation-review/SKILL.md), [`.claude/skills/verify-review-resolution`](../.claude/skills/verify-review-resolution/SKILL.md) |
+| Release manager | **Claude Code** | [`.claude/skills/create-release`](../.claude/skills/create-release/SKILL.md) |
 | Approver | Project owner | — |
 
 **Hand-off**: the implementer runs `prepare-for-review`, then the owner asks Claude Code to review. The implementer runs `address-review-findings`, then the owner asks Claude Code to verify. The owner approves.
+
+**Releases**: once everything unreleased is approved, the owner asks Claude Code to run `create-release`. The owner chooses the version (`vX.Y` feature, `vX.Y.Z` fix) and approves before the tag is pushed. The implementer's only release duty is to keep `CHANGELOG.md` `## Unreleased` accurate in the same commit as each change (§4.2); it does not bump versions, tag, or publish GitHub releases.

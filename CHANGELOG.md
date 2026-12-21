@@ -6,8 +6,21 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ## Unreleased
 
+## 1.0.4 — 2026-12-21
+
+Fix release for 1.0: System Health run history in daemon mode, and arXiv mini-research source selection. No database migration and no required configuration change (the new `WORKER_RUN_WINDOW_MINUTES` defaults to `60`). The browser app changed (System Health panel), so clients should be reinstalled.
+
+### Added
+
+- **Daemon pipeline run windows** — continuous daemon mode (`WORKER_MODE=daemon`, `smartrss worker run`) now populates the System Health run history by writing one aligned UTC `pipeline_runs` row per window (`trigger='scheduler_window'`, default 60 minutes, configurable via `WORKER_RUN_WINDOW_MINUTES` for divisors of `1440` in `[5, 1440]`). No database migration is required. Design: [`daemon-pipeline-run-windows.md`](docs/design/daemon-pipeline-run-windows.md); reviews: [`DW-01`–`DW-11`](docs/reviews/2026-12-20-daemon-run-windows-design-review.md), [`RW-01`–`RW-04`](docs/reviews/2026-12-20-daemon-run-windows-implementation-review.md):
+  - Opens a live `running` row on startup, checkpoints counters/stages/notes every 60 s, and rolls over atomically at UTC window boundaries (writing zero-count `completed` rows when idle so a gap strictly indicates downtime or `schema_behind`).
+  - Counts all I/O and production LLM stages with `cron_cli` parity (`shadow_enrich_item` excluded), marks windows `partial` when `chat_breaker`/`embed_breaker` open (`llm_breaker_open`) or `schema_behind` interrupts an active window, preserves snapshots across `CancelledError` and multi-window DB outages up to 24 h via a bounded FIFO retry queue, and sweeps orphaned `running` daemon rows on startup and inside a `SAVEPOINT`-isolated reaper pass (both daemon and `run-once`).
+  - Finalizes clean `SIGTERM`/`SIGINT` stops as `partial` / `worker_shutdown` and abnormal `all_io_dead` crashes as `failed` / `io_workers_dead`, with all shutdown teardown steps (including pre-drain checkpoint and `engine.dispose()`) hard-bounded within Docker's `40s` `stop_grace_period`.
+
 ### Fixed
 
+- `smartrss worker run-once` fatal-error finalization now records `items_researched`, `audio_fetched`, `audio_transcribed`, `total_audio_gpu_ms`, and `notes` on both the finalized `pipeline_runs` row and the returned `RunOnceSummary` (sharing one counter-serialization helper across all run finalizers).
+- Cancelled daemon I/O and LLM worker slots now keep unreleased jobs in `in_flight` when shutdown release raises or times out so the supervisor's bounded fallback release can requeue them (`RW-02`).
 - Mini-research for arXiv feed items (and other paper/repository hosts) now reliably selects and fetches the paper PDF (or `/html/` full text when PDFs are disabled) instead of wasting source slots on login-only `/auth/show-endorsers/` pages, Hugging Face docs/org links, or the paper's self-referential DOI abstract. Report: [`AR-01`–`AR-03`](docs/reviews/2026-12-11-v1.0.3-arxiv-research-link-selection.md):
   - Restricted Tier-A paper scoring to recognized paper URL patterns on `arxiv.org`, `openreview.net`, `aclanthology.org`, `biorxiv.org`, `medrxiv.org`, `papers.ssrn.com`, and `doi.org`, and Tier-B repository scoring to concrete repository paths on `github.com`, `gitlab.com`, `codeberg.org`, and `huggingface.co`, dropping non-paper/non-repo navigation and docs pages on those hosts.
   - Ranked an item's own paper PDF (hop 0) first ahead of outbound links when PDFs are allowed, and broke equal-score ties in favor of PDF targets before URL order.
@@ -16,7 +29,16 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ### Changed
 
+- System Health's **Recent Pipeline Runs** table (renamed from "Recent Pipeline / Cron Runs") now displays human-friendly trigger labels (`daemon window`, `cron`, `manual`), rounded human-readable durations (including live-ticking `<elapsed> so far` with 15 s ticks and 60 s visibility-gated health refreshes while a run is active), `—` for empty stage lists, and subtle `run.notes` sub-lines under Status (`llm_breaker_open`, `schema_behind`, `worker_shutdown`, `io_workers_dead`, `worker_lost`, `checkpoint_failed=N`). Clients need `make install-client` and **Reload** on the update banner to pick up the UI changes.
 - Research token budgets in enrichment prompts (`_format_research_sources_block`) are now shared by need (water-filling) rather than split evenly, so unused tokens from short sources are redistributed to longer sources such as PDFs while staying within `research_budget` (`AR-02`).
+
+### Upgrading from 1.0.3
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.4`), then `make up`. `/api/v1/health` then reports `"version": "1.0.4"`. On a daemon deployment, System Health → **Recent Pipeline Runs** shows a `daemon window` row marked `running` within a minute of the worker starting.
+3. `make doctor` on the server should print only `[OK]` lines.
+4. Clients: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then **Reload** on the update banner, to get the new System Health panel.
+5. Optional: arXiv items researched before this release keep their old sources. Use **Dig Deeper** on an item to refetch its sources with the new selection; it also removes the obsolete DOI and endorsers-page rows.
 
 ## 1.0.3 — 2026-12-08
 
