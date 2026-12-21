@@ -6,14 +6,27 @@ Each milestone has a component design in [`docs/design/`](docs/design/README.md)
 
 ## Unreleased
 
+## 1.0.5 — 2026-12-21
+
+Fix release for 1.0: the running client and server versions are now shown in System Health, and the CLI gains `smartrss --version`. No database migration, no configuration change, and no API or sync-protocol change: any `1.0.*` client works with any `1.0.*` server. The browser app changed, so clients should be reinstalled.
+
 ### Added
 
-- **Client & server version display** — the System Health header now shows the running client bundle version + 12-char build hash alongside the server version observed from `/api/v1/health` (e.g., `Client v1.0.4 (a1b2c3d4e5f6) · Server v1.0.4`), with an inline amber `Version mismatch` badge + tooltip when `MAJOR.MINOR` differs (patch differences stay clean). Server version is persisted locally in Dexie `client_meta["server_version"]` (zero DB migration, zero Dexie schema bump), refreshed independently of sync state (including `sync_error`, `auth_revoked`, `visibilitychange`, manual **Refresh**, and the 60 s running-row tick), and annotated with `(last seen <rel>)` when the latest check failed or `(checked <rel>)` after 5 minutes. Design: [`client-server-version-display.md`](docs/design/client-server-version-display.md); design review: [`VR-01`–`VR-09`](docs/reviews/2026-12-21-version-display-design-review.md).
-- **`smartrss --version` / `-V` CLI flag** — prints `smartrss.__version__` eagerly and exits `0` without requiring `.env` or a database connection.
+- **Client & server version display** — the System Health header now shows the running client bundle version + 12-char build hash alongside the server version observed from `/api/v1/health` (e.g., `Client v1.0.4 (a1b2c3d4e5f6) · Server v1.0.4`), with an inline amber `Version mismatch` badge + tooltip when `MAJOR.MINOR` differs (patch differences stay clean). Server version is persisted locally in Dexie `client_meta["server_version"]` (zero DB migration, zero Dexie schema bump), refreshed independently of sync state (including `sync_error`, `auth_revoked`, `visibilitychange`, manual **Refresh**, and the 60 s running-row tick), and annotated with `(last seen <rel>)` when the latest check failed or `(checked <rel>)` after 5 minutes. Design: [`client-server-version-display.md`](docs/design/client-server-version-display.md); reviews: [`VR-01`–`VR-09`](docs/reviews/2026-12-21-version-display-design-review.md), [`VI-01`–`VI-06`, `VI-02-F1`](docs/reviews/2026-12-21-version-display-implementation-review.md).
+- **`smartrss --version` / `-V` CLI flag** — prints `smartrss.__version__` eagerly and exits `0` without requiring `.env` or a database connection (for example `docker compose exec api smartrss --version`). Design `VD-Q4`.
 
 ### Changed
 
 - Frontend Vite production builds now sort emitted bundle entries deterministically before computing the 12-char `__SMARTRSS_BUILD_HASH__` and inject that shared hash into both `dist/sw.js` and application JS chunks (failing loudly if either injection misses). Because bundle ordering is now deterministic, upgrading triggers one normal Service Worker cache-name change (`"A new version of SmartRSS is ready"` → **Reload**).
+- **Client/server compatibility rule** (process): any client `X.Y.*` must work with any server `X.Y.*`. Changes that break this are flagged under `### Requires minor release` in this changelog and force a minor release ([development-process.md §4.4](docs/development-process.md#44-versioning--clientserver-compatibility)).
+
+### Upgrading from 1.0.4
+
+1. `make backup`
+2. `git pull` (or check out `v1.0.5`), then `make up`. `/api/v1/health` then reports `"version": "1.0.5"`, and on the server host `docker compose exec api smartrss --version` prints `1.0.5`.
+3. `make doctor` on the server should print only `[OK]` lines.
+4. Clients: `make install-client API_ORIGIN=http://<server-lan-ip>:8080`, then **Reload** on the update banner. (The Service Worker cache name changes once on this upgrade because the build hash is now computed deterministically; that is expected.)
+5. Check in the UI: open **System Health**. Its header should read `Client v1.0.5 (<build-hash>) · Server v1.0.5` with no amber **Version mismatch** badge. (A 1.0.4 client has no version line; it appears after step 4.)
 
 ## 1.0.4 — 2026-12-21
 
