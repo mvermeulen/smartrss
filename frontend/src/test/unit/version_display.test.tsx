@@ -1123,6 +1123,170 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
     expect((await getServerVersionMeta(db))?.version).toBe("1.2.0");
   });
 
+  it("test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors", async () => {
+    const fakeNow = Date.parse("2026-12-21T12:00:00.000Z");
+
+    const runFirstCycleCase = async (
+      scenario:
+        | "first_cycle_push_422"
+        | "first_cycle_pull_500"
+        | "first_cycle_catch"
+        | "detached_probe_then_push_422",
+    ) => {
+      const caseDb = new SmartRSSDB(
+        `smartrss-vi02-f1-${scenario}-${Math.random().toString(36).slice(2)}`,
+      );
+      try {
+        let healthCalls = 0;
+        let devicesCalls = 0;
+        const mockFetch: typeof fetch = async (input) => {
+          const url = String(input);
+          if (url.endsWith("/client-config.json")) {
+            return jsonResp({ mode: "localhost", api_origin: API_ORIGIN });
+          }
+          if (url.endsWith("/api/v1/health")) {
+            healthCalls += 1;
+            return jsonResp({ status: "ok", db: "ok", version: "1.1.0" });
+          }
+          if (url.endsWith("/api/v1/devices")) {
+            devicesCalls += 1;
+            return jsonResp({ detail: "Missing bearer" }, 401);
+          }
+          if (url.includes("/api/v1/sync/bootstrap")) {
+            return jsonResp({
+              instance_epoch: EPOCH_1,
+              watermark: 10,
+              server_now: new Date(fakeNow).toISOString(),
+              categories: [],
+              feeds: [],
+              clusters: [],
+              items: [],
+              app_settings: null,
+              interest_profile: null,
+              next_cursor: null,
+              has_more: false,
+            });
+          }
+          if (url.includes("/api/v1/sync/push")) {
+            return jsonResp({ detail: "Schema mismatch" }, 422);
+          }
+          if (url.includes("/api/v1/sync/pull")) {
+            if (scenario === "first_cycle_pull_500") {
+              return jsonResp({ detail: "Internal server error" }, 500);
+            }
+            return jsonResp({
+              instance_epoch: EPOCH_1,
+              server_now: new Date(fakeNow).toISOString(),
+              cursor: 10,
+              has_more: false,
+              changes: [],
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        };
+
+        const engine = new SyncEngine({
+          db: caseDb,
+          fetchImpl: mockFetch,
+          forceIdbLockFallback: true,
+          now: () => fakeNow,
+        });
+
+        if (scenario === "detached_probe_then_push_422") {
+          await setAuthMeta(caseDb, {
+            device_id: "dev-1",
+            device_name: "Laptop",
+            platform: "ubuntu",
+            bearer_token: "tok-1",
+            api_origin: API_ORIGIN,
+            paired_at: new Date(fakeNow).toISOString(),
+          });
+          await setSyncMeta(caseDb, {
+            ...DEFAULT_SYNC_META,
+            instance_epoch: EPOCH_1,
+            sync_cursor: 10,
+          });
+          await caseDb.outbox.add({
+            client_mutation_id: "66666666-6666-4666-8666-666666666666",
+            created_at: new Date(fakeNow).toISOString(),
+            payload: {
+              type: "item_set_state",
+              client_mutation_id: "66666666-6666-4666-8666-666666666666",
+              client_timestamp: new Date(fakeNow).toISOString(),
+              item_id: "44444444-4444-4444-8444-444444444444",
+              state: "read",
+            },
+            entity_key: "item:44444444-4444-4444-8444-444444444444",
+            target_absent: false,
+            captured_item_ids: null,
+            display_label: "Mark read",
+            attempts: 0,
+            last_error: null,
+          });
+          // Starts in detached -> probes /health + /devices -> push 422 -> must NOT fetch /health a second time
+          await engine.initializeRuntimeAndAuth();
+          expect(engine.getSnapshot().connectionState).toBe("sync_error");
+          expect(healthCalls).toBe(1);
+          expect((await getServerVersionMeta(caseDb))?.version).toBe("1.1.0");
+          return;
+        }
+
+        await engine.initializeRuntimeAndAuth();
+        if (scenario === "first_cycle_push_422") {
+          await caseDb.outbox.add({
+            client_mutation_id: "77777777-7777-4777-8777-777777777777",
+            created_at: new Date(fakeNow).toISOString(),
+            payload: {
+              type: "item_set_state",
+              client_mutation_id: "77777777-7777-4777-8777-777777777777",
+              client_timestamp: new Date(fakeNow).toISOString(),
+              item_id: "44444444-4444-4444-8444-444444444444",
+              state: "read",
+            },
+            entity_key: "item:44444444-4444-4444-8444-444444444444",
+            target_absent: false,
+            captured_item_ids: null,
+            display_label: "Mark read",
+            attempts: 0,
+            last_error: null,
+          });
+        }
+
+        const journalSpy =
+          scenario === "first_cycle_catch"
+            ? vi.spyOn(caseDb.replay_journal, "where").mockImplementationOnce(() => {
+                throw new Error("Simulated first-cycle quota error");
+              })
+            : null;
+        try {
+          await engine.completePairing(
+            {
+              device_id: "dev-1",
+              device_name: "Laptop",
+              platform: "ubuntu",
+              bearer_token: "tok-1",
+            },
+            false,
+          );
+        } finally {
+          journalSpy?.mockRestore();
+        }
+
+        expect(engine.getSnapshot().connectionState).toBe("sync_error");
+        expect(healthCalls).toBe(1);
+        expect(devicesCalls).toBe(0);
+        expect((await getServerVersionMeta(caseDb))?.version).toBe("1.1.0");
+      } finally {
+        await caseDb.delete();
+      }
+    };
+
+    await runFirstCycleCase("first_cycle_push_422");
+    await runFirstCycleCase("first_cycle_pull_500");
+    await runFirstCycleCase("first_cycle_catch");
+    await runFirstCycleCase("detached_probe_then_push_422");
+  });
+
   it("VD-T03 (e): confirmOriginChange() and signOutAndClear() clear server_version, and auth_revoked / pull sync_error observe version", async () => {
     let fakeNow = Date.parse("2026-12-21T12:00:00.000Z");
     await setAuthMeta(db, {

@@ -5,7 +5,7 @@
 - **Specs checked:** the approved design (§1–§8, `VD-D01`–`VD-D08`, `VD-T01`–`VD-T10`, notes `N-1`/`N-2`), the [design review](2026-12-21-version-display-design-review.md), `development-process.md` §2.3/§4.4, `review-checklist.md`, and the `1c` and `1a` §10.2 amendments.
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `VI-`
-- **Status:** Addressed (2026-12-21) — awaiting verification
+- **Status:** Addressed (2026-12-21, pass 2) — awaiting verification
 
 ---
 
@@ -160,3 +160,48 @@ Reviewed implementation committed first at `f1b7e88` (`VI-06`); all findings `VI
   - `client-runner`: `33 passed`, `TOTAL 95%`; `eval-hhem`: `2 passed, 1 skipped`.
   - Frontend: `eslint` + `prettier` + `tsc --noEmit` clean; `18` test files / `153 passed`; all `CRITICAL_90` and `CORE_80` gates passed (`version.ts` `100.00%`/`100.00%`, `probe.ts` `98.93%`/`95.16%`, `engine.ts` `97.23%`/`91.22%`, `clientMeta.ts` `100.00%`/`95.06%`).
 - **`make test-e2e`**: exited `0`, `18 passed (1.1m)` including `VD-T07` and the anchored `VD-T08` build-artifact check.
+
+---
+
+## Verification pass (2026-12-21)
+
+- **Verifier:** Claude Code (Opus 5.5)
+- **Scope:** `f1b7e88` (implementation) and `b8091a3` (resolutions) on `milestone/version-display`. The tree was clean at the start and end of the pass.
+- **`make check`:** exit `0`. The figures match the resolution's.
+  - Backend: `633 passed, 12 deselected`, `TOTAL 90%`, all critical modules ≥ 90%. Client runner: 33 passed. HHEM: 2 passed, 1 skipped.
+  - Frontend: 18 files / **153 passed** (was 150; +3 new tests).
+  - Gates: `engine.ts` 97.23% / 91.22%, `probe.ts` 98.93% / 95.16%, `version.ts` 100% / 100%, `clientMeta.ts` 100% / 95.06%. All `CRITICAL_90` / `CORE_80` gates pass.
+- **`make test-e2e`:** exit `0`, `18 passed (1.1m)`, including the anchored `VD-T08`.
+
+| Finding | Verdict | Evidence (each revert run against `version_display.test.tsx`; the file is restored from a scratchpad copy and `diff -q` is clean after each) |
+| :--- | :--- | :--- |
+| `VI-01` | ✅ resolved | **(a)** Guard `existingAttemptMs <= nowMs + MAX_FUTURE_CLOCK_SKEW_MS` → `true`: `test_vi01_future_last_attempt_at_never_suppresses_corrected_clock_updates` **fails**. This is the original 7 h-skew reproduction, now passing with the fix. **(b)** `formatVersionObservedAt` future-skew clause removed: `VD-T01` relative-time test and `VD-T04 (a)-(e)` **fail**. **(c)** `isVersionObservationStale` future-skew clause removed: the same two tests **fail**. The fix restores the invariant on all three paths (write guard, age label, stale flag). |
+| `VI-02` | ⚠️ partially resolved | The per-cycle structure is correct. Every `return` in `executeSingleCycle` (`engine.ts:632-771`) observes at most once, and cycles that start or end in `sync_error` / `auth_revoked` observe on every exit path. Reverts: **(b)** recovery observation removed → `VD-T03 (d)` **fails**. **(c)** bootstrap observation removed → `test_vi02_bootstrap…` **fails**. **(d)** `tryRunLockedCycle` `catch` observation removed → `test_vi02_bootstrap…` **fails**. **Gap:** **(a)** removing the at-most-once guard itself (`if (this.observedHealthThisCycle) return;` in `observeHealthVersionOnce`) → **153/153 still pass**, even on the full suite. See `VI-02-F1`. |
+| `VI-03` | ✅ resolved | Transaction replaced by a plain async IIFE (type-checks clean): `test_vi03_concurrent_apply_health_version_result_transaction_is_atomic` **fails**. Restored → passes. |
+| `VI-04` | ✅ resolved | The design covers `attemptStartedAtMs`, start-time `last_attempt_at`, `MAX_FUTURE_CLOCK_SKEW_MS`, `isVersionObservationStale`, the once-per-cycle invariant and the 2-argument `onHealthVersionResult` (§4.2, §4.4, §4.5, `VD-D03`–`VD-D06`; 23 references). The `1c` `client_meta` / System Health text is updated. |
+| `VI-05` | ✅ resolved | `VD-T08` reads the hash from the `smartrss-shell-…` cache-name construction. Green in `make test-e2e`. |
+| `VI-06` | ✅ resolved | Implementation committed at `f1b7e88` before the fixes. Resolutions are in `b8091a3`. |
+
+### Follow-ups
+- **`VI-02-F1` (Minor, test gap) — the at-most-once guard in `observeHealthVersionOnce` is untested.**
+  - **What the guard prevents:** a second `/health` fetch in the same cycle. That happens when a cycle performs one observation and then exits through another. The concrete case: the **first cycle of a session** runs the one-shot observation (`engine.ts:662`), then push returns `422` (`:726`) or pull returns `sync_error` (`:749`). The `tryRunLockedCycle` `catch` after an in-cycle observation is another.
+  - **What the existing test covers:** the resolution's revert (a) re-added a top-of-cycle fetch, which proves the *old* bug stays fixed. It does not exercise the guard. `VD-T03 (d)` counts `/health` only on cycles where the one-shot has already been used.
+  - **Expected fix (invariant: no cycle performs more than one health-only observation, whatever combination of exits it takes):** add a test where the **first** cycle after pairing / startup hits a push `422` (and one where pull hits `sync_error`), asserting `healthCalls === 1` for that cycle. It must fail with the guard removed.
+
+### Residual risks
+None besides `VI-02-F1`. The owner may accept `VI-02-F1` as a residual test gap instead of sending it back: the code is correct by inspection, and the worst case is one extra unauthenticated `/health` request in the first cycle of a session.
+
+### Drift checks
+- `docs/README.md` has one row each for the design, the design review and this review.
+- `AGENTS.md`, `README.md`, `docs/design/README.md` and the design header all say `Implemented` / pending implementation review, which is consistent.
+- The `CRITICAL_90` entries match design `VD-D08`.
+- No untracked files.
+
+---
+
+## Resolutions — Pass 2 (`VI-02-F1`, 2026-12-21)
+
+- **VI-02-F1** — Fixed.
+  - Added `test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors` in `frontend/src/test/unit/version_display.test.tsx`, testing all four multi-exit single-cycle combinations: (1) first session cycle after pairing hitting push `422` (`sync_error`), (2) first session cycle hitting pull `500` (`sync_error`), (3) first session cycle hitting an unexpected error in `tryRunLockedCycle` `catch`, and (4) `detached` recovery probe (`probeServerReachability` sets `observedHealthThisCycle = true`) followed by push `422`, asserting `healthCalls === 1` (and `devicesCalls === 0` for cases 1–3) and `server_version === "1.1.0"` in each case.
+  - Evidence: removed only `if (this.observedHealthThisCycle) { return; }` from `observeHealthVersionOnce()` (`frontend/src/sync/engine.ts:806-808`) → `test_vi02_f1_at_most_once_guard_on_first_cycle_push_pull_and_catch_errors` failed (`AssertionError: expected 2 to be 1`); restored → passed. Fixed lines covered (`engine.ts` `97.23%` lines / `91.16%` branches).
+- **`make check` (pass 2)**: exited `0` — backend `633 passed, 12 deselected`, `TOTAL 90%`, all critical gates `>= 90%`; `client-runner` `33 passed` (`95%`); `eval-hhem` `2 passed, 1 skipped`; frontend `18` files / `154 passed`, all `CRITICAL_90` and `CORE_80` gates passed (`version.ts` `100.00%`/`100.00%`, `probe.ts` `98.93%`/`95.16%`, `engine.ts` `97.23%`/`91.16%`, `clientMeta.ts` `100.00%`/`95.06%`).
