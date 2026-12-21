@@ -19,7 +19,9 @@ import {
   SmartRSSApiClient,
 } from "../api/client";
 import {
+  applyHealthVersionResult,
   clearFullResyncRequest,
+  clearServerVersionMeta,
   DEFAULT_SYNC_META,
   getAuthMeta,
   getFullResyncRequest,
@@ -57,7 +59,11 @@ import {
   pruneReplayJournal,
   type PushObserverCallbacks,
 } from "./outbox";
-import { probeServerReachability } from "./probe";
+import {
+  fetchServerHealthVersion,
+  probeServerReachability,
+  type HealthVersionResult,
+} from "./probe";
 import {
   applyOutboxToFeed,
   applyOutboxToItem,
@@ -121,6 +127,8 @@ export class SyncEngine {
   private recheckOnSyncComplete = false;
   private running = false;
   private lastCycleAt = 0;
+  private hasObservedServerVersionThisSession = false;
+  private observedHealthThisCycle = false;
 
   private snapshot: SyncEngineSnapshot = {
     connectionState: "unpaired",
@@ -270,6 +278,10 @@ export class SyncEngine {
         connectionState: "sync_error",
         statusDetail: err instanceof Error ? err.message : String(err),
       });
+      const auth = await getAuthMeta(this.db).catch(() => null);
+      if (auth) {
+        await this.observeHealthVersionOnly(auth.api_origin);
+      }
     }
   }
 
@@ -380,6 +392,8 @@ export class SyncEngine {
       ...auth,
       api_origin: pending.newOrigin,
     });
+    await clearServerVersionMeta(this.db);
+    this.hasObservedServerVersionThisSession = false;
     this.postBroadcast({ type: "auth_changed", senderId: this.tabId });
     this.updateSnapshot({
       pendingOriginChange: null,
@@ -441,6 +455,7 @@ export class SyncEngine {
       }
     }
     await clearAllLocalData(this.db);
+    this.hasObservedServerVersionThisSession = false;
     await this.onFullReindex?.();
     this.postBroadcast({ type: "auth_changed", senderId: this.tabId });
     this.updateSnapshot({
@@ -585,6 +600,10 @@ export class SyncEngine {
             connectionState: "sync_error",
             statusDetail: err instanceof Error ? err.message : String(err),
           });
+          const auth = await getAuthMeta(this.db).catch(() => null);
+          if (auth) {
+            await this.observeHealthVersionOnce(auth.api_origin);
+          }
         } finally {
           this.running = false;
           this.lastCycleAt = this.now();
@@ -605,6 +624,9 @@ export class SyncEngine {
   }
 
   private async executeSingleCycle(lock: LockHandle): Promise<boolean> {
+    this.observedHealthThisCycle = false;
+    const startedInSyncError = this.snapshot.connectionState === "sync_error";
+
     const auth = await getAuthMeta(this.db);
     if (!auth) {
       this.updateSnapshot({ connectionState: "unpaired" });
@@ -618,8 +640,11 @@ export class SyncEngine {
       this.snapshot.connectionState === "detached" ||
       this.snapshot.connectionState === "misconfigured"
     ) {
+      const startedAt = this.now();
       const probe = await probeServerReachability(auth.api_origin, this.fetchImpl);
+      this.observedHealthThisCycle = true;
       if (probe.status === "detached") {
+        await this.recordHealthVersion(auth.api_origin, { kind: "unreadable" }, startedAt);
         this.updateSnapshot({ connectionState: "detached", statusDetail: null });
         return false;
       }
@@ -630,6 +655,11 @@ export class SyncEngine {
         });
         return false;
       }
+      this.hasObservedServerVersionThisSession = true;
+      await this.recordHealthVersion(auth.api_origin, probe.healthVersion, startedAt);
+    } else if (!this.hasObservedServerVersionThisSession) {
+      // One-shot health-only observation on first session cycle (VR-04, VI-02)
+      await this.observeHealthVersionOnce(auth.api_origin);
     }
 
     // Consume any pending forceFullResync() request strictly inside a fenced lock tx (1d-ops §6).
@@ -658,6 +688,12 @@ export class SyncEngine {
       this.updateSnapshot({ connectionState: "bootstrapping", statusDetail: null });
       const bootOk = await this.runStreamingBootstrap(api, lock);
       if (!bootOk) {
+        if (
+          this.snapshot.connectionState === "sync_error" ||
+          this.snapshot.connectionState === "auth_revoked"
+        ) {
+          await this.observeHealthVersionOnce(auth.api_origin);
+        }
         return false;
       }
     }
@@ -675,6 +711,7 @@ export class SyncEngine {
     });
 
     if (pushOutcome.status === "auth_revoked") {
+      await this.observeHealthVersionOnce(auth.api_origin);
       this.updateSnapshot({
         connectionState: "auth_revoked",
         statusDetail: "This device token was revoked. Re-pair to resume syncing.",
@@ -686,6 +723,7 @@ export class SyncEngine {
       return false;
     }
     if (pushOutcome.status === "sync_error") {
+      await this.observeHealthVersionOnce(auth.api_origin);
       this.updateSnapshot({
         connectionState: "sync_error",
         statusDetail: pushOutcome.message,
@@ -696,6 +734,7 @@ export class SyncEngine {
     // 2. Pull deltas until has_more === false
     const pullRes = await this.runPullLoop(api, lock);
     if (pullRes === "auth_revoked") {
+      await this.observeHealthVersionOnce(auth.api_origin);
       this.updateSnapshot({
         connectionState: "auth_revoked",
         statusDetail: "This device token was revoked. Re-pair to resume syncing.",
@@ -707,6 +746,7 @@ export class SyncEngine {
       return false;
     }
     if (pullRes === "sync_error") {
+      await this.observeHealthVersionOnce(auth.api_origin);
       return false;
     }
 
@@ -719,6 +759,10 @@ export class SyncEngine {
       this.onItemsMutated?.([], evictedIds);
     }
 
+    if (startedInSyncError) {
+      await this.observeHealthVersionOnce(auth.api_origin);
+    }
+
     this.updateSnapshot({
       connectionState: "online",
       statusDetail: null,
@@ -727,7 +771,35 @@ export class SyncEngine {
     return true;
   }
 
+  private async recordHealthVersion(
+    apiOrigin: string,
+    result: HealthVersionResult,
+    attemptStartedAtMs: number,
+  ): Promise<void> {
+    try {
+      await applyHealthVersionResult(this.db, apiOrigin, result, this.now(), attemptStartedAtMs);
+    } catch {
+      // Local observability metadata is best-effort; never fail a sync cycle (B6).
+    }
+  }
+
+  private async observeHealthVersionOnly(apiOrigin: string): Promise<void> {
+    const startedAt = this.now();
+    const res = await fetchServerHealthVersion(apiOrigin, this.fetchImpl);
+    await this.recordHealthVersion(apiOrigin, res.healthVersion, startedAt);
+  }
+
+  private async observeHealthVersionOnce(apiOrigin: string): Promise<void> {
+    if (this.observedHealthThisCycle) {
+      return;
+    }
+    this.observedHealthThisCycle = true;
+    this.hasObservedServerVersionThisSession = true;
+    await this.observeHealthVersionOnly(apiOrigin);
+  }
+
   private async classifyNetworkFailure(apiOrigin: string): Promise<void> {
+    const startedAt = this.now();
     const probe = await probeServerReachability(apiOrigin, this.fetchImpl);
     if (probe.status === "misconfigured") {
       this.updateSnapshot({
@@ -735,6 +807,11 @@ export class SyncEngine {
         statusDetail: probe.message,
       });
     } else {
+      await this.recordHealthVersion(
+        apiOrigin,
+        probe.status === "reachable" ? probe.healthVersion : { kind: "unreadable" },
+        startedAt,
+      );
       this.updateSnapshot({
         connectionState: "detached",
         statusDetail: null,

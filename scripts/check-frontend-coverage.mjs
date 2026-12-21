@@ -19,6 +19,8 @@ const CRITICAL_90 = [
   "src/sync/reconciliation.ts",
   "src/sync/outbox.ts",
   "src/sync/engine.ts",
+  "src/sync/probe.ts",
+  "src/sync/version.ts",
   "src/reader/clusterGrouping.ts",
   "src/reader/bulkReadTarget.ts",
 ];

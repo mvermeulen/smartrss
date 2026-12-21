@@ -55,12 +55,21 @@ export interface FeedbackClockMeta {
   last_client_ts_ms: number;
 }
 
+export interface ServerVersionMeta {
+  version: string;
+  observed_at: string;
+  api_origin: string;
+  last_attempt_ok: boolean;
+  last_attempt_at: string;
+}
+
 export type ClientMetaValue =
   | AuthMeta
   | SyncCursorMeta
   | SyncLockMeta
   | FullResyncRequestMeta
   | FeedbackClockMeta
+  | ServerVersionMeta
   | SyncAppSettingsDTO
   | SyncInterestProfileDTO
   | UiPrefs

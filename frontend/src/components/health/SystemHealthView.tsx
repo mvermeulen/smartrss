@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiHttpError, type SmartRSSApiClient } from "../../api/client";
 import type { StorageEstimateInfo } from "../../db/clientMeta";
-import type { SyncCursorMeta } from "../../db/schema";
+import type { ServerVersionMeta, SyncCursorMeta } from "../../db/schema";
+import { fetchServerHealthVersion, type HealthVersionResult } from "../../sync/probe";
+import {
+  compareClientServerVersion,
+  formatVersionObservedAt,
+  getClientBuildHash,
+  getClientVersion,
+  isVersionObservationStale,
+} from "../../sync/version";
 import type {
   DeadLetterListResponse,
   FeedResponse,
@@ -15,6 +23,7 @@ import { formatPipelineRunDuration, formatPipelineRunTrigger } from "./pipelineR
 
 const RUNNING_DURATION_TICK_MS = 15_000;
 const RUNNING_HEALTH_REFRESH_MS = 60_000;
+const VERSION_AGE_TICK_MS = 60_000;
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return "—";
@@ -31,6 +40,12 @@ export function SystemHealthView({
   storageStatus,
   storageEstimate,
   localCounts,
+  serverVersionMeta = null,
+  apiOrigin,
+  onHealthVersionResult,
+  clientVersion,
+  clientBuildHash,
+  fetchImpl,
 }: {
   isOnline: boolean;
   apiClient: SmartRSSApiClient | null;
@@ -38,6 +53,15 @@ export function SystemHealthView({
   storageStatus: StoragePersistenceStatus;
   storageEstimate: StorageEstimateInfo;
   localCounts: { items: number; outbox: number; journal: number; quarantined: number };
+  serverVersionMeta?: ServerVersionMeta | null;
+  apiOrigin?: string;
+  onHealthVersionResult?: (
+    result: HealthVersionResult,
+    attemptStartedAtMs: number,
+  ) => void | Promise<void>;
+  clientVersion?: string;
+  clientBuildHash?: string;
+  fetchImpl?: typeof fetch;
 }) {
   const [windowVal, setWindowVal] = useState<MetricsWindow>("24h");
   const [health, setHealth] = useState<SystemHealthResponse | null>(null);
@@ -48,6 +72,37 @@ export function SystemHealthView({
   const [loading, setLoading] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const healthRefreshInFlightRef = useRef(false);
+  const versionRefreshInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onHealthVersionResultRef = useRef(onHealthVersionResult);
+  onHealthVersionResultRef.current = onHealthVersionResult;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const hasVersionHandler = Boolean(apiOrigin && onHealthVersionResult);
+
+  const refreshServerVersion = useCallback(async () => {
+    const handler = onHealthVersionResultRef.current;
+    if (!apiOrigin || !handler || versionRefreshInFlightRef.current) return;
+    versionRefreshInFlightRef.current = true;
+    const startedAt = Date.now();
+    try {
+      const res = await fetchServerHealthVersion(apiOrigin, fetchImpl);
+      await handler(res.healthVersion, startedAt);
+      if (mountedRef.current) {
+        setNowMs(Date.now());
+      }
+    } catch {
+      // Best-effort version refresh; never surface errors in System Health banner
+    } finally {
+      versionRefreshInFlightRef.current = false;
+    }
+  }, [apiOrigin, fetchImpl]);
 
   const loadAll = useCallback(async () => {
     if (!apiClient || !isOnline) return;
@@ -75,6 +130,43 @@ export function SystemHealthView({
     void loadAll();
   }, [loadAll]);
 
+  // Refresh server version on view mount regardless of isOnline (VR-01)
+  useEffect(() => {
+    if (!hasVersionHandler) return;
+    void refreshServerVersion();
+  }, [hasVersionHandler, refreshServerVersion]);
+
+  // Refresh server version when returning to a mounted System Health tab (VR-02)
+  useEffect(() => {
+    if (!hasVersionHandler) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") {
+        void refreshServerVersion();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [hasVersionHandler, refreshServerVersion]);
+
+  const effectiveServerMeta =
+    serverVersionMeta && (!apiOrigin || serverVersionMeta.api_origin === apiOrigin)
+      ? serverVersionMeta
+      : null;
+
+  // Keep relative "(checked …)" / "(last seen …)" text fresh with zero network traffic (VR-02)
+  const hasEffectiveServerMeta = effectiveServerMeta !== null;
+  useEffect(() => {
+    if (!hasEffectiveServerMeta) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, VERSION_AGE_TICK_MS);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [hasEffectiveServerMeta]);
+
   const hasRunningRun = Boolean(health?.recent_runs.some((r) => r.status === "running"));
 
   // DW-06: Tick elapsed "so far" display every 15s while a running row is visible
@@ -97,6 +189,7 @@ export function SystemHealthView({
         return;
       }
       healthRefreshInFlightRef.current = true;
+      void refreshServerVersion();
       void apiClient
         .getSystemHealth()
         .then((h) => {
@@ -116,7 +209,14 @@ export function SystemHealthView({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [hasRunningRun, isOnline, apiClient]);
+  }, [hasRunningRun, isOnline, apiClient, refreshServerVersion]);
+
+  const handleRefresh = useCallback(() => {
+    if (isOnline) {
+      void loadAll();
+    }
+    void refreshServerVersion();
+  }, [isOnline, loadAll, refreshServerVersion]);
 
   const handleRetryJob = async (jobId: number) => {
     if (!apiClient || !isOnline) return;
@@ -164,6 +264,27 @@ export function SystemHealthView({
 
   const maxStageP95 = Math.max(1, ...(metrics?.stages.map((s) => s.p95_duration_ms) ?? [1]));
 
+  const effectiveClientVersion = clientVersion ?? getClientVersion();
+  const effectiveClientBuildHash = clientBuildHash ?? getClientBuildHash();
+  const versionCompat = compareClientServerVersion(
+    effectiveClientVersion,
+    effectiveServerMeta?.version,
+  );
+  const isStaleCheck =
+    effectiveServerMeta !== null &&
+    effectiveServerMeta.last_attempt_ok &&
+    isVersionObservationStale(effectiveServerMeta.observed_at, nowMs);
+
+  const serverText = !effectiveServerMeta
+    ? "Server —"
+    : !effectiveServerMeta.last_attempt_ok
+      ? `Server v${effectiveServerMeta.version} (last seen ${formatVersionObservedAt(effectiveServerMeta.observed_at, nowMs)})`
+      : isStaleCheck
+        ? `Server v${effectiveServerMeta.version} (checked ${formatVersionObservedAt(effectiveServerMeta.observed_at, nowMs)})`
+        : `Server v${effectiveServerMeta.version}`;
+
+  const canRefresh = isOnline || hasVersionHandler;
+
   return (
     <div data-testid="system-health-view" className="flex-1 overflow-y-auto p-5">
       <div className="mx-auto max-w-6xl space-y-6">
@@ -174,11 +295,40 @@ export function SystemHealthView({
               Monitor PostgreSQL health, job queue depth, stage latency distributions, per-feed
               processing cost, feed health, and dead-letter jobs.
             </p>
+            <div
+              data-testid="system-health-versions"
+              className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              <span data-testid="client-version">
+                Client v{effectiveClientVersion} ({effectiveClientBuildHash})
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                data-testid="server-version"
+                title={
+                  effectiveServerMeta
+                    ? `${effectiveServerMeta.last_attempt_ok ? "Checked" : "Last seen"} ${new Date(effectiveServerMeta.observed_at).toLocaleString()}`
+                    : undefined
+                }
+              >
+                {serverText}
+              </span>
+              {versionCompat.kind === "minor_mismatch" && (
+                <span
+                  data-testid="version-mismatch-indicator"
+                  title={versionCompat.tooltip}
+                  aria-label={versionCompat.tooltip}
+                  className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 font-sans text-[11px] font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-200"
+                >
+                  Version mismatch
+                </span>
+              )}
+            </div>
           </div>
           <button
             type="button"
-            disabled={!isOnline || loading}
-            onClick={() => void loadAll()}
+            disabled={!canRefresh || loading}
+            onClick={handleRefresh}
             className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
           >
             {loading ? "Refreshing…" : "Refresh"}
