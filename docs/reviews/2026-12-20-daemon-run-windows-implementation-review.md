@@ -5,7 +5,7 @@
 - **Code read:** `worker/runner.py`, `worker/llm_slot.py`, `jobs/metrics.py`, `jobs/queue.py`, `config.py`, `cli.py`, `api/routes/system.py`, `SystemHealthView.tsx`, `pipelineRunFormat.ts`, the backend and frontend test files, and the doc amendments (`1a`, `1c`, `data-model.md`, the READMEs, `AGENTS.md`).
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `RW-`
-- **Status:** Addressed (2026-12-20) — awaiting verification
+- **Status:** Addressed (2026-12-21, pass 2) — awaiting verification
 
 ---
 
@@ -185,3 +185,67 @@ All four findings (`RW-01`–`RW-04`) have been fixed on branch `milestone/daemo
   - `eval-hhem`: **2 passed, 1 skipped**.
   - Frontend: `eslint` + `prettier` + `tsc --noEmit` clean; **133 passed** (17 files, 89.75% stmts / 89.96% branches; all critical ≥ 90% and core ≥ 80% gates OK).
 - **`make test-e2e` (exit 0):** **17 passed (1.1m)**, including `security_and_health.spec.ts` (`1c-T13` / `DW-T13`, 2.9s).
+
+---
+
+## Verification pass (2026-12-21)
+
+- **Scope:** fix commit `0c48e39` on `milestone/daemon-run-windows` (base `c307ec2`). Verifier: Claude Code (Opus 5.5), fresh session.
+- **`make check` (exit 0):** backend **624 passed, 12 deselected** (same as the resolution; 618 at review + 6 new), total **90%** (`runner.py` 90%, `metrics.py` 93%); critical gate OK (`jobs/queue.py` 94.83%, `worker/llm_slot.py` 90.66%). Client runner 33 passed (95%); `eval-hhem` 2 passed, 1 skipped; frontend 133 passed (89.75% / 89.95%), all gates OK.
+- **`make test-e2e` (exit 0):** **17 passed (1.1m)**, including `security_and_health.spec.ts` `1c-T13` / `DW-T13`.
+- **Revert method:** one path at a time. Back up the file to the scratchpad, make a minimal edit, run the cited test with `-k`, restore, and confirm with `git diff --quiet`. The tree was left clean after every revert.
+
+| Finding | Path reverted | Test | Reverted | Restored | Verdict |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `RW-01` | startup reset (`window_started_at = now`, `window_end = …`) → `pass` | `test_dw_t14` | ❌ `assert 3 == 2` (bogus long row) | ✅ | |
+| `RW-01` | runtime `window.notes.add("schema_behind")` removed | `test_rw01_runtime…` | ❌ `'completed' == 'partial'` | ✅ | |
+| `RW-01` | runtime `snapshot_finished_at=effective_end` → `None` | `test_rw01_runtime…` | ❌ `17:47 == 14:02` | ✅ | |
+| `RW-01` | `"schema_behind"` term dropped from `compute_window_status` | `test_rw01_runtime…` | ❌ `'completed' == 'partial'` | ✅ | |
+| `RW-01` | `and "schema_behind" not in to_flush[0].snapshot.notes` removed from `is_happy_path` (`runner.py:1362`) | **full backend suite** | ✅ **624 passed: untested** | ✅ | ⚠️ → `RW-01-F1` |
+| `RW-02(a)` | `checkpoint_failures += 1` (live checkpoint, `runner.py:1494`) → `pass` | `test_rw02_a` | ❌ condition timeout | ✅ | ✅ |
+| `RW-02(b)` | `checkpoint_failures += 1` (Step B/C, `runner.py:1446`) → `pass` | `test_rw02_b` | ❌ `'checkpoint_failed=1' in 'worker_shutdown'` | ✅ | ✅ |
+| `RW-02(c)` | reopen `notes.add("llm_breaker_open")` (`runner.py:1474`) → `pass` | `test_rw02_c` | ❌ `None is not None` | ✅ | ✅ |
+| `RW-02(d-i)` | I/O slot `if not keep_in_flight:` → `if True:` | `test_rw02_d` | ❌ `assert 1 >= 2` | ✅ | ✅ |
+| `RW-02(d-ii)` | `llm_slot.py` `and not keep_in_flight` removed | `test_rw02_d` | ❌ `{} == {'test:llm:cancel': …}` | ✅ | ✅ |
+| `RW-02(e-i)` | L1 outer `except` logs → `raise` | `test_rw02_e` | ❌ condition timeout | ✅ | ✅ |
+| `RW-02(e-ii)` | shutdown-finalize `except` logs → `raise` | `test_rw02_e` | ❌ `RuntimeError: injected DB error…` | ✅ | ✅ |
+| `RW-03` | — (evidence only) | `make test-e2e` re-run | — | 17/17 | ✅ |
+| `RW-04` | — (docstring) | `test_dw_t08` docstring at `:899-902` matches the body and cross-references `DW-T17` | — | — | ✅ |
+
+**Fix review.**
+- **`RW-01`:** The startup branch and the runtime branch address the root cause. Shutdown while still behind writes nothing (`_finalize_on_shutdown` returns early), so the open row is left for the next startup sweep. That matches the existing design. The design doc's §4.4 step 2 and §5.4 are synced and state the invariant.
+- **`keep_in_flight`:** The new guard in both slot loops is correct. The entry is popped only after normal completion or a committed cancellation release.
+- **Coverage:** `runner.py:1332` (carrying the breaker note after a `schema_behind` rollover) is the only new line still uncovered. It mirrors the `RW-02(c)` path, which is tested.
+
+### Follow-up
+
+#### `RW-01-F1` (Minor) — the production (real-clock) `schema_behind` cap has no regression test
+
+- **Problem:** Every `RW-01` test uses a fake clock, so `is_happy_path` is always `False` and the new `"schema_behind" not in …notes` exclusion (`runner.py:1362`) is never reached. With that line removed, all 624 backend tests pass. On the real clock that line is what keeps the cap in place. Without it, the single-snapshot happy path uses the DB `now()` as `finished_at`, and the window absorbs the whole wait again.
+- **Reproduction:** a scratch test (deleted afterwards) used the `DW-T17` technique: `now_fn=None`, and `next_window_end` patched to a 400 ms first window. It put the schema behind for 1.5 s across the boundary.
+  - With the fix: R1 is `partial` / `schema_behind`, `duration_ms = 51`.
+  - With the exclusion reverted: R1 `duration_ms = 1563`, so the wait was recorded inside the window.
+- **Expected fix:** add a committed real-clock (`now_fn=None`) regression test. Invariant: *on the production clock, a window interrupted by `schema_behind` across its boundary is finalized with `finished_at` at or before the time it went behind, never at the clear time.* Revert-prove it against `runner.py:1362`. Optionally assert that the `llm_breaker_open` carry at `runner.py:1332` is applied.
+
+**Residual risks needing owner acceptance:** none.
+
+---
+
+## Resolutions — Pass 2 (2026-12-21)
+
+- **RW-01-F1** — Fixed. Added real-clock (`now_fn=None`) integration test `test_rw01_f1_real_clock_schema_behind_caps_finished_at_and_carries_breaker` in `backend/tests/integration/test_daemon_run_windows.py` that uses a 600 ms first window with an open `chat_breaker`, places the daemon in `schema_behind` for 1.2 s across the boundary, clears `schema_behind`, and asserts:
+  1. `r1.status == "partial"`, `"schema_behind" in r1.notes`, `r1.finished_at <= t_went_behind + 150ms`, `(t_clear - r1.finished_at) >= 0.8s`, and `r1.duration_ms < 800` (proving `runner.py:1362` prevents Step B from substituting DB `now()` on the real clock).
+  2. Spying `create_pipeline_run` proves `created_notes[1]` immediately carries `"llm_breaker_open"` across the `schema_behind` rollover (covering and proving `runner.py:1331-1332`).
+  - *Independent revert proofs:*
+    1. Removed `and "schema_behind" not in to_flush[0].snapshot.notes` at `runner.py:1362` → `test_rw01_f1` failed (`AssertionError: assert 2026-12-21 16:07:47.947 <= 2026-12-21 16:07:46.711 + 150ms`, absorbing the 1.2 s wait); restored → passed.
+    2. Removed `if chat_breaker.is_open or embed_breaker.is_open: window.notes.add("llm_breaker_open")` at `runner.py:1331-1332` → `test_rw01_f1` failed (`AssertionError: assert (None is not None)` on `created_notes[1]`); restored → passed.
+  - *Coverage:* Both `runner.py:1332` (and branch `1321->1334`) and `runner.py:1362` are now 100% covered in `pytest --cov-report=term-missing` (`runner.py` 90%, zero missing lines/branches in `1295-1365`).
+
+### Verification Summary (`make check`, 2026-12-21)
+- **`make check` (exit 0):**
+  - `ruff check` + `ruff format --check`: 213 files clean; `mypy src`: 0 issues across 103 files.
+  - Backend: **625 passed, 12 deselected**, total coverage **89.89%** (`runner.py` **90%**, `metrics.py` **93%**); critical gate OK (**53/53 ≥ 90%**: `jobs/queue.py` **94.83%**, `worker/llm_slot.py` **90.50%**, lowest overall `worker/stages/extract_content.py` **90.14%**).
+  - Client runner: **33 passed** (**94.87%**).
+  - `eval-hhem`: **2 passed, 1 skipped**.
+  - Frontend: `eslint` + `prettier` + `tsc --noEmit` clean; **133 passed** (17 files, 89.75% stmts / 90.02% branches; all critical ≥ 90% and core ≥ 80% gates OK).
+

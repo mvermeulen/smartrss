@@ -2475,3 +2475,141 @@ async def test_rw02_e_loop_level_exception_survival_and_shutdown_finalize_except
     assert any(
         "Failed finalizing daemon run window on shutdown" in r.message for r in caplog.records
     )
+
+
+async def test_rw01_f1_real_clock_schema_behind_caps_finished_at_and_carries_breaker(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RW-01-F1 (real clock, now_fn=None): When schema_behind interrupts an active window across
+    its boundary on the real production clock, Step B must NOT take is_happy_path DB now() — R1
+    must finalize with finished_at capped at/before behind_since, and R2 must carry
+    llm_breaker_open immediately when an LLM breaker is open."""
+    feed_id = await _seed_feed(
+        session_factory,
+        url="https://rw01f1.example.com/rss",
+        fetch_full_text=False,
+        due=False,
+    )
+    item_id = uuid.uuid4()
+    now_seed = datetime.now(UTC)
+    async with session_factory() as s:
+        s.add(
+            Item(
+                id=item_id,
+                feed_id=feed_id,
+                guid="rw01f1-1",
+                raw_url="https://rw01f1.example.com/1",
+                canonical_url="https://rw01f1.example.com/1",
+                title="Real-Clock Schema Behind Item",
+                raw_summary="Body text for real-clock schema_behind test.",
+                fetched_at=now_seed,
+                extraction_status="fallback_rss",
+                state="unread",
+                read_state_updated_at=now_seed,
+                starred_updated_at=now_seed,
+            )
+        )
+        await s.flush()
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_id}",
+            feed_id=feed_id,
+            item_id=item_id,
+        )
+        await sync_log.record(s, [SyncEvent("item", item_id, "upsert")])
+        await s.commit()
+
+    orig_next_window_end = runner_mod.next_window_end
+    next_end_calls = {"n": 0}
+
+    def _short_first_window_end(now: datetime, window_minutes: int) -> datetime:
+        next_end_calls["n"] += 1
+        if next_end_calls["n"] == 1:
+            return now + timedelta(milliseconds=600)
+        return orig_next_window_end(now, window_minutes)
+
+    orig_create = runner_mod.create_pipeline_run
+    created_notes: list[str | None] = []
+
+    async def _spy_create(*args: Any, **kwargs: Any) -> Any:
+        created_notes.append(kwargs.get("notes"))
+        return await orig_create(*args, **kwargs)
+
+    behind_flag = {"behind": False}
+    behind_observed = asyncio.Event()
+
+    class _RealClockToggleChecker(SchemaVersionChecker):
+        async def check(self, engine: AsyncEngine, *, force: bool = False) -> SchemaVersionStatus:
+            is_behind = behind_flag["behind"]
+            if is_behind and not force:
+                cur = asyncio.current_task()
+                if cur is not None and cur.get_coro().__name__ == "_run_window_loop":
+                    behind_observed.set()
+            return SchemaVersionStatus(
+                status="behind" if is_behind else "ok",
+                current_revisions=("0001",) if is_behind else ("head",),
+                expected_revisions=("head",),
+            )
+
+    monkeypatch.setattr(runner_mod, "next_window_end", _short_first_window_end)
+    monkeypatch.setattr(runner_mod, "create_pipeline_run", _spy_create)
+
+    cfg = _dw_settings(window_minutes=60, embed_model="")
+    adapter = _StubLLMAdapter(cfg, fail_chat=True)
+    stop = asyncio.Event()
+    daemon = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            StubSafeHttpClient(
+                lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+            ),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=0.04,
+            shutdown_event=stop,
+            shutdown_grace_seconds=2.0,
+            llm_adapter=adapter,
+            settings=cfg,
+            schema_checker=_RealClockToggleChecker(),
+            now_fn=None,  # real production clock path!
+        )
+    )
+
+    try:
+        # Wait for chat_breaker to open & checkpoint while still inside the 600ms Window 1
+        await _wait_until(lambda: _latest_run_has_note(session_factory, "llm_breaker_open"))
+        behind_flag["behind"] = True
+        await asyncio.wait_for(behind_observed.wait(), timeout=2.0)
+        t_went_behind = datetime.now(UTC)
+
+        # Stay schema_behind across the 600ms window boundary for 1.2s
+        await asyncio.sleep(1.2)
+        t_clear = datetime.now(UTC)
+        behind_flag["behind"] = False
+        await _wait_until(lambda: _has_n_runs(session_factory, 2))
+    finally:
+        stop.set()
+        await daemon
+        await adapter.aclose()
+
+    runs = await _fetch_runs(session_factory)
+    assert len(runs) == 2
+    r1, r2 = runs
+    assert r1.status == "partial"
+    assert r1.notes is not None and "schema_behind" in r1.notes
+    assert r1.finished_at is not None
+    # R1 must be capped at behind_since, NOT stamped with DB now() at t_clear!
+    assert r1.finished_at <= t_went_behind + timedelta(milliseconds=150)
+    assert (t_clear - r1.finished_at).total_seconds() >= 0.8
+    assert r1.duration_ms is not None and r1.duration_ms < 800
+
+    # R2 must carry llm_breaker_open immediately on creation across the schema_behind rollover
+    assert len(created_notes) == 2
+    assert created_notes[1] is not None and "llm_breaker_open" in created_notes[1]
+    assert r2.notes is not None and "llm_breaker_open" in r2.notes
