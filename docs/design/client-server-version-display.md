@@ -69,10 +69,10 @@ Today the operator must shell out (`curl /api/v1/health`, inspect `package.json`
 | :--- | :--- | :--- | :--- |
 | **`VD-D01`** | **Build-time `__SMARTRSS_APP_VERSION__` & shared `__SMARTRSS_BUILD_HASH__` (`VR-07`)** | Convert `frontend/vite.config.ts` to `defineConfig(({ command }) => ...)`. Inject `__SMARTRSS_APP_VERSION__` from `frontend/package.json` via Vite `define` in both `serve` and `build`. For `__SMARTRSS_BUILD_HASH__`: define `"dev"` in `serve` mode; in `build` mode leave it undefined for Vite's pre-bundle `define` and have `smartrssSwManifestPlugin().generateBundle()` sort `Object.entries(bundle)` by `fileName`, compute the 12-char SHA-256 hash before replacement (zero circularity), and run `replaceAll("__SMARTRSS_BUILD_HASH__", JSON.stringify(buildHash))` across **every** JS chunk (`sw.js` and `assets/*.js`). Throw a build error if `sw.js` or at least one non-SW chunk does not receive the replacement. | Eliminates three build hazards: (1) `smartrssSwManifestPlugin` currently patches only `sw.js`; (2) `vite dev` skips `apply: "build"` plugins and needs `"dev"`; (3) replacing across all chunks after hashing guarantees `sw.js` (`CACHE_NAME`) and the displayed client hash are **identical** and stay on the old build until **Reload** activates the new SW. Sorting bundle entries changes `CACHE_NAME` once on upgrade (`VR-07`, noted in `CHANGELOG.md`). |
 | **`VD-D02`** | **Bounded, streaming, tagged `/api/v1/health` body read (`S6`, `L3`, `VR-03`, `VR-06`)** | Extract `fetchServerHealthVersion(apiOrigin, fetchImpl, timeoutMs)` and `readHealthVersion(res, maxBytes = 8_192)` in `src/sync/probe.ts`, reused by Step 1 of `probeServerReachability`. Return a tagged `HealthVersionResult`: `{ kind: "version", value }` \| `{ kind: "no_version" }` \| `{ kind: "unreadable" }`. Keep one `AbortController` timeout armed across **both** headers and body read. Parse JSON only on HTTP `200` and `503` (immediately cancel other statuses → `unreadable`). Enforce `MAX_HEALTH_BODY_BYTES = 8_192` via both `Content-Length` pre-check and `ReadableStreamDefaultReader` byte accumulation—**no `.text()` fallback** (`body === null` → `unreadable`, `VR-06`). Validate `version` as trimmed printable ASCII `1..64` chars (`/^[\x21-\x7e]{1,64}$/`). | Prevents stalled/oversized proxy bodies from hanging the probe or blocking the event loop (`S6`, `L3`), distinguishes an explicit missing/invalid `version` field (`no_version`) from transient body-read/timeout/oversize failures (`unreadable`, `VR-03`), eliminates untested `.text()` dead code (`VR-06`), and never alters `reachable` / `detached` / `misconfigured` or `healthOk` classification. |
-| **`VD-D03`** | **Local Dexie persistence & single unified updater (`B1`, `VR-01`, `VR-03`, `VR-09`)** | Store `ServerVersionMeta { version, observed_at, api_origin, last_attempt_ok, last_attempt_at }` under `db.client_meta` key `"server_version"` (new `ClientMetaValue` union member in `src/db/schema.ts`). Route **every** writer (`SyncEngine` and `SystemHealthView`) through one shared helper `applyHealthVersionResult(db, apiOrigin, result, nowMs)` in `src/db/clientMeta.ts`: (1) `version` → upsert with `last_attempt_ok: true`; (2) `no_version` → delete key (degrades to `Server —`); (3) `unreadable` → preserve existing `version` and `observed_at` for matching `api_origin`, updating only `last_attempt_ok: false, last_attempt_at: nowIso` (no-op if no row exists). | Zero Dexie migration, zero sync-surface impact, wiped automatically on Sign Out (`clearAllLocalData`) and explicitly on `confirmOriginChange()`, origin-matched on read, reactive across tabs via `useLiveQuery`, and guaranteed consistent across every probe/refresh call site (`VR-03`, `VR-09`). |
-| **`VD-D04`** | **Sync-state-independent freshness without extra steady-state polling (`VR-01`, `VR-02`, `VR-04`)** | (1) **`SyncEngine` `detached` / `misconfigured`**: runs full `probeServerReachability` unchanged; applies `probe.healthVersion` when reachable (or `{ kind: "unreadable" }` when detached). (2) **`SyncEngine` one-shot initial observation (`VR-04`)**: when `!hasObservedServerVersionThisSession` in other states (e.g., fresh pairing `bootstrapping` or already `online`), runs health-only `fetchServerHealthVersion` (never `/devices` → no 401 access-log noise), applies the result, sets `hasObservedServerVersionThisSession = true`, and **never** alters sync control flow even if `/health` stalls. (3) **`SyncEngine` `sync_error` / `auth_revoked` (`VR-01`)**: runs health-only `fetchServerHealthVersion` once per cycle while in `sync_error` and immediately upon transitioning into `sync_error` or `auth_revoked` from push/pull, so a breaking `1.0.x → 1.1.0` upgrade immediately surfaces `Server v1.1.0` + mismatch badge. (4) **`SyncEngine.classifyNetworkFailure`**: runs on transport errors (`ApiNetworkError`) only, calling `probeServerReachability` and applying `probe.healthVersion` (or `unreadable`) through `applyHealthVersionResult`. (5) **`SystemHealthView` (`VR-01`, `VR-02`)**: runs `fetchServerHealthVersion` whenever `apiOrigin` is non-empty (regardless of `isOnline`) on mount, manual **Refresh** click (button stays enabled when `apiOrigin` is known), `document` `visibilitychange` → visible, and the existing 60 s `DW-06` running-row refresh tick. | Guarantees a breaking server upgrade (`sync_error`) and a silent `make up` while System Health stays open (`VR-01`, `VR-02`) both refresh cleanly without reload, keeps first-cycle control flow and `/devices` logs clean (`VR-04`), and adds zero new background poll timers in steady-state `online` operation. |
-| **`VD-D05`** | **Pure `MAJOR.MINOR` semver comparison & relative time formatting** | Pure helpers in `frontend/src/sync/version.ts`: `getClientVersion()`, `getClientBuildHash()`, `sanitizeServerVersion()`, `parseMajorMinor()`, `compareClientServerVersion()`, `formatVersionObservedAt()`, and `STALE_VERSION_AGE_MS = 300_000`. Match `/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][\x21-\x7e]+)?$/i` with safe-integer checks. Return `minor_mismatch` **only** when both versions parse and `major` or `minor` differs; `match` for equal or patch-only differences (`VD-Q2`); `unknown` when server version is absent or either side is unparseable. | Single pure module shared by `probe.ts`, `SystemHealthView.tsx`, and unit tests; directly implements `VD-Q2` and [development-process.md §4.4](../development-process.md#44-versioning--clientserver-compatibility). |
-| **`VD-D06`** | **System Health header layout & staleness indicator (`VD-Q1`–`VD-Q3`, `VR-01`, `VR-02`)** | Render one compact line (`data-testid="system-health-versions"`) directly under the System Health `<h1>` / subtitle: `Client v<ver> (<hash>) · Server <serverDisplay>` plus optional inline amber pill `Version mismatch` (`title={compat.tooltip}`) when `compat.kind === "minor_mismatch"`. `serverDisplay` depends on `effectiveServerMeta.last_attempt_ok` and age (not `isOnline`): `Server —` if null; `Server v<ver> (last seen <rel>)` if `!last_attempt_ok`; `Server v<ver> (checked <rel>)` if `last_attempt_ok` and age `>= 5 min`; `Server v<ver>` if `last_attempt_ok` and age `< 5 min`. Tick `nowMs` every 60 s while `effectiveServerMeta !== null` (zero network traffic). Render all values strictly as React text nodes. | Strictly honors `VD-Q1` (System Health header only), `VD-Q2` (inline amber + tooltip, nothing in `AlertStrip`), and `VD-Q3` (client build hash only), while never presenting a stale version after `make up` as freshly verified (`VR-01`, `VR-02`). |
+| **`VD-D03`** | **Local Dexie persistence & single unified updater (`B1`, `VR-01`, `VR-03`, `VR-09`, `N-1`, `VI-01`)** | Store `ServerVersionMeta { version, observed_at, api_origin, last_attempt_ok, last_attempt_at }` under `db.client_meta` key `"server_version"` (new `ClientMetaValue` union member in `src/db/schema.ts`), where `last_attempt_at` records the ISO-8601 start time of the most recent `/api/v1/health` attempt (`attemptStartedAtMs`). Route **every** writer (`SyncEngine` and `SystemHealthView`) through one transactional helper `applyHealthVersionResult(db, apiOrigin, result, nowMs, attemptStartedAtMs)` in `src/db/clientMeta.ts` (`db.transaction("rw", db.client_meta, ...)`): ignore stale out-of-order completions when `existing.api_origin === apiOrigin`, the stored `last_attempt_at` is plausible (`<= nowMs + MAX_FUTURE_CLOCK_SKEW_MS`, 5 s slack so a skewed future clock never blocks later writes, `VI-01`), and `existingAttemptMs > attemptStartedAtMs`; otherwise (1) `version` → upsert with `last_attempt_ok: true`, `observed_at: nowIso`, `last_attempt_at: attemptIso`; (2) `no_version` → delete key (degrades to `Server —`); (3) `unreadable` → preserve existing `version` and `observed_at` for matching `api_origin`, updating only `last_attempt_ok: false, last_attempt_at: attemptIso` (no-op if no row exists). | Zero Dexie migration, zero sync-surface impact, wiped automatically on Sign Out (`clearAllLocalData`) and explicitly on `confirmOriginChange()`, origin-matched on read, reactive across tabs via `useLiveQuery`, race-free under concurrent `SyncEngine` + `SystemHealthView` probes (`N-1`), immune to backward clock steps (`VI-01`), and consistent across every call site (`VR-03`, `VR-09`). |
+| **`VD-D04`** | **Sync-state-independent freshness without extra steady-state polling (`VR-01`, `VR-02`, `VR-04`, `VI-02`)** | **Per-cycle invariant (`VI-02`)**: each sync cycle performs **at most one** health-only observation (`observedHealthThisCycle` + `observeHealthVersionOnce()`), and any cycle starting or ending in `sync_error` / `auth_revoked` performs **exactly one**. (1) **`SyncEngine` `detached` / `misconfigured`**: runs full `probeServerReachability` unchanged, marks `observedHealthThisCycle = true`, and applies `probe.healthVersion` when reachable (or `{ kind: "unreadable" }` when detached). (2) **`SyncEngine` one-shot initial observation (`VR-04`)**: when `!hasObservedServerVersionThisSession` in other states (e.g., fresh pairing `bootstrapping` or already `online`), calls `observeHealthVersionOnce()` (health-only, never `/devices` → no 401 access-log noise, never alters sync control flow). (3) **`SyncEngine` `sync_error` / `auth_revoked` (`VR-01`, `VI-02`)**: calls `observeHealthVersionOnce()` on bootstrap `sync_error`/`auth_revoked`, push/pull `sync_error`/`auth_revoked`, unexpected `tryRunLockedCycle` `catch`, and at the end of a cycle that started in `sync_error` and recovered to `online` (plus startup `catch` when paired). (4) **`SyncEngine.classifyNetworkFailure`**: runs on transport errors (`ApiNetworkError`) only, calling `probeServerReachability` and applying `probe.healthVersion` (or `unreadable`) through `applyHealthVersionResult`. (5) **`SystemHealthView` (`VR-01`, `VR-02`)**: runs `fetchServerHealthVersion` whenever `apiOrigin` is non-empty (regardless of `isOnline`) on mount, manual **Refresh** click (button stays enabled when `apiOrigin` is known), `document` `visibilitychange` → visible, and the existing 60 s `DW-06` running-row refresh tick. | Guarantees a breaking server upgrade (`sync_error`), recovery from `sync_error`, and a silent `make up` while System Health stays open (`VR-01`, `VR-02`) all refresh cleanly without reload or duplicate `/health` calls (`VI-02`), keeps first-cycle control flow and `/devices` logs clean (`VR-04`), and adds zero new background poll timers in steady-state `online` operation. |
+| **`VD-D05`** | **Pure `MAJOR.MINOR` semver comparison & relative time formatting (`VI-01`)** | Pure helpers in `frontend/src/sync/version.ts`: `getClientVersion()`, `getClientBuildHash()`, `sanitizeServerVersion()`, `parseMajorMinor()`, `compareClientServerVersion()`, `isVersionObservationStale()`, `formatVersionObservedAt()`, `STALE_VERSION_AGE_MS = 300_000`, and `MAX_FUTURE_CLOCK_SKEW_MS = 5_000`. Match `/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][\x21-\x7e]+)?$/i` with safe-integer checks. Return `minor_mismatch` **only** when both versions parse and `major` or `minor` differs; `match` for equal or patch-only differences (`VD-Q2`); `unknown` when server version is absent or either side is unparseable. `isVersionObservationStale()` returns `true` for invalid timestamps, timestamps `>= 5 min` old, or timestamps `> 5 s` in the future (`VI-01`); `formatVersionObservedAt()` returns `"—"` for invalid or `> 5 s` future timestamps. | Single pure module shared by `probe.ts`, `clientMeta.ts`, `SystemHealthView.tsx`, and unit tests; directly implements `VD-Q2` and [development-process.md §4.4](../development-process.md#44-versioning--clientserver-compatibility) while preventing future-skewed timestamps from appearing fresh. |
+| **`VD-D06`** | **System Health header layout & staleness indicator (`VD-Q1`–`VD-Q3`, `VR-01`, `VR-02`, `VI-01`)** | Render one compact line (`data-testid="system-health-versions"`) directly under the System Health `<h1>` / subtitle: `Client v<ver> (<hash>) · Server <serverDisplay>` plus optional inline amber pill `Version mismatch` (`title={compat.tooltip}`) when `compat.kind === "minor_mismatch"`. `serverDisplay` depends on `effectiveServerMeta.last_attempt_ok` and `isVersionObservationStale(observed_at, nowMs)` (not `isOnline`): `Server —` if null; `Server v<ver> (last seen <rel>)` if `!last_attempt_ok`; `Server v<ver> (checked <rel>)` if `last_attempt_ok` and stale (age `>= 5 min` or future-skewed `> 5 s`, yielding `(checked —)`); `Server v<ver>` if `last_attempt_ok` and fresh. Tick `nowMs` every 60 s while `effectiveServerMeta !== null` (zero network traffic). Render all values strictly as React text nodes. | Strictly honors `VD-Q1` (System Health header only), `VD-Q2` (inline amber + tooltip, nothing in `AlertStrip`), and `VD-Q3` (client build hash only), while never presenting a stale or future-skewed version as freshly verified (`VR-01`, `VR-02`, `VI-01`). |
 | **`VD-D07`** | **Backend `smartrss --version` / `-V` & `/api/v1/health` contract tests (`VD-Q4`)** | Add an eager `@app.callback()` option `--version` / `-V` on the root Typer `app` in `backend/src/smartrss/cli.py` that echoes `smartrss.__version__` and raises `typer.Exit(code=0)` without loading env/DB. Add backend tests verifying `--version`, `-V`, no-args help preservation, and all 4 `/api/v1/health` response branches (`200 ok`, `503 behind`, `503 db error`, `503 schema error`) return `version == smartrss.__version__`. | Satisfies `VD-Q4` cleanly inside Docker containers even under `env -i` / without `.env`, and locks down the `/api/v1/health` version contract across every error path. |
 | **`VD-D08`** | **Enforced frontend coverage gates (`T3`)** | Add `src/sync/version.ts` and `src/sync/probe.ts` to `CRITICAL_90` (`>= 90%` lines & branches) in `scripts/check-frontend-coverage.mjs`. | Both modules sit under `src/sync/` (already collected by `vitest.config.ts`) and enforce `>= 90%` line & branch coverage in `make check`. |
 
@@ -162,6 +162,7 @@ flowchart LR
 ```ts
 export const MAX_SERVER_VERSION_LENGTH = 64;
 export const STALE_VERSION_AGE_MS = 5 * 60 * 1_000;
+export const MAX_FUTURE_CLOCK_SKEW_MS = 5_000;
 const VALID_VERSION_RE = /^[\x21-\x7e]{1,64}$/;
 const MAJOR_MINOR_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][\x21-\x7e]+)?$/i;
 
@@ -229,9 +230,16 @@ export function compareClientServerVersion(
   };
 }
 
+export function isVersionObservationStale(observedAtIso: string, nowMs: number): boolean {
+  const ts = Date.parse(observedAtIso);
+  if (Number.isNaN(ts)) return true;
+  if (ts - nowMs > MAX_FUTURE_CLOCK_SKEW_MS) return true;
+  return nowMs - ts >= STALE_VERSION_AGE_MS;
+}
+
 export function formatVersionObservedAt(observedAtIso: string, nowMs: number): string {
   const ts = Date.parse(observedAtIso);
-  if (Number.isNaN(ts)) return "—";
+  if (Number.isNaN(ts) || ts - nowMs > MAX_FUTURE_CLOCK_SKEW_MS) return "—";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 60) return "just now";
   const diffMin = Math.floor(diffSec / 60);
@@ -307,99 +315,96 @@ Key implementation rules:
        observed_at: string;      // ISO-8601 UTC when `version` was last confirmed
        api_origin: string;       // paired server origin
        last_attempt_ok: boolean; // true iff most recent /api/v1/health attempt confirmed a version
-       last_attempt_at: string;  // ISO-8601 UTC of most recent /api/v1/health attempt
+       last_attempt_at: string;  // ISO-8601 UTC start time (`attemptStartedAtMs`) of the most recent attempt
      }
      ```
    - Include `ServerVersionMeta` in `ClientMetaValue`. No Dexie `.version(3)` migration needed.
 2. **`frontend/src/db/clientMeta.ts`**:
-   - Add `getServerVersionMeta(db)`, `setServerVersionMeta(db, meta)`, `clearServerVersionMeta(db)`, and the **single unified persistence helper** (`VR-03`, `VR-09`):
+   - Add `getServerVersionMeta(db)`, `setServerVersionMeta(db, meta)`, `clearServerVersionMeta(db)`, and the **single unified transactional persistence helper** (`VR-03`, `VR-09`, `N-1`, `VI-01`, `VI-04`):
      ```ts
      export async function applyHealthVersionResult(
        db: SmartRSSDB,
        apiOrigin: string,
        result: HealthVersionResult,
        nowMs = Date.now(),
+       attemptStartedAtMs = nowMs,
      ): Promise<void> {
        const nowIso = new Date(nowMs).toISOString();
-       if (result.kind === "version") {
-         await setServerVersionMeta(db, {
-           version: result.value,
-           observed_at: nowIso,
-           api_origin: apiOrigin,
-           last_attempt_ok: true,
-           last_attempt_at: nowIso,
-         });
-         return;
-       }
-       if (result.kind === "no_version") {
-         await clearServerVersionMeta(db);
-         return;
-       }
-       // result.kind === "unreadable": preserve cached version & observed_at, mark last attempt failed
-       const existing = await getServerVersionMeta(db);
-       if (existing && existing.api_origin === apiOrigin) {
-         await setServerVersionMeta(db, {
-           ...existing,
-           last_attempt_ok: false,
-           last_attempt_at: nowIso,
-         });
-       }
+       const attemptIso = new Date(attemptStartedAtMs).toISOString();
+       await db.transaction("rw", db.client_meta, async () => {
+         const existing = await getServerVersionMeta(db);
+         if (existing && existing.api_origin === apiOrigin) {
+           const existingAttemptMs = Date.parse(existing.last_attempt_at);
+           // VI-01: Never let a future-skewed timestamp suppress newer updates
+           const storedTimestampIsPlausible =
+             !Number.isNaN(existingAttemptMs) &&
+             existingAttemptMs <= nowMs + MAX_FUTURE_CLOCK_SKEW_MS;
+           if (storedTimestampIsPlausible && existingAttemptMs > attemptStartedAtMs) {
+             return;
+           }
+         }
+         if (result.kind === "version") {
+           await setServerVersionMeta(db, {
+             version: result.value,
+             observed_at: nowIso,
+             api_origin: apiOrigin,
+             last_attempt_ok: true,
+             last_attempt_at: attemptIso,
+           });
+           return;
+         }
+         if (result.kind === "no_version") {
+           await clearServerVersionMeta(db);
+           return;
+         }
+         // result.kind === "unreadable": preserve cached version & observed_at, mark last attempt failed
+         if (existing && existing.api_origin === apiOrigin) {
+           await setServerVersionMeta(db, {
+             ...existing,
+             last_attempt_ok: false,
+             last_attempt_at: attemptIso,
+           });
+         }
+       });
      }
      ```
    - `getServerVersionMeta(db)` validates shape defensively (`version`, `observed_at`, `api_origin` strings; defaults missing `last_attempt_ok` to `true` and missing `last_attempt_at` to `observed_at` for forward/backward tolerance).
 3. **`frontend/src/sync/engine.ts`**:
-   - Add private field `private hasObservedServerVersionThisSession = false;`.
-   - Add best-effort wrapper:
+   - Add private fields `private hasObservedServerVersionThisSession = false;` and `private observedHealthThisCycle = false;`.
+   - Add best-effort wrappers enforcing at most one health-only observation per cycle (`VI-02`):
      ```ts
      private async recordHealthVersion(
        apiOrigin: string,
        result: HealthVersionResult,
+       attemptStartedAtMs: number,
      ): Promise<void> {
        try {
-         await applyHealthVersionResult(this.db, apiOrigin, result, this.now());
+         await applyHealthVersionResult(this.db, apiOrigin, result, this.now(), attemptStartedAtMs);
        } catch {
          // Local observability metadata is best-effort; never fail a sync cycle (B6).
        }
      }
 
      private async observeHealthVersionOnly(apiOrigin: string): Promise<void> {
+       const startedAt = this.now();
        const res = await fetchServerHealthVersion(apiOrigin, this.fetchImpl);
-       await this.recordHealthVersion(apiOrigin, res.healthVersion);
+       await this.recordHealthVersion(apiOrigin, res.healthVersion, startedAt);
+     }
+
+     private async observeHealthVersionOnce(apiOrigin: string): Promise<void> {
+       if (this.observedHealthThisCycle) {
+         return;
+       }
+       this.observedHealthThisCycle = true;
+       this.hasObservedServerVersionThisSession = true;
+       await this.observeHealthVersionOnly(apiOrigin);
      }
      ```
-   - In `executeSingleCycle()`:
-     1. **Existing reachability probe (`detached` / `misconfigured` only — unchanged control flow, `VR-04`)**:
-        ```ts
-        if (
-          this.snapshot.connectionState === "detached" ||
-          this.snapshot.connectionState === "misconfigured"
-        ) {
-          const probe = await probeServerReachability(auth.api_origin, this.fetchImpl);
-          if (probe.status === "detached") {
-            await this.recordHealthVersion(auth.api_origin, { kind: "unreadable" });
-            this.updateSnapshot({ connectionState: "detached", statusDetail: null });
-            return false;
-          }
-          if (probe.status === "misconfigured") {
-            this.updateSnapshot({
-              connectionState: "misconfigured",
-              statusDetail: probe.message,
-            });
-            return false;
-          }
-          this.hasObservedServerVersionThisSession = true;
-          await this.recordHealthVersion(auth.api_origin, probe.healthVersion);
-        } else if (
-          !this.hasObservedServerVersionThisSession ||
-          this.snapshot.connectionState === "sync_error"
-        ) {
-          // Health-only observation: zero /devices 401 noise, never alters sync control flow (VR-01, VR-04)
-          this.hasObservedServerVersionThisSession = true;
-          await this.observeHealthVersionOnly(auth.api_origin);
-        }
-        ```
-     2. **Immediate refresh on newly entering `sync_error` or `auth_revoked` (`VR-01`)**:
-        - When `pushOutcome.status === "sync_error"` or `"auth_revoked"`, or `pullRes === "sync_error"` or `"auth_revoked"` (and on the startup `catch` entering `sync_error` if `auth?.api_origin` is known): call `await this.observeHealthVersionOnly(auth.api_origin)` before returning `false`, so a breaking server upgrade (`1.0.x → 1.1.0` returning `422`) updates `server_version` immediately on that very cycle rather than waiting 60 s!
+   - In `executeSingleCycle()` (and `tryRunLockedCycle` unexpected `catch`):
+     1. Reset `this.observedHealthThisCycle = false;` and capture `const startedInSyncError = this.snapshot.connectionState === "sync_error";`.
+     2. **Existing reachability probe (`detached` / `misconfigured` only — unchanged control flow, `VR-04`)**: sets `this.observedHealthThisCycle = true;` after `probeServerReachability()`, records `{ kind: "unreadable" }` on `detached`, and records `probe.healthVersion` (with `hasObservedServerVersionThisSession = true`) on `reachable`.
+     3. **One-shot first-session observation (`else if (!this.hasObservedServerVersionThisSession)`)**: calls `await this.observeHealthVersionOnce(auth.api_origin)` (zero `/devices` 401 noise, never alters sync control flow, `VR-04`).
+     4. **Single observation on error or `sync_error` recovery (`VR-01`, `VI-02`)**: call `await this.observeHealthVersionOnce(auth.api_origin)` when bootstrap returns `false` in `sync_error`/`auth_revoked`, when `pushOutcome.status` or `pullRes` is `"sync_error"` / `"auth_revoked"`, in `tryRunLockedCycle`'s unexpected `catch` (non-`SyncLockLostError`), and at the end of `executeSingleCycle()` when `startedInSyncError` succeeds to `online`. (Startup `catch` in `start()` calls `observeHealthVersionOnly(auth.api_origin)` when paired.) Because `observeHealthVersionOnce()` short-circuits when `observedHealthThisCycle` is already `true`, every cycle issues **at most one** `/health` fetch and every `sync_error` / `auth_revoked` cycle issues **exactly one**.
    - In `classifyNetworkFailure(apiOrigin)` (transport errors `ApiNetworkError` only, `VR-01`, `VR-09`):
      - Calls `probeServerReachability(apiOrigin, this.fetchImpl)`.
      - If `probe.status === "reachable"`: `await this.recordHealthVersion(apiOrigin, probe.healthVersion)`.
@@ -417,21 +422,21 @@ Key implementation rules:
      const serverVersionMeta =
        (serverVersionRow?.value as ServerVersionMeta | null | undefined) ?? null;
      ```
-   - Pass to `<SystemHealthView>`:
+   - Pass to `<SystemHealthView>` using one shared `const healthApiOrigin = authMeta?.api_origin ?? engineSnap.runtimeConfig.api_origin;` (`N-2`):
      - `serverVersionMeta={serverVersionMeta}`
-     - `apiOrigin={authMeta?.api_origin ?? engineSnap.runtimeConfig.api_origin}`
-     - `onHealthVersionResult={(result) => applyHealthVersionResult(db, effectiveOrigin, result).catch(() => undefined)}`
+     - `apiOrigin={healthApiOrigin}`
+     - `onHealthVersionResult={(result, attemptStartedAtMs) => applyHealthVersionResult(db, healthApiOrigin, result, Date.now(), attemptStartedAtMs).catch(() => undefined)}` (wrapped in `useCallback`)
 2. **`SystemHealthView.tsx`**:
    - Optional props (defaulting cleanly for existing callers/tests):
      - `serverVersionMeta?: ServerVersionMeta | null`
      - `apiOrigin?: string`
-     - `onHealthVersionResult?: (result: HealthVersionResult) => void | Promise<void>`
+     - `onHealthVersionResult?: (result: HealthVersionResult, attemptStartedAtMs: number) => void | Promise<void>`
      - `clientVersion?: string` (defaults to `getClientVersion()`)
      - `clientBuildHash?: string` (defaults to `getClientBuildHash()`)
      - `fetchImpl?: typeof fetch` (optional, for clean unit-test injection)
    - Dedicated in-flight-guarded `refreshServerVersion()` callback (`versionRefreshInFlightRef`):
      - Runs whenever `Boolean(apiOrigin && onHealthVersionResult)` — **independent of `isOnline`** (`VR-01`)!
-     - Calls `fetchServerHealthVersion(apiOrigin, fetchImpl)` and forwards `res.healthVersion` to `onHealthVersionResult(res.healthVersion)`.
+     - Captures `startedAt = Date.now()`, calls `fetchServerHealthVersion(apiOrigin, fetchImpl)`, and forwards `(res.healthVersion, startedAt)` to `onHealthVersionResult`.
      - Triggered on:
        1. View mount (`useEffect` on `[refreshServerVersion]`),
        2. Manual **Refresh** button click (the button is disabled only when `loading || (!isOnline && !apiOrigin)`: when `isOnline`, it runs both `loadAll()` and `refreshServerVersion()`; when `!isOnline && apiOrigin`, e.g. `sync_error` / `auth_revoked` / recovering from `detached`, it runs `refreshServerVersion()` alone, `VR-01`),
@@ -443,12 +448,10 @@ Key implementation rules:
      - Whenever `effectiveServerMeta !== null`, run a 60 s `setInterval(() => setNowMs(Date.now()), 60_000)` (cleared on unmount; zero network traffic) so `(checked 5m ago)` and `(last seen …)` stay current if the System Health tab stays open (`VR-02`).
    - Header rendering directly under the subtitle `<p>`:
      ```tsx
-     const observedMs = effectiveServerMeta ? Date.parse(effectiveServerMeta.observed_at) : Number.NaN;
      const isStaleCheck =
        effectiveServerMeta !== null &&
        effectiveServerMeta.last_attempt_ok &&
-       !Number.isNaN(observedMs) &&
-       nowMs - observedMs >= STALE_VERSION_AGE_MS;
+       isVersionObservationStale(effectiveServerMeta.observed_at, nowMs);
 
      const serverText = !effectiveServerMeta
        ? "Server —"

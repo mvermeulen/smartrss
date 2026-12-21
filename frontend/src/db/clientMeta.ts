@@ -1,6 +1,7 @@
 /** Typed helpers for Dexie `client_meta` singleton rows and StorageManager persistence. */
 
 import type { HealthVersionResult } from "../sync/probe";
+import { MAX_FUTURE_CLOCK_SKEW_MS } from "../sync/version";
 import type { SyncAppSettingsDTO, SyncInterestProfileDTO } from "../types/sync";
 import type { StoragePersistenceStatus, UiPrefs } from "../types/ui";
 import type {
@@ -173,7 +174,11 @@ export async function applyHealthVersionResult(
     const existing = await getServerVersionMeta(db);
     if (existing && existing.api_origin === apiOrigin) {
       const existingAttemptMs = Date.parse(existing.last_attempt_at);
-      if (!Number.isNaN(existingAttemptMs) && existingAttemptMs > attemptStartedAtMs) {
+      // VI-01: A stored timestamp in the future relative to the writer's clock (beyond 5 s slack)
+      // comes from a clock that ran ahead and must never suppress newer updates.
+      const storedTimestampIsPlausible =
+        !Number.isNaN(existingAttemptMs) && existingAttemptMs <= nowMs + MAX_FUTURE_CLOCK_SKEW_MS;
+      if (storedTimestampIsPlausible && existingAttemptMs > attemptStartedAtMs) {
         return;
       }
     }

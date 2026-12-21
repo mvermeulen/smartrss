@@ -223,9 +223,22 @@ test.describe("1c-T12 & 1c-T13: Hostile XSS/mXSS + CSP Proof & System Health / M
     expect(swCode).not.toContain("__SMARTRSS_BUILD_HASH__");
     expect(swCode).not.toContain("__SMARTRSS_APP_VERSION__");
 
-    const swHashMatch = swCode.match(/["']([0-9a-f]{12})["']/);
-    expect(swHashMatch).not.toBeNull();
-    const swHash = swHashMatch![1]!;
+    // VI-05: Anchor hash extraction directly to the SW cache-name construction
+    // (`smartrss-shell-${BUILD_HASH}-${ORIGIN_TAG}`), handling both inlined and minified identifiers.
+    const inlineMatch = swCode.match(/smartrss-shell-([0-9a-f]{12})-/);
+    let swHash: string | null = inlineMatch?.[1] ?? null;
+    if (!swHash) {
+      const tplMatch = swCode.match(/\$\{([A-Za-z_$][\w$]*)\}\$\{([A-Za-z_$][\w$]*)\}-\$\{/);
+      expect(tplMatch).not.toBeNull();
+      const prefixIdent = tplMatch![1]!;
+      const hashIdent = tplMatch![2]!;
+      expect(swCode).toMatch(new RegExp(`\\b${prefixIdent}\\s*=\\s*["']smartrss-shell-["']`));
+      const assignMatch = swCode.match(
+        new RegExp(`\\b${hashIdent}\\s*=\\s*["']([0-9a-f]{12})["']`),
+      );
+      expect(assignMatch).not.toBeNull();
+      swHash = assignMatch![1]!;
+    }
 
     const assetsDir = path.join(distDir, "assets");
     const jsAssets = fs

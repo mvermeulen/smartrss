@@ -24,6 +24,7 @@ import {
   formatVersionObservedAt,
   getClientBuildHash,
   getClientVersion,
+  isVersionObservationStale,
   parseMajorMinor,
   sanitizeServerVersion,
   STALE_VERSION_AGE_MS,
@@ -142,14 +143,21 @@ describe("VD-T01: Pure version & mismatch helpers", () => {
     expect(compareClientServerVersion("unknown", "1.0.4")).toEqual({ kind: "unknown" });
   });
 
-  it("formats relative version observation timestamps across all buckets", () => {
+  it("formats relative version observation timestamps and flags future-skewed timestamps as stale (VI-01)", () => {
     const now = Date.parse("2026-12-21T12:00:00.000Z");
     expect(formatVersionObservedAt("not-a-date", now)).toBe("—");
-    expect(formatVersionObservedAt("2026-12-21T12:05:00.000Z", now)).toBe("just now");
+    expect(formatVersionObservedAt("2026-12-21T12:00:02.000Z", now)).toBe("just now");
+    expect(formatVersionObservedAt("2026-12-21T12:05:00.000Z", now)).toBe("—");
     expect(formatVersionObservedAt("2026-12-21T11:59:30.000Z", now)).toBe("just now");
     expect(formatVersionObservedAt("2026-12-21T11:55:00.000Z", now)).toBe("5m ago");
     expect(formatVersionObservedAt("2026-12-21T10:00:00.000Z", now)).toBe("2h ago");
     expect(formatVersionObservedAt("2026-12-18T12:00:00.000Z", now)).toBe("3d ago");
+
+    expect(isVersionObservationStale("not-a-date", now)).toBe(true);
+    expect(isVersionObservationStale("2026-12-21T12:00:02.000Z", now)).toBe(false);
+    expect(isVersionObservationStale("2026-12-21T12:05:00.000Z", now)).toBe(true);
+    expect(isVersionObservationStale("2026-12-21T11:56:00.000Z", now)).toBe(false);
+    expect(isVersionObservationStale("2026-12-21T11:55:00.000Z", now)).toBe(true);
   });
 });
 
@@ -494,6 +502,98 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
     expect((await getServerVersionMeta(db))?.last_attempt_ok).toBe(true);
   });
 
+  it("test_vi01_future_last_attempt_at_never_suppresses_corrected_clock_updates", async () => {
+    const realNow = Date.parse("2026-12-21T12:00:00.000Z");
+    const skewedAhead = realNow + 7 * 60 * 60_000;
+
+    // 1. A check while the clock is 7 h ahead stores 1.0.4
+    await applyHealthVersionResult(
+      db,
+      API_ORIGIN,
+      { kind: "version", value: "1.0.4" },
+      skewedAhead,
+      skewedAhead,
+    );
+    expect((await getServerVersionMeta(db))?.version).toBe("1.0.4");
+
+    // 2. Clock is corrected and server is upgraded to 1.1.0; subsequent checks MUST NOT be suppressed
+    for (const offsetMs of [60_000, 30 * 60_000, 2 * 60 * 60_000, 6 * 60 * 60_000]) {
+      const t = realNow + offsetMs;
+      await applyHealthVersionResult(db, API_ORIGIN, { kind: "version", value: "1.1.0" }, t, t);
+      const meta = await getServerVersionMeta(db);
+      expect(meta?.version).toBe("1.1.0");
+      expect(meta?.last_attempt_ok).toBe(true);
+      expect(meta?.observed_at).toBe(new Date(t).toISOString());
+    }
+
+    // 3. Also verify unreadable heals a future-skewed last_attempt_at
+    await applyHealthVersionResult(
+      db,
+      API_ORIGIN,
+      { kind: "version", value: "1.1.0" },
+      skewedAhead,
+      skewedAhead,
+    );
+    const corrected = realNow + 120_000;
+    await applyHealthVersionResult(db, API_ORIGIN, { kind: "unreadable" }, corrected, corrected);
+    const healed = await getServerVersionMeta(db);
+    expect(healed?.version).toBe("1.1.0");
+    expect(healed?.last_attempt_ok).toBe(false);
+    expect(healed?.last_attempt_at).toBe(new Date(corrected).toISOString());
+  });
+
+  it("test_vi03_concurrent_apply_health_version_result_transaction_is_atomic", async () => {
+    const t0 = Date.parse("2026-12-21T12:00:00.000Z");
+    const t1 = t0 + 1_000;
+    const t2 = t0 + 2_000;
+
+    await applyHealthVersionResult(db, API_ORIGIN, { kind: "version", value: "1.0.4" }, t0, t0);
+
+    // Pause the FIRST reader inside its IDB sequence using real IDB reads on client_meta:
+    // - Inside db.transaction("rw", db.client_meta), Dexie holds an exclusive lock on client_meta
+    //   so writer 2 cannot read or write until writer 1 commits -> writer 2 (1.1.0) wins.
+    // - Without db.transaction, writer 1's initial get() finishes immediately, writer 2 commits
+    //   1.1.0 while writer 1 awaits the extra IDB reads, and writer 1 then clobbers 1.1.0 back
+    //   to stale 1.0.4 with last_attempt_ok: false!
+    const origGet = db.client_meta.get.bind(db.client_meta);
+    let interceptedFirst = false;
+    const getSpy = vi.spyOn(db.client_meta, "get").mockImplementation(((key: string) => {
+      if (!interceptedFirst && key === "server_version") {
+        interceptedFirst = true;
+        return origGet(key).then(async (row) => {
+          await origGet("sync");
+          await origGet("sync");
+          await origGet("sync");
+          return row;
+        });
+      }
+      return origGet(key);
+    }) as typeof db.client_meta.get);
+
+    try {
+      const pUnreadable = applyHealthVersionResult(db, API_ORIGIN, { kind: "unreadable" }, t1, t1);
+      const pNewVersion = applyHealthVersionResult(
+        db,
+        API_ORIGIN,
+        { kind: "version", value: "1.1.0" },
+        t2,
+        t2,
+      );
+      await Promise.all([pUnreadable, pNewVersion]);
+    } finally {
+      getSpy.mockRestore();
+    }
+
+    const finalMeta = await getServerVersionMeta(db);
+    expect(finalMeta).toEqual({
+      version: "1.1.0",
+      observed_at: new Date(t2).toISOString(),
+      api_origin: API_ORIGIN,
+      last_attempt_ok: true,
+      last_attempt_at: new Date(t2).toISOString(),
+    });
+  });
+
   it("VD-T03 (a) & (a2): fresh pairing fetches health-only once (zero /devices), skips steady-state online polls, and stalled /health never blocks sync", async () => {
     let fakeNow = Date.parse("2026-12-21T12:00:00.000Z");
     const calls: string[] = [];
@@ -789,6 +889,7 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
     let serverVersion = "1.0.4";
     let pushShouldFail = false;
     let devicesCalls = 0;
+    let healthCalls = 0;
 
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
@@ -796,6 +897,7 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
         return jsonResp({ mode: "localhost", api_origin: API_ORIGIN });
       }
       if (url.endsWith("/api/v1/health")) {
+        healthCalls += 1;
         return jsonResp({ status: "ok", db: "ok", version: serverVersion });
       }
       if (url.endsWith("/api/v1/devices")) {
@@ -812,6 +914,10 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
           results: [
             {
               client_mutation_id: "33333333-3333-4333-8333-333333333333",
+              status: "applied",
+            },
+            {
+              client_mutation_id: "55555555-5555-4555-8555-555555555555",
               status: "applied",
             },
           ],
@@ -841,10 +947,11 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
     expect(engine.getSnapshot().connectionState).toBe("online");
     expect((await getServerVersionMeta(db))?.version).toBe("1.0.4");
 
-    // Server upgrades to breaking 1.1.0; next push returns 422 -> sync_error
+    // Server upgrades to breaking 1.1.0; next push returns 422 -> sync_error (exactly 1 /health)
     serverVersion = "1.1.0";
     pushShouldFail = true;
     devicesCalls = 0;
+    healthCalls = 0;
     fakeNow += 30_000;
     await db.outbox.add({
       client_mutation_id: "55555555-5555-4555-8555-555555555555",
@@ -867,15 +974,153 @@ describe("VD-T03 & N-1: client_meta['server_version'] persistence & SyncEngine i
     await engine.triggerSync();
     expect(engine.getSnapshot().connectionState).toBe("sync_error");
     expect((await getServerVersionMeta(db))?.version).toBe("1.1.0");
+    expect(healthCalls).toBe(1);
     expect(devicesCalls).toBe(0);
 
-    // Subsequent sync_error retry cycle refreshes /health again (e.g. server upgrades to 1.2.0) without /devices
+    // VI-02: Subsequent sync_error retry cycle fetches /health EXACTLY ONCE (not twice!)
     serverVersion = "1.2.0";
+    healthCalls = 0;
     fakeNow += 60_000;
     await engine.triggerSync();
     expect(engine.getSnapshot().connectionState).toBe("sync_error");
     expect((await getServerVersionMeta(db))?.version).toBe("1.2.0");
+    expect(healthCalls).toBe(1);
     expect(devicesCalls).toBe(0);
+
+    // VI-02: Cycle starting in sync_error that SUCCEEDS still observes /health EXACTLY ONCE
+    serverVersion = "1.3.0";
+    pushShouldFail = false;
+    healthCalls = 0;
+    fakeNow += 60_000;
+    await engine.triggerSync();
+    expect(engine.getSnapshot().connectionState).toBe("online");
+    expect((await getServerVersionMeta(db))?.version).toBe("1.3.0");
+    expect(healthCalls).toBe(1);
+    expect(devicesCalls).toBe(0);
+
+    // Subsequent steady-state online cycle performs 0 /health calls
+    healthCalls = 0;
+    fakeNow += 60_000;
+    await engine.triggerSync();
+    expect(healthCalls).toBe(0);
+  });
+
+  it("test_vi02_bootstrap_sync_error_and_unexpected_cycle_error_observe_health_once", async () => {
+    let fakeNow = Date.parse("2026-12-21T12:00:00.000Z");
+    await setAuthMeta(db, {
+      device_id: "dev-1",
+      device_name: "Laptop",
+      platform: "ubuntu",
+      bearer_token: "tok-1",
+      api_origin: API_ORIGIN,
+      paired_at: new Date(fakeNow).toISOString(),
+    });
+    await setSyncMeta(db, {
+      ...DEFAULT_SYNC_META,
+      instance_epoch: EPOCH_1,
+      sync_cursor: 10,
+    });
+
+    let serverVersion = "1.0.4";
+    let mode: "ok" | "pull_garbled" | "bootstrap_null_watermark" = "ok";
+    let healthCalls = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/client-config.json")) {
+        return jsonResp({ mode: "localhost", api_origin: API_ORIGIN });
+      }
+      if (url.endsWith("/api/v1/health")) {
+        healthCalls += 1;
+        return jsonResp({ status: "ok", db: "ok", version: serverVersion });
+      }
+      if (url.endsWith("/api/v1/devices")) {
+        return jsonResp({ detail: "Missing bearer" }, 401);
+      }
+      if (url.includes("/api/v1/sync/bootstrap")) {
+        return jsonResp({
+          instance_epoch: EPOCH_1,
+          watermark: null,
+          server_now: new Date(fakeNow).toISOString(),
+          categories: [],
+          feeds: [],
+          clusters: [],
+          items: [],
+          app_settings: null,
+          interest_profile: null,
+          next_cursor: null,
+          has_more: false,
+        });
+      }
+      if (url.includes("/api/v1/sync/pull")) {
+        if (mode === "pull_garbled") {
+          return new Response("{not-valid-json", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return jsonResp({
+          instance_epoch: EPOCH_1,
+          server_now: new Date(fakeNow).toISOString(),
+          cursor: 10,
+          has_more: false,
+          changes: [],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const engine = new SyncEngine({
+      db,
+      fetchImpl: mockFetch,
+      forceIdbLockFallback: true,
+      now: () => fakeNow,
+    });
+
+    await engine.initializeRuntimeAndAuth();
+    expect(engine.getSnapshot().connectionState).toBe("online");
+    expect((await getServerVersionMeta(db))?.version).toBe("1.0.4");
+
+    // 1. Unexpected error escaping executeSingleCycle into tryRunLockedCycle catch -> sync_error + 1 /health
+    serverVersion = "1.1.0";
+    healthCalls = 0;
+    fakeNow += 30_000;
+    const journalSpy = vi.spyOn(db.replay_journal, "where").mockImplementationOnce(() => {
+      throw new Error("Simulated IndexedDB quota failure");
+    });
+    try {
+      await engine.triggerSync();
+    } finally {
+      journalSpy.mockRestore();
+    }
+    expect(engine.getSnapshot().connectionState).toBe("sync_error");
+    expect(healthCalls).toBe(1);
+    expect((await getServerVersionMeta(db))?.version).toBe("1.1.0");
+
+    // 1b. Garbled JSON on /sync/pull -> pullRes === "sync_error" -> 1 /health
+    serverVersion = "1.1.5";
+    mode = "pull_garbled";
+    healthCalls = 0;
+    fakeNow += 30_000;
+    await engine.triggerSync();
+    expect(engine.getSnapshot().connectionState).toBe("sync_error");
+    expect(healthCalls).toBe(1);
+    expect((await getServerVersionMeta(db))?.version).toBe("1.1.5");
+
+    // 2. Bootstrap sync_error (watermark === null) -> sync_error + 1 /health
+    serverVersion = "1.2.0";
+    mode = "bootstrap_null_watermark";
+    healthCalls = 0;
+    fakeNow += 30_000;
+    await setSyncMeta(db, {
+      ...DEFAULT_SYNC_META,
+      instance_epoch: null,
+      sync_cursor: null,
+    });
+    await engine.triggerSync();
+    expect(engine.getSnapshot().connectionState).toBe("sync_error");
+    expect(healthCalls).toBe(1);
+    expect((await getServerVersionMeta(db))?.version).toBe("1.2.0");
   });
 
   it("VD-T03 (e): confirmOriginChange() and signOutAndClear() clear server_version, and auth_revoked / pull sync_error observe version", async () => {
@@ -1108,6 +1353,27 @@ describe("VD-T04 & VD-T05: SystemHealthView version header rendering & refresh t
       />,
     );
     expect(screen.getByTestId("server-version")).toHaveTextContent("Server —");
+
+    // VI-01: Future-skewed observed_at MUST NOT render as fresh unqualified "Server v1.0.4"
+    const futureSevenHours = new Date(Date.now() + 7 * 60 * 60_000).toISOString();
+    rerender(
+      <SystemHealthView
+        {...baseProps}
+        isOnline={true}
+        apiClient={null}
+        clientVersion="1.0.4"
+        clientBuildHash="a1b2c3d4e5f6"
+        apiOrigin={API_ORIGIN}
+        serverVersionMeta={{
+          version: "1.0.4",
+          observed_at: futureSevenHours,
+          api_origin: API_ORIGIN,
+          last_attempt_ok: true,
+          last_attempt_at: futureSevenHours,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("server-version")).toHaveTextContent("Server v1.0.4 (checked —)");
   });
 
   it("VD-T04 (f): isOnline=false still refreshes /health on mount and via enabled Refresh button, updating to mismatch", async () => {

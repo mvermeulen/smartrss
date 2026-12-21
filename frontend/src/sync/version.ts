@@ -5,6 +5,7 @@
 
 export const MAX_SERVER_VERSION_LENGTH = 64;
 export const STALE_VERSION_AGE_MS = 5 * 60 * 1_000;
+export const MAX_FUTURE_CLOCK_SKEW_MS = 5_000;
 
 const VALID_VERSION_RE = /^[\x21-\x7e]{1,64}$/;
 const MAJOR_MINOR_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][\x21-\x7e]+)?$/i;
@@ -69,9 +70,16 @@ export function compareClientServerVersion(
   };
 }
 
+export function isVersionObservationStale(observedAtIso: string, nowMs: number): boolean {
+  const ts = Date.parse(observedAtIso);
+  if (Number.isNaN(ts)) return true;
+  if (ts - nowMs > MAX_FUTURE_CLOCK_SKEW_MS) return true;
+  return nowMs - ts >= STALE_VERSION_AGE_MS;
+}
+
 export function formatVersionObservedAt(observedAtIso: string, nowMs: number): string {
   const ts = Date.parse(observedAtIso);
-  if (Number.isNaN(ts)) return "—";
+  if (Number.isNaN(ts) || ts - nowMs > MAX_FUTURE_CLOCK_SKEW_MS) return "—";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 60) return "just now";
   const diffMin = Math.floor(diffSec / 60);

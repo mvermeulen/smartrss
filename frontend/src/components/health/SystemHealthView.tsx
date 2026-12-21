@@ -8,7 +8,7 @@ import {
   formatVersionObservedAt,
   getClientBuildHash,
   getClientVersion,
-  STALE_VERSION_AGE_MS,
+  isVersionObservationStale,
 } from "../../sync/version";
 import type {
   DeadLetterListResponse,
@@ -270,12 +270,10 @@ export function SystemHealthView({
     effectiveClientVersion,
     effectiveServerMeta?.version,
   );
-  const observedMs = effectiveServerMeta ? Date.parse(effectiveServerMeta.observed_at) : Number.NaN;
   const isStaleCheck =
     effectiveServerMeta !== null &&
     effectiveServerMeta.last_attempt_ok &&
-    !Number.isNaN(observedMs) &&
-    nowMs - observedMs >= STALE_VERSION_AGE_MS;
+    isVersionObservationStale(effectiveServerMeta.observed_at, nowMs);
 
   const serverText = !effectiveServerMeta
     ? "Server —"
