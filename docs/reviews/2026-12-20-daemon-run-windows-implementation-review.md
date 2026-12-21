@@ -5,7 +5,8 @@
 - **Code read:** `worker/runner.py`, `worker/llm_slot.py`, `jobs/metrics.py`, `jobs/queue.py`, `config.py`, `cli.py`, `api/routes/system.py`, `SystemHealthView.tsx`, `pipelineRunFormat.ts`, the backend and frontend test files, and the doc amendments (`1a`, `1c`, `data-model.md`, the READMEs, `AGENTS.md`).
 - **Reviewer:** Claude Code (Opus 5.5)
 - **Finding prefix:** `RW-`
-- **Status:** Addressed (2026-12-21, pass 2) — awaiting verification
+- **Status:** Verified (2026-12-21): `RW-01`–`RW-04` and follow-up `RW-01-F1` resolved over 2 verification passes.
+- **Owner decision:** implementation **Approved** by the project owner (2026-12-21); milestone status `Implemented & Approved`.
 
 ---
 
@@ -248,4 +249,23 @@ All four findings (`RW-01`–`RW-04`) have been fixed on branch `milestone/daemo
   - Client runner: **33 passed** (**94.87%**).
   - `eval-hhem`: **2 passed, 1 skipped**.
   - Frontend: `eslint` + `prettier` + `tsc --noEmit` clean; **133 passed** (17 files, 89.75% stmts / 90.02% branches; all critical ≥ 90% and core ≥ 80% gates OK).
+
+---
+
+## Verification pass 2 (2026-12-21)
+
+- **Scope:** commit `453a050` (test-only; `git diff 0c48e39 453a050 -- backend/src` is empty). Verifier: Claude Code (Opus 5.5).
+- **`make check` (exit 0):** backend **625 passed, 12 deselected** (+1, the new test), total **90%**. `runner.py` is at 90%, and line 1332 no longer appears in its `Missing` column. The critical gate is OK (`jobs/queue.py` 94.83%, `worker/llm_slot.py` 90.66%). Client runner 33 passed, `eval-hhem` 2 passed / 1 skipped, frontend 133 passed, all gates OK.
+
+| Finding | Path reverted | Test | Reverted | Restored | Verdict |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `RW-01-F1` | `and "schema_behind" not in to_flush[0].snapshot.notes` removed (`runner.py:1362`) | `test_rw01_f1_real_clock…` | ❌ `finished_at` 16:16:50.73 > went-behind 16:16:49.49 + 150 ms | ✅ | ✅ |
+| `RW-01-F1` | `window.notes.add("llm_breaker_open")` after the `schema_behind` rollover (`runner.py:1332`) → `pass` | `test_rw01_f1_real_clock…` | ❌ `None is not None` (R2 created without the note) | ✅ | ✅ |
+
+- **Restore check:** `git diff --quiet` was clean after both reverts.
+- **Flakiness:** the new test runs on the real clock with a 600 ms first window. It passed 15 out of 15 isolated runs, and it also passed inside the full `make check` run.
+- **Result:** with pass 1, `RW-01` (all 5 fixed paths), `RW-02`–`RW-04` and `RW-01-F1` are all ✅.
+- **Drift:** there is exactly one index row for this review. The design header, `docs/design/README.md` and `AGENTS.md` all say *In Implementation Review*, which is consistent until the owner decides. There are no stray untracked files.
+
+**Residual risks needing owner acceptance:** none.
 
