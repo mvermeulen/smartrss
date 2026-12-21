@@ -222,7 +222,12 @@ def format_window_notes(notes: Iterable[str], checkpoint_failures: int = 0) -> s
 
 def compute_window_status(counters: _RunCounters, notes: Collection[str]) -> str:
     """Determine scheduler_window status at normal rollover per design §5.4."""
-    if counters.jobs_failed > 0 or "llm_breaker_open" in notes or "worker_shutdown" in notes:
+    if (
+        counters.jobs_failed > 0
+        or "llm_breaker_open" in notes
+        or "worker_shutdown" in notes
+        or "schema_behind" in notes
+    ):
         return "partial"
     return "completed"
 
@@ -252,11 +257,15 @@ class _DaemonRunWindow:
     window_end: datetime
     run_id: uuid.UUID | None = None
     startup_sweep_done: bool = False
+    schema_behind_since: datetime | None = None
     counters: _RunCounters = field(default_factory=_RunCounters)
     stages_seen: set[str] = field(default_factory=set)
     notes: set[str] = field(default_factory=set)
     checkpoint_failures: int = 0
     pending_finalizes: deque[_PendingFinalize] = field(default_factory=deque)
+
+    def has_nonzero_counters(self) -> bool:
+        return any(getattr(self.counters, f.name) != 0 for f in dataclasses.fields(_RunCounters))
 
     def owned_run_ids(self) -> tuple[uuid.UUID, ...]:
         """All pipeline_runs IDs actively owned by this live daemon (current + pending)."""
@@ -271,7 +280,13 @@ class _DaemonRunWindow:
     def format_notes(self) -> str | None:
         return format_window_notes(self.notes, self.checkpoint_failures)
 
-    def snapshot_and_reset(self, now: datetime, *, queue_pending: bool = True) -> _WindowSnapshot:
+    def snapshot_and_reset(
+        self,
+        now: datetime,
+        *,
+        queue_pending: bool = True,
+        snapshot_finished_at: datetime | None = None,
+    ) -> _WindowSnapshot:
         """Atomically copy live window state and zero shared containers in place (no await)."""
         copied_values = {
             f.name: getattr(self.counters, f.name) for f in dataclasses.fields(_RunCounters)
@@ -280,7 +295,7 @@ class _DaemonRunWindow:
             snapshot_id=uuid.uuid4(),
             run_id=self.run_id,
             started_at=self.window_started_at,
-            finished_at=now,
+            finished_at=snapshot_finished_at if snapshot_finished_at is not None else now,
             counters=_RunCounters(**copied_values),
             stages=tuple(sorted(self.stages_seen)),
             notes=frozenset(self.notes),
@@ -1192,6 +1207,7 @@ async def run_worker_daemon(
         window_minutes=cfg.worker_run_window_minutes,
         window_started_at=start_ts,
         window_end=next_window_end(start_ts, cfg.worker_run_window_minutes),
+        schema_behind_since=start_ts if startup_schema.is_behind else None,
     )
 
     def _mark_llm_breaker_open() -> None:
@@ -1277,6 +1293,8 @@ async def run_worker_daemon(
             try:
                 schema_res = await checker.check(resolved_engine)
                 if schema_res.is_behind:
+                    if window.schema_behind_since is None:
+                        window.schema_behind_since = get_now()
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
                             stop.wait(),
@@ -1285,6 +1303,34 @@ async def run_worker_daemon(
                     continue
 
                 now = get_now()
+                if window.schema_behind_since is not None:
+                    behind_since = window.schema_behind_since
+                    window.schema_behind_since = None
+                    if (
+                        window.run_id is None
+                        and not window.stages_seen
+                        and not window.has_nonzero_counters()
+                    ):
+                        # RW-01: Never persist idle schema_behind wait as a completed window;
+                        # reset start/end to clear time while carrying checkpoint_failures forward.
+                        window.window_started_at = now
+                        window.window_end = next_window_end(now, window.window_minutes)
+                    else:
+                        # RW-01: Runtime schema_behind interrupted an active window.
+                        window.notes.add("schema_behind")
+                        if now >= window.window_end:
+                            effective_end = min(
+                                window.window_end,
+                                max(window.window_started_at, behind_since),
+                            )
+                            window.snapshot_and_reset(
+                                now,
+                                queue_pending=True,
+                                snapshot_finished_at=effective_end,
+                            )
+                            if chat_breaker.is_open or embed_breaker.is_open:
+                                window.notes.add("llm_breaker_open")
+
                 if (
                     now < window.window_end
                     and not window.pending_finalizes
@@ -1313,6 +1359,7 @@ async def run_worker_daemon(
                         len(to_flush) == 1
                         and to_flush[0].failures == 0
                         and to_flush[0].snapshot.run_id is not None
+                        and "schema_behind" not in to_flush[0].snapshot.notes
                         and not custom_clock
                     )
                     try:
@@ -1487,6 +1534,7 @@ async def run_worker_daemon(
 
             in_flight[slot_worker_id] = (job.id, job.attempts)
             window.stages_seen.add(job.job_type)
+            keep_in_flight = False
             try:
                 await execute_claimed_job(
                     session_factory,
@@ -1498,6 +1546,7 @@ async def run_worker_daemon(
                     heartbeat_interval=heartbeat_interval_seconds,
                 )
             except asyncio.CancelledError:
+                keep_in_flight = True
                 async with session_factory() as session:
                     await release_job_on_shutdown(
                         session,
@@ -1506,6 +1555,7 @@ async def run_worker_daemon(
                         claimed_attempt=job.attempts,
                     )
                     await session.commit()
+                keep_in_flight = False
                 raise
             except Exception:
                 logger.exception(
@@ -1516,7 +1566,8 @@ async def run_worker_daemon(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=idle_poll_seconds)
             finally:
-                in_flight.pop(slot_worker_id, None)
+                if not keep_in_flight:
+                    in_flight.pop(slot_worker_id, None)
 
     sched_task = asyncio.create_task(_scheduler_loop())
     reaper_task = asyncio.create_task(_reaper_loop())

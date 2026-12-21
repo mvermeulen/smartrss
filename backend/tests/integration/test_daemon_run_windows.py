@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -896,9 +897,10 @@ async def test_dw_t08_rollover_retry_and_multi_window_db_outage_fifo_flush(
     session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DW-T08: (a) 1-tick retry records checkpoint_failed=1 + snapshot.finished_at;
-    (b) outage across 2 boundaries & >3 ticks each + concurrent reaper pass preserves all windows
-    without worker_lost (DW-01, DW-01-F1, Q-C)."""
+    """DW-T08: Multi-window DB outage across 2 boundaries & >3 ticks each + concurrent reaper pass
+    preserves all windows via bounded FIFO flush without worker_lost (DW-01, DW-01-F1, Q-C).
+    (Single-tick rollover retry with checkpoint_failed=1 + snapshot.finished_at is covered in
+    DW-T17; FIFO cap eviction is covered in test_dw_helpers_notes_status_and_pending_cap.)"""
     cfg = _dw_settings(window_minutes=5, llm_base_url="", embed_model="")
     clock = _FakeClock(datetime(2026, 12, 20, 14, 2, 0, tzinfo=UTC))
     stop = asyncio.Event()
@@ -1329,8 +1331,9 @@ async def test_dw_t14_schema_behind_guard_and_startup_db_blip_resilience(
                 expected_revisions=("head",),
             )
 
-    cfg = _dw_settings(window_minutes=60, llm_base_url="", embed_model="")
+    cfg = _dw_settings(window_minutes=5, llm_base_url="", embed_model="")
     clock = _FakeClock(datetime(2026, 12, 20, 14, 12, 0, tzinfo=UTC))
+    t_clear = datetime(2026, 12, 20, 17, 47, 0, tzinfo=UTC)
     stop = asyncio.Event()
     daemon = asyncio.create_task(
         run_worker_daemon(
@@ -1353,13 +1356,17 @@ async def test_dw_t14_schema_behind_guard_and_startup_db_blip_resilience(
     )
 
     try:
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.12)
+        # RW-01: Advance clock across 43 five-minute boundaries while still behind
+        clock.current = t_clear
+        await asyncio.sleep(0.12)
         # While behind: prior row untouched, no new row created
         runs_behind = await _fetch_runs(session_factory)
         assert len(runs_behind) == 1
         assert runs_behind[0].id == prior.id and runs_behind[0].status == "running"
 
-        # Now schema reaches head -> startup sweep closes prior row and daemon opens its own row
+        # Now schema reaches head at 17:47 -> startup sweep closes prior row; no completed row
+        # covers the 14:12..17:47 wait; first daemon row starts at t_clear (17:47)!
         behind_flag["behind"] = False
         await _wait_until(lambda: _has_n_runs(session_factory, 2))
     finally:
@@ -1367,10 +1374,13 @@ async def test_dw_t14_schema_behind_guard_and_startup_db_blip_resilience(
         await daemon
 
     runs_after = await _fetch_runs(session_factory)
+    assert len(runs_after) == 2
     r_prior = next(r for r in runs_after if r.id == prior.id)
     r_new = next(r for r in runs_after if r.id != prior.id)
     assert r_prior.status == "failed" and r_prior.notes == "worker_lost"
-    assert r_new.started_at == datetime(2026, 12, 20, 14, 12, 0, tzinfo=UTC)
+    assert not any(r.status == "completed" and r.started_at < t_clear for r in runs_after)
+    assert r_new.started_at == t_clear
+    assert r_new.status == "partial" and r_new.notes == "worker_shutdown"
 
     # Part 2: Startup create_pipeline_run failure doesn't crash daemon; Step C recovers cleanly
     orig_create = runner_mod.create_pipeline_run
@@ -1863,3 +1873,605 @@ async def test_dw_t18_cancelled_rollover_preserves_snapshot_and_idempotent_inser
         assert "poll_feed" in old_row.stages
         assert old_row.finished_at == datetime(2026, 12, 20, 14, 5, 0, tzinfo=UTC)
         assert old_row.notes is None
+
+
+async def test_rw01_runtime_schema_behind_marks_active_window_partial_and_caps_end(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """RW-01 (runtime path): If schema turns behind while a window is already open, recovery
+    marks that window partial/schema_behind capped at behind_since (never absorbing wait time as
+    completed) and opens the fresh window at the clear time."""
+    behind_flag = {"behind": False}
+
+    class _ToggleChecker(SchemaVersionChecker):
+        async def check(self, engine: AsyncEngine, *, force: bool = False) -> SchemaVersionStatus:
+            return SchemaVersionStatus(
+                status="behind" if behind_flag["behind"] else "ok",
+                current_revisions=("0001",) if behind_flag["behind"] else ("head",),
+                expected_revisions=("head",),
+            )
+
+    cfg = _dw_settings(window_minutes=5, llm_base_url="", embed_model="")
+    t_start = datetime(2026, 12, 20, 14, 0, 0, tzinfo=UTC)
+    t_behind = datetime(2026, 12, 20, 14, 2, 0, tzinfo=UTC)
+    t_clear = datetime(2026, 12, 20, 17, 47, 0, tzinfo=UTC)
+    clock = _FakeClock(t_start)
+    stop = asyncio.Event()
+    daemon = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            StubSafeHttpClient(
+                lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+            ),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=0.04,
+            shutdown_event=stop,
+            shutdown_grace_seconds=2.0,
+            settings=cfg,
+            schema_checker=_ToggleChecker(),
+            now_fn=clock,
+        )
+    )
+    try:
+        await _wait_until(lambda: _has_n_runs(session_factory, 1))
+        # Enter runtime schema_behind at 14:02, wait until loop observes it, then jump to 17:47
+        clock.current = t_behind
+        behind_flag["behind"] = True
+        await asyncio.sleep(0.12)
+        clock.current = t_clear
+        await asyncio.sleep(0.12)
+        # Clear schema_behind at 17:47 -> R1 finalizes partial/schema_behind at 14:02; R2 starts
+        # at 17:47.
+        behind_flag["behind"] = False
+        await _wait_until(lambda: _has_n_runs(session_factory, 2))
+    finally:
+        stop.set()
+        await daemon
+
+    runs = await _fetch_runs(session_factory)
+    assert len(runs) == 2
+    r1, r2 = runs
+    assert r1.started_at == t_start
+    assert r1.finished_at == t_behind
+    assert r1.duration_ms == 120_000
+    assert r1.status == "partial"
+    assert r1.notes == "schema_behind"
+    assert r2.started_at == t_clear
+    assert r2.status == "partial"
+    assert r2.notes == "worker_shutdown"
+
+
+async def test_rw02_a_live_checkpoint_failure_records_checkpoint_failed_and_survives(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RW-02(a): Live checkpoint_pipeline_run exception increments checkpoint_failures, leaves
+    _run_window_loop alive, and surfaces checkpoint_failed=1 on the finalized window."""
+    orig_checkpoint = runner_mod.checkpoint_pipeline_run
+    cp_state = {"calls": 0, "succeeded_after_fail": False}
+
+    async def _fail_once_checkpoint(*args: Any, **kwargs: Any) -> bool:
+        cp_state["calls"] += 1
+        if cp_state["calls"] == 1:
+            raise RuntimeError("injected live checkpoint blip")
+        res = await orig_checkpoint(*args, **kwargs)
+        cp_state["succeeded_after_fail"] = True
+        return res
+
+    monkeypatch.setattr(runner_mod, "checkpoint_pipeline_run", _fail_once_checkpoint)
+    cfg = _dw_settings(window_minutes=60, llm_base_url="", embed_model="")
+    clock = _FakeClock(datetime(2026, 12, 20, 14, 10, 0, tzinfo=UTC))
+    stop = asyncio.Event()
+    daemon = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            StubSafeHttpClient(
+                lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+            ),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=0.04,
+            shutdown_event=stop,
+            shutdown_grace_seconds=2.0,
+            settings=cfg,
+            now_fn=clock,
+        )
+    )
+    try:
+        await _wait_until(lambda: asyncio.sleep(0, result=cp_state["succeeded_after_fail"]))
+        await _wait_until(lambda: _latest_run_has_note(session_factory, "checkpoint_failed=1"))
+    finally:
+        stop.set()
+        await daemon
+
+    runs = await _fetch_runs(session_factory)
+    assert len(runs) == 1
+    assert runs[0].notes is not None
+    assert "checkpoint_failed=1" in runs[0].notes
+    assert "worker_shutdown" in runs[0].notes
+
+
+async def test_rw02_b_step_c_late_insert_failure_retries_and_records_checkpoint_failed(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RW-02(b): After startup init fails, a Step C late-insert create_pipeline_run failure
+    increments checkpoint_failures and a later tick creates the row with checkpoint_failed=1."""
+    orig_create = runner_mod.create_pipeline_run
+    attempts = {"n": 0}
+
+    async def _fail_twice_create(*args: Any, **kwargs: Any) -> Any:
+        attempts["n"] += 1
+        # Call 1 = startup init, Call 2 = first Step C late insert, Call 3 = recovery tick
+        if attempts["n"] <= 2:
+            raise RuntimeError(f"injected create_pipeline_run failure #{attempts['n']}")
+        return await orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "create_pipeline_run", _fail_twice_create)
+    cfg = _dw_settings(window_minutes=60, llm_base_url="", embed_model="")
+    t0 = datetime(2026, 12, 20, 14, 15, 0, tzinfo=UTC)
+    stop = asyncio.Event()
+    daemon = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            StubSafeHttpClient(
+                lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+            ),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=0.04,
+            shutdown_event=stop,
+            shutdown_grace_seconds=2.0,
+            settings=cfg,
+            now_fn=_FakeClock(t0),
+        )
+    )
+    try:
+        await _wait_until(lambda: _has_n_runs(session_factory, 1))
+    finally:
+        stop.set()
+        await daemon
+
+    assert attempts["n"] >= 3
+    runs = await _fetch_runs(session_factory)
+    assert len(runs) == 1
+    assert runs[0].started_at == t0
+    assert runs[0].notes is not None
+    assert "checkpoint_failed=1" in runs[0].notes
+
+
+async def test_rw02_c_reopen_after_sweep_carries_open_breaker_note(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RW-02(c): When checkpoint_pipeline_run returns False (row swept externally) while an LLM
+    circuit breaker is open, the reopened row is created with llm_breaker_open immediately."""
+    feed_id = await _seed_feed(
+        session_factory,
+        url="https://rw02c.example.com/rss",
+        fetch_full_text=False,
+        due=False,
+    )
+    item_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    async with session_factory() as s:
+        s.add(
+            Item(
+                id=item_id,
+                feed_id=feed_id,
+                guid="rw02c-1",
+                raw_url="https://rw02c.example.com/1",
+                canonical_url="https://rw02c.example.com/1",
+                title="Reopen Breaker Article",
+                raw_summary="Body for reopen breaker test.",
+                fetched_at=now,
+                extraction_status="fallback_rss",
+                state="unread",
+                read_state_updated_at=now,
+                starred_updated_at=now,
+            )
+        )
+        await s.flush()
+        await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{item_id}",
+            feed_id=feed_id,
+            item_id=item_id,
+        )
+        await sync_log.record(s, [SyncEvent("item", item_id, "upsert")])
+        await s.commit()
+
+    orig_create = runner_mod.create_pipeline_run
+    created_notes: list[str | None] = []
+
+    async def _spy_create(*args: Any, **kwargs: Any) -> Any:
+        created_notes.append(kwargs.get("notes"))
+        return await orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "create_pipeline_run", _spy_create)
+
+    cfg = _dw_settings(window_minutes=60, embed_model="")
+    adapter = _StubLLMAdapter(cfg, fail_chat=True)
+    clock = _FakeClock(datetime(2026, 12, 20, 14, 10, 0, tzinfo=UTC))
+    stop = asyncio.Event()
+    daemon = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            StubSafeHttpClient(
+                lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+            ),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=0.04,
+            shutdown_event=stop,
+            shutdown_grace_seconds=2.0,
+            llm_adapter=adapter,
+            settings=cfg,
+            now_fn=clock,
+        )
+    )
+    try:
+        # Wait until chat_breaker has opened and checkpointed into row 1
+        await _wait_until(lambda: _latest_run_has_note(session_factory, "llm_breaker_open"))
+        first_run_id = (await _fetch_runs(session_factory))[0].id
+
+        # Externally sweep row 1 while chat_breaker is still open -> checkpoint returns False
+        async with session_factory() as s:
+            await s.execute(
+                sa.update(PipelineRun)
+                .where(PipelineRun.id == first_run_id)
+                .values(status="failed", notes="worker_lost", finished_at=datetime.now(UTC))
+            )
+            await s.commit()
+
+        # Advance clock slightly so reopened row has distinct started_at, wait for reopened row
+        clock.advance(timedelta(seconds=30))
+        await _wait_until(lambda: _has_n_runs(session_factory, 2))
+    finally:
+        stop.set()
+        await daemon
+        await adapter.aclose()
+
+    assert len(created_notes) == 2
+    assert created_notes[1] is not None and "llm_breaker_open" in created_notes[1]
+    runs = await _fetch_runs(session_factory)
+    assert len(runs) == 2
+    reopened = next(r for r in runs if r.id != first_run_id)
+    assert reopened.notes is not None
+    assert "llm_breaker_open" in reopened.notes
+
+
+async def test_rw02_d_inflight_fallback_release_and_timeout_bounded(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RW-02(d): When a cancelled worker slot fails to finish release within cancel-gather bound,
+    Step 5 bounded in_flight fallback releases the job; if fallback also hangs, it times out with
+    a warning within the bound."""
+    rss = make_rss_xml("RW02d", [])
+    cfg = _dw_settings(window_minutes=60, llm_base_url="", embed_model="")
+
+    # Part 1: Slot cancel-handler hangs past cancel-gather timeout; Step 5 fallback releases job
+    feed_id1 = await _seed_feed(
+        session_factory, url="https://rw02d1.example.com/rss", fetch_full_text=False, due=False
+    )
+    async with session_factory() as s:
+        job1 = await enqueue_job(
+            s,
+            job_type="poll_feed",
+            dedupe_key=f"feed:{feed_id1}",
+            feed_id=feed_id1,
+            priority=10,
+        )
+        await s.commit()
+        assert job1 is not None
+        job1_id = job1
+
+    started1 = asyncio.Event()
+    unblock_slot_release = asyncio.Event()
+    orig_release = runner_mod.release_job_on_shutdown
+    release_calls = {"n": 0}
+
+    async def _slow_first_release(*args: Any, **kwargs: Any) -> Any:
+        release_calls["n"] += 1
+        if release_calls["n"] == 1:
+            await unblock_slot_release.wait()
+        return await orig_release(*args, **kwargs)
+
+    class _SlowHttp1(StubSafeHttpClient):
+        async def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+            started1.set()
+            await asyncio.sleep(30.0)
+            return FetchResult(200, url, None, {}, rss, "application/rss+xml")
+
+    monkeypatch.setattr(runner_mod, "release_job_on_shutdown", _slow_first_release)
+    monkeypatch.setattr(runner_mod, "RUN_WINDOW_CANCEL_GATHER_TIMEOUT_SECONDS", 0.05)
+
+    stop1 = asyncio.Event()
+    t0 = asyncio.get_running_loop().time()
+    daemon1 = asyncio.create_task(
+        run_worker_daemon(
+            session_factory,
+            _SlowHttp1(lambda u, _h: FetchResult(200, u, None, {}, rss, "application/rss+xml")),
+            engine=db_engine,
+            concurrency=1,
+            poll_interval_seconds=10.0,
+            idle_poll_seconds=0.04,
+            reaper_interval_seconds=10.0,
+            run_window_checkpoint_seconds=60.0,
+            shutdown_event=stop1,
+            shutdown_grace_seconds=0.08,
+            settings=cfg,
+            now_fn=_FakeClock(datetime(2026, 12, 20, 14, 0, 0, tzinfo=UTC)),
+        )
+    )
+    try:
+        await asyncio.wait_for(started1.wait(), timeout=3.0)
+        stop1.set()
+        await daemon1
+        elapsed1 = asyncio.get_running_loop().time() - t0
+        assert elapsed1 < 3.0
+        assert release_calls["n"] >= 2
+        async with session_factory() as s:
+            j1 = await s.get(Job, job1_id)
+            assert j1 is not None
+            assert j1.status == "queued"
+    finally:
+        unblock_slot_release.set()
+        await asyncio.sleep(0.05)
+
+    # Part 2: Step 5 fallback itself hangs -> times out within bound and logs warning
+    feed_id2 = await _seed_feed(
+        session_factory, url="https://rw02d2.example.com/rss", fetch_full_text=False, due=False
+    )
+    async with session_factory() as s:
+        await enqueue_job(
+            s,
+            job_type="poll_feed",
+            dedupe_key=f"feed:{feed_id2}",
+            feed_id=feed_id2,
+            priority=10,
+        )
+        await s.commit()
+
+    started2 = asyncio.Event()
+    unblock_all_releases = asyncio.Event()
+
+    async def _always_hang_release(*args: Any, **kwargs: Any) -> Any:
+        await unblock_all_releases.wait()
+        return await orig_release(*args, **kwargs)
+
+    class _SlowHttp2(StubSafeHttpClient):
+        async def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+            started2.set()
+            await asyncio.sleep(30.0)
+            return FetchResult(200, url, None, {}, rss, "application/rss+xml")
+
+    monkeypatch.setattr(runner_mod, "release_job_on_shutdown", _always_hang_release)
+    monkeypatch.setattr(runner_mod, "RUN_WINDOW_INFLIGHT_RELEASE_TIMEOUT_SECONDS", 0.05)
+
+    stop2 = asyncio.Event()
+    caplog.clear()
+    t1 = asyncio.get_running_loop().time()
+    try:
+        with caplog.at_level("WARNING", logger="smartrss.worker.runner"):
+            daemon2 = asyncio.create_task(
+                run_worker_daemon(
+                    session_factory,
+                    _SlowHttp2(
+                        lambda u, _h: FetchResult(200, u, None, {}, rss, "application/rss+xml")
+                    ),
+                    engine=db_engine,
+                    concurrency=1,
+                    poll_interval_seconds=10.0,
+                    idle_poll_seconds=0.04,
+                    reaper_interval_seconds=10.0,
+                    run_window_checkpoint_seconds=60.0,
+                    shutdown_event=stop2,
+                    shutdown_grace_seconds=0.08,
+                    settings=cfg,
+                    now_fn=_FakeClock(datetime(2026, 12, 20, 15, 0, 0, tzinfo=UTC)),
+                )
+            )
+            await asyncio.wait_for(started2.wait(), timeout=3.0)
+            stop2.set()
+            await daemon2
+        elapsed2 = asyncio.get_running_loop().time() - t1
+        assert elapsed2 < 3.0
+        assert any("Timed out releasing" in r.message for r in caplog.records)
+    finally:
+        unblock_all_releases.set()
+        await asyncio.sleep(0.05)
+
+    # Part 3: LLM slot cancellation where _release_claimed_job fails leaves in_flight populated
+    import smartrss.worker.llm_slot as llm_slot_mod
+
+    llm_item_id = uuid.uuid4()
+    now_llm = datetime.now(UTC)
+    async with session_factory() as s:
+        s.add(
+            Item(
+                id=llm_item_id,
+                feed_id=feed_id1,
+                guid="rw02d-llm",
+                raw_url="https://rw02d1.example.com/llm",
+                canonical_url="https://rw02d1.example.com/llm",
+                title="LLM Cancel Inflight Item",
+                raw_summary="Body text for llm cancel test.",
+                fetched_at=now_llm,
+                extraction_status="fallback_rss",
+                state="unread",
+                read_state_updated_at=now_llm,
+                starred_updated_at=now_llm,
+            )
+        )
+        await s.flush()
+        llm_job_id = await enqueue_job(
+            s,
+            job_type="enrich_item",
+            dedupe_key=f"item:{llm_item_id}",
+            feed_id=feed_id1,
+            item_id=llm_item_id,
+        )
+        await sync_log.record(s, [SyncEvent("item", llm_item_id, "upsert")])
+        await s.commit()
+    assert llm_job_id is not None
+
+    llm_started = asyncio.Event()
+
+    class _SlowLLMAdapter(_StubLLMAdapter):
+        async def enrich(self, *args: Any, **kwargs: Any) -> Any:
+            llm_started.set()
+            await asyncio.sleep(30.0)
+            return await super().enrich(*args, **kwargs)
+
+    async def _fail_llm_release(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("transient DB error releasing llm job")
+
+    monkeypatch.setattr(llm_slot_mod, "_release_claimed_job", _fail_llm_release)
+    cfg_llm = _dw_settings(window_minutes=60, embed_model="")
+    slow_llm_adapter = _SlowLLMAdapter(cfg_llm)
+    llm_in_flight: dict[str, tuple[int, int]] = {}
+    llm_stop = asyncio.Event()
+    llm_task = asyncio.create_task(
+        run_llm_daemon_loop(
+            db_engine,
+            session_factory,
+            slow_llm_adapter,
+            worker_id="test:llm:cancel",
+            stop=llm_stop,
+            settings=cfg_llm,
+            in_flight=llm_in_flight,
+            idle_poll_seconds=0.04,
+        )
+    )
+    try:
+        await asyncio.wait_for(llm_started.wait(), timeout=3.0)
+        llm_stop.set()
+        llm_task.cancel()
+        await asyncio.wait_for(llm_task, timeout=3.0)
+        assert llm_in_flight == {"test:llm:cancel": (llm_job_id, 1)}
+    finally:
+        llm_stop.set()
+        if not llm_task.done():
+            llm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await llm_task
+        await slow_llm_adapter.aclose()
+
+
+async def test_rw02_e_loop_level_exception_survival_and_shutdown_finalize_exception(
+    db_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RW-02(e): (1) Transient loop-level exception inside _run_window_loop (L1) is logged and
+    the loop survives to checkpoint/roll over; (2) generic Exception from _finalize_on_shutdown is
+    caught and logged cleanly without crashing daemon teardown."""
+    # (1) Loop-level L1 exception survival
+    failed_once = {"done": False}
+    recovered = {"ok": False}
+
+    class _FlakyWindowChecker(SchemaVersionChecker):
+        async def check(self, engine: AsyncEngine, *, force: bool = False) -> SchemaVersionStatus:
+            if not force:
+                cur = asyncio.current_task()
+                coro_name = cur.get_coro().__name__ if cur is not None else ""
+                if coro_name == "_run_window_loop":
+                    if not failed_once["done"]:
+                        failed_once["done"] = True
+                        raise RuntimeError("injected outer loop checker blip")
+                    recovered["ok"] = True
+            return SchemaVersionStatus(
+                status="ok",
+                current_revisions=("head",),
+                expected_revisions=("head",),
+            )
+
+    cfg = _dw_settings(window_minutes=60, llm_base_url="", embed_model="")
+    stop1 = asyncio.Event()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="smartrss.worker.runner"):
+        daemon1 = asyncio.create_task(
+            run_worker_daemon(
+                session_factory,
+                StubSafeHttpClient(
+                    lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+                ),
+                engine=db_engine,
+                concurrency=1,
+                poll_interval_seconds=10.0,
+                idle_poll_seconds=0.04,
+                reaper_interval_seconds=10.0,
+                run_window_checkpoint_seconds=0.04,
+                shutdown_event=stop1,
+                shutdown_grace_seconds=2.0,
+                settings=cfg,
+                schema_checker=_FlakyWindowChecker(),
+                now_fn=_FakeClock(datetime(2026, 12, 20, 14, 0, 0, tzinfo=UTC)),
+            )
+        )
+        try:
+            await _wait_until(lambda: asyncio.sleep(0, result=recovered["ok"]))
+        finally:
+            stop1.set()
+            await daemon1
+    assert any(
+        "Transient error in run-window loop; continuing (L1)" in r.message for r in caplog.records
+    )
+
+    # (2) Generic Exception in _finalize_on_shutdown logs warning cleanly
+    async def _boom_finalize(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("injected DB error on shutdown finalize")
+
+    monkeypatch.setattr(runner_mod, "finalize_pipeline_run_fenced", _boom_finalize)
+    stop2 = asyncio.Event()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="smartrss.worker.runner"):
+        daemon2 = asyncio.create_task(
+            run_worker_daemon(
+                session_factory,
+                StubSafeHttpClient(
+                    lambda u, _h: FetchResult(200, u, None, {}, b"", "application/rss+xml")
+                ),
+                engine=db_engine,
+                concurrency=1,
+                poll_interval_seconds=10.0,
+                idle_poll_seconds=0.04,
+                reaper_interval_seconds=10.0,
+                run_window_checkpoint_seconds=60.0,
+                shutdown_event=stop2,
+                shutdown_grace_seconds=1.0,
+                settings=cfg,
+                now_fn=_FakeClock(datetime(2026, 12, 20, 15, 0, 0, tzinfo=UTC)),
+            )
+        )
+        try:
+            await _wait_until(lambda: _has_n_runs(session_factory, 2))
+        finally:
+            stop2.set()
+            await daemon2
+    assert any(
+        "Failed finalizing daemon run window on shutdown" in r.message for r in caplog.records
+    )

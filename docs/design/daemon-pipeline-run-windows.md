@@ -252,9 +252,12 @@ Now trace `_run_window_loop`:
      - Call `locked = await try_advisory_xact_lock(session, LOCK_REAPER)` (`N-3`). If `locked`, run `sweep_orphaned_window_runs(session, sweep_all_running=True, exclude_run_ids=window.owned_run_ids())` inside `begin_nested()` (`Q-B`, `DW-05`). *(If `not locked`, skip the sweep for now and keep `startup_sweep_done = False` so it retries on the next tick without blocking startup; `exclude_run_ids=window.owned_run_ids()` guarantees a retried startup sweep can never sweep this daemon's own row.)*
      - Insert the daemon's initial `running` row (`trigger='scheduler_window'`, `stages=[]`, `started_at=start_ts if custom_clock else None` so PostgreSQL `server_default=now()` assigns `started_at`, `DW-02`, `DW-09`), `await session.commit()`, and **immediately inside the `async with` block** (`N-1`) set `window.run_id = run.id` and (only if `locked` and the sweep succeeded) `window.startup_sweep_done = True`.
      - If that fails, log `run_window_init_failed` and leave `window.run_id = None`, `window.startup_sweep_done = False` so `_run_window_loop` completes both on the first healthy tick (`L1`).
-2. **Loop guard (`D8`, `L1`)**:
+2. **Loop guard (`D8`, `L1`, `RW-01`)**:
    - The **entire** iteration body (including `checker.check(resolved_engine)`) is wrapped in `try / except asyncio.CancelledError: raise / except Exception: logger.exception(...)` followed by a bounded `stop.wait()` sleep, so a DB or telemetry blip can never kill `_run_window_loop`.
-   - If `schema_res.is_behind`, wait on `stop.wait()` for `min(checkpoint_interval, max(idle_poll_seconds, 0.2))` and `continue` (zero writes to `pipeline_runs` while behind).
+   - Track `window.schema_behind_since` (initialized to `start_ts` when `startup_schema.is_behind`, or set to `get_now()` the first time `schema_res.is_behind` turns `True` in the loop). While `schema_res.is_behind`, wait on `stop.wait()` for `min(checkpoint_interval, max(idle_poll_seconds, 0.2))` and `continue` (zero writes to `pipeline_runs` while behind).
+   - **Invariant (`RW-01`):** *A `scheduler_window` row covers only time during which the daemon was able to process jobs.* When `schema_res.is_behind` clears (`window.schema_behind_since` transitions from set to `None`) at `now`:
+     - If no row has been opened yet and no work occurred (`window.run_id is None and not window.stages_seen and not window.has_nonzero_counters()`): reset `window.window_started_at = now` and `window.window_end = next_window_end(now, W)` in place (carrying any accumulated `checkpoint_failures` forward) and persist nothing for the waiting period—leaving a clear downtime gap until the schema reached head.
+     - If a window was already open/active when `schema_behind` occurred at runtime: add `"schema_behind"` to `window.notes` (making its status `partial`, never `completed`), and if `now >= window.window_end`, snapshot and finalize it with `finished_at = min(window.window_end, max(window.window_started_at, behind_since))` (and `is_happy_path = False` so DB `now()` is never substituted) before opening the new window at `now`.
 3. **Sleep calculation (`DW-D01`)**:
    - Compute `now = now_fn()`.
    - When `now < window.window_end` and `not window.pending_finalizes` and `window.run_id is not None`:
@@ -380,13 +383,13 @@ Wiring inside `run_llm_daemon_loop`:
 
 | Condition at finalize | `status` | Required note |
 | :--- | :--- | :--- |
-| Window ended normally, `jobs_failed == 0`, `"llm_breaker_open"` not in `notes` | `completed` | *(none, or `checkpoint_failed=N` if recovered)* |
-| `jobs_failed > 0`, OR `"llm_breaker_open"` in `notes`, OR clean stop (`SIGTERM`/`SIGINT`) | `partial` | `llm_breaker_open` / `worker_shutdown` as applicable |
+| Window ended normally, `jobs_failed == 0`, `"llm_breaker_open"` and `"schema_behind"` not in `notes` | `completed` | *(none, or `checkpoint_failed=N` if recovered)* |
+| `jobs_failed > 0`, OR `"llm_breaker_open"` / `"schema_behind"` in `notes`, OR clean stop (`SIGTERM`/`SIGINT`) | `partial` | `llm_breaker_open` / `schema_behind` / `worker_shutdown` as applicable |
 | Abnormal supervisor crash (`all_io_dead`, `Q-A`, `DW-03`) | `failed` | `io_workers_dead` |
 | Orphaned by `SIGKILL`/OOM/power loss and closed by startup or reaper sweeper (§6.2, `Q-B`) | `failed` | `worker_lost` |
 
-- **Idle windows (`DW-Q2`)**: A window with zero jobs and no outages is written as `completed` with zero counters and `stages = []`.
-- **`notes` formatting**: Collect non-empty entries from `notes` (`"llm_breaker_open"`, `"worker_shutdown"`, `"io_workers_dead"`, `"worker_lost"`) plus `f"checkpoint_failed={checkpoint_failures}"` when `checkpoint_failures > 0`; sort alphabetically and join with `"; "`. Store `NULL` when empty.
+- **Idle windows (`DW-Q2`)**: A window with zero jobs and no outages is written as `completed` with zero counters and `stages = []`. Time spent waiting on `schema_behind` before a row is opened is **not** persisted as an idle window (`RW-01`); a runtime `schema_behind` pause on an already-open window marks it `partial` with note `schema_behind` and caps `finished_at` at `behind_since` on rollover.
+- **`notes` formatting**: Collect non-empty entries from `notes` (`"llm_breaker_open"`, `"schema_behind"`, `"worker_shutdown"`, `"io_workers_dead"`, `"worker_lost"`) plus `f"checkpoint_failed={checkpoint_failures}"` when `checkpoint_failures > 0`; sort alphabetically and join with `"; "`. Store `NULL` when empty.
 - A transient checkpoint or rollover failure that later recovers records `checkpoint_failed=N` in `notes` for operator visibility while leaving `status = 'completed'` if no jobs failed and no breaker/shutdown/crash occurred.
 
 ### 5.5 Shared Counter Helper & `run_worker_once` Fatal-Path Fix

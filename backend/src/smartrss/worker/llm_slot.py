@@ -1636,6 +1636,7 @@ async def run_llm_daemon_loop(
                         in_flight[worker_id] = (job.id, job.attempts)
                     if stages_seen is not None and job.job_type != SHADOW_ENRICH_JOB_TYPE:
                         stages_seen.add(job.job_type)
+                    keep_in_flight = False
                     try:
                         try:
                             # Re-read under LOCK_LLM_SLOT inside the claim-guarded try so
@@ -1765,16 +1766,19 @@ async def run_llm_daemon_loop(
                     except asyncio.CancelledError:
                         # Only cancellation releases a dispatched job without consuming an
                         # attempt; errors escaping a stage executor stay running so the lease
-                        # reaper counts the attempt (MI-03-F3, H-08).
+                        # reaper counts the attempt (MI-03-F3, H-08). Keep in_flight intact if
+                        # release fails or is interrupted so shutdown fallback releases it (RW-02).
+                        keep_in_flight = True
                         await _release_claimed_job(
                             session_factory,
                             job_id=job.id,
                             worker_id=worker_id,
                             claimed_attempt=job.attempts,
                         )
+                        keep_in_flight = False
                         raise
                     finally:
-                        if in_flight is not None:
+                        if in_flight is not None and not keep_in_flight:
                             in_flight.pop(worker_id, None)
             except asyncio.CancelledError:
                 raise
