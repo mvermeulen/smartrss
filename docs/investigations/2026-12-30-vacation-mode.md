@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-30
 - **Author:** Claude Code (Opus 5.6), at the project owner's request
-- **Status:** Owner decisions Q1–Q5 recorded 2026-12-30 (§8). The rehearsal (§7, step 0) has been running since 2026-12-30; interim results are in §7.1. Nothing has been designed or implemented.
+- **Status:** Owner decisions Q1–Q5 recorded 2026-12-30 (§8). The rehearsal (§7, step 0) ran from 2026-12-30 to 2026-12-31 and is finished; results are in §7.1 and the conclusion in §7.3. Nothing has been designed or implemented.
 - **Starting points from the owner:**
   1. SmartRSS has one backend on the home LAN. Clients can detach and reconnect.
   2. New: a client may be away long enough that it should also fetch the new articles the server would otherwise have fetched.
@@ -149,9 +149,9 @@ That is a multi-master database for one person who is only ever in one place. De
 | **1. Handoff (option A)** | Role in the database, handoff / return / reclaim commands, loopback binding, connectivity check, per-machine model, a "Vacation server" badge in the client | Usable vacation mode |
 | **2. Home collector (option C)** | Home keeps polling. On return, articles missing from the laptop's database, matched by `(feed_id, guid)` and then URL, are imported as new items and processed normally. | No gaps |
 
-### 7.1 Rehearsal results so far (2026-12-31)
+### 7.1 Rehearsal results (2026-12-30 to 2026-12-31)
 
-The copy started on `colombo` at 2026-12-30 22:57 UTC. Still to measure: battery cost, sleep, and offline or poor Wi-Fi.
+The copy ran on `colombo` from 2026-12-30 22:57 UTC to 2026-12-31 21:36 UTC, including three longer periods powered off (about 10½, 2¼ and 2 hours). **Not tested:** sleep (the laptop was shut down each time, never suspended), and running while offline or on poor Wi-Fi.
 
 **Operation**
 
@@ -160,12 +160,18 @@ The copy started on `colombo` at 2026-12-30 22:57 UTC. Still to measure: battery
 | Dump / database size | 18 MB / 55 MB |
 | Restore time | 1.2 s (home dump of 2026-12-31 11:48 UTC, into a scratch database) |
 | Restart after 10½ hours powered off | Containers restarted on their own and caught up in about 4 minutes, with no job or feed errors |
+| Work done over the whole run | 332 feed polls and 97 enrichments, no failed jobs; hourly averages of 5–10 s per enrichment |
+| Battery draw, whole laptop | About 16 W with the stack running but idle; up to 63 W while `gemma4:26b` generates |
+
+**Battery cost is modest (estimate).** At about 47 W extra for 6 seconds, one enrichment uses roughly 0.08 Wh, so 100 articles use about 8 Wh, or 12% of this laptop's 69.5 Wh battery. This comes from short samples on 2026-12-31 and leaves out clustering calls. Idle draw with the stack stopped was not clearly different (19–22 W and still settling).
 
 **Missed articles: none in a 10½-hour shutdown.** Home collected 38 articles after the first dump, and the laptop has all of them. Two BBC articles had a different `guid` on each side (`#0` and `#1`) for the same URL. They were read at home but unread on the laptop, so step 2 does need the URL match as well as `(feed_id, guid)`.
 
+After the last restart (off from 19:17 to 21:22 UTC), eight of the busiest feeds were compared with the copy: all 196 entries they listed were already in it. That catch-up brought only 8 articles, which fits a quiet New Year's Eve afternoon and the feeds unsubscribed around 2026-12-30.
+
 Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached back about 20 hours (NPR), 25 hours (The Colorado Sun) and 35 hours (BBC News). Busier days would shorten that.
 
-**V-4 also happens at home.** `hnrss.org` timed out six times in a row from home, so the feed was marked `broken` with its next attempt about 21 hours after the dump. The laptop fetched the same feed normally.
+**V-4 also happens at home.** `hnrss.org` timed out six times in a row from home, so the feed was marked `broken` with its next attempt about 21 hours after the dump. The laptop fetched the same feed normally at first, but by 2026-12-31 21:22 UTC it was `degraded` there too, after three failures in a row (HTTP 502).
 
 **Model comparison.** `smartrss eval bakeoff` with home's prompt, profile and `num_ctx=8192`, on 60 articles production had already rated: 40 at tier 4–5 and 20 at tier 1–3.
 
@@ -189,11 +195,19 @@ Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached b
 
 ### 7.2 Deciding on step 2, and process
 
-**How to decide on step 2:** feeds only list their latest entries. If a feed lists 20 and publishes 40 a day, a laptop asleep for more than 12 hours misses some. During the rehearsal, compare the articles both servers collected; the difference is the real gap.
+**How to decide on step 2:** feeds only list their latest entries. If a feed lists 20 and publishes 40 a day, a laptop asleep for more than 12 hours misses some. The rehearsal found no gap for shutdowns of up to 10½ hours; the shortest feed reached back about 20 hours.
 
 **Step 2 stays simple** because home makes no user changes while frozen. It could also support **unplanned** trips: the laptop starts from its last nightly backup copy while home, unaware, acts as the collector. Changes made between that backup and departure need extra care.
 
 **Process:** step 1 needs a requirements update, a new ADR (single active server, handoff), a component design and both reviews. It adds a migration, so it needs a **minor release** (`development-process.md` §4.4).
+
+### 7.3 Conclusion
+
+- **The handoff approach (option A) holds up.** A laptop copy restored in seconds, recovered from each shutdown by itself, missed nothing and ran acceptably on `gemma4:26b`.
+- **Recommendation: leave step 2 (home collector) out of step 1.** It only matters when the laptop is off or offline for most of a day. Manual fetching (§5.1) would make that more likely, so revisit it after a real trip.
+- **Carry into the step 1 design:** V-1 to V-7, the fetch control (§5.1), and tests for sleep and for offline or poor Wi-Fi, which the rehearsal did not cover.
+- **The handoff itself is unproven.** Only the outbound copy was exercised; freezing home, the return and reclaiming were not.
+- **Next step, if the owner wants the feature:** the requirements update and ADR listed under Process in §7.2.
 
 ## 8. Owner decisions (2026-12-30)
 
@@ -211,4 +225,4 @@ Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached b
 - Ran the feed parser and backoff functions in a throwaway environment (Python 3.14, not the project's pinned environment).
 - Inspected `colombo` directly. Home answered its public health check with `1.0.5`.
 - **Not checked:** no handoff was run end to end.
-- Rehearsal results (§7.1) come from the laptop copy and a home dump taken 2026-12-31 11:48 UTC. The bake-off report and dataset are kept outside the repository, on `colombo`, in `~/smartrss-rehearsal/eval-2026-12-31/`.
+- Rehearsal results (§7.1) come from the laptop copy and a home dump taken 2026-12-31 11:48 UTC. The later shutdowns were checked against the live feeds, not against home. The bake-off report and dataset are kept outside the repository, on `colombo`, in `~/smartrss-rehearsal/eval-2026-12-31/`.
