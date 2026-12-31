@@ -225,4 +225,4 @@ Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached b
 - Ran the feed parser and backoff functions in a throwaway environment (Python 3.14, not the project's pinned environment).
 - Inspected `colombo` directly. Home answered its public health check with `1.0.5`.
 - **Not checked:** no handoff was run end to end.
-- Rehearsal results (§7.1) come from the laptop copy and a home dump taken 2026-12-31 11:48 UTC. The later shutdowns were checked against the live feeds, not against home. The bake-off report and dataset are kept outside the repository, on `colombo`, in `~/smartrss-rehearsal/eval-2026-12-31/`.
+- Rehearsal results (§7.1) come from the laptop copy and a home dump taken 2026-12-31 11:48 UTC. The later shutdowns were checked against the live feeds, not against home. The rehearsal copy, home dumps, and bake-off report and dataset were deleted on 2026-12-31; only the summary in §7.1 remains.
