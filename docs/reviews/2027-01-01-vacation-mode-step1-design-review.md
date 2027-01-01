@@ -5,7 +5,7 @@
 - **Specs checked:** [investigation](../investigations/2026-12-30-vacation-mode.md) (`Q1`–`Q8`, `V-1`–`V-7`, §5.1), ADRs 0002/0004/0006, `development-process.md`, `review-checklist.md`. Code read against the design: `sync/engine.ts`, `sync/outbox.ts`, `sync/reconciliation.ts`, `sync/service.py`, `db/sync_log.py`, `jobs/queue.py`, `jobs/locks.py`, `security/safe_http.py`, `worker/runner.py`, `worker/stages/poll_feed.py`, `api/app.py`, `docker-compose.yml`, `Makefile`, `scripts/setup-server.sh`, `scripts/backup.sh`, `scripts/restore-drill.sh`
 - **Reviewer:** Claude Code (Opus 5.6)
 - **Finding prefix:** `VH-`
-- **Status:** Addressed — verification found follow-ups (2027-01-01, pass 1: `VH-01-F1`, `VH-01-F2`, `VH-04-F1`, `VH-06-F1`, `VH-07-F1`, `VH-09-F1`, `VH-15-F1`) *(owner decisions `VM-Q1`–`VM-Q3` recorded 2027-01-01)*
+- **Status:** Addressed (2027-01-01, pass 2) — awaiting verification *(owner decisions `VM-Q1`–`VM-Q3` and 2 residual risks recorded 2027-01-01)*
 
 ---
 
@@ -323,3 +323,25 @@ It is assigned to a "real-Docker script suite" that isn't defined. Name a `make`
 Accepted by the project owner on 2027-01-01:
 - **A cancelled return dump could still be restored at home** if a copy was made before `cancel-return`. Later laptop changes would then be missing from home until the newer return is done. The risk is limited by the confirmation prompt in `VH-01-F1`.
 - **A bulk mark-read of more than 5,000 articles** queued while home is frozen is dropped with a notice. This is the existing limit for restores.
+
+---
+
+## Resolutions — Pass 2 (2027-01-01 — Antigravity)
+
+All 7 pass-1 follow-ups (`VH-04-F1`, `VH-01-F1`, `VH-01-F2`, `VH-06-F1`, `VH-09-F1`, `VH-07-F1`, `VH-15-F1`) have been addressed across [`docs/design/vacation-mode-step1-handoff.md`](../design/vacation-mode-step1-handoff.md), [`docs/data-model.md`](../data-model.md), [`docs/requirements.md`](../requirements.md), and [`docs/architecture.md`](../architecture.md), and the 2 owner-accepted residual risks are recorded in design §14.2. (Design-only pass; no application code modified.)
+
+### Major
+- **`VH-04-F1`** — Fixed. Replaced ad-hoc wave clearing with one unified `settle_active_fetch_wave(session, *, reason, outcome_override=None, error_override=None)` operation called on every wave-ending transition (completion, skipped polls via new `active_fetch_wave_skipped` counter, mid-wave outage, detected host sleep/resume, worker startup, switching `fetch_mode` to `'off'`, and expiry sweep) that sets `last_fetch_outcome`/`last_fetch_error`, clears `active_fetch_wave_id` + `active_fetch_wave_expires_at`, and emits `SyncEvent("app_settings", APP_SETTINGS_ENTITY_ID, "upsert")`. Moved `active_fetch_wave_expires_at` into `APP_SETTINGS_SYNCED_COLUMNS` / `SyncAppSettingsDTO` so clients derive `fetchInProgress` locally against the clock even if the worker is stopped. Removed the unresolved drafting question from §6.1. Updated §3.3, §6.1, §6.2, §7.1, §11, `data-model.md`, and `architecture.md`. Test coverage: extended `VM-T04`, `VM-T11(c)`, and `VM-T17` covering completion, skipped polls, sleep, worker restart, `off`, and stopped-worker clock expiry.
+
+### Minor
+- **`VH-01-F1`** — Fixed. Updated `scripts/vacation.sh return` Step 1 to print `source_host`, `handoff_id`, `return_freeze_id`, `frozen_at`, and `frozen_at_seq` and prompt for interactive confirmation (`[y/N]`, `--yes` in automated tests). Narrowed `VM-T03(e)` to assert only what home can enforce (dump-vs-manifest `return_freeze_id` mismatch and any dump after a completed return) and recorded the owner-accepted residual risk in §14.2. Updated §10.2 step 4, §13.1 `VM-T03(e)`, §14.2, and `FR-VAC-02`.
+- **`VH-01-F2`** — Fixed. Added between-renames recovery detection and idempotent already-completed checks to both `scripts/vacation.sh rollback <H>` and `scripts/vacation.sh resume-aborted-return <H>`, and defined safe cleanup of an older `smartrss_aborted_return_<H8>` before renaming (only when both `$POSTGRES_DB` and `smartrss_pre_return_<H8>` exist) so a second rollback never collides or loses data. Updated §10.2 step 5, `FR-VAC-02`, and extended `VM-T03(f)` with interrupted `rollback`, interrupted `resume-aborted-return`, and second-rollback collision tests.
+- **`VH-06-F1`** — Fixed. Updated `scripts/vacation.sh leave` and `freeze-return` to record running `api`/`worker` services before stopping them, automatically restart whatever was running if `handoff freeze` refuses, and start only `api` if dumping fails *after* `freeze` committed while printing the exact re-export command. Added symmetric **`scripts/vacation.sh export-leave`** (`Makefile` target `vacation-export-leave`) for re-exporting a departure dump from an already-`frozen/home` DB. Updated §10.2 steps 1 & 3, `FR-VAC-02`, `architecture.md`, and added `VM-T03(h)`.
+- **`VH-09-F1`** — Fixed. Updated `scripts/vacation.sh activate` Step 1 so an existing `active/vacation` DB with the **same** `handoff_id` skips Steps 2–4 and jumps directly to Step 5 (preserving idempotent post-swap recovery), while a different `handoff_id` or `frozen/vacation` refuses explicitly citing `wipe-laptop`. Added **`scripts/vacation.sh wipe-laptop --confirm-reclaimed`** (accepting `active/vacation` or `frozen/vacation` with a permanent-deletion warning) so a recovered laptop can be wiped after home emergency reclaim. Updated §9.3, §10.2 steps 2 & 5, `FR-VAC-02`, `VM-T03(g)`, and `VM-T15`.
+
+### Nit
+- **`VH-07-F1`** — Fixed. Collapsed §9.2 Mid-Trip Upgrade Procedure step 3 to the single explicit `smartrss db migrate --allow-frozen-upgrade` path on home before `vacation.sh return`, and added the corresponding test assertion to `VM-T10(d)`.
+- **`VH-15-F1`** — Fixed. Named the exact `Makefile` target **`make test-vacation-docker`** for `VM-T18` and specified that it must run before implementation approval and before any release touching `scripts/vacation.sh` or `docker-compose.yml` (§13, §13.4 `VM-T18`, `NFR-OPS-05`).
+
+### Verification — Pass 2 (`make check`)
+- `make check`: `633` backend passed (total `90%`, critical gate OK `53/53 >= 90%`), `33` runner passed (`95%`), `2` `eval-hhem` passed (`1` skipped), `154` frontend passed (`90.46%` lines / `90.83%` branches, critical gate OK `10/10 >= 90%`, core `5/5 >= 80%`). *(Docs-only branch; no application code modified.)*
