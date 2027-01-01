@@ -13,6 +13,7 @@ Record significant architectural and design choices here as numbered files (`000
 - [0006: LAN Security, SSRF Prevention & Untrusted Content Isolation](0006-lan-security-ssrf-and-content-isolation.md) — Accepted
 - [0007: Host-Native Transcriber Boundary, Isolated Audio Decoding & Rebuildable Audio Cache](0007-host-native-transcriber-and-audio-cache-boundary.md) — Accepted
 - [0008: Opt-In CPU Evaluation Classifier Container Profile (`eval-hhem`)](0008-opt-in-eval-classifier-profile.md) — Accepted
+- [0009: Single-Active-Server Vacation Mode via Explicit Handoff](0009-single-active-server-vacation-handoff.md) — Accepted
 
 ## Template
 ```markdown
