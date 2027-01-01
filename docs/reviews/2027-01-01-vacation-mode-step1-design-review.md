@@ -5,7 +5,7 @@
 - **Specs checked:** [investigation](../investigations/2026-12-30-vacation-mode.md) (`Q1`–`Q8`, `V-1`–`V-7`, §5.1), ADRs 0002/0004/0006, `development-process.md`, `review-checklist.md`. Code read against the design: `sync/engine.ts`, `sync/outbox.ts`, `sync/reconciliation.ts`, `sync/service.py`, `db/sync_log.py`, `jobs/queue.py`, `jobs/locks.py`, `security/safe_http.py`, `worker/runner.py`, `worker/stages/poll_feed.py`, `api/app.py`, `docker-compose.yml`, `Makefile`, `scripts/setup-server.sh`, `scripts/backup.sh`, `scripts/restore-drill.sh`
 - **Reviewer:** Claude Code (Opus 5.6)
 - **Finding prefix:** `VH-`
-- **Status:** Addressed (2027-01-01, pass 2) — awaiting verification *(owner decisions `VM-Q1`–`VM-Q3` and 2 residual risks recorded 2027-01-01)*
+- **Status:** Addressed (2027-01-01, pass 3) — awaiting verification *(owner decisions `VM-Q1`–`VM-Q3` and 2 residual risks recorded 2027-01-01)*
 
 ---
 
@@ -344,4 +344,69 @@ All 7 pass-1 follow-ups (`VH-04-F1`, `VH-01-F1`, `VH-01-F2`, `VH-06-F1`, `VH-09-
 - **`VH-15-F1`** — Fixed. Named the exact `Makefile` target **`make test-vacation-docker`** for `VM-T18` and specified that it must run before implementation approval and before any release touching `scripts/vacation.sh` or `docker-compose.yml` (§13, §13.4 `VM-T18`, `NFR-OPS-05`).
 
 ### Verification — Pass 2 (`make check`)
+- `make check`: `633` backend passed (total `90%`, critical gate OK `53/53 >= 90%`), `33` runner passed (`95%`), `2` `eval-hhem` passed (`1` skipped), `154` frontend passed (`90.46%` lines / `90.83%` branches, critical gate OK `10/10 >= 90%`, core `5/5 >= 80%`). *(Docs-only branch; no application code modified.)*
+
+---
+
+## Verification pass 2 (2027-01-01)
+
+- **Verifier:** Claude Code (Opus 5.6), at `4be730a`. As in pass 1, this ran in the session that wrote the review, not a fresh one. The verifier did not write the fixes.
+- **Method:** read the full diff since `e65d2c9` and checked the code facts the fixes rely on. There is no application code to revert or test.
+- **`make check`:** exit 0. 633 backend, 33 runner, 2 `eval-hhem` (1 skipped) and 154 frontend tests passed; coverage gates OK. Unchanged from pass 1.
+- **Result:** 5 of 7 follow-ups resolved, 2 partially resolved. No Blocker or Major remains. 3 new follow-ups, all minor.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `VH-04-F1` (Major) | ⚠️ | The stuck button is fixed: one settle operation covers completion, skipped polls, outage, sleep, startup, `off` and expiry, and each emits a sync event. The client can also expire a wave by itself. That formula has the wrong sign: `VH-04-F2`. |
+| `VH-01-F1` | ✅ | `return` shows the freeze time and asks for confirmation. `VM-T03(e)` tests only what home can enforce. |
+| `VH-01-F2` | ✅ | Both commands detect an interruption between renames, and a second rollback can't collide. A separate hazard in `resume-aborted-return` is `VH-01-F3`. |
+| `VH-06-F1` | ✅ | Every failure path restarts the right services, and `export-leave` retries a failed departure dump. |
+| `VH-09-F1` | ⚠️ | Re-running `activate` for the same handoff is allowed, and a reclaimed laptop can be wiped. The resumed step may find the stack stopped: `VH-09-F2`. |
+| `VH-07-F1` | ✅ | One explicit `--allow-frozen-upgrade` path, tested in `VM-T10(d)`. |
+| `VH-15-F1` | ✅ | `make test-vacation-docker`, with a rule for when it must run. |
+
+Both accepted residual risks are recorded in design §14.2.
+
+### Follow-ups
+
+#### VH-04-F2 (Minor) — The client's expiry formula corrects clock drift in the wrong direction
+**Location:** §3.3 (`now + clockDrift`), §6.1 "Worker-stopped safety", §11 item 3 (`nowMs + clockDriftMs`).
+
+`computeClockDriftMs` returns **client minus server** (`reconciliation.ts:333`), so server time is `nowMs - clockDriftMs`. Adding the drift doubles the error. A client 10 minutes slow would keep "Fetch now" disabled about 20 minutes too long when the worker is stopped; one 15 or more minutes fast would never show "Fetching…".
+
+**Expected fix.** Use `nowMs - clockDriftMs` in all three places. Add a slow-clock and a fast-clock case to `VM-T17`.
+
+#### VH-09-F2 (Minor) — Resuming at step 5 doesn't start the stack
+**Location:** §10.2 step 2 (Step 1(a)) and step 4 (Recovery detector).
+
+Step 4 stops `api` and `worker`, renames the databases, then runs `docker compose up`. If it is interrupted after the second rename but before `up` finishes, a re-run jumps to step 5, which only checks health. The containers are still stopped, so the check fails on every retry. `return` has the same gap when it finds the handoff already `returned`.
+
+**Expected fix.** Start step 5 with `docker compose up -d --wait` in both commands. Add an interruption between the second rename and `up` to `VM-T03(d)` and `(g)`.
+
+#### VH-01-F3 (Minor) — `resume-aborted-return` can leave two active servers
+**Location:** §10.2 step 5.
+
+After a rollback, the script offers `cancel-return` on the laptop as option 3. If the user takes it and later runs `resume-aborted-return` at home, both servers are active and their histories diverge silently, which is the `V-1` risk. Home can't detect this, and the command gives no warning.
+
+**Expected fix.** Require an explicit flag, such as `--confirm-laptop-still-frozen`, with a message explaining why, as `cancel-return` already does. Add the refusal without the flag to `VM-T03(f)`.
+
+### Notes for implementation (no design change required)
+- **N-1:** "Worker startup" must mean the daemon only. If `worker run-once` also settled the wave at startup, "Fetch now" would never work in cron mode.
+- **N-2:** A poll that returns `skipped` with `repoll_needed=True` runs again. Count only its final result, or the wave can settle early.
+
+---
+
+## Resolutions — Pass 3 (2027-01-01 — Antigravity)
+
+All 3 minor pass-2 follow-ups (`VH-04-F2`, `VH-09-F2`, `VH-01-F3`) have been addressed across [`docs/design/vacation-mode-step1-handoff.md`](../design/vacation-mode-step1-handoff.md) and [`docs/requirements.md`](../requirements.md), and implementation notes `N-1` and `N-2` have also been clarified in §6.1. (Design-only pass; no application code modified.)
+
+### Minor
+- **`VH-04-F2`** — Fixed. Corrected the client wave-expiry formula from `now + clockDrift` / `nowMs + clockDriftMs` to **`now - clockDrift`** / **`nowMs - clockDriftMs`** in §3.3, §6.1 ("Worker-stopped safety"), and §11 item 3, explicitly noting that `computeClockDriftMs` (`frontend/src/sync/reconciliation.ts:333`) returns `client - server` so `nowMs - clockDriftMs` is estimated server time. Extended `VM-T17` with both slow-clock (`clockDriftMs = -600_000`, 10 min behind server) and fast-clock (`clockDriftMs = +1_200_000`, 20 min ahead of server) test cases.
+- **`VH-09-F2`** — Fixed. Updated Step 5 of both `scripts/vacation.sh activate` (§10.2 step 2) and `scripts/vacation.sh return` (§10.2 step 4) to start with **`docker compose up -d --wait`** (idempotent when already up) before `/api/v1/health` verification, and updated Step 1(a) / Step 4 recovery text accordingly. Extended `VM-T03(d)` (return) and `VM-T03(g)` (activate) with interruption-after-second-rename-before-`up` test cases.
+- **`VH-01-F3`** — Fixed. Required an explicit **`--confirm-laptop-still-frozen`** flag on `scripts/vacation.sh resume-aborted-return <handoff_id> --confirm-laptop-still-frozen` (§10.2 step 5, rollback option 1 text, and `FR-VAC-02`), refusing non-zero without the flag with an explicit `V-1` split-brain warning explaining that home cannot observe whether `cancel-return` was run on the laptop. Extended `VM-T03(f)` with the refusal-without-flag test case.
+
+### Notes acknowledged for implementation
+- **`N-1` & `N-2`** — Clarified in §6.1: startup wave settlement runs in worker daemon startup only (never `worker run-once`), and `active_fetch_wave_skipped` counts only a poll's final result after any `repoll_needed=True` retry.
+
+### Verification — Pass 3 (`make check`)
 - `make check`: `633` backend passed (total `90%`, critical gate OK `53/53 >= 90%`), `33` runner passed (`95%`), `2` `eval-hhem` passed (`1` skipped), `154` frontend passed (`90.46%` lines / `90.83%` branches, critical gate OK `10/10 >= 90%`, core `5/5 >= 80%`). *(Docs-only branch; no application code modified.)*
