@@ -1,6 +1,6 @@
 # 0009: Single-Active-Server Vacation Mode via Explicit Handoff
 
-- **Status**: Proposed
+- **Status**: Accepted (2027-01-01, by project owner, with the vacation mode step 1 design approval)
 - **Date**: 2027-01-01
 - **Related**: [Investigation: Vacation Mode](../investigations/2026-12-30-vacation-mode.md) (owner decisions `Q1`–`Q8`), [ADR 0002](0002-native-sync-api-and-detached-client-model.md), [ADR 0004](0004-sync-watermark-aggregates-and-restore-epoch.md), [ADR 0005](0005-phase1-client-origin-and-offline-shell.md), [ADR 0006](0006-lan-security-ssrf-and-content-isolation.md), [Component Design: Vacation Mode Step 1](../design/vacation-mode-step1-handoff.md)
 

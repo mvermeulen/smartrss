@@ -5,7 +5,7 @@
 - **Specs checked:** [investigation](../investigations/2026-12-30-vacation-mode.md) (`Q1`–`Q8`, `V-1`–`V-7`, §5.1), ADRs 0002/0004/0006, `development-process.md`, `review-checklist.md`. Code read against the design: `sync/engine.ts`, `sync/outbox.ts`, `sync/reconciliation.ts`, `sync/service.py`, `db/sync_log.py`, `jobs/queue.py`, `jobs/locks.py`, `security/safe_http.py`, `worker/runner.py`, `worker/stages/poll_feed.py`, `api/app.py`, `docker-compose.yml`, `Makefile`, `scripts/setup-server.sh`, `scripts/backup.sh`, `scripts/restore-drill.sh`
 - **Reviewer:** Claude Code (Opus 5.6)
 - **Finding prefix:** `VH-`
-- **Status:** Addressed (2027-01-01, pass 3) — awaiting verification *(owner decisions `VM-Q1`–`VM-Q3` and 2 residual risks recorded 2027-01-01)*
+- **Status:** Verified (2027-01-01) — all `VH-01`–`VH-16` and their follow-ups resolved over 3 passes; design **Approved** and ADR 0009 **Accepted** by the project owner 2027-01-01 *(owner decisions `VM-Q1`–`VM-Q3` and 2 residual risks recorded 2027-01-01)*
 
 ---
 
@@ -410,3 +410,24 @@ All 3 minor pass-2 follow-ups (`VH-04-F2`, `VH-09-F2`, `VH-01-F3`) have been add
 
 ### Verification — Pass 3 (`make check`)
 - `make check`: `633` backend passed (total `90%`, critical gate OK `53/53 >= 90%`), `33` runner passed (`95%`), `2` `eval-hhem` passed (`1` skipped), `154` frontend passed (`90.46%` lines / `90.83%` branches, critical gate OK `10/10 >= 90%`, core `5/5 >= 80%`). *(Docs-only branch; no application code modified.)*
+
+---
+
+## Verification pass 3 (2027-01-01)
+
+- **Verifier:** Claude Code (Opus 5.6), at `122d274`. As in passes 1 and 2, this ran in the session that wrote the review, not a fresh one. The verifier did not write the fixes.
+- **Method:** read the full diff since `4be730a` and searched for remaining uses of the old drift formula. There is no application code to revert or test.
+- **`make check`:** exit 0. 633 backend, 33 runner, 2 `eval-hhem` (1 skipped) and 154 frontend tests passed; coverage gates OK. Unchanged from pass 2.
+- **Result:** 3 of 3 resolved. Nothing remains open.
+
+| Follow-up | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `VH-04-F2` | ✅ | All three formulas now subtract the drift, which matches `reconciliation.ts:333`. `VM-T17` covers a slow and a fast clock. This also closes `VH-04-F1`. |
+| `VH-09-F2` | ✅ | Step 5 of both `activate` and `return` starts the stack before checking health. `VM-T03(d)` and `(g)` cover the interruption. This also closes `VH-09-F1`. |
+| `VH-01-F3` | ✅ | `resume-aborted-return` refuses without `--confirm-laptop-still-frozen` and explains the risk. `FR-VAC-02` and `VM-T03(f)` are updated. |
+
+**Carry into implementation:** `N-1` is now stated for settling a wave, but the same limit applies to `manual_fetch_cutoff_at` (§3.3, §6.1 "Cutoff invalidation"). Only daemon startup may advance it, not `worker run-once`; otherwise "Fetch now" would not work in cron mode. Check this in the implementation review.
+
+### Owner decision (2027-01-01)
+
+The project owner **approved** the vacation mode step 1 design and **accepted** ADR 0009. Implementation may start.
