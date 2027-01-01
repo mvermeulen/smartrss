@@ -1,0 +1,212 @@
+# Design Review: Vacation Mode Step 1 — Server Handoff
+
+- **Date:** 2027-01-01
+- **Scope:** [`docs/design/vacation-mode-step1-handoff.md`](../design/vacation-mode-step1-handoff.md) and [ADR 0009](../decisions/0009-single-active-server-vacation-handoff.md) at `a93fb83` on branch `milestone/vacation-mode`, with the matching drafts in `requirements.md` §4.11, `architecture.md` §4.3 and `data-model.md`
+- **Specs checked:** [investigation](../investigations/2026-12-30-vacation-mode.md) (`Q1`–`Q8`, `V-1`–`V-7`, §5.1), ADRs 0002/0004/0006, `development-process.md`, `review-checklist.md`. Code read against the design: `sync/engine.ts`, `sync/outbox.ts`, `sync/reconciliation.ts`, `sync/service.py`, `db/sync_log.py`, `jobs/queue.py`, `jobs/locks.py`, `security/safe_http.py`, `worker/runner.py`, `worker/stages/poll_feed.py`, `api/app.py`, `docker-compose.yml`, `Makefile`, `scripts/setup-server.sh`, `scripts/backup.sh`, `scripts/restore-drill.sh`
+- **Reviewer:** Claude Code (Opus 5.6)
+- **Finding prefix:** `VH-`
+- **Status:** Open — owner decisions `VM-Q1`–`VM-Q3` recorded 2027-01-01
+
+---
+
+## Review outcome
+
+**What's solid.** The design follows all eight owner decisions and addresses each of `V-1` to `V-7`. The hardest parts are right:
+- The role is stored in the database. `freeze` and `SyncLogWriter.record()` take the same `sync_state FOR UPDATE` lock, so a synced write either gets into the dump or is refused.
+- `expected_epoch` is checked before any mutation. It fixes `V-2` where the loss happens today: `executeSingleCycle` flushes the outbox before it pulls.
+- The return restores into a new database and swaps by rename, so home stays untouched until the last step. The gap between the two renames has a recovery path.
+- Changes queued by other clients replay by the existing per-field rules, and new vacation articles are not marked read by an old bulk action.
+
+**Main risks.** They are in the recovery and bad-network paths:
+1. Once the laptop is frozen for return, no command makes it active again. A rollback at home leaves both servers frozen (`VH-01`).
+2. A Dig Deeper or Transcribe request interrupted by bad Wi-Fi can stay queued forever in manual mode (`VH-02`).
+3. Some captive-portal failures are still counted against feeds (`VH-03`).
+4. "Last fetch" can report a recent, successful fetch when nothing was fetched (`VH-04`).
+
+| Severity | Count | IDs |
+| :--- | :---: | :--- |
+| Blocker | 0 | — |
+| Major | 4 | `VH-01`–`VH-04` |
+| Minor | 11 | `VH-05`–`VH-15` |
+| Nit | 1 | `VH-16` |
+
+**Recommendation:** Do not approve yet. Resolve `VH-01`–`VH-04`, and fix or track the Minors. The overall approach and ADR 0009 need no rethink.
+
+### Claims verified vs. inferred
+- **Verified in code:** the push-before-pull order; `409` is not bisectable (`outbox.ts:929`); a changed address keeps the sync cursor and epoch; tokens and `sync_mutations` travel in the dump; the advisory locks named in §10.1 exist; the reaper runs on its own timer (`runner.py:1269`).
+- **Verified by running:** Compose 2.40.3 parses both `::1` and `[::1]` in the proposed `ports` form (`docker compose config`).
+- **Verified in documentation:** see `VH-13`.
+- **Inferred, not run:** every failure scenario below comes from reading the design and code. There is no implementation to reproduce against.
+- **`make check` was not run:** the branch changes documentation only.
+
+---
+
+## Major
+
+### VH-01 — A server frozen for return can't be made active again, and rollback leaves both servers frozen
+**Location:** §2.1 state diagram; §10.1 (`freeze`, `reclaim`); §10.2 steps 3–5 and Rollback; §9.3 dump deletion.
+
+**Problem.** `vac_frozen` has one exit: a completed return at home. `reclaim` requires `server_mode == 'home'`, and `freeze` refuses a database that is already frozen, so it can't produce a second dump either.
+
+**Failure scenarios.**
+- The user runs `freeze-return`, then the trip is extended or home turns out to be down. The laptop is read-only with no supported way back.
+- The return succeeds and its dumps are deleted (step 5). The user finds a problem and runs `rollback`. Home is now frozen in its pre-return state, the laptop is frozen, and the dump is gone. The only supported exit is `reclaim`, which abandons the trip. The data still exists in `smartrss_aborted_return_<H8>`, but no command uses it.
+
+**Suggested fix.**
+- Add `handoff cancel-return` on the laptop: `frozen/vacation` → `active/vacation`, event back to `active_vacation`. Require confirmation that home has not completed the return, and refuse the old return dump afterwards. Comparing the manifest's `frozen_at_seq` alone is not enough, because home can't see the cancel. Use a fresh return ID per freeze, or state the residual risk clearly.
+- Let the laptop write its return dump again while frozen, without a new freeze.
+- Define what follows `rollback`: retry from a new dump, or swap the aborted database back.
+- Keep the laptop's own return dump until `cleanup-rollback`, or say why not.
+
+**Test.** Extend `VM-T03`: freeze → cancel → fetch → freeze → return; and return → rollback → return again, with all trip data present.
+
+### VH-02 — Explicit requests can be stranded in manual mode
+**Location:** §6.1 table (`manual` row), invariant 3 step 3, §6.2 item 5.
+
+**Problem.** In `manual`, a job outside a wave is claimable only if it is a "recent explicit `fetch_interactive` action (`<= 15 min`)". "Fetch now" re-stamps interrupted `extract_content` and automated `mini_research` rows, but explicitly skips `trigger_reason = 'user_request'` and never mentions `fetch_audio`. The marker itself is not defined: no payload field, no timestamp, and no rule for merging it.
+
+**Failure scenario.** The user clicks Dig Deeper and the Wi-Fi drops. The job is released without using an attempt. Wi-Fi returns 20 minutes later: the job is past its window, no wave picks it up, and it stays `queued` while manual mode lasts. Clicking again doesn't help as specified: the request merges into the queued row, and `_enqueue_or_merge_queued_research` copies only a fixed list of payload keys (`jobs/queue.py:311-344`), so a new marker would be dropped. This is checklist class `C12`. Requests queued at home just before departure are affected too.
+
+**Suggested fix.** Define the marker (for example `fetch_authorized_until`) and refresh it in every enqueue, merge and rerun path. Have "Fetch now" re-authorize **all** queued outbound jobs, including user requests and `fetch_audio`.
+
+**Test.** In `VM-T11`: a user request goes offline past its window; then (a) a second click and (b) "Fetch now" each make it claimable. Cover research and audio.
+
+### VH-03 — Several captive-portal failures still count against feeds
+**Location:** §6.2 item 5 ("In `poll_feed.py`" and the other stages); `FR-VAC-05`.
+
+**Problem.** The forced connectivity check runs only on `SSRFConnectionError`, `SafeHttpTimeoutError`, or malformed XML from an `http://` feed. Other portal outcomes reach `_record_feed_poll_error` directly:
+- **`SSRFBlockedError`**, when the portal resolves a feed's host to a private address or redirects to a private login page. The checker treats this same error as a captive portal, but the poller doesn't. `poll_feed.py:407` handles every `SafeHttpError` the same way.
+- **HTTP error statuses**, such as `511` or `403` from the gateway (`poll_feed.py:605`), and `TooManyRedirectsError`.
+
+The extraction, research and audio stages have the same gap, where the result may be a failed extraction rather than a feed error.
+
+**Failure scenario.** A portal session expires mid-wave. Each remaining feed resolves to `192.168.1.1`, gains an error and is backed off, which is what `V-4` was meant to prevent.
+
+**Suggested fix.** Run the forced check before recording **any** fetch failure that could come from the network path: all `SafeHttpError` types, non-2xx statuses other than `304`/`410`/`429`, and malformed bodies. The 15-second cache must not satisfy it, but failures within one outage should share one probe. If online, keep today's accounting, including for feeds that really do point at a private address.
+
+**Test.** Extend `VM-T06` with a mid-wave private-address hijack, a redirect to a private login page, and a `511`; assert zero feed errors. Add the online counterpart, where `SSRFBlockedError` still counts.
+
+### VH-04 — "Last fetch" can claim success when nothing was fetched
+**Location:** §3.3 (`last_fetch_at`, `last_fetch_outcome`); §6.1 invariant 3 step 3 and "`last_fetch_at` updates"; `Q7`.
+
+**Problem.**
+- "Fetch now" writes `last_fetch_at = now()` and `last_fetch_outcome = 'ok'` when it **queues** the polls, before any has run.
+- `last_fetch_at` also moves on a transition to `no_internet` or `captive_portal`, when nothing was fetched.
+- `partial` and `skipped_off` are allowed values, but nothing in the design sets them.
+
+**Failure scenario.** The worker is stopped, or every feed fails for its own reasons. The top bar shows "Manual · 1m ago" with an `ok` outcome, though no article has arrived for two days. The owner asked for this time in `Q7` because manual fetching makes gaps more likely, and §5.1 of the investigation says the client should show when the last fetch happened.
+
+**Suggested fix.** Separate attempt from success: `last_fetch_attempt_at`, and `last_fetch_at` set only when a poll succeeds (`200` or `304`). Settle the outcome when the wave finishes or expires: `ok`, `partial` (with counts), or the network reason. Show "Fetching…" while a wave is open. Remove any value with no writer.
+
+**Test.** A wave where all feeds fail, one where some fail, one with the worker stopped, and an offline attempt; assert the displayed time and outcome in each.
+
+---
+
+## Minor
+
+### VH-05 — "Fetch now" can't reset the worker's offline backoff
+**Location:** §6.2 item 4.
+
+**Problem.** The connectivity backoff is "process-local" and "reset immediately by Fetch now". But "Fetch now" runs in the `api` container, while polls run in `worker`. The worker can stay in its 300-second backoff after the API has confirmed the network is back, so the wave starts up to 5 minutes late. The reverse also applies: `SleepResumeMonitor` runs only in the worker, so the API's own HTTP pool and cache are not reset on wake.
+
+**Suggested fix.** Have the worker invalidate its checker when it sees a new `active_fetch_wave_id`, as it already does for LLM config changes (`reset_for_config_change`). Force a fresh check for API-side fetches. **Test:** two checker instances, with the worker's in backoff; a new wave is claimed on the next tick.
+
+### VH-06 — An unchanged `current_seq` doesn't prove that nothing was written at home
+**Location:** §4.1, §4.2, §10.1 `freeze` and `verify-return`; ADR 0009 ("proving zero home divergence").
+
+**Problem.** Only synced writes advance `current_seq` or pass through `SyncLogWriter`. Pairing, device revocation and prompt edits do neither. The middleware reads the role before the handler runs, so such a request can pass the check, then commit after the freeze and the dump. Return then silently discards it. For a device revocation, that would restore a revoked token.
+
+Cron mode has a related gap: `docker compose stop worker` doesn't stop a one-off `docker compose run worker … run-once` container. The design doesn't say whether `freeze` waits for `LOCK_RUN_ONCE` or refuses.
+
+**Suggested fix.** Stop `api` along with `worker` before the freeze and restart it once the freeze commits. Refuse with a clear message if `LOCK_RUN_ONCE` is held. Reword the "proves" claim. **Test:** hold a device-revoke request open across a freeze; it must be in the dump or refused.
+
+### VH-07 — `make setup` fails on a frozen home, and the CLI guard list is incomplete
+**Location:** §4.4.
+
+**Problem.**
+- `setup-server.sh:538-541` runs `cluster backfill` and `llm backfill` under `set -e`. Both write, so the new guard exits `75` and setup aborts before it starts `web` or checks health. The design says setup leaves the services running cleanly.
+- The listed commands omit `db recanonicalize`, `db repair-boilerplate`, `digest reprocess`, `research run`, `feeds set-kind`, `feeds set-audio`, `cluster backfill`, `llm backfill`, `audio evict` and `audio config set`.
+- `make up`, `make migrate` and setup run `db migrate`, which changes the schema of a frozen database. Upgrading home mid-trip then makes the return fail the exact version check.
+
+**Suggested fix.** Skip the backfills when frozen. Guard CLI commands by default with an explicit read-only allow-list, backed by a test that walks every registered command. Refuse, or require a flag for, a pending migration on a frozen database, and document how to upgrade both machines mid-trip. **Test:** run the setup script against a frozen database.
+
+### VH-08 — Two paths still lose a queued bulk mark-read
+**Location:** §5.2, §5.3; `FR-VAC-03`.
+
+**Problem.** The design promises that queued changes survive the return, with two exceptions:
+- **More than 5,000 articles:** the action is dropped with a notice (`MAX_RESTORE_REWRITE_IDS`). This is documented in §5.3 but contradicts "zero lost".
+- **A bootstrap that runs first:** if a forced resync or an interrupted bootstrap is pending when home returns, `executeSingleCycle` bootstraps before it flushes. That updates the local epoch, so `expected_epoch` matches and no `409` occurs. `prepareOutboxForRestore` never runs, and the old bulk action is rejected with `epoch_mismatch` (`sync/service.py:2104`).
+
+**Suggested fix.** Run `prepareOutboxForRestore` whenever a bootstrap changes the stored epoch. Either split larger actions into more chunks, or state the limit in `FR-VAC-03`. **Test:** both cases in `VM-T08`.
+
+### VH-09 — Laptop activation has no interruption or re-run protection
+**Location:** §10.2 step 2.
+
+**Problem.** Return has a five-step recovery table; activation has none. An interruption between its renames leaves the laptop without `$POSTGRES_DB`. Running `activate` again mid-trip with a leftover departure dump offers to drop the "old local DB", which is the live trip, behind a generic confirmation.
+
+**Suggested fix.** Give activation the same recovery detection. Refuse outright if the local database is `active/vacation`, or is frozen for a return that hasn't completed. Rename the old database rather than dropping it. **Test:** an interrupted activation, and a repeated one mid-trip.
+
+### VH-10 — The reaper can run before the sleep is detected
+**Location:** §7.1 items 1 and 6.
+
+**Problem.** The reaper refunds an attempt only if the sleep was already noticed "within the last 15 s". It runs on its own timer, and detection runs on a tick of up to 5 seconds. On wake the reaper may go first, see expired leases, and charge or dead-letter the jobs.
+
+**Suggested fix.** Call the monitor's check at the start of every reaper pass and before handling a job error. **Test:** advance the clock and run the reaper before any supervisor tick.
+
+### VH-11 — Clients still on 1.0 keep the `V-2` data loss
+**Location:** §5.1 item 3; Release Compatibility.
+
+**Problem.** `expected_epoch` is optional, so a 1.0 client that reconnects after the return pushes without it, and its stale bulk actions are rejected and removed as today. The minor release allows the incompatibility, but nothing warns the user.
+
+**Suggested fix.** Make updating **every** client a departure step. Record the client version if it is cheap to do so, and have `leave` warn about old ones; otherwise print the reminder. Consider refusing pushes without `expected_epoch` in 1.1.
+
+### VH-12 — The frozen response reveals the handoff ID without authentication
+**Location:** §4.1 (503 body) and §5.1 item 1.
+
+**Problem.** §5.1 says `handoff_id` is never exposed unauthenticated. The role guard is middleware and runs before bearer authentication, and its 503 body includes `handoff_id` and `frozen_for_host`. Any device on the LAN can read them with an empty `POST`.
+
+**Suggested fix.** Return only `error_code`, `server_role` and `server_mode`; clients get the rest from `/api/v1/system/health`. **Test:** an unauthenticated `POST` while frozen contains neither field.
+
+### VH-13 — Loopback publishing isn't enough on Docker older than 28
+**Location:** §9.1; `NFR-SEC-07`.
+
+**Problem.** Docker's [port-publishing documentation](https://docs.docker.com/engine/network/port-publishing/) says that before 28.0.0, hosts on the same network segment could reach ports published to localhost. That is the hotel Wi-Fi case. `docker compose port` would still report `127.0.0.1`, so the planned check would pass.
+
+**Suggested fix.** Have `activate` and `doctor` require Docker Engine 28.0.0 or later in vacation mode. The machine used for this review has 29.1.3. **Test:** a stubbed older version is refused.
+
+### VH-14 — A lost laptop keeps a valid token, and a returned one keeps the full database
+**Location:** §9.3, §10.1 `reclaim`; `V-7`.
+
+**Problem.** After `reclaim`, the lost laptop's client token still works against home, and the design doesn't mention revoking it. After a normal return, only the dumps are deleted; the laptop keeps the whole frozen database, with reading history and token hashes, until the next trip.
+
+**Suggested fix.** Have `reclaim` list the paired devices and offer to revoke the laptop's. Add a `vacation.sh` command that removes the laptop database once home confirms the return.
+
+### VH-15 — The test plan doesn't run the real scripts end to end
+**Location:** §13.1 (`VM-T01`, `VM-T03`).
+
+**Problem.** `VM-T01` simulates both servers as two databases in one PostgreSQL instance. The container stops, renames, health waits, port check and dump deletion live in `vacation.sh`, and only the interruption cases have a "script test". The investigation notes that the freeze, return and reclaim have never been exercised.
+
+**Suggested fix.** Add one automated round trip that runs `vacation.sh` against two isolated Compose projects. Add a manual acceptance step: a rehearsal on the real machines, including a lid-close suspend, before the first trip.
+
+---
+
+## Nit
+
+### VH-16 — Cleanup
+- §13 is titled `VM-T01`–`VM-T24`, but only `VM-T01`–`VM-T17` exist.
+- §3.4's downgrade rule still contains its drafting debate ("or fail cleanly? … No —"). Keep only the decision.
+- §1.3 item 9 calls the manifest "signed". It holds an unsigned SHA-256, which detects corruption, not tampering.
+- §6.2 passes `follow_redirects=False` per request, but `SafeHttpClient.fetch` has no such option and follows up to 5 redirects. Specify a client with `max_redirects=0`, and how its error maps to `captive_portal`.
+- §11's banner says "Home server is frozen" even when the client is connected to a frozen laptop. Choose the text from `server_mode`.
+
+---
+
+## Owner decisions (2027-01-01)
+
+| # | Question | Decision |
+| :--- | :--- | :--- |
+| `VM-Q1` | Require the exact same release on both machines? | **Yes, exact match.** Document how to upgrade both mid-trip (`VH-07`). |
+| `VM-Q2` | Use Cloudflare and Google as the default connectivity probes? | **Yes, with a change:** in home mode, probe only after a fetch fails. The check before polling stays in vacation mode. |
+| `VM-Q3` | Keep home's `instance_epoch` after an emergency reclaim? | **Yes, keep it.** |
+
+**For the designer:** `VM-Q2` changes the design. Update §6.1 (`auto` row), §6.2 item 5 ("Pre-dispatch") and `FR-VAC-05`, and add a test that home mode sends no probe while fetches succeed. Record all three decisions in §14.2.
