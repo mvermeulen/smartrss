@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-30
 - **Author:** Claude Code (Opus 5.6), at the project owner's request
-- **Status:** Owner decisions Q1–Q5 recorded 2026-12-30 (§8). The rehearsal (§7, step 0) ran from 2026-12-30 to 2026-12-31 and is finished; results are in §7.1 and the conclusion in §7.3. Nothing has been designed or implemented.
+- **Status:** Owner decisions Q1–Q5 recorded 2026-12-30 and Q6–Q8 recorded 2027-01-01 (§8). Ready for step 1 design. The rehearsal (§7, step 0) ran from 2026-12-30 to 2026-12-31 and is finished; results are in §7.1 and the conclusion in §7.3. Nothing has been designed or implemented.
 - **Starting points from the owner:**
   1. SmartRSS has one backend on the home LAN. Clients can detach and reconnect.
   2. New: a client may be away long enough that it should also fetch the new articles the server would otherwise have fetched.
@@ -204,12 +204,14 @@ Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached b
 ### 7.3 Conclusion
 
 - **The handoff approach (option A) holds up.** A laptop copy restored in seconds, recovered from each shutdown by itself, missed nothing and ran acceptably on `gemma4:26b`.
-- **Recommendation: leave step 2 (home collector) out of step 1.** It only matters when the laptop is off or offline for most of a day. Manual fetching (§5.1) would make that more likely, so revisit it after a real trip.
+- **Leave step 2 (home collector) out of step 1** (owner decision Q6). It only matters when the laptop is off or offline for most of a day. Manual fetching (§5.1) would make that more likely, so revisit it after a real trip.
 - **Carry into the step 1 design:** V-1 to V-7, the fetch control (§5.1), and tests for sleep and for offline or poor Wi-Fi, which the rehearsal did not cover.
 - **The handoff itself is unproven.** Only the outbound copy was exercised; freezing home, the return and reclaiming were not.
-- **Next step, if the owner wants the feature:** the requirements update and ADR listed under Process in §7.2.
+- **Next step:** Antigravity drafts the requirements update, ADR and component design listed under Process in §7.2, for design review.
 
-## 8. Owner decisions (2026-12-30)
+## 8. Owner decisions
+
+Q1–Q5 were decided on 2026-12-30, and Q6–Q8 on 2027-01-01 after the rehearsal.
 
 | # | Question | Decision |
 |---|---|---|
@@ -218,6 +220,11 @@ Longer shutdowns would lose articles. On 2026-12-31 the shortest feeds reached b
 | **Q3** | Is a different chat model acceptable on trips? | **Yes, `gemma4:26b`**, with its quality checked in the rehearsal (§6). |
 | **Q4** | Must it work for trips you didn't prepare for? | **Not in step 1.** It can be reconsidered with step 2. |
 | **Q5** | Could two vacation clients be away at once? | **No.** One active server at a time; others stay normal detached clients. |
+| **Q6** | Is the home collector (step 2) part of step 1? | **No.** Revisit it after a real trip. |
+| **Q7** | What is the default fetch setting while away (§5.1)? | **Manual**, with "Fetch now" and a visible last-fetch time. |
+| **Q8** | What can other clients do while home is frozen? | **Read only.** They keep their changes queued until home is active again. |
+
+**Left for the design (from Q8):** how those queued changes are applied after home restores the laptop's database and rotates its epoch. V-2 applies here too: a queued change must not be lost because a client pushes before it notices the new epoch, or because home isn't active yet.
 
 ## 9. How this was checked
 
