@@ -5,7 +5,7 @@
 - **Specs checked:** [investigation](../investigations/2026-12-30-vacation-mode.md) (`Q1`–`Q8`, `V-1`–`V-7`, §5.1), ADRs 0002/0004/0006, `development-process.md`, `review-checklist.md`. Code read against the design: `sync/engine.ts`, `sync/outbox.ts`, `sync/reconciliation.ts`, `sync/service.py`, `db/sync_log.py`, `jobs/queue.py`, `jobs/locks.py`, `security/safe_http.py`, `worker/runner.py`, `worker/stages/poll_feed.py`, `api/app.py`, `docker-compose.yml`, `Makefile`, `scripts/setup-server.sh`, `scripts/backup.sh`, `scripts/restore-drill.sh`
 - **Reviewer:** Claude Code (Opus 5.6)
 - **Finding prefix:** `VH-`
-- **Status:** Addressed (2027-01-01) — awaiting verification *(owner decisions `VM-Q1`–`VM-Q3` recorded 2027-01-01)*
+- **Status:** Addressed — verification found follow-ups (2027-01-01, pass 1: `VH-01-F1`, `VH-01-F2`, `VH-04-F1`, `VH-06-F1`, `VH-07-F1`, `VH-09-F1`, `VH-15-F1`) *(owner decisions `VM-Q1`–`VM-Q3` recorded 2027-01-01)*
 
 ---
 
@@ -246,3 +246,80 @@ All 16 findings (`VH-01`–`VH-16`) and all 3 owner decisions (`VM-Q1`–`VM-Q3`
 
 ### Verification (`make check`)
 - `make check`: `633` backend passed (total `90%`, critical gate OK `53/53 >= 90%`), `33` runner passed (`95%`), `2` `eval-hhem` passed (`1` skipped), `154` frontend passed (`90.46%` lines / `90.83%` branches, critical gate OK `10/10 >= 90%`, core `5/5 >= 80%`). *(Docs-only branch; no application code modified.)*
+
+---
+
+## Verification pass (2027-01-01)
+
+- **Verifier:** Claude Code (Opus 5.6), at `25b792d`. This pass ran in the same session that wrote the review, not in a fresh one as `development-process.md` §7.3 asks. The verifier did not write the fixes.
+- **Method:** read the full design diff and the matching changes in the ADR, requirements, architecture and data model, and checked the code facts the fixes rely on. No application code changed, so there are no fixes to revert and no regression tests to run.
+- **`make check`:** exit 0. 633 backend tests passed (90% coverage), 33 runner, 2 `eval-hhem` (1 skipped), 154 frontend (90.46% lines, 90.83% branches); critical gates OK. These match the numbers in the resolutions.
+- **Result:** 10 of 16 resolved, 6 partially resolved. 7 follow-ups: 1 major, 4 minor, 2 nits.
+
+| Finding | Verdict | Evidence |
+| :--- | :---: | :--- |
+| `VH-01` | ⚠️ | `cancel-return`, `export-return` and `resume-aborted-return` remove the dead ends. See `VH-01-F1`, `VH-01-F2`. |
+| `VH-02` | ✅ | Authorization fields are defined and refreshed on every enqueue, merge and rerun path. "Fetch now" covers all four job types, including user requests. |
+| `VH-03` | ✅ | The forced check covers `SSRFBlockedError`, redirects, non-2xx statuses and malformed XML in all four stages, with the online counterpart tested. |
+| `VH-04` | ⚠️ | Attempt and success are now separate, and every outcome has a writer. See `VH-04-F1`. |
+| `VH-05` | ✅ | The worker resets its backoff when it sees a new wave ID. |
+| `VH-06` | ⚠️ | `api` is stopped for the freeze, and unsynced writes take `FOR SHARE`. See `VH-06-F1`. |
+| `VH-07` | ⚠️ | Default-deny CLI guard, skipped backfills and guarded migrations are specified. See `VH-07-F1`. |
+| `VH-08` | ✅ | The outbox is rewritten whenever a bootstrap changes the epoch. The 5,000-article limit is now stated in `FR-VAC-03`. |
+| `VH-09` | ⚠️ | Live trips are protected and old databases are renamed. See `VH-09-F1`. |
+| `VH-10` | ✅ | The sleep check runs before every reaper pass and before error handling. |
+| `VH-11` | ✅ | `expected_epoch` is required. `outbox.ts:994` confirms that a 1.0 client whose every push gets `422` quarantines nothing. |
+| `VH-12` | ✅ | Both fields are gone from the unauthenticated response. |
+| `VH-13` | ✅ | Docker Engine 28 or later is required by `activate` and `doctor`. |
+| `VH-14` | ✅ | Token revocation on reclaim, and `wipe-laptop`. |
+| `VH-15` | ⚠️ | `VM-T18` and `VM-T19` added. See `VH-15-F1`. |
+| `VH-16` | ✅ | All five points fixed. The new drafting text in §6.1 is covered by `VH-04-F1`. |
+
+`VM-Q1`–`VM-Q3` are applied consistently across the design, ADR 0009 and requirements.
+
+### Follow-ups
+
+#### VH-04-F1 (Major) — The client can show "Fetching…" and keep "Fetch now" disabled long after a wave has stopped
+**Location:** §3.3 note, §6.1 item 4 (Settlement), §7.1 step 4, §11 item 3.
+
+"Fetch now" is disabled while `fetch_in_progress` is true. Clients get that value through sync, but several ways of ending a wave never update it:
+- **Sleep:** §7.1 clears the wave without setting an outcome or emitting a sync event. Clients keep the old `true` until some other settings change syncs, and the previous outcome stays on display.
+- **Worker restart, or switching to `off`:** the cutoff moves, so the wave's jobs can no longer be claimed, but the wave itself isn't ended. The button stays disabled for up to 30 minutes.
+- **Worker stopped:** the value depends on the clock, but nothing emits an event when the wave expires, so the synced copy stays `true`.
+- **Skipped polls:** `poll_feed` can return `skipped` (for example, a feed paused or edited mid-wave, `poll_feed.py:372-725`). Neither counter moves, so the wave waits for its full 30 minutes.
+
+The Settlement paragraph also still contains an unresolved drafting question ("…when `server_role == 'active'`? Wait: to keep `GET` strictly read-only…").
+
+**Expected fix.** Use one settle operation for every way a wave can end: it sets the outcome, clears the wave and emits the event. Call it from sleep, startup, `off`, outage, expiry and completion. Count skipped polls as completed. Sync the expiry time and let the client work out "in progress", so a stopped worker can't leave it stuck. Replace the drafting text with the decision. Extend `VM-T04`, `VM-T11(c)` and `VM-T17` with each case, asserting that the button becomes usable again.
+
+#### VH-01-F1 (Minor) — `VM-T03(e)` expects home to refuse a cancelled dump, which it can't do
+§10.1 correctly says that home can't see a cancel on the laptop. A cancelled dump and its own manifest carry the same `return_freeze_id`, so home would accept them. The test says the stale dump is "refused".
+
+**Expected fix.** Test only what can be enforced: a mismatched dump and manifest, and any dump after a completed return. Before restoring, have `return` show the freeze time and ask for confirmation. The owner has accepted the remaining risk (below).
+
+#### VH-01-F2 (Minor) — `rollback` and `resume-aborted-return` have no interruption recovery
+Both rename two databases. If interrupted in between, `$POSTGRES_DB` is missing, and the `return` detector looks for `smartrss_return_<H8>`, which doesn't exist in this case. A second rollback would also collide with an existing `smartrss_aborted_return_<H8>`.
+
+**Expected fix.** Give both commands the same detection as `return`, define what happens to an older aborted database, and add both cases to `VM-T03(f)`.
+
+#### VH-06-F1 (Minor) — A refused freeze leaves the server stopped
+`leave` and `freeze-return` stop `worker` and `api` before the freeze. If the freeze refuses (a cron run is active, or jobs are running) or the dump fails, the design doesn't say that they are started again.
+
+**Expected fix.** Restart what was running on every failure path. If the freeze committed but the dump failed, start only `api` and explain how to retry. At home there is no equivalent of `export-return`, so the departure dump needs one. Add both cases to the script tests.
+
+#### VH-09-F1 (Minor) — The new activation guard blocks its own recovery
+Step 1 refuses whenever the local database is in vacation mode. After the swap in step 4, that is always true, so an interruption before step 5 finishes can't reach the promised "idempotent re-check". A laptop recovered after home has reclaimed is also stuck: `activate` refuses it, and `wipe-laptop` refuses an active database.
+
+**Expected fix.** If the local database is `active/vacation` with the **same** `handoff_id`, skip the restore and go to step 5. Document or add a way to wipe a reclaimed laptop. Say in the refusal message that `wipe-laptop` is needed between trips. Extend `VM-T03(g)`.
+
+#### VH-07-F1 (Nit) — The mid-trip upgrade step gives two alternatives
+§9.2 step 3 offers `return` against the old schema "or" a manual migration first. The first relies on new code reading an old schema. Pick the explicit `--allow-frozen-upgrade` migration and test it.
+
+#### VH-15-F1 (Nit) — `VM-T18` has no command that runs it
+It is assigned to a "real-Docker script suite" that isn't defined. Name a `make` target and say when it must be run, for example before implementation approval and each release that touches `vacation.sh`.
+
+### Accepted residual risks
+
+Accepted by the project owner on 2027-01-01:
+- **A cancelled return dump could still be restored at home** if a copy was made before `cancel-return`. Later laptop changes would then be missing from home until the newer return is done. The risk is limited by the confirmation prompt in `VH-01-F1`.
+- **A bulk mark-read of more than 5,000 articles** queued while home is frozen is dropped with a notice. This is the existing limit for restores.
