@@ -1,6 +1,6 @@
 # Requirements
 
-> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02; §4.9 `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved by project owner 2026-12-03, `1j` noted); §4.10 `FR-MOD-01`–`FR-MOD-06`, `FR-EVAL-01`–`FR-EVAL-06`, `NFR-SEC-06`, `NFR-OPS-04` and milestones `1k`/`1l` approved by project owner 2026-12-05)*
+> **Status:** Approved *(2026-11-23, by project owner; `NFR-OPS-02` & `1d-ops` milestone split approved by project owner 2026-11-27; §4.8 `FR-DIG-01`–`FR-DIG-09` and milestones `1h`/`1i` approved by project owner 2026-12-02; §4.9 `FR-AUD-01`–`FR-AUD-11`, `NFR-SEC-05`, `NFR-AUD-01`, `NFR-OPS-03` and milestone `1i` approved by project owner 2026-12-03, `1j` noted; §4.10 `FR-MOD-01`–`FR-MOD-06`, `FR-EVAL-01`–`FR-EVAL-06`, `NFR-SEC-06`, `NFR-OPS-04` and milestones `1k`/`1l` approved by project owner 2026-12-05; §4.11 `FR-VAC-01`–`FR-VAC-07`, `NFR-SEC-07`, `NFR-OPS-05` & Vacation Mode Step 1 milestone: **Draft — In Design Review** 2027-01-01)*
 
 ## 1. Problem Statement
 Standard RSS readers fetch raw feeds chronologically and leave all triage, organization, and enrichment to the user. High-volume or overlapping feeds create noise and duplication, RSS entries often contain only short teasers or commentary pointing to deeper primary sources (such as research papers or technical reports), and client-only readers repeat fetching/processing across devices without shared intelligence.
@@ -326,6 +326,45 @@ From the [model selection and evaluation investigation](investigations/2026-12-0
   - **Public ratings are informational only.** They never decide a promotion (`FR-MOD-01`, `FR-EVAL-06`).
   - **No owner labelling session** as an evaluation source (R3). Owner judgment comes from the blind A/B.
 
+### 4.11 Vacation Mode — Server Handoff (Step 1) *(Draft — In Design Review 2027-01-01; pending project owner approval)*
+
+From the [vacation mode investigation](investigations/2026-12-30-vacation-mode.md) (owner decisions `Q1`–`Q8`, rehearsal §7.1–§7.3, risks `V-1`–`V-7`, fetch control §5.1) and proposed [ADR 0009](decisions/0009-single-active-server-vacation-handoff.md). During a planned trip away from the home LAN, the user hands the single active SmartRSS server role from the home server to a capable vacation laptop running the normal SmartRSS stack on loopback, then hands it back on return.
+
+- **`FR-VAC-01` Single-Active-Server Role & Freeze Guard (`V-1`, `Q5`)**:
+  - Persist server role (`active` | `frozen`), server mode (`home` | `vacation`), `handoff_id`, `frozen_at`, and `frozen_at_seq` in PostgreSQL (`sync_state`) alongside a durable `handoff_events` audit log.
+  - Strictly one server is `active` at any time; no second vacation server is permitted (`Q5`).
+  - While a server is `frozen`, all API mutation endpoints (`POST`/`PUT`/`PATCH`/`DELETE`), synced writes (`SyncLogWriter`), worker job claims/scheduler ticks/reaper sweeps/`run-once` runs, and CLI write commands refuse writes deterministically (API returns HTTP `503` with `error_code = "server_frozen"`; `worker run-once` skips cleanly with exit `0`; `make up` / `setup-server.sh` never unfreeze a frozen database). Read-only `GET` endpoints (including `/api/v1/health`, `/api/v1/sync/pull`, `/api/v1/sync/bootstrap`, search, transcripts, and System Health) continue to operate without mutating `devices.last_seen_at` or `sync_state`.
+- **`FR-VAC-02` Explicit Handoff, Verified Atomic Return & Emergency Reclaim**:
+  - **Departure (leave)**: Freeze home (after stopping its worker and confirming zero running jobs), snapshot home's machine-local settings (`V-5`), produce a mode-`0600` database dump plus a SHA-256/version/schema/embed-model manifest (`V-6`), restore onto the laptop, clear DB model/context overrides to inherit the laptop's `.env`, default `fetch_mode` to `manual` (`Q7`), rotate `instance_epoch`, and activate the laptop as `server_role = 'active'`, `server_mode = 'vacation'`.
+  - **Return**: Freeze the vacation server, verify on home that `server_role = 'frozen'`, `handoff_id` matches, and `current_seq == frozen_at_seq` (proving zero home divergence), restore the laptop dump into a **new** PostgreSQL database, verify schema/durable tables/`pgvector`, restore home's saved per-machine settings, rotate `instance_epoch`, activate as `home`, and swap the new database into place while keeping the pre-return home database for rollback. Interrupted returns at any step are safely retryable or roll-backable without data loss.
+  - **Emergency reclaim**: If the laptop is lost or broken, home can reclaim `active` status, retaining all pre-departure history and recording the abandoned `handoff_id` as `reclaimed` so any later return attempt using the old handoff is refused.
+- **`FR-VAC-03` Zero-Loss Pre-Push Epoch Safety & Read-Only Other Clients (`V-2`, `Q8`)**:
+  - `POST /api/v1/sync/push` accepts optional `expected_epoch`; when `expected_epoch != sync_state.instance_epoch`, the server rejects the entire batch atomically with HTTP `409` (`error_code = "epoch_mismatch"`) before evaluating any mutation, preventing `entity_not_found` or `epoch_mismatch` drops when a client switches server addresses or reconnects after return.
+  - While home is `frozen`, other clients enter a read-only `server_frozen` state (`Q8`): they continue reading and pulling deltas up to `frozen_at_seq`, disable online-only actions, and keep all offline-capable local changes (read/unread, star/unstar, bulk mark-read, split cluster, feedback, feed notes, feed field toggles) queued untouched in the local outbox without errors or quarantine.
+  - After home returns and rotates `instance_epoch` (or reclaims), queued changes on those clients are preserved across `409 epoch_mismatch` recovery (`prepareOutboxForRestore` rewriting scoped bulk mark-reads into chunked `scope = 'items'` so new vacation articles are never marked read + streaming `bootstrap`) and then flushed using normal per-field LWW / two-stage feedback merge (`docs/data-model.md` §5.2).
+- **`FR-VAC-04` Server-Wide Fetch Control (`§5.1`, `Q7`)**:
+  - Provide a synced, restart-persistent server-wide `app_settings.fetch_mode` with three values: `auto` (default on home), `manual` (default on vacation activation, `Q7`), and `off`.
+  - `fetch_mode` governs **all** outbound internet fetching (`poll_feed`, `extract_content`, `mini_research`, `fetch_audio`, and online feed discovery) while local LLM enrichment, embedding/clustering, local transcription of already-cached audio, expiration, reading, and syncing continue uninterrupted.
+  - Provide an explicit **"Fetch now"** action (UI, REST API, and CLI) that runs the connectivity check first, reports `"no internet"` / `"captive portal"` without penalizing feeds, and triggers a time-bounded manual fetch wave (`poll_feed` plus downstream extraction/research for items in that wave). Interrupted manual waves are invalidated on sleep/restart or connectivity loss so they never auto-resume later on unexpected Wi-Fi.
+  - Persist and display `last_fetch_at` and `last_fetch_outcome` (plus short error detail when `no_internet`) in the client UI.
+- **`FR-VAC-05` Connectivity Pre-Check & Bad-Network / Captive-Portal Tolerance (`V-4`)**:
+  - Check internet connectivity via `SafeHttpClient` against configurable lightweight probe endpoints (defaulting to two independent HTTPS `204` endpoints) before dispatching scheduled polls or starting `"Fetch now"`, and re-check on mid-wave connection/timeout/captive-portal errors.
+  - When internet connectivity is absent or intercepted by a captive portal, release outbound jobs without consuming attempts, skip feed error accounting (`consecutive_errors` and `health_state` unchanged; no exponential backoff penalty), and resume cleanly once connectivity returns.
+- **`FR-VAC-06` Per-Machine LLM & Runtime Settings Preservation (`V-5`, `Q3`)**:
+  - Save home's machine-local DB overrides (`llm_chat_model`, `llm_num_ctx`, `fetch_mode`) at freeze and restore them automatically on return so a smaller laptop model (e.g. `gemma4:26b`, `Q3`) never leaks back to home and home's 96 GiB model never overflows the laptop's 32 GiB GPU.
+  - Auto-pause any active `model_ab_trials` row on vacation activation (`pause_reason = 'vacation_handoff'`), record handoff transitions in `llm_config_audit` as revert-history boundaries so `"Revert to previous"` never crosses machines, and verify matching `LLM_EMBED_MODEL` between home and laptop before activation.
+- **`FR-VAC-07` Vacation Mode Client UI Indicators**:
+  - Display a clear **"Vacation server"** badge in the TopBar and System Health header whenever connected to an active server with `server_mode = 'vacation'`.
+  - Display a non-error **"Home server frozen (read-only)"** status pill and banner whenever connected to a server with `server_role = 'frozen'`.
+  - Surface the active `fetch_mode`, **"Fetch now"** button, and `last_fetch_at` / outcome in the TopBar (whenever `server_mode = 'vacation'` or `fetch_mode != 'auto'`), Settings, and System Health.
+
+- **Non-goals for Vacation Mode Step 1:**
+  - **Home collector (`Q6`, Step 2 / Option C)**: Home does not poll or collect articles while frozen; revisit after a real trip.
+  - **Unplanned trips (`Q4`)**: Departure requires an explicit handoff on the home LAN; revisit alongside Step 2.
+  - **Multiple simultaneous vacation servers (`Q5`)**: Strictly one active server at a time; other devices remain detached or read-only clients.
+  - **VPN or public internet access (`Q1`)**: The no-VPN / no-public-internet non-goal remains unchanged.
+  - **Different embedding models across machines**: Home and laptop must share `LLM_EMBED_MODEL` so `pgvector` clustering stays in one vector space.
+
 ## 5. Non-Functional Requirements
 
 ### Security & Isolation
@@ -341,6 +380,9 @@ From the [model selection and evaluation investigation](investigations/2026-12-0
 - **`NFR-SEC-06` Model choice boundary:**
   - The API can only select among models the runtime already has. It can't pull, delete or name arbitrary weights.
   - Model and context changes need an authenticated, paired device. They are audited and rejected when they break any level 1 ceiling.
+- **`NFR-SEC-07` Vacation Server Loopback Binding & Dump Hygiene (`V-3`, `V-7`)** *(Draft — In Design Review 2027-01-01)*:
+  - The `web` service publishes on configurable `${LAN_BIND_ADDR:-0.0.0.0}:${LAN_PORT:-8080}:80`. Vacation mode requires a loopback bind address (`127.0.0.1` or `::1`), loopback-only `ALLOWED_HOSTS`/`CORS_ALLOW_ORIGINS`, host-native Ollama bound to the Docker bridge (never `0.0.0.0`, `NFR-SEC-04`), and post-start port-binding verification so plain-HTTP SmartRSS is never exposed on untrusted Wi-Fi.
+  - Handoff dumps and manifests are written atomically at mode `0600` inside a mode-`0700` directory, never place credentials in command-line arguments (`S3`), recommend full-disk encryption (LUKS) on the vacation laptop, and are deleted automatically immediately after verified activation or return (`V-7`).
 
 ### Sync, Performance & Reliability
 - **`NFR-SYNC-01` Gap-Free Sync**: Concurrent server transactions must never cause `sync/pull` to skip or duplicate records; backup restores must safely trigger client resync via `instance_epoch`.
@@ -369,6 +411,10 @@ From the [model selection and evaluation investigation](investigations/2026-12-0
 - **`NFR-OPS-04` Evaluation must not starve production:**
   - Shadow enrichment counts against the LLM slot like normal work and stops when the pending queue is above a threshold.
   - Judge runs and `--exclusive` bake-offs log the pause at the start and at the end.
+- **`NFR-OPS-05` Handoff Version Parity, Sleep/Offline Resilience & Round-Trip Verification (`V-4`, `V-6`)** *(Draft — In Design Review 2027-01-01)*:
+  - Both leave and return handoffs require exact matching SmartRSS release versions (`smartrss.__version__`), matching Alembic schema heads, valid SHA-256 dump checksums, and matching `LLM_EMBED_MODEL` before restoring (`V-6`).
+  - The worker detects host suspend/resume wall-clock jumps (`>= 30 s` ahead of monotonic clock), recycles stale pooled HTTP connections (`L11`), invalidates cached connectivity and in-progress manual fetch waves, caps pre-sleep `pipeline_runs` window durations, and preserves attempts on sleep-interrupted jobs.
+  - Automated tests prove a full round-trip (handoff, return, emergency reclaim, and interrupted return), laptop sleep/resume recovery, offline/poor-Wi-Fi/captive-portal tolerance, and read-only other-client queued replay across return.
 
 ## 6. Milestones / Phasing
 
@@ -388,6 +434,11 @@ From the [model selection and evaluation investigation](investigations/2026-12-0
 | **1j — Automatic Transcription & Episode Summaries** *(noted only)* | `audio_policy.mode = auto` with a weekly GPU-minutes budget and quiet hours; whole-episode enrichment from the transcript (one long call, DP-12); LLM chapters for episodes without timestamped show notes, as digest entries; clustering and "Also in your feeds" from transcript entries | To be defined in a later requirements pass, after `1i` ships |
 | **1k — Model Catalog & Settings** | `FR-MOD-01`–`FR-MOD-06`, `NFR-SEC-06`: checked-in model catalog generated from `~/source/2604`, discovery of installed models with GPU-fit estimates, chat model and one `num_ctx` in Settings with level 1 ceilings, audit and rollback, context-scaled prompt budgets, optional unread re-enrichment, presets for the 96/32/16 GiB tiers | The catalog is generated from `2604` and passes its schema checks. Fit estimates are within 10 % of measured peak memory for 3 models (X-L3). Switching the model or context in Settings takes effect for the next job without a restart, and is audited and reversible. Budgets are unchanged at 8K and scale at 32K. Presets exist for the 96, 32 and 16 GiB tiers. |
 | **1l — Model Evaluation** | `FR-EVAL-01`–`FR-EVAL-06`, `NFR-OPS-04`: frozen bake-off dataset, objective bake-off with a self-consistency noise floor and calibration matching production, opt-in HHEM-2.1-open faithfulness profile, blind A/B with shadow enrichment and votes, larger-model judge behind an agreement gate, decision records in the catalog | Bake-off reports reproduce within noise on a re-run. The HHEM profile scores a 50-item sample. Blind A/B collects votes, and its win-rate interval is correct on fixtures. The judge's agreement gate is enforced. The first decision record (current model vs `qwen4`) is written. |
+
+### Post-1.0 — Phase 1 Extensions
+| Milestone | Scope | Key Exit / Acceptance Criteria |
+| :--- | :--- | :--- |
+| **Vacation Mode Step 1 — Server Handoff (Option A)** *(Draft — In Design Review)* | `FR-VAC-01`–`FR-VAC-07`, `NFR-SEC-07`, `NFR-OPS-05`, [ADR 0009](decisions/0009-single-active-server-vacation-handoff.md): DB-enforced single-active-server role & freeze (`V-1`), handoff/return/reclaim CLI & scripts with atomic new-DB swap, pre-push `expected_epoch` (`409`) & `503 server_frozen` read-only other-client replay (`V-2`, `Q8`), loopback-only `LAN_BIND_ADDR` (`V-3`), connectivity pre-check & captive-portal tolerance (`V-4`), server-wide `fetch_mode` (`auto`/`manual`/`off`, defaulting to `manual` while away) + `"Fetch now"` + `last_fetch_at` (`§5.1`, `Q7`), per-machine LLM/fetch settings preservation (`V-5`), release/schema/embed parity checks (`V-6`), dump hygiene & auto-cleanup (`V-7`), sleep/resume recovery, and client badges/controls. Requires minor release (`v1.1`). *(Step 2 home collector `Q6` and unplanned trips `Q4` out of scope.)* | Full automated round-trip test passes (handoff → away fetch/enrich/mutations → return → rollback DB & dump cleanup; emergency reclaim refusing stale return; interrupted return recovery at pre-swap, post-restore, and mid-rename). Automated sleep/suspend-resume test and offline/poor-Wi-Fi/captive-portal test pass with zero false `broken` feeds or stale-wave leaks. Other-client read-only & post-return replay test proves zero lost reads/stars/scoped bulk reads/feedback/notes across `epoch_mismatch`. Loopback binding (`127.0.0.1`), version/schema mismatch refusal, per-machine settings restoration, and `restore-drill` coverage (`handoff_events`) all pass. |
 
 ### Phase 2 — Android Detached Client
 - Android client (Capacitor native-HTTP wrapper or native Kotlin) consuming `/api/v1/sync/*` with QR device pairing, `networkSecurityConfig` for LAN HTTP, `WorkManager` home-Wi-Fi background sync, detached reading, local search, browser link handoff, and queued offline mutations.
